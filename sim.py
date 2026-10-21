@@ -927,7 +927,7 @@ def cmd_policy(st, a):
         if not lo <= v <= hi: raise SystemExit("%s 取值须在 %g–%g" % (d["name"], lo, hi))
         t = a.turns if a.turns is not None else d["turns"]
         if t == 0 or t < -1: raise SystemExit("--turns 须为正数或 -1（直到取消）")
-        pol[key] = {"k": d["key"], "p": pv, "v": v, "t": t, "n": 0}
+        pol[key] = {"k": d["key"], "p": pv, "v": v, "t": t, "n": pol.get(key, {}).get("n", 0)}  # 改数值不重复一次性效果（如优免再减半）
         msg = "颁行%s：%s v=%g，%s（下一次结算起效）" % (d["name"], pv, v, "%d旬" % t if t > 0 else "直到取消")
     elif a.clear:
         _, _, key = parse_key(a.clear)

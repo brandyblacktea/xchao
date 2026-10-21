@@ -8,11 +8,17 @@ import sim, socsim
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--years", type=int, default=10); ap.add_argument("--seed", type=int)
-    ap.add_argument("--no-events", action="store_true"); ap.add_argument("--no-abm", action="store_true"); a = ap.parse_args()
+    ap.add_argument("--no-events", action="store_true"); ap.add_argument("--no-abm", action="store_true")
+    ap.add_argument("--pol", help='P3 政令，逗号分隔，如 加派:北直隶=0.2,一条鞭:浙江,开中（均直到取消）'); a = ap.parse_args()
     w = sim.INIT()
     if a.seed: w["seed"] = a.seed
     S = None
     if not a.no_abm: S = socsim.init(w); sim._ABM["S"] = S
+    if a.pol and S is not None:
+        defs = {e["name"]: e for e in sim.EDICTS if e["cat"] == "政令"}; pol = w["abm"].setdefault("pol", {})
+        for it in a.pol.split(","):
+            spec, _, v = it.partition("="); nm, _, pv = spec.partition(":"); d = defs[nm]; pv = pv or d["provs"][0]
+            pol["%s:%s" % (nm, pv)] = {"k": d["key"], "p": pv, "v": float(v) if v else d["rng"][1], "t": -1, "n": 0}
     print("年 回合 实征率[北直,浙,宣大] 饥民% 平均不满 欠赋万两 账本民心 太仓 户均存粮石 灾 | 粮价指数 流民% 兼并% 从乱万口 叛乱数 人口万")
     ts = []; zai = 0
     for t in range(a.years * 36):

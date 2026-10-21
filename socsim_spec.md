@@ -377,3 +377,40 @@ absorb_ledger_shocks → disband → apply_disaster → production → taxes →
 | birth_p | 0.0012 | 0.0 | 0.01 | 饱食户每旬添一口概率（≈年增 0.8%） | 是 |
 | death_hung | 0.01 | 0.0 | 0.1 | 每旬减一口概率=此值×饥饿指数 | 是 |
 | army_ration | 6.0 | 2.0 | 12.0 | 石/兵/年 宣大军需（含马料） | 是 |
+
+## P3 政令与旨意落点
+
+### 1. 数据结构与 `policy` 子命令
+- `w["abm"]["pol"]` 为字典，键如 `"加派:北直隶"`，值 `{"k": "levy", "p": "北直隶", "v": 0.1, "t": 9, "n": 0}`：`k` 英文键、`p` 省名、`v` 取值、`t` 剩余旬数（`-1` 直到取消）、`n` 已生效旬数（`n==0` 才执行一次性效果）。
+- 用法：`sim.py policy --set 加派:北直隶=0.1 --turns 9`、`sim.py policy --clear 加派:北直隶`、`sim.py policy`（列出在行与可用政令）。`--set` 省略 `=值` 时取该政令上限；省略 `--turns` 用登记默认旬数；`--turns 0` 或小于 `-1` 报错。
+- 政令只登记、不推进回合、不掷骰；写 world 前自动备份，可 `sim.py undo` 回退。未开 ABM 时直接拒绝（提示先 `abm on`）。同一键再设会保留原 `n`（不重复一次性效果），但替换 `v/t`；`--clear` 或到期即删除。
+- 登记在 `EDICTS` 的 `cat="政令"`，不进入 `act` 的 `TYPES`；下一次 `act` 结算时由 `policy_apply` 生效。`p` 可兼容省号或“三省/全国”。
+
+### 2. 六项政令（以 `sim.py` 登记与 `socsim.step` 现行为准）
+| 政令 | 键 | 省 | 取值 | 默认旬 | step 位置与作用 |
+|---|---|---|---|---|---|
+| 加派 | `levy` | 北直隶、浙江、宣大 | 0.05–0.5 | 36 | `policy_apply` 记 `ctx.levy`；`taxes` 中本旬应纳与最终 `coef` 均乘 `(1+v)`，且乘子在 `coef_lo/hi` 夹值之外。 |
+| 蠲免 | `juanmian` | 同上 | 0.1–1.0 | 12 | `policy_apply` 记 `ctx.juan`；首次 `n==0` 本省旧欠 `×(1−v)`、在籍+流民 anger `−10v`；`taxes` 应纳与 `coef` 乘 `(1−v)`（夹值外）。 |
+| 清丈 | `qingzhang` | 同上 | 0.2–1.0 | 18 | `policy_apply` 末尾：先按县把士绅 `land_reg>land_real` 的多挂田退给本县缺口民户，再把五类在籍户（自耕农/地主/士绅/商人/胥吏）`land_reg` 向 `land_real` 拉 `step=v/max(t,1)`（`t=-1` 用 `1/18`）；被调高的士绅/地主每旬 anger `+qz_anger×step`（全程≈`qz_anger×v`）；`ctx.qz_gain=ΣΔland_reg×tax_rate×wt`。 |
+| 开中 | `kaizhong` | 宣大 | 1 | `-1` | `policy_apply` 置 `ctx.kaizhong`；`market` 打开 P2 开中运粮；`step` 返回 `dtc=-kz_salt` 万两，`sim.py` 回写太仓。旧开关 `w["abm"]["kaizhong"]` 与该政令取或。 |
+| 清勾 | `qinggou` | 三省 | 0.1–1.0 | 9 | `policy_apply` 记 `ctx.qinggou`；`qinggou`（在 `migrate` 之后）对流民军户按 v 勾回原籍县在籍、`till=settle_till`、`landlord=−1`、anger `+qg_anger`，同里在籍非被勾户 `+qg_anger_li`；`ctx.darmy=Σding×wt/1e4`（万丁）。 |
+| 一条鞭 | `tiaobian` | 三省 | 1 | `-1` | 首次 `n==0` 在籍士绅 `exempt×0.5`、anger `+tb_shen_once`；每旬（含首旬）在籍士绅 anger `+tb_shen`；`taxes` 把本省役银按在籍非庄田/军户的黄册田重摊，重摊步骤省内总额不变。 |
+
+补充：一条鞭先汇总已用“减半优免”算出的役银，再按 `land_reg` 分摊，故士绅优免减半多出的役银计入总额（有意为之）；“总额不变”仅指重摊步骤。清丈实际目标一律为 `land_real`（代码无设计文档所写 `qz_ratio`），且 anger 只加在 `land_reg` 被调高的士绅/地主，按 `qz_anger×step` 摊到全期，不是每旬固定 `+qz_anger`。
+
+### 3. 赈灾 `inj`、E02 落点与账本回写
+- `sim.py do_zhenzai` 在 ABM 开启且省在三省时，把实际到县部分写入 `w["abm"]["inj"] = {省: {"g": 实数石, "s": 实数两}}`（按效果系数 `min(mult,1)` 折算，单位已乘 `1e4`）。
+- `relief_inject` 在 `policy_apply` 之后：粮按 `g/wt` 换成代表户单位，按本省各县 `hung>0.1` 的在籍+流民口数分入 `c["mstock"]`；无此口数则按本省在籍+流民口数，仍无则均分本省各县。银按 `s/wt` 平均发给本省 `status∈{在籍,流民}` 且 `hung>0.05` 的户；无则发给本省银最少的 10% 户。最后删除 `inj`，记 `ctx.relief[省]=g+s`，主因可出“某省赈济到县”。
+- `E02` 结案时 `sim.py apply_done` 置 `w["abm"]["e02"]=1`；下一旬 `e02_return`（在 `relief_inject` 后）以“北直隶庄田主 `land_real` 总量 × `e02_frac`”为预算，随机序逐户把佃户 `till` 从庄田主名下划给本户（受预算与该田主剩余 `land_real` 限制）；本户 `kind→自耕农`、`landlord=−1`、`land_real=land_reg=till`、`exempt=0`、anger `−15`；庄田主 `land_real` 相应减少；删 `e02`，记 `ctx.e02_n=被选户 wt 之和`。
+- `step` 把 `dtc`、`darmy` 返回给 `sim.py`：`dtc` 计入太仓收支；`darmy` 中宣大记 `army:xuanda`、北直隶记 `army:jingying`（浙江无对应军额），仅回写 `≥0.01` 的省。
+
+### 4. P3 新增参数（均为游戏假设）
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `qz_anger` | 10.0 | 清丈期黄册田被调高的士绅/地主每旬不满增量系数（乘 `step`） |
+| `qg_anger` | 20.0 | 清勾被勾回军户的不满增量 |
+| `qg_anger_li` | 3.0 | 被勾户同里其余在籍户的不满增量 |
+| `tb_shen_once` | 15.0 | 一条鞭首次生效时在籍士绅不满增量 |
+| `tb_shen` | 0.3 | 一条鞭此后每旬在籍士绅不满增量 |
+| `kz_salt` | 0.5 | 开中期间运司盐银每旬少收（万两，太仓） |
+| `e02_frac` | 0.3 | 查案 E02 告成时北直隶庄田可退佃户的比例 |
