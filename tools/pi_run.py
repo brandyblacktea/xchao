@@ -14,13 +14,14 @@ if not os.environ.get("FORCE") and os.path.exists(os.path.join(DEV, "pi_usage.js
         if r.get("stage") == stage and r.get("label") == label and r.get("rc") == 0:
             sys.exit("已跑过 %s/%s，拒绝重复（FORCE=1 强制）" % (stage, label))
 THINK = os.environ.get("PI_THINKING")
+EXTRA = os.environ.get("PI_EXTRA", "").split()   # 如 --no-tools
 ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 base = os.path.join(DEV, "pi_logs", "%s-%s-%s" % (ts, stage, label))
 t0 = time.time(); rc = None
 with open(base + ".jsonl", "w") as out, open(base + ".err", "w") as err:
     try:
         rc = subprocess.run(["/home/box/.local/bin/pi", "--provider", prov, "--model", model, "--no-session",
-                             "--mode", "json"] + (["--thinking", THINK] if THINK else []) + ["-p", prompt], cwd=DEV, stdin=subprocess.DEVNULL,
+                             "--mode", "json"] + (["--thinking", THINK] if THINK else []) + EXTRA + ["-p", prompt], cwd=DEV, stdin=subprocess.DEVNULL,
                             stdout=out, stderr=err, timeout=tmo).returncode
     except subprocess.TimeoutExpired:
         rc = "timeout"

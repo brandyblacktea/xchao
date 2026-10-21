@@ -966,6 +966,7 @@ def lending(S, ctx):
             silver - _lending_lender_keep(kind), 0.0),
         0.0)
 
+    want = np.where(lendable > 0.0, 0.0, want)   # 审稿修：有闲银可贷者不再借（否则商人可能借给自己、自还自债）
     D = np.bincount(county, weights=want, minlength=nc)
     Lc = np.bincount(county, weights=lendable, minlength=nc)
     fill = np.divide(np.minimum(D, Lc), D, out=np.zeros_like(D), where=D > 0.0)  # R3：D=0 不借
@@ -985,6 +986,7 @@ def lending(S, ctx):
             w = lendable[li]
             cred = rng.choice(li, size=idx.size, p=w / w.sum())
             creditor[idx] = cred
+            debt[idx] = 0.0          # 审稿修：无主旧债（债主已失）作坏账，不转挂给新债主
 
     silver = silver + borrow
     silver = silver - lend_out
@@ -1009,7 +1011,9 @@ def lending(S, ctx):
         cred = creditor[sl]
         debt_after = np.maximum(0.0, d0 - val)
         surplus = np.maximum(0.0, val - d0)
-        pay = np.minimum(silver[cred], surplus)           # creditor 实际付给卖方的余额
+        claim = np.bincount(cred, weights=surplus, minlength=N)   # 审稿修：同一债主多笔找价按比例付，不透支
+        scale = np.divide(np.minimum(silver, claim), claim, out=np.zeros(N), where=claim > 0)
+        pay = surplus * scale[cred]                       # creditor 实际付给卖方的余额
         silver -= np.bincount(cred, weights=pay, minlength=N)
         silver[sl] += pay                                 # 付不出的部分即贱卖损失，不造银
 
