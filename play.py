@@ -347,7 +347,11 @@ def run(sim, st, a):
     elif STATUS_RE.match(edict): cmd, argv, how = "status", [], "本地"
     else:
         try:
-            j = extract_json(call_model(sim, PARSE_SYS, parse_prompt(sim, st.load(), edict), "parse", usage))
+            txt = call_model(sim, PARSE_SYS, parse_prompt(sim, st.load(), edict), "parse", usage)
+        except PlayError as e:  # 模型不可用（超时/出错）：退出码 4，钦天监改走旧 act 流程
+            out["错误"] = str(e); finish("模型不可用：%s（本旬未推进、未写档；请改走 act 旧流程）" % e, [], 4)
+        try:
+            j = extract_json(txt)
             out["模型解析"] = j
             cmd, argv = validate(sim, j, edict, st.load()); how = "模型"
             if cmd == "reject":
