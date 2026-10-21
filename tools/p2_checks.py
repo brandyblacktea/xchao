@@ -41,14 +41,15 @@ chk(over_rent(S) <= over_rent(S0) + 1.0, "田主超租总量不增（开局分�
 
 print("3. 民变 → 账本立案；平定 → 散众")
 w = sim.INIT(); S = socsim.init(w); sim._ABM["S"] = S
-h = S["h"]; m = (h["county"] == 0)
+h = S["h"]; m = (h["county"] == 0); rp = socsim.PARAM["rev_p"]; socsim.PARAM["rev_p"] = (1.0,) + rp[1:]   # 本项只验链路，起事概率置 1
 h["anger"][m] = 90; h["status"][m & (h["kind"] == socsim.DIAN)] = socsim.ST_LIU
 notes = next(run(w, S, 1))
 ev = sim.find_ev(w, "北直隶民变", ("rebel",))
 chk(ev is not None and ev.get("src") == "ABM", "ABM 起事立案：%s" % [n for n in notes if "民变" in n or "起事" in n])
-nl = int((h["status"] == socsim.ST_LUAN).sum()); chk(nl > 0, "从乱户 %d" % nl)
+nl = int((h["status"] == socsim.ST_LUAN).sum()); chk(nl > 0, "从乱户 %d" % nl); socsim.PARAM["rev_p"] = rp
 mx = w["prov"]["其余诸省"]["min"]; next(run(w, S, 1)); chk(w["prov"]["其余诸省"]["min"] <= mx, "ABM 民变每旬只扣其余诸省民心（%d→%d）" % (mx, w["prov"]["其余诸省"]["min"]))
-w["active"].remove(sim.find_ev(w, "北直隶民变", ("rebel",)))   # 模拟出兵平定
+e = sim.find_ev(w, "北直隶民变", ("rebel",))
+if e: w["active"].remove(e)   # 模拟出兵平定（若已因从乱散尽自行了结则跳过）
 next(run(w, S, 1)); chk(int((S["h"]["status"] == socsim.ST_LUAN).sum()) == 0, "账本平定后从乱户散归（剩 %d）" % int((S["h"]["status"] == socsim.ST_LUAN).sum()))
 
 print("4. 开中开关（一年）")
