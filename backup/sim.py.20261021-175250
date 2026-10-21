@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""X朝 开放世界模拟 · MVP 引擎（仅用 Python 3 标准库）
+
+用法（均在 /workspace/xchao-sim 下）：
+  python3 sim.py status                 # 简明国势（≤15 行）
+  python3 sim.py act --type 拨款 --target E04 --amount 30 --actor 顾惜珠
+  python3 sim.py event                  # 手动加掷一次随机事件（不推进回合）
+  python3 sim.py month                  # 本月/上月月账
+  python3 sim.py undo                   # 回退到上一份备份
+  python3 sim.py init --force           # 重置为初始状态并清空日志（慎用）
+全局参数：--world <路径>  使用另一份 world.json（试玩/测试用，log 与 backups 跟随其目录）
+"""
+import argparse, copy, glob, json, os, random, shutil, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TYPES = ["拨款", "任免", "赈灾", "出兵", "查案"]
+DIFF = {"宽仁": {"dc": -2, "zai": 0.5, "ev": 1.0},
+        "常例": {"dc": 0, "zai": 1.0, "ev": 1.0},
+        "乱世": {"dc": 0, "zai": 1.0, "ev": 1.5}}
+LEVEL_DC = {"常": 10, "难": 14, "大": 18}
+FAC_CN = {"neige": "内阁", "silijian": "司礼监", "duchayuan": "都察院",
+          "jinyiwei": "锦衣卫", "neiwan": "内廷"}
+FAC_ALIAS = {"内阁": "neige", "外廷": "neige", "司礼监": "silijian", "内监": "silijian",
+             "御马监": "silijian", "都察院": "duchayuan", "言官": "duchayuan",
+             "锦衣卫": "jinyiwei", "内廷": "neiwan", "后宫": "neiwan", "总会": "neiwan"}
+for _k in FAC_CN: FAC_ALIAS[_k] = _k
+# 成员 → (衙门, 派系)。派系决定「本派势力修正」。
+ROSTER = {
+    "沈清漪": ("首辅·内阁", "neige"), "顾惜珠": ("户部", "neige"), "林婉清": ("吏部", "neige"),
+    "秦惊鸿": ("兵部", "neige"), "陆璇玑": ("工部", "neige"), "柳如烟": ("礼部", "neige"),
+    "严霜华": ("刑部", "duchayuan"), "温若兰": ("都察院", "duchayuan"), "谢昭宁": ("言官", "duchayuan"),
+    "魏芷凝": ("司礼监", "silijian"), "刘飞燕": ("御马监", "silijian"),
+    "萧寒烟": ("锦衣卫", "jinyiwei"),
+    "苏婉诗": ("贵妃·总会", "neiwan"), "陆清晏": ("淑妃", "neiwan"), "沈知微": ("内廷", "neiwan"),
+}
+DEFAULT_LOY = [65, 50]
+PROVS = ["北直隶", "浙江", "宣大", "其余诸省"]
+EV_BASE = [("灾", "水旱蝗灾", 8), ("虏", "北虏扰边", 6), ("倭", "倭寇犯浙闽", 4),
+           ("党", "党争弹章", 8), ("贪", "贪墨案发", 4), ("逆", "宗藩边将谋逆苗头", 2),
+           ("丰", "丰年商税畅旺", 8)]
+SEASON_MOD = {"春": {"倭": 2}, "夏": {"灾": 4}, "秋": {"虏": 4, "丰": 2},
+              "冬": {"灾": 2, "虏": 2, "丰": -4}}
+CN_NUM = "零一二三四五六七八九"
+MONTHS = ["正", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"]
+XUN = ["上", "中", "下"]
+
+
+def INIT():
+    return {
+        "turn": 0, "date": "嘉靖元年正月上旬", "seed": 20261021, "diff": "常例",
+        "_note": "数值均为暂定初始值，待10/25皇庄清单、10/28户部方案后重校",
+        "_unit": "银万两/粮万石/兵万人/民心势力0-100",
+        "tc": 400.0, "nt": 150.0, "grain": 800.0,
+        "prov": {"北直隶": {"tax": 40, "grain": 60, "min": 60, "pop": 450},
+                 "浙江": {"tax": 55, "grain": 70, "min": 65, "pop": 520},
+                 "宣大": {"tax": 5, "grain": 10, "min": 50, "pop": 120},
+                 "其余诸省": {"tax": 250, "grain": 600, "min": 60, "pop": 4910}},
+        "army": {"jingying": 8, "xuanda": 12, "jizhen": 10, "newarmy": 0.5, "kongE": 0.3},
+        "beilu": 60, "wokou": 40, "dang": 65, "minxin": 60,
+        "fac": {"neige": 65, "silijian": 55, "duchayuan": 60, "jinyiwei": 50, "neiwan": 55},
+        "loy": {"沈清漪": [55, 50], "谢昭宁": [60, 50], "魏芷凝": [50, 60],
+                "温若兰": [80, 45], "萧寒烟": [85, 50], "刘飞燕": [65, 55]},
+        "posts": {}, "flags": {},
+        "huangchan": "待10/25刘飞燕皇庄/皇店清单",
+        "active": [
+            {"id": "E01", "t": "马价银案", "who": "温若兰", "k": "case", "due": 3, "p": 0, "r": 0,
+             "lv": 14, "hits": "silijian", "loot": 20, "src": "温若兰.md"},
+            {"id": "E02", "t": "京畿皇庄侵占民田", "who": "温若兰", "k": "case", "due": 3, "p": 0, "r": 5,
+             "lv": 14, "hits": "silijian", "done": {"min:北直隶": 5}, "src": "温若兰.md"},
+            {"id": "E03", "t": "首辅案待圣裁", "who": "皇上", "k": "decide", "due": 1, "p": 0, "r": 0,
+             "lv": 18, "hits": "neige", "done": {"fac:neige": -8, "loy:沈清漪": -10, "dang": -5},
+             "src": "总览.md,魏芷凝.md"},
+            {"id": "E04", "t": "宣府烽堠", "who": "秦惊鸿/陆璇玑", "k": "project", "due": 3, "p": 20, "r": 5,
+             "cost": 30, "done": {"beilu": -8}, "src": "秦惊鸿.md,陆璇玑.md"},
+            {"id": "E05", "t": "新军马匹", "who": "刘飞燕", "k": "project", "due": 2, "p": 0, "r": 25,
+             "cost": 15, "done": {"army:newarmy": 0.5}, "src": "刘飞燕.md"},
+            {"id": "E06", "t": "浙江民议新法试行", "who": "谢昭宁", "k": "policy", "due": 36, "p": 5, "r": 3,
+             "done": {"min:浙江": 5, "tax:浙江": 5}, "src": "谢昭宁.md"},
+        ],
+        "acc": {"inc": 0, "mil": 0, "out": 0, "loss": 0, "rec": 0}, "lastm": None, "nid": 7,
+    }
+
+# ---------------- 工具 ----------------
+def cn_int(n):
+    if n < 10: return CN_NUM[n]
+    if n < 20: return "十" + (CN_NUM[n % 10] if n % 10 else "")
+    return CN_NUM[n // 10] + "十" + (CN_NUM[n % 10] if n % 10 else "")
+
+def date_of(turn):
+    m_total = turn // 3
+    y, m = 1 + m_total // 12, m_total % 12
+    return ("嘉靖%s年%s月%s旬" % ("元" if y == 1 else cn_int(y), MONTHS[m], XUN[turn % 3])), m + 1
+
+def season(month):
+    return "春夏秋冬"[(month - 1) // 3]
+
+def clamp(v, lo=0, hi=100):
+    return max(lo, min(hi, v))
+
+def r1(x):
+    return round(x + 0.0, 1)
+
+def faction_of(name, override=None):
+    if override: return FAC_ALIAS.get(override, override)
+    for n in str(name).split("/"):
+        if n in ROSTER: return ROSTER[n][1]
+    return "neige"
+
+def recompute_minxin(w):
+    tot = sum(p["pop"] for p in w["prov"].values())
+    w["minxin"] = round(sum(p["min"] * p["pop"] for p in w["prov"].values()) / tot)
+
+def find_ev(w, key):
+    for e in w["active"]:
+        if key and (e["id"] == key or e["t"] == key or (len(key) >= 2 and key in e["t"])):
+            return e
+    return None
+
+def new_ev(w, **kw):
+    e = {"id": "E%02d" % w["nid"]}
+    e.update(kw)
+    w["nid"] += 1
+    w["active"].append(e)
+    return e
+
+def eff(w, key, d, notes=None):
+    """统一的数值改动入口。key 见 rules.md。"""
+    if key in ("tc", "nt", "grain"):
+        w[key] = r1(w[key] + d)
+    elif key in ("beilu", "wokou", "dang"):
+        w[key] = clamp(round(w[key] + d))
+    elif key == "minxin":
+        for p in w["prov"].values(): p["min"] = clamp(round(p["min"] + d))
+    elif key.startswith("min:"):
+        p = w["prov"][key[4:]]; p["min"] = clamp(round(p["min"] + d))
+    elif key.startswith("tax:"):
+        p = w["prov"][key[4:]]; p["tax"] = r1(max(0, p["tax"] * (1 + d / 100.0)))
+    elif key.startswith("pgrain:"):
+        p = w["prov"][key[7:]]; p["grain"] = r1(max(0, p["grain"] + d))
+    elif key.startswith("pop:"):
+        p = w["prov"][key[4:]]; p["pop"] = r1(max(1, p["pop"] + d))
+    elif key.startswith("fac:"):
+        f = key[4:]; w["fac"][f] = clamp(round(w["fac"][f] + d))
+    elif key.startswith("loy:") or key.startswith("fav:"):
+        n = key[4:]; L = w["loy"].setdefault(n, list(DEFAULT_LOY)); i = 0 if key[0] == "l" else 1
+        L[i] = clamp(round(L[i] + d))
+    elif key.startswith("army:"):
+        a = key[5:]; w["army"][a] = r1(max(0, w["army"][a] + d))
+    else:
+        raise KeyError(key)
+    if key in ("minxin",) or key.startswith("min:"): recompute_minxin(w)
+
+def apply_done(w, e, notes):
+    for k, v in (e.get("done") or {}).items():
+        eff(w, k, v)
+    notes.append("%s %s 告成" % (e["id"], e["t"]))
+
+def flatten(w):
+    o = {"太仓": w["tc"], "内帑": w["nt"], "太仓粮": w["grain"], "民心": w["minxin"],
+         "北虏": w["beilu"], "倭寇": w["wokou"], "党争": w["dang"]}
+    for n, p in w["prov"].items():
+        o[n + "民心"] = p["min"]; o[n + "存粮"] = p["grain"]; o[n + "税额"] = p["tax"]; o[n + "人口"] = p["pop"]
+    for a, cn in (("jingying", "京营"), ("xuanda", "宣大兵"), ("jizhen", "蓟镇兵"),
+                  ("newarmy", "新军"), ("kongE", "空额")):
+        o[cn] = w["army"][a]
+    for f, v in w["fac"].items(): o["势·" + FAC_CN[f]] = v
+    for n, (a, b) in w["loy"].items(): o[n + "忠"] = a; o[n + "好"] = b
+    for e in w["active"]:
+        o["%s%s进度" % (e["id"], e["t"])] = e.get("p", 0)
+        if e.get("k") == "rebel": o["%s%s势" % (e["id"], e["t"])] = e.get("s", 0)
+    return o
+
+def diff(a, b):
+    d = {}
+    for k in sorted(set(a) | set(b), key=lambda x: list(b).index(x) if x in b else 999):
+        va, vb = a.get(k), b.get(k)
+        if va == vb: continue
+        if va is None: d[k] = "新:%s" % vb
+        elif vb is None: d[k] = "销"
+        else:
+            dv = r1(vb - va)
+            d[k] = "%s→%s(%+g)" % (va, vb, dv)
+    return d
+
+class Dice:
+    def __init__(self, seed):
+        self.r = random.Random(seed); self.log = []
+    def d(self, n, why):
+        v = self.r.randint(1, n); self.log.append("%s:d%d=%d" % (why, n, v)); return v
+    def pick(self, seq):
+        return self.r.choice(list(seq))
+
+# ---------------- 存取 ----------------
+class Store:
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.dir = os.path.dirname(self.path)
+        self.log = os.path.join(self.dir, "log.md")
+        self.bk = os.path.join(self.dir, "backups")
+    def load(self):
+        with open(self.path, encoding="utf-8") as f: return json.load(f)
+    def backup(self):
+        if not os.path.exists(self.path): return
+        os.makedirs(self.bk, exist_ok=True)
+        w = self.load()
+        name = "world-%04d-%s-%d.json" % (w["turn"], time.strftime("%Y%m%d%H%M%S"), int(time.time() * 1e6) % 1000000)
+        shutil.copy2(self.path, os.path.join(self.bk, name))
+        files = sorted(glob.glob(os.path.join(self.bk, "world-*.json")))
+        for f in files[:-10]: os.remove(f)
+    def save(self, w, backup=True):
+        if backup: self.backup()
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(dumps_world(w))
+        os.replace(tmp, self.path)
+    def append_log(self, line):
+        new = not os.path.exists(self.log)
+        with open(self.log, "a", encoding="utf-8") as f:
+            if new: f.write(LOG_HEADER)
+            f.write(line.rstrip() + "\n")
+
+LOG_HEADER = "# X朝 模拟 · 起居注（每回合一行，只追加）\n\n"
+
+def dumps_world(w):
+    # 紧凑但按顶层键分行，便于人读，体积小
+    lines = []
+    for k, v in w.items():
+        if k == "active":
+            inner = ",\n  ".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) for e in v)
+            lines.append('"active":[\n  %s\n]' % inner)
+        else:
+            lines.append("%s:%s" % (json.dumps(k, ensure_ascii=False), json.dumps(v, ensure_ascii=False, separators=(",", ":"))))
+    return "{\n" + ",\n".join(lines) + "\n}\n"
+
+# ---------------- 判定 ----------------
+def actor_mods(w, actor, fac_override=None, funded=None):
+    L = w["loy"].get(actor.split("/")[0], DEFAULT_LOY)
+    f = faction_of(actor, fac_override)
+    m = {"忠诚": round((L[0] - 50) / 10.0), "本派势力": clamp(round((w["fac"][f] - 50) / 10.0), -2, 2)}
+    if funded is True: m["拨银足额"] = 2
+    elif funded is False: m["拨银不足"] = -3
+    return m
+
+def wei_check(w, dice, hurts_silijian):
+    fav = w["loy"]["魏芷凝"][1]
+    trig = fav < 40 or w["fac"]["silijian"] < 50 or hurts_silijian
+    if not trig: return {"触发": False, "DC": 0}
+    why = "好感<40" if fav < 40 else ("司礼监势衰" if w["fac"]["silijian"] < 50 else "旨意伤及司礼监")
+    v = dice.d(6, "魏芷凝掣肘")
+    if v <= 2: return {"触发": True, "因": why, "d6": v, "效果": "暗中掣肘", "DC": 3, "唤醒": True}
+    if v == 6: return {"触发": True, "因": why, "d6": v, "效果": "全力推动", "DC": -3, "唤醒": True}
+    return {"触发": True, "因": why, "d6": v, "效果": "观望不语", "DC": 0, "唤醒": False}
+
+def roll(w, dice, dc, mods, wei, extra=None):
+    extra = dict(extra or {})
+    if w["dang"] >= 80: extra["党争炽烈"] = 1
+    nat = dice.d(20, "主判")
+    tot = nat + sum(mods.values())
+    ex = sum(extra.values())
+    dce = dc + DIFF[w["diff"]]["dc"] + wei["DC"] + ex
+    if nat == 1: out = "大败"
+    elif nat == 20: out = "大成"
+    else: out = "成" if tot >= dce else "败"
+    return {"d20": nat, "修正": mods, "合计": tot, "DC": dce, "DC构成": "基%d%+d难度%+d魏" % (dc, DIFF[w["diff"]]["dc"], wei["DC"]) + "".join("%+d%s" % (v, k) for k, v in extra.items()), "结果": out}
+
+def pay(w, src, amt):
+    key = "nt" if src in ("内帑", "nt") else "tc"
+    avail = max(0.0, w[key]); paid = r1(min(amt, avail))
+    eff(w, key, -paid); w["acc"]["out"] = r1(w["acc"]["out"] + paid)
+    return paid, ("内帑" if key == "nt" else "太仓")
+
+def level_dc(lv, default):
+    return LEVEL_DC.get(lv, default) if lv else default
+
+# --- 五类旨意 ---
+def do_bokuan(w, a, dice, notes):
+    amt = float(a.amount or 0)
+    if amt <= 0: raise SystemExit("拨款须给 --amount（万两）")
+    e = find_ev(w, a.target)
+    need = float(a.need) if a.need else (e.get("cost", amt) if e else amt)
+    paid, src = pay(w, a.src, amt)
+    if paid < amt: notes.append("%s只余%.1f万两，实拨%.1f" % (src, paid + 0, paid))
+    if src == "内帑": eff(w, "fac:neiwan", -2); notes.append("动内帑，内廷不悦")
+    if not e:
+        e = new_ev(w, t=a.target, who=a.actor, k="project", due=6, p=0, r=0, cost=need, src="旨意")
+        if a.on_done: e["done"] = parse_done(a.on_done, need)
+        notes.append("立项 %s %s" % (e["id"], e["t"]))
+    dc = level_dc(a.level, 10 if need <= 30 else 14 if need <= 100 else 18)
+    funded = paid >= need
+    wei = wei_check(w, dice, e.get("hits") == "silijian")
+    j = roll(w, dice, dc, actor_mods(w, a.actor, a.faction, funded), wei)
+    o, ratio = j["结果"], min(1.0, paid / need) if need else 1
+    loss = 0
+    if o == "大成": e["p"] += 90; eff(w, "loy:" + a.actor.split("/")[0], 3)
+    elif o == "成": e["p"] += round(60 * ratio)
+    elif o == "败": e["p"] += 15; loss = r1(paid * 0.2)
+    else:
+        loss = r1(paid * 0.5)
+        c = new_ev(w, t=e["t"] + "贪墨案", who="都察院", k="case", due=3, p=0, r=0, lv=14, loot=loss, src="大败")
+        notes.append("工款被侵 %.1f 万两，另立 %s" % (loss, c["id"]))
+    e["fund"] = r1(e.get("fund", 0) + paid - loss)
+    w["acc"]["loss"] = r1(w["acc"]["loss"] + loss)
+    if loss: notes.append("流失 %.1f 万两" % loss)
+    return j, wei, e
+
+def parse_done(s, need):
+    cap = min(10, max(1, need / 10.0)); d = {}
+    ok = ("beilu", "wokou", "dang", "minxin")
+    for part in s.split(","):
+        if "=" not in part: continue
+        k, v = part.split("=", 1); k = k.strip(); v = float(v)
+        if k in ok or k.split(":")[0] in ("min", "tax"):
+            d[k] = max(-cap, min(cap, v))
+    return d
+
+def do_renmian(w, a, dice, notes):
+    tgt = a.target
+    if not tgt: raise SystemExit("任免须给 --target 人名")
+    mode = a.mode or ("免" if a.note and "免" in a.note else "任")
+    tf = faction_of(tgt, a.faction)
+    dc = level_dc(a.level, 14)
+    wei = wei_check(w, dice, tf == "silijian" and mode == "免")
+    j = roll(w, dice, dc, actor_mods(w, a.actor), wei, {"大礼议": 1} if w["dang"] >= 60 else None)
+    o = j["结果"]
+    if o in ("成", "大成"):
+        if mode == "任":
+            eff(w, "loy:" + tgt, 8); eff(w, "fav:" + tgt, 5); eff(w, "fac:" + tf, 3)
+            w["posts"][tgt] = a.post or "新职"
+        else:
+            eff(w, "loy:" + tgt, -20); eff(w, "fac:" + tf, -5)
+            w["posts"][tgt] = "免"
+        eff(w, "dang", -3 if o == "大成" else (2 if mode == "任" else 4))
+        if tf == "silijian" and mode == "免": eff(w, "fav:魏芷凝", -5)
+    else:
+        eff(w, "dang", 5); eff(w, "fav:" + a.actor.split("/")[0], -3); eff(w, "fac:" + tf, 2)
+        notes.append("廷臣封驳，%s未行" % mode)
+        if o == "大败":
+            eff(w, "minxin", -2); eff(w, "loy:" + a.actor.split("/")[0], -5); notes.append("弹章交攻主办")
+    return j, wei, {"id": "-", "t": "%s%s%s" % (mode, tgt, a.post or "")}
+
+def do_zhenzai(w, a, dice, notes):
+    pv = a.target
+    if pv not in w["prov"]: raise SystemExit("赈灾 --target 须为：" + "、".join(w["prov"]))
+    silver, grain = float(a.amount or 0), float(a.grain or 0)
+    paid, src = pay(w, a.src, silver) if silver else (0.0, "太仓")
+    g = r1(min(grain, max(0, w["grain"]))); eff(w, "grain", -g)
+    val = paid + g
+    zai = w["flags"].get("zai", {}).get(pv)
+    need = r1(w["prov"][pv]["pop"] / (30.0 if zai else 60.0))
+    dc = level_dc(a.level, 14 if pv == "其余诸省" else 10)
+    wei = wei_check(w, dice, False)
+    j = roll(w, dice, dc, actor_mods(w, a.actor, a.faction, val >= need), wei)
+    o = j["结果"]
+    mult = {"大成": 1.5, "成": 1.0, "败": 0.5, "大败": 0.2}[o]
+    gain = min(15, round(val / 10.0 * 2 * mult))
+    eff(w, "min:" + pv, gain)
+    loss = r1(val * (1 - mult)) if mult < 1 else 0
+    if loss: w["acc"]["loss"] = r1(w["acc"]["loss"] + loss); notes.append("赈银粮被侵 %.1f" % loss)
+    if o == "大败":
+        c = new_ev(w, t=pv + "赈灾贪墨案", who="都察院", k="case", due=3, p=0, r=0, lv=14, loot=loss, src="大败")
+        notes.append("另立 " + c["id"])
+    if zai and (o in ("成", "大成") or val * mult >= need):
+        del w["flags"]["zai"][pv]; notes.append(pv + "灾情已赈")
+    return j, wei, {"id": "-", "t": "赈%s 银%.1f粮%.1f(需%.1f)" % (pv, paid, g, need)}
+
+def do_chubing(w, a, dice, notes):
+    t = a.target or "北虏"
+    rebel = None if t in ("北虏", "倭寇") else find_ev(w, t)
+    if t not in ("北虏", "倭寇") and (not rebel or rebel.get("k") != "rebel"):
+        raise SystemExit("出兵 --target 须为 北虏、倭寇 或叛乱事件 id")
+    troops = float(a.troops) if a.troops else {"北虏": 3, "倭寇": 1}.get(t, 2)
+    need = troops * 2
+    amt = float(a.amount or 0)
+    paid, src = pay(w, a.src, amt) if amt else (0.0, "太仓")
+    s = rebel["s"] if rebel else w["beilu" if t == "北虏" else "wokou"]
+    dc = level_dc(a.level, 18 if s >= 70 else 14 if s >= 40 else 10)
+    mods = actor_mods(w, a.actor, a.faction, paid >= need)
+    mods["空额"] = -round(w["army"]["kongE"] * 10)
+    if troops >= 5: mods["兵多"] = 1
+    wei = wei_check(w, dice, False)
+    j = roll(w, dice, dc, mods, wei)
+    o = j["结果"]
+    arm = "xuanda" if t == "北虏" else "jingying"
+    lossr = {"大成": 0.02, "成": 0.03, "败": 0.10, "大败": 0.25}[o]
+    eff(w, "army:" + arm, -r1(troops * lossr))
+    key = None if rebel else ("beilu" if t == "北虏" else "wokou")
+    if t == "北虏": w["flags"].pop("raid", None)  # 已应援，无论胜负不再追罚
+    pv = "宣大" if t == "北虏" else "浙江"
+    if o in ("成", "大成"):
+        if rebel:
+            w["active"].remove(rebel); notes.append(rebel["id"] + "叛乱平定"); eff(w, "minxin", 2)
+        else:
+            eff(w, key, -25 if o == "大成" else -15); eff(w, "min:" + pv, 3)
+            if t == "倭寇": w["flags"].pop("wo", None)
+        if o == "大成": eff(w, "minxin", 3); eff(w, "loy:" + a.actor.split("/")[0], 3)
+    else:
+        if rebel: rebel["s"] = clamp(rebel["s"] + (10 if o == "大败" else 5))
+        else: eff(w, key, 10 if o == "大败" else 5)
+        if o == "大败":
+            eff(w, "minxin", -3); eff(w, "loy:" + a.actor.split("/")[0], -5); notes.append("丧师")
+    return j, wei, {"id": rebel["id"] if rebel else "-", "t": "征%s 兵%g万 饷%.1f(需%.1f)" % (t, troops, paid, need)}
+
+def do_chaan(w, a, dice, notes):
+    e = find_ev(w, a.target)
+    if not e:
+        if not a.target: raise SystemExit("查案须给 --target 案件 id 或新案名")
+        e = new_ev(w, t=a.target, who=a.actor, k="case", due=3, p=0, r=0, lv=level_dc(a.level, 14),
+                   hits=FAC_ALIAS.get(a.faction, a.faction) if a.faction else None, src="旨意")
+        if e["hits"] is None: del e["hits"]
+        notes.append("立案 %s" % e["id"])
+    dc = level_dc(a.level, e.get("lv", 14))
+    funded = None
+    if a.amount:
+        paid, _ = pay(w, a.src, float(a.amount)); funded = paid >= 3
+    hits = e.get("hits")
+    wei = wei_check(w, dice, hits == "silijian")
+    j = roll(w, dice, dc, actor_mods(w, a.actor, None, funded), wei)
+    o = j["结果"]
+    if o in ("成", "大成"):
+        e["p"] += 100 if o == "大成" else 50
+        eff(w, "fac:duchayuan", 2)
+    elif o == "败":
+        e["p"] += 10
+        if hits: eff(w, "fac:" + hits, 3)
+        eff(w, "dang", 2); notes.append("走漏风声")
+    else:
+        eff(w, "minxin", -3); eff(w, "fac:duchayuan", -5); eff(w, "fav:" + a.actor.split("/")[0], -5)
+        notes.append("株连冤滥，舆情哗然")
+    return j, wei, e
+
+HANDLERS = {"拨款": do_bokuan, "任免": do_renmian, "赈灾": do_zhenzai, "出兵": do_chubing, "查案": do_chaan}
+
+# ---------------- 每旬结算 ----------------
+def close_events(w, notes):
+    for e in list(w["active"]):
+        if e.get("k") != "rebel" and e.get("p", 0) >= 100:
+            e["p"] = 100
+            if e.get("k") == "case":
+                if e.get("loot"): eff(w, "tc", e["loot"]); w["acc"]["rec"] = r1(w["acc"]["rec"] + e["loot"]); notes.append("%s 追赃 %.1f 万两入太仓" % (e["id"], e["loot"]))
+                if e.get("hits"): eff(w, "fac:" + e["hits"], -5)
+                if e.get("hits") == "silijian": eff(w, "fav:魏芷凝", -3)
+            apply_done(w, e, notes)
+            w["active"].remove(e)
+
+def settle(w, dice, notes):
+    _, month = date_of(w["turn"])
+    inc = sum(p["tax"] * (0.7 + p["min"] / 200.0) for n, p in w["prov"].items()
+              if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
+    if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * (0.7 + w["prov"]["浙江"]["min"] / 200.0) / 36.0
+    ar = w["army"]; troops = ar["jingying"] + ar["xuanda"] + ar["jizhen"] + ar["newarmy"]
+    mil = troops * 10 / 36.0
+    eff(w, "tc", r1(inc - mil))
+    w["acc"]["inc"] = r1(w["acc"]["inc"] + inc); w["acc"]["mil"] = r1(w["acc"]["mil"] + mil)
+    for p in w["prov"].values():
+        if p["min"] > 55: p["min"] -= 1
+        elif p["min"] < 55: p["min"] += 1
+    if w["dang"] > 50: eff(w, "dang", -1)
+    # 时代漂移：嘉靖初北虏渐强，倭寇渐起
+    if w["turn"] % 2 == 1: eff(w, "beilu", 1)
+    if w["turn"] % 3 == 2: eff(w, "wokou", 1)
+    # 旗标
+    fl = w["flags"]
+    for pv in list(fl.get("zai", {})):
+        fl["zai"][pv] -= 1
+        if fl["zai"][pv] <= 0:
+            eff(w, "min:" + pv, -8); del fl["zai"][pv]; notes.append(pv + "灾荒未赈，民心再挫")
+    if fl.get("raid"):
+        fl["raid"] -= 1
+        if fl["raid"] <= 0:
+            eff(w, "min:宣大", -5); fl.pop("raid"); notes.append("北虏扰边未应，宣大民心 −5")
+    if fl.get("wo"):
+        fl["wo"] -= 1
+        if fl["wo"] <= 0: fl.pop("wo")
+    # 在办事项
+    nreb = 0
+    for e in list(w["active"]):
+        if e.get("k") == "rebel":
+            nreb += 1
+            if nreb <= 2: eff(w, "minxin", -2)
+            e["s"] = clamp(e["s"] + 5); continue
+        e["p"] = e.get("p", 0) + e.get("r", 0)
+        e["due"] = e.get("due", 0) - 1
+        if e["due"] < 0 and e["p"] < 100:
+            if e["k"] in ("case", "decide") and e["due"] % 3 == 0: eff(w, "dang", 1)
+            if e["due"] == -1: notes.append("%s %s 逾期" % (e["id"], e["t"]))
+            if e["due"] <= -6 and e["k"] in ("case", "project"):
+                w["active"].remove(e)
+                if e["k"] == "case":
+                    eff(w, "dang", 3)
+                    if e.get("hits"): eff(w, "fac:" + e["hits"], 3)
+                    notes.append("%s %s 久悬不决，不了了之" % (e["id"], e["t"]))
+                else:
+                    if e.get("fund"): w["acc"]["loss"] = r1(w["acc"]["loss"] + e["fund"])
+                    notes.append("%s %s 逾期两月，工程搁置，已拨%.1f万两付诸东流" % (e["id"], e["t"], e.get("fund", 0)))
+    close_events(w, notes)
+    recompute_minxin(w)
+    return {"税入": r1(inc), "军费": r1(mil)}
+
+def ev_table(w, month):
+    m = SEASON_MOD[season(month)]; mult = DIFF[w["diff"]]["ev"]
+    rows, lo = [], 1
+    for code, name, wt in EV_BASE:
+        wt = wt + m.get(code, 0)
+        if code == "党" and w["dang"] >= 60: wt += 2
+        if code == "灾": wt = wt * DIFF[w["diff"]]["zai"]
+        wt = max(0, round(wt * mult))
+        rows.append((code, name, lo, lo + wt - 1)); lo += wt
+    rows.append(("无", "无事", lo, 100))
+    return rows
+
+def random_event(w, dice, notes):
+    _, month = date_of(w["turn"])
+    rows = ev_table(w, month)
+    v = dice.d(100, "随机事件")
+    code, name = next((c, n) for c, n, lo, hi in rows if lo <= v <= hi)
+    out = {"d100": v, "事件": name, "季": season(month)}
+    if code == "灾":
+        pv = dice.pick(PROVS); p = w["prov"][pv]
+        eff(w, "pgrain:" + pv, -r1(p["grain"] * 0.3)); eff(w, "min:" + pv, -8)
+        w["flags"].setdefault("zai", {})[pv] = 3
+        out["省"] = pv; out["后果"] = "%s粮−30%%、民心−8；三旬内不赈再−8" % pv
+    elif code == "虏":
+        eff(w, "beilu", 10); w["flags"]["raid"] = 2
+        out["后果"] = "北虏+10；两旬内不出兵则宣大民心−5"
+    elif code == "倭":
+        eff(w, "wokou", 5); w["flags"]["wo"] = 3
+        e6 = find_ev(w, "E06")
+        if e6: e6["p"] = max(0, e6["p"] - 5)
+        out["后果"] = "倭寇+5；浙江税入−10%三旬；新法进度−5"
+    elif code == "党":
+        f1, f2 = dice.r.sample(sorted(w["fac"]), 2)
+        eff(w, "fac:" + f1, 5); eff(w, "fac:" + f2, -5); eff(w, "dang", 3)
+        who = dice.pick(sorted(set(w["loy"]) | set(ROSTER)))
+        eff(w, "loy:" + who, -3)
+        out["后果"] = "%s+5、%s−5；%s遭弹劾(忠−3)；党争+3" % (FAC_CN[f1], FAC_CN[f2], who)
+        out["被劾"] = who
+    elif code == "贪":
+        funded = [e for e in w["active"] if e.get("fund", 0) > 0]
+        if funded:
+            e = dice.pick(funded); l = r1(e["fund"] * 0.2); e["fund"] = r1(e["fund"] - l); e["p"] = max(0, e["p"] - 10)
+            out["后果"] = "%s工款流失%.1f万两，进度−10" % (e["id"], l)
+        else:
+            l = 3.0; eff(w, "tc", -l); out["后果"] = "库吏侵盗，太仓−3"
+        w["acc"]["loss"] = r1(w["acc"]["loss"] + l)
+    elif code == "逆":
+        jm = clamp(round((w["fac"]["jinyiwei"] - 50) / 10.0), -2, 2)
+        r = dice.d(20, "锦衣卫侦缉")
+        if r + jm >= 14:
+            eff(w, "fac:jinyiwei", 3); out["后果"] = "锦衣卫侦破(d20=%d%+d≥14)，消弭" % (r, jm)
+        else:
+            src = dice.pick(["宗藩", "边将"])
+            e = new_ev(w, t=src + "叛乱", who="兵部", k="rebel", s=40, due=0, p=0)
+            eff(w, "minxin", -5)
+            out["后果"] = "侦缉失手(d20=%d%+d<14)，%s起事 %s，民心−5，每旬再−2" % (r, jm, src, e["id"])
+    elif code == "丰":
+        add = r1(max(0, w["tc"]) * 0.05); eff(w, "tc", add); eff(w, "minxin", 3)
+        w["acc"]["inc"] = r1(w["acc"]["inc"] + add)
+        out["后果"] = "太仓+%.1f，民心+3" % add
+    return out
+
+def forced_events(w, dice, notes):
+    out = []
+    if w["beilu"] >= 80:
+        eff(w, "min:宣大", -10); eff(w, "pop:宣大", -2); eff(w, "army:xuanda", -0.5); eff(w, "minxin", -1)
+        eff(w, "beilu", -10)
+        out.append("北虏入寇：宣大民心−10、人口−2、宣大兵−0.5、全国民心−1（虏饱掠而去，北虏−10）")
+    if w["tc"] < 0:
+        eff(w, "min:宣大", -5); eff(w, "beilu", 5)
+        r = dice.d(20, "哗变")
+        msg = "太仓亏空拖欠军饷：宣大民心−5、北虏+5"
+        if r <= 6: eff(w, "army:xuanda", -1); eff(w, "beilu", 5); msg += "；边军哗变(d20=%d)，宣大兵−1、北虏再+5" % r
+        out.append(msg)
+    if w["minxin"] < 30:
+        r = dice.d(20, "民变")
+        if r <= 10:
+            pv = min(w["prov"], key=lambda n: w["prov"][n]["min"])
+            old = find_ev(w, pv + "民变")
+            if old: old["s"] = clamp(old["s"] + 10); out.append("%s民变蔓延 %s 势+10(d20=%d)" % (pv, old["id"], r))
+            else:
+                e = new_ev(w, t=pv + "民变", who="兵部", k="rebel", s=30, due=0, p=0)
+                out.append("民心崩坏，%s民变 %s(d20=%d)" % (pv, e["id"], r))
+    return out
+
+def month_report(w, label):
+    a = w["acc"]
+    rep = {"月": label, "税入": a["inc"], "军费": a["mil"], "支出": a["out"], "流失": a["loss"], "追赃": a["rec"],
+           "净": r1(a["inc"] + a["rec"] - a["mil"] - a["out"]), "太仓": w["tc"], "内帑": w["nt"], "民心": w["minxin"]}
+    w["lastm"] = rep
+    w["acc"] = {"inc": 0, "mil": 0, "out": 0, "loss": 0, "rec": 0}
+    return rep
+
+def pending(w):
+    out = ["%s %s 势%d" % (e["id"], e["t"], e["s"]) for e in w["active"] if e.get("k") == "rebel"]
+    out += [pv + "灾荒待赈" for pv in w["flags"].get("zai", {})]
+    if w["flags"].get("raid"): out.append("北虏扰边待应")
+    for e in w["active"]:
+        if e.get("k") != "rebel" and (e.get("who") == "皇上" or e.get("due", 1) < 0):
+            out.append("%s %s%s" % (e["id"], e["t"], "（逾期）" if e.get("due", 1) < 0 else ""))
+    return out[:2]
+
+# ---------------- 子命令 ----------------
+def cmd_status(st, a):
+    w = st.load(); A = w["army"]
+    L = []
+    L.append("【%s】第%d回合 · 难度%s · %s" % (w["date"], w["turn"], w["diff"], "暂定初值" if w["turn"] == 0 else "进行中"))
+    L.append("太仓 %.1f万两 · 内帑 %.1f万两 · 太仓粮 %.0f万石" % (w["tc"], w["nt"], w["grain"]))
+    L.append("民心 %d · 北虏 %d · 倭寇 %d · 党争 %d" % (w["minxin"], w["beilu"], w["wokou"], w["dang"]))
+    L.append("诸省民心：" + "，".join("%s%d" % (n, p["min"]) for n, p in w["prov"].items()))
+    L.append("兵：京营%g 宣大%g 蓟镇%g 新军%g 万（空额%d%%）" % (A["jingying"], A["xuanda"], A["jizhen"], A["newarmy"], A["kongE"] * 100))
+    L.append("势力：" + " ".join("%s%d" % (FAC_CN[k], v) for k, v in w["fac"].items()))
+    items = list(w["loy"].items())
+    L.append("忠/好：" + " ".join("%s%d/%d" % (n, x, y) for n, (x, y) in items[:8]) + (" 等%d人" % len(items) if len(items) > 8 else ""))
+    for e in w["active"][:6]:
+        if e.get("k") == "rebel": L.append("· %s %s 势%d（%s）" % (e["id"], e["t"], e["s"], "叛乱"))
+        else: L.append("· %s %s %d%% 余%d旬（%s）" % (e["id"], e["t"], e["p"], e["due"], e["who"]))
+    if len(w["active"]) > 6: L.append("· 另有 %d 件在办" % (len(w["active"]) - 6))
+    fl = []
+    if w["flags"].get("zai"): fl.append("灾:" + "、".join(w["flags"]["zai"]))
+    if w["flags"].get("raid"): fl.append("北虏扰边")
+    if w["flags"].get("wo"): fl.append("倭扰浙")
+    if fl: L.append("警：" + "；".join(fl))
+    print("\n".join(L[:15]))
+
+def cmd_act(st, a):
+    if a.type not in TYPES:
+        print(json.dumps({"错误": "MVP 仅支持 " + "/".join(TYPES)}, ensure_ascii=False)); sys.exit(2)
+    if not a.actor: raise SystemExit("须给 --actor 主办大臣")
+    w = st.load(); before = flatten(w)
+    seed = "%s|%d|%s|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], a.type, a.target, a.amount, a.actor)
+    dice = Dice(seed); notes = []
+    start_date = w["date"]
+    j, wei, e = HANDLERS[a.type](w, a, dice, notes)
+    close_events(w, notes)
+    led = settle(w, dice, notes)
+    ev = random_event(w, dice, notes)
+    forced = forced_events(w, dice, notes)
+    w["turn"] += 1
+    w["date"], _ = date_of(w["turn"])
+    month = month_report(w, date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
+    recompute_minxin(w)
+    after = flatten(w)
+    wake = [a.actor.split("/")[0]]
+    if wei.get("唤醒"): wake.append("魏芷凝")
+    res = {"回合": w["turn"], "旬": start_date, "下旬": w["date"], "旨": "%s·%s" % (a.type, e.get("t", a.target)),
+           "主办": a.actor, "判定": j, "魏芷凝": wei, "账": led, "变化": diff(before, after),
+           "随机事件": ev, "必发": forced, "注": notes, "唤醒": wake, "待圣裁": pending(w),
+           "骰": dice.log}
+    if a.note: res["原旨"] = a.note
+    if month: res["月账"] = month
+    st.save(w)
+    chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
+    st.append_log("- R%d %s｜%s %s %s（%s）｜d20=%d 合%d vs DC%d %s%s｜%s｜事件：%s%s" % (
+        w["turn"], start_date, a.type, a.target or "", ("%s万两" % a.amount) if a.amount else "", a.actor,
+        j["d20"], j["合计"], j["DC"], j["结果"], ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "",
+        chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
+    if a.text: print_text(res)
+    else: print(json.dumps(res, ensure_ascii=False, indent=1))
+
+def print_text(r):
+    j = r["判定"]
+    print("R%d %s→%s %s 主办%s" % (r["回合"], r["旬"], r["下旬"], r["旨"], r["主办"]))
+    print("判定 d20=%d 修正%s 合%d vs DC%d(%s) → %s" % (j["d20"], j["修正"], j["合计"], j["DC"], j["DC构成"], j["结果"]))
+    if r["魏芷凝"].get("触发"): print("魏芷凝 d6=%d %s（%s）" % (r["魏芷凝"]["d6"], r["魏芷凝"]["效果"], r["魏芷凝"]["因"]))
+    print("账 税入%.1f 军费%.1f" % (r["账"]["税入"], r["账"]["军费"]))
+    print("变化 " + "；".join("%s %s" % kv for kv in r["变化"].items()))
+    print("事件 d100=%d %s %s" % (r["随机事件"]["d100"], r["随机事件"]["事件"], r["随机事件"].get("后果", "")))
+    for x in r["必发"] + r["注"]: print("· " + x)
+    print("唤醒 " + "、".join(r["唤醒"]) + "｜待圣裁 " + ("、".join(r["待圣裁"]) or "无"))
+    if r.get("月账"): print("月账 " + json.dumps(r["月账"], ensure_ascii=False))
+
+def cmd_event(st, a):
+    w = st.load(); before = flatten(w)
+    n = w.setdefault("evn", 0) + 1; w["evn"] = n
+    dice = Dice("%s|%d|event|%d" % (a.seed if a.seed is not None else w["seed"], w["turn"], n))
+    ev = random_event(w, dice, []); recompute_minxin(w)
+    res = {"回合": w["turn"], "旬": w["date"], "随机事件": ev, "变化": diff(before, flatten(w)), "骰": dice.log}
+    st.save(w)
+    st.append_log("- R%d %s｜加掷事件 d100=%d %s｜%s" % (w["turn"], w["date"], ev["d100"], ev["事件"], ev.get("后果", "")))
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+
+def cmd_month(st, a):
+    w = st.load()
+    print(json.dumps({"本月累计(未结)": w["acc"], "上月月账": w["lastm"], "太仓": w["tc"], "内帑": w["nt"]}, ensure_ascii=False, indent=1))
+
+def cmd_undo(st, a):
+    files = sorted(glob.glob(os.path.join(st.bk, "world-*.json")))
+    if not files: print("无备份可回退"); sys.exit(1)
+    cur = st.load(); f = files[-1]
+    shutil.copy2(f, st.path); os.remove(f)
+    w = st.load()
+    st.append_log("- ↩ 撤销：第%d回合 → 回到第%d回合（%s）" % (cur["turn"], w["turn"], w["date"]))
+    print("已回退到第%d回合（%s），余备份%d份" % (w["turn"], w["date"], len(files) - 1))
+
+def cmd_init(st, a):
+    if not a.force and os.path.exists(st.path):
+        print("world.json 已存在；确需重置请加 --force"); sys.exit(1)
+    if os.path.exists(st.path): st.backup()
+    w = INIT(); st.save(w, backup=False)
+    with open(st.log, "w", encoding="utf-8") as f: f.write(LOG_HEADER)
+    print("已初始化：%s，第0回合（%d 字节）" % (w["date"], os.path.getsize(st.path)))
+
+def main():
+    ap = argparse.ArgumentParser(description="X朝 模拟引擎 MVP")
+    ap.add_argument("--world", default=os.path.join(HERE, "world.json"))
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("status")
+    p = sp.add_parser("act")
+    p.add_argument("--type", required=True)
+    p.add_argument("--target"); p.add_argument("--amount"); p.add_argument("--actor")
+    p.add_argument("--note"); p.add_argument("--src", default="太仓", help="太仓|内帑")
+    p.add_argument("--need", help="拨款：工程所需（万两），缺省取事项 cost 或拨数")
+    p.add_argument("--level", choices=list(LEVEL_DC), help="手动指定 常/难/大")
+    p.add_argument("--mode", choices=["任", "免"]); p.add_argument("--post")
+    p.add_argument("--faction", help="任免对象或新案所涉派系：内阁/司礼监/都察院/锦衣卫/内廷")
+    p.add_argument("--grain", help="赈灾：拨粮（万石）"); p.add_argument("--troops", help="出兵：兵数（万）")
+    p.add_argument("--on-done", dest="on_done", help="新工程告成效果，如 beilu=-5,min:宣大=3（有上限）")
+    p.add_argument("--seed", type=int); p.add_argument("--text", action="store_true", help="简明文本输出")
+    p = sp.add_parser("event"); p.add_argument("--seed", type=int)
+    sp.add_parser("month"); sp.add_parser("undo")
+    p = sp.add_parser("init"); p.add_argument("--force", action="store_true")
+    a = ap.parse_args()
+    st = Store(a.world)
+    {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
+     "undo": cmd_undo, "init": cmd_init}[a.cmd](st, a)
+
+if __name__ == "__main__":
+    main()
