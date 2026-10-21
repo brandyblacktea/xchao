@@ -182,6 +182,7 @@ def apply_done(w, e, notes):
     for k, v in (e.get("done") or {}).items():
         eff(w, k, v)
     notes.append("%s %s 告成" % (e["id"], e["t"]))
+    if w.get("abm") and e["id"] == "E02": w["abm"]["e02"] = 1  # ABM：皇庄侵田案告成，下一旬退田给庄户
 
 def flatten(w):
     o = {"太仓": w["tc"], "内帑": w["nt"], "太仓粮": w["grain"], "民心": w["minxin"],
@@ -418,6 +419,9 @@ def do_zhenzai(w, a, dice, notes):
     mult = {"大成": 1.5, "成": 1.0, "败": 0.5, "大败": 0.2}[o]
     gain = min(15, round(val / 10.0 * 2 * mult))
     eff(w, "min:" + pv, gain)
+    if w.get("abm") and pv in w["abm"]["provs"]:  # ABM：赈粮按实到数进该省县市场，赈银发给饥户（只在开启时）
+        inj = w["abm"].setdefault("inj", {}).setdefault(pv, {"g": 0.0, "s": 0.0})
+        inj["g"] = round(inj["g"] + g * min(mult, 1.0) * 1e4); inj["s"] = round(inj["s"] + paid * min(mult, 1.0) * 1e4)
     loss = r1(val * (1 - mult)) if mult < 1 else 0
     sloss = r1(paid * (1 - mult)) if mult < 1 else 0  # 其中银两部分；粮不折银
     if loss: w["acc"]["loss"] = r1(w["acc"]["loss"] + sloss); notes.append("赈银粮被侵 %.1f" % loss)
@@ -542,10 +546,10 @@ def _rebuild():
     TYPES = [e["name"] for e in EDICTS if e["cat"] == "旨意"]
     HANDLERS = {e["name"]: e["fn"] for e in EDICTS if e["cat"] == "旨意"}
 
-def register_edict(name, fn, cat="旨意", doc="", args=()):
+def register_edict(name, fn, cat="旨意", doc="", args=(), **extra):
     """登记一类旨意/政令，并重建 TYPES/HANDLERS（供 socsim/政令登记用）。
-    args 为该类新增的 act 参数（同 ACT_ARGS 项格式），追加到 ACT_ARGS 末尾。"""
-    EDICTS.append({"name": name, "cat": cat, "fn": fn, "doc": doc})
+    args 为该类新增的 act 参数（同 ACT_ARGS 项格式），追加到 ACT_ARGS 末尾；extra 为政令的键/省/取值范围等。"""
+    EDICTS.append(dict({"name": name, "cat": cat, "fn": fn, "doc": doc}, **extra))
     ACT_ARGS.extend(args)
     _rebuild()
 
@@ -554,6 +558,17 @@ def add_act_args(p):
         p.add_argument(*flags, **kw)
 
 _rebuild()
+
+# 「政令」：只登记参数（存 world["abm"]["pol"]）、不推进回合、不掷骰；下一次 act 结算时由社会模拟层生效。须先 abm on。
+ABM_PROVS = ("北直隶", "浙江", "宣大")
+for _n, _k, _pv, _rg, _t, _d in (
+        ("加派", "levy", ABM_PROVS, (0.05, 0.5), 36, "本省田赋加征 v 成，逋欠、卖田、逃户随之增多"),
+        ("蠲免", "juanmian", ABM_PROVS, (0.1, 1.0), 12, "免本省田赋 v 成，首旬兼免旧欠 v 成，民怨稍解"),
+        ("清丈", "qingzhang", ABM_PROVS, (0.2, 1.0), 18, "丈量隐田入册（诡寄退还），税基回升，士绅地主怨"),
+        ("开中", "kaizhong", ("宣大",), (1, 1), -1, "复行边方纳粮开中：商粮入宣大、边价降，运司盐银每旬少收"),
+        ("清勾", "qinggou", ABM_PROVS, (0.1, 1.0), 9, "勾回本省流民中的逃军，军额回升，被勾户及其里甲怨"),
+        ("一条鞭", "tiaobian", ABM_PROVS, (1, 1), -1, "役银并入田亩摊征，士绅优免减半，士绅反弹")):
+    register_edict(_n, None, cat="政令", doc=_d, key=_k, provs=_pv, rng=_rg, turns=_t)
 
 # ---------------- 每旬结算 ----------------
 def close_events(w, notes):
@@ -752,6 +767,10 @@ def abm_step(w, notes):
 
 def abm_writeback(w, ab, notes):
     """ABM 回写账本：三省人口按 ABM 增减，其中出三省者记入其余诸省；某省起事 → 已有「某省民变」则势+5，否则立案（k=rebel，出兵平叛照旧）。"""
+    if ab.get("dtc"): eff(w, "tc", ab["dtc"]); w["acc"]["inc"] = r1(w["acc"]["inc"] + ab["dtc"])   # 开中：运司盐银少收
+    for pv, d in ab.get("darmy", {}).items():  # 清勾：勾回逃军，补军额
+        key = {"宣大": "xuanda", "北直隶": "jingying"}.get(pv)
+        if key: eff(w, "army:" + key, d); notes.append("清勾%s逃军 %.2f 万丁归伍" % (pv, d))
     for pv, d in ab.get("dpop", {}).items(): eff(w, "pop:" + pv, d)   # 三省人口：生死与外流
     if ab.get("dout"): eff(w, "pop:其余诸省", ab["dout"])               # 只有出三省者记入其余诸省
     for pv in ab.get("calm", []):  # ABM 起事者已散尽：社会模拟立的那件民变随之了结
@@ -886,6 +905,42 @@ def cmd_init(st, a):
     with open(st.log, "w", encoding="utf-8") as f: f.write(LOG_HEADER)
     print("已初始化：%s，第0回合（%d 字节）" % (w["date"], os.path.getsize(st.path)))
 
+def cmd_policy(st, a):
+    """政令：登记/取消/列出。不推进回合；有备份，可 undo。"""
+    w = st.load()
+    if not w.get("abm"): raise SystemExit("政令须先开启社会模拟层（sim.py abm on）")
+    pol = w["abm"].setdefault("pol", {})
+    defs = {e["name"]: e for e in EDICTS if e["cat"] == "政令"}
+    defs.update({e["key"]: e for e in list(defs.values())})
+    def parse_key(spec):
+        name, _, pv = spec.partition(":")
+        d = defs.get(name)
+        if not d: raise SystemExit("政令须为：" + "/".join(e["name"] for e in EDICTS if e["cat"] == "政令"))
+        pv = pv or (d["provs"][0] if len(d["provs"]) == 1 else "")
+        if pv not in d["provs"]: raise SystemExit("%s 只可施于：%s" % (d["name"], "、".join(d["provs"])))
+        return d, pv, "%s:%s" % (d["name"], pv)
+    if a.set:
+        spec, _, v = a.set.partition("=")
+        d, pv, key = parse_key(spec)
+        lo, hi = d["rng"]
+        v = num(v, "政令取值") if v else hi
+        if not lo <= v <= hi: raise SystemExit("%s 取值须在 %g–%g" % (d["name"], lo, hi))
+        t = a.turns if a.turns is not None else d["turns"]
+        if t == 0 or t < -1: raise SystemExit("--turns 须为正数或 -1（直到取消）")
+        pol[key] = {"k": d["key"], "p": pv, "v": v, "t": t, "n": 0}
+        msg = "颁行%s：%s v=%g，%s（下一次结算起效）" % (d["name"], pv, v, "%d旬" % t if t > 0 else "直到取消")
+    elif a.clear:
+        _, _, key = parse_key(a.clear)
+        if key not in pol: raise SystemExit("未行此政令：" + key)
+        pol.pop(key); msg = "罢%s" % key
+    else:
+        print(json.dumps({"政令": pol, "可用": {e["name"]: {"省": e["provs"], "取值": e["rng"], "默认旬": e["turns"], "说明": e["doc"]}
+                                                for e in EDICTS if e["cat"] == "政令"}}, ensure_ascii=False, indent=1)); return
+    if not pol: w["abm"].pop("pol")
+    st.save(w)  # 不动 npz；备份里带 npz，undo 一并复原
+    st.append_log("- R%d %s｜政令：%s" % (w["turn"], w["date"], msg))
+    print(json.dumps({"回合": w["turn"], "政令": msg, "在行": w["abm"].get("pol", {})}, ensure_ascii=False, indent=1))
+
 def cmd_play(st, a):
     sys.path.insert(0, HERE)
     import play  # 惰性导入；只有 play 子命令才会调用模型
@@ -903,6 +958,10 @@ def build_parser():
     if "abm" in sys.argv[1:]:  # 只在用到时登记，使旧命令的 --help/报错输出逐字节不变
         p = sp.add_parser("abm", help="社会模拟层开关（试验）"); p.add_argument("state", choices=["on", "off"])
         p.add_argument("--n", type=int, default=30000, help="代表户数（开启时）")
+    if "policy" in sys.argv[1:]:  # 同上，只在用到时登记
+        p = sp.add_parser("policy", help="政令（须 ABM 开启；只登记、不推进回合）")
+        p.add_argument("--set", help="如 加派:北直隶=0.1、开中、清丈:浙江=0.5")
+        p.add_argument("--clear", help="如 加派:北直隶"); p.add_argument("--turns", type=int, help="持续旬数，-1=直到取消")
     if "play" in sys.argv[1:]:  # 同上，只在用到时登记
         p = sp.add_parser("play", help="以皇上原话下旨（模型解析+本地结算+模型写旬报）"); p.add_argument("edict")
         p.add_argument("--json", action="store_true", help="结构化输出")
@@ -913,7 +972,7 @@ def main():
     a = ap.parse_args()
     st = Store(a.world)
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
-     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play}[a.cmd](st, a)
+     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy}[a.cmd](st, a)
 
 if __name__ == "__main__":
     main()

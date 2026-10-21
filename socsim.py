@@ -117,6 +117,14 @@ PARAM = {
     "rev_disperse": (0.04, 0.0, 0.5, "从乱者每旬逃散/受抚概率（账本未平定时）", True),
     "birth_p":      (0.0012, 0.0, 0.01, "饱食户每旬添一口概率（≈年增 0.8%）", True),
     "death_hung":   (0.01, 0.0, 0.1, "每旬减一口概率 = 此值 × 饥饿指数", True),
+    # ---- P3 政令 ----（全部游戏假设）
+    "qz_anger":     (10.0, 0.0, 50.0, "清丈：黄册田被调高的士绅/地主不满+", True),
+    "qg_anger":     (20.0, 0.0, 60.0, "清勾：被勾回军户不满+", True),
+    "qg_anger_li":  (3.0, 0.0, 20.0, "清勾：被勾户同里在籍户不满+", True),
+    "tb_shen_once": (15.0, 0.0, 50.0, "一条鞭：首旬士绅不满+", True),
+    "tb_shen":      (0.3, 0.0, 5.0, "一条鞭：此后每旬士绅不满+", True),
+    "kz_salt":      (0.5, 0.0, 5.0, "开中：运司盐银每旬少收（万两，太仓）", True),
+    "e02_frac":     (0.3, 0.0, 1.0, "查案E02告成：北直隶庄田可退还佃户的比例", True),
     "army_ration":  (6.0, 2.0, 12.0, "石/兵/年 宣大军需（含马料）", True),
 }
 def par(k): return PARAM[k][0]
@@ -374,6 +382,10 @@ def step(S, w, notes):
            "zai": [p in (w["flags"].get("zai") or {}) for p in PROVS3],
            "kaizhong": bool((w.get("abm") or {}).get("kaizhong"))}
     absorb_ledger_shocks(S, w)
+    ctx["kaizhong_pol"] = any(v.get("k") == "kaizhong" for v in ((w.get("abm") or {}).get("pol") or {}).values())
+    policy_apply(S, w, ctx)      # P3：政令（加派/蠲免/清丈/开中/清勾/一条鞭）
+    relief_inject(S, w, ctx)     # P3：赈灾粮银入县市场/饥户
+    e02_return(S, w, ctx)        # P3：查案 E02 告成，庄田退佃户
     disband(S, w, ctx)
     apply_disaster(S, ctx)
     production(S, ctx)
@@ -383,6 +395,7 @@ def step(S, w, notes):
     junxu(S, w, ctx)
     market(S, ctx)
     migrate(S, ctx)
+    qinggou(S, ctx)              # P3：清勾逃军
     demography(S, ctx)
     revolt(S, ctx)
     update_anger(S, ctx)
@@ -393,7 +406,9 @@ def step(S, w, notes):
     rate = np.where(due > 0, paid / np.maximum(due, 1e-9), g["c0"])
     base = np.bincount(h["prov"], weights=h["land_reg"].astype(np.float64) * h["wt"] * (h["status"] == ST_ZAI), minlength=3) * g["tax_rate"]
     bratio = np.where(g["reg0"] > 0, base / np.maximum(g["reg0"], 1e-9), 1.0)
-    coef = np.clip(g["base_coef"] * rate / g["c0"] * bratio, par("coef_lo"), par("coef_hi"))
+    pf = (1.0 + np.asarray(ctx.get("levy", np.zeros(3)))) * (1.0 - np.asarray(ctx.get("juan", np.zeros(3))))
+    # P3：税基比与加派/蠲免乘在夹值之外（清丈、加派的增收不被 coef_hi 截掉）
+    coef = np.clip(g["base_coef"] * rate / g["c0"], par("coef_lo"), par("coef_hi")) * bratio * pf
     # 民心增量（封顶，取整；余数留到下旬）
     cap = par("min_cap")
     d = np.clip(np.round(st["min_abm"] - g["min_prev"]), -cap, cap)
@@ -421,7 +436,10 @@ def step(S, w, notes):
         import sys; sys.stderr.write("socsim.step turn=%d %.1f ms\n" % (w["turn"], (time.perf_counter() - t0) * 1e3))
     return {"coef": {p: round(float(coef[i]), 4) for i, p in enumerate(PROVS3)},
             "dmin": {p: int(d[i]) for i, p in enumerate(PROVS3)},
-            "dpop": dpop, "dout": dout, "rebel": [{"prov": p, "kou": round(k, 2)} for p, k in rebel.items()], "calm": calm, "why": why}
+            "dpop": dpop, "dout": dout,
+            "dtc": round(-par("kz_salt"), 2) if ctx.get("kaizhong_pol") else 0.0,
+            "darmy": {p: round(float(ctx["darmy"][i]), 2) for i, p in enumerate(PROVS3) if ctx.get("darmy") is not None and ctx["darmy"][i] >= 0.01},
+            "rebel": [{"prov": p, "kou": round(k, 2)} for p, k in rebel.items()], "calm": calm, "why": why}
 
 def junxu(S, w, ctx):
     """宣大军需：先吃镇仓屯粮，不足按县户数摊成宣大各县市场上的军买（代表户单位）；军费账本已扣，不另扣银。"""
@@ -453,12 +471,21 @@ def reasons(S, st, ctx):
     r = c["price"] / p0; j = int(np.argmax(r))
     for pi_, ci, k in [r for r in ctx.get("revolt", []) if r[2] >= par("rev_min_kou")][:1]: out.append("%s第%d县民变约%.1f万口" % (PROVS3[pi_], ci, k))
     if r[j] >= 1.5: out.append("%s第%d县粮价%.1f倍" % (PROVS3[c["cprov"][j]], j, r[j]))
-    for key, word in (("sold", "卖田"), ("touxian", "投献"), ("fled", "逃亡"), ("died", "饿死减口")):
+    for key, word in (("sold", "卖田"), ("touxian", "投献"), ("fled", "逃亡"), ("died", "饿死减口"), ("e02_n", "庄田退佃")):
         v = ctx.get(key)
         if v is not None and np.max(v) >= 100:
             i = int(np.argmax(v)); out.append("%s%s%d户" % (PROVS3[i], word, int(v[i])))
     if ctx.get("army_short_real", 0) > 1000: out.append("宣大军粮缺%.1f万石" % (ctx["army_short_real"] / 1e4))
-    return out[:3]
+    pol = []   # P3：旨意/政令落点（排在饥荒类主因之后）
+    rl = ctx.get("relief")
+    if rl is not None and np.max(rl) > 0: i = int(np.argmax(rl)); pol.append("%s赈济到县" % PROVS3[i])
+    dm = ctx.get("darmy")
+    if dm is not None and np.max(dm) >= 0.01: i = int(np.argmax(dm)); pol.append("%s清勾逃军%.2f万" % (PROVS3[i], dm[i]))
+    qg = ctx.get("qz_gain")
+    if qg is not None and np.max(qg) >= 1e4: i = int(np.argmax(qg)); pol.append("%s清丈增额%.1f万两" % (PROVS3[i], qg[i] / 1e4))
+    tb = ctx.get("tb_new")
+    if tb is not None and np.any(tb): pol.append("%s行一条鞭士绅哗然" % PROVS3[int(np.argmax(tb))])
+    return (out[:2] + pol + out[2:])[:3]
 
 def absorb_ledger_shocks(S, w):
     """账本这旬对三省民心的冲击（旨意、事件、叛乱等：账本 min − 上旬 ABM 回写值）折成该省各户不满的等量变化，
@@ -554,8 +581,9 @@ def taxes(S, ctx):
     # ---- 田赋本旬应纳；非征期不追旧欠 ----
     act = h["status"] == ST_ZAI                                   # P2：只有在籍户纳粮当差；离籍者旧欠留作坏账
     if share > 0.0:
+        pf = (1.0 + np.asarray(ctx.get("levy", np.zeros(3)))) * (1.0 - np.asarray(ctx.get("juan", np.zeros(3))))   # P3：加派/蠲免
         due = (h["land_reg"].astype(np.float64)
-               * g["tax_rate"].astype(np.float64)[prov] * share) * act
+               * g["tax_rate"].astype(np.float64)[prov] * share) * act * pf[prov]
         owed = due + arrear_old
         liq = silver + np.maximum(grain - keep, 0.0) * price
         want = (due * np.asarray(par("pay_prop"))[kind] + arrear_old * par("arrear_collect")) * act  # 豪强拖欠：只交一部分
@@ -602,6 +630,12 @@ def taxes(S, ctx):
     lijia = np.where(jia == -1, par("lizhang_duty") / XUN_PER_YEAR, lijia)
     corvee = (junyao + lijia) * (1.0 - h["exempt"].astype(np.float64))
     corvee = np.where((kind == ZHUANG) | (kind == JUN) | ~act, 0.0, corvee)
+    tb = np.asarray(ctx.get("tiaobian", np.zeros(3, dtype=bool)))
+    if tb.any():   # P3 一条鞭：本省役银总额不变，改按黄册田摊（士绅优免已在 policy_apply 减半）
+        reg = np.where(act & (kind != ZHUANG) & (kind != JUN), h["land_reg"].astype(np.float64), 0.0)
+        tot_c = np.bincount(prov, weights=corvee, minlength=3); tot_r = np.bincount(prov, weights=reg, minlength=3)
+        per = np.divide(tot_c, tot_r, out=np.zeros(3), where=tot_r > 0)
+        corvee = np.where(tb[prov], reg * per[prov], corvee)
     liq2 = silver + np.maximum(grain - keep, 0.0) * price
     corvee_pay = np.minimum(np.maximum(corvee, 0.0), liq2)
     silver, grain = _spend_silver_then_grain(silver, grain, keep, price, corvee_pay)
@@ -1396,3 +1430,386 @@ def disband(S, w, ctx):
         a = h["anger"][m].astype(np.float64) - calm
         h["anger"][m] = np.clip(a, 0.0, 100.0).astype(H_COLS["anger"])
     h["status"] = st.astype(H_COLS["status"])
+
+
+# ================= P3 政令/旨意落点（Pi 写，已审） =================
+
+
+# 清丈涉及的户类（契约 T-a）：自耕农、地主、士绅、商人、胥吏
+_POLICY_APPLY_QZ_KINDS = (ZG, DIZHU, SHEN, SHANG, LI)
+
+
+def _policy_apply_pis(p):
+    """政令的 p 字段 → 省号列表；兼容省名、省号与“三省/全国”。"""
+    if isinstance(p, (int, np.integer)):
+        pi = int(p)
+        return [pi] if 0 <= pi < 3 else []
+    if p in PROVS3:
+        return [PROVS3.index(p)]
+    if p in ("三省", "全国", None):
+        return [0, 1, 2]
+    return []
+
+
+def _policy_apply_qingzhang(S, pi, v, t, qz_gain):
+    """T-a 清丈：先退士绅诡寄多挂的黄册田，再把本省在籍相关户 land_reg 拉向 land_real。"""
+    h = S["h"]
+    prov = h["prov"].astype(np.int64)
+    county = h["county"].astype(np.int64)
+    kind = h["kind"].astype(np.int64)
+    status = h["status"].astype(np.int64)
+    wt = h["wt"].astype(np.float64)
+    land_reg = h["land_reg"].astype(np.float64).copy()
+    land_real = h["land_real"].astype(np.float64)
+    anger = h["anger"].astype(np.float64)
+    old_reg = land_reg.copy()
+
+    inprov = prov == pi
+    active = inprov & (status == ST_ZAI)
+
+    # 1) 士绅因诡寄多挂的 land_reg（>land_real）按县退回缺口户
+    shen_excess = active & (kind == SHEN) & (land_reg > land_real)
+    excess = np.where(shen_excess, land_reg - land_real, 0.0)
+    if excess.any():
+        nc = len(S["c"]["cprov"])
+        exc_c = np.bincount(county, weights=excess, minlength=nc)
+        recv = active & (kind != SHEN) & (land_reg < land_real)
+        gap = np.where(recv, land_real - land_reg, 0.0)
+        gap_c = np.bincount(county, weights=gap, minlength=nc)
+        take_c = np.minimum(exc_c, gap_c)
+        take_hh = np.divide(take_c[county] * excess, exc_c[county],
+                            out=np.zeros_like(land_reg), where=exc_c[county] > 0)
+        add_hh = np.divide(take_c[county] * gap, gap_c[county],
+                           out=np.zeros_like(land_reg), where=gap_c[county] > 0)
+        land_reg = np.maximum(land_reg - take_hh + add_hh, 0.0)
+
+    # 2) 向 target=land_real（各类 qz_ratio 均为 1.0）拉近 step
+    eligible = active & np.isin(kind, _POLICY_APPLY_QZ_KINDS)
+    step = 1.0 / 18.0 if int(t) < 0 else float(v) / float(max(int(t), 1))
+    step = float(np.clip(step, 0.0, 1.0))
+    target = land_real
+    land_reg = np.where(eligible,
+                        land_reg + (target - land_reg) * step,
+                        land_reg)
+    land_reg = np.maximum(land_reg, 0.0)
+
+    # 3) 黄册田被调高的士绅/地主不满 +qz_anger
+    raised = eligible & ((kind == SHEN) | (kind == DIZHU)) & (land_reg > old_reg + 1e-9)
+    if raised.any():
+        # 摊到整个清丈期：每旬 +qz_anger×step，全程合计约 qz_anger×v（原写法每旬 +qz_anger，六旬即 +60，过猛）
+        anger[raised] = np.clip(anger[raised] + float(par("qz_anger")) * step, 0.0, 100.0)
+
+    h["land_reg"] = land_reg.astype(H_COLS["land_reg"])
+    h["anger"] = anger.astype(H_COLS["anger"])
+
+    # 4) 黄册税额增量（两）：Σ Δland_reg × tax_rate × wt
+    g = S.get("g") or {}
+    trs = np.asarray(g.get("tax_rate", 0.0), dtype=np.float64).reshape(-1) if "tax_rate" in g else np.zeros(1)
+    tr = float(trs[pi] if trs.size > pi else trs[0])
+    qz_gain[pi] += float(np.sum((land_reg - old_reg) * tr * wt))
+
+
+def policy_apply(S, w, ctx):
+    """T-a：读 w['abm']['pol']，落实加派/蠲免/清丈/开中/清勾/一条鞭，并推进政令旬数。"""
+    h = S["h"]
+    prov = h["prov"].astype(np.int64)
+    county = h["county"].astype(np.int64)
+    kind = h["kind"].astype(np.int64)
+    status = h["status"].astype(np.int64)
+    arrear = h["arrear"].astype(np.float64)
+    anger = h["anger"].astype(np.float64)
+    exempt = h["exempt"].astype(np.float64)
+
+    abm = w.get("abm") or {}
+    pol = abm.get("pol", {}) or {}
+
+    levy = np.zeros(3, dtype=np.float64)
+    juan = np.zeros(3, dtype=np.float64)
+    tiaobian = np.zeros(3, dtype=bool)
+    qinggou = np.zeros(3, dtype=np.float64)
+    qz_gain = np.zeros(3, dtype=np.float64)
+    tb_new = np.zeros(3, dtype=bool)
+    kaizhong = bool(abm.get("kaizhong"))
+    qz_entries = []
+
+    for name, e in list(pol.items()):
+        if not isinstance(e, dict):
+            continue
+        k = e.get("k")
+        p = e.get("p")
+        if p is None and isinstance(name, str) and ":" in name:
+            p = name.split(":", 1)[-1]
+        pis = _policy_apply_pis(p)
+        v = float(e.get("v", 0.0) or 0.0)
+        t = int(e.get("t", -1))
+        n = int(e.get("n", 0))
+        active = t != 0
+
+        if k == "kaizhong":
+            kaizhong = True
+
+        if not active:
+            continue
+
+        for pi in pis:
+            if k == "levy":
+                levy[pi] += v
+            elif k == "juanmian":
+                juan[pi] += v
+            elif k == "tiaobian":
+                tiaobian[pi] = True
+            elif k == "qinggou":
+                qinggou[pi] += v
+            elif k == "qingzhang":
+                qz_entries.append((pi, v, t))
+
+            # ---- 一次性效果（该条政令首次生效）----
+            if n == 0:
+                if k == "juanmian":
+                    m_prov = prov == pi
+                    arrear[m_prov] *= np.clip(1.0 - v, 0.0, 1.0)
+                    m_live = m_prov & ((status == ST_ZAI) | (status == ST_LIU))
+                    anger[m_live] = np.maximum(anger[m_live] - 10.0 * v, 0.0)
+                elif k == "tiaobian":
+                    m_shen = (prov == pi) & (status == ST_ZAI) & (kind == SHEN)
+                    exempt[m_shen] *= 0.5
+                    anger[m_shen] = np.clip(anger[m_shen] + float(par("tb_shen_once")), 0.0, 100.0)
+                    tb_new[pi] = True
+
+        # 持续效果：一条鞭每旬给本省在籍士绅加不满（含首旬）
+        if k == "tiaobian":
+            for pi in pis:
+                m_shen = (prov == pi) & (status == ST_ZAI) & (kind == SHEN)
+                anger[m_shen] = np.clip(anger[m_shen] + float(par("tb_shen")), 0.0, 100.0)
+
+    # 先写回一次性效果，再清丈（清丈会在此基础上继续改 anger）
+    h["arrear"] = arrear.astype(H_COLS["arrear"])
+    h["anger"] = np.clip(anger, 0.0, 100.0).astype(H_COLS["anger"])
+    h["exempt"] = exempt.astype(H_COLS["exempt"])
+    for pi, v, t in qz_entries:
+        _policy_apply_qingzhang(S, pi, v, t, qz_gain)
+
+    ctx["levy"] = levy
+    ctx["juan"] = np.clip(juan, 0.0, 1.0)
+    ctx["tiaobian"] = tiaobian
+    ctx["kaizhong"] = kaizhong
+    ctx["qinggou"] = np.clip(qinggou, 0.0, 1.0)
+    ctx["qz_gain"] = qz_gain
+    ctx["tb_new"] = tb_new
+
+    # ---- 末尾推进 n / t；到期删除 ----
+    for name, e in list(pol.items()):
+        if not isinstance(e, dict):
+            continue
+        e["n"] = int(e.get("n", 0)) + 1
+        t = int(e.get("t", -1))
+        if t > 0:
+            t -= 1
+            e["t"] = t
+            if t <= 0:
+                del pol[name]
+        elif t == 0:
+            del pol[name]
+
+
+
+def _qinggou_owner_capacity_ok(owner, amount, cap):
+    """按给定顺序判断每户全额划田是否仍在该田主剩余 land_real 内（户主分组、组内保序）。"""
+    m = owner.size
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    # 按田主分组（stable → 组内保留随机顺序），算同组此前已请求的田亩数
+    order = np.argsort(owner, kind="stable")
+    own_s = owner[order]
+    amt_s = amount[order]
+    cap_s = cap[order]
+    before_s = np.cumsum(amt_s) - amt_s
+    start = np.r_[True, own_s[1:] != own_s[:-1]]
+    start_pos = np.maximum.accumulate(np.where(start, np.arange(m), 0))
+    group_before = before_s - before_s[start_pos]
+    ok_s = (group_before + amt_s) <= cap_s + 1e-9
+    ok = np.empty(m, dtype=bool)
+    ok[order] = ok_s
+    return ok
+
+
+def qinggou(S, ctx):
+    """T-b 清勾：流民军户按省概率勾回原籍县在籍、给屯田亩数；记 ctx["darmy"]（万丁）。"""
+    h = S["h"]
+    n = len(h["prov"])
+    prov = h["prov"].astype(np.int64)
+    status = h["status"]
+    kind = h["kind"]
+    wt = h["wt"].astype(np.float64)
+    ding = h["ding"].astype(np.float64)
+
+    qg = np.asarray(ctx.get("qinggou", np.zeros(3)), dtype=np.float64).reshape(-1)
+    if qg.size < 3:
+        qg = np.pad(qg, (0, 3 - qg.size))
+    qg = np.clip(qg[:3], 0.0, 1.0)
+
+    cand = (status == ST_LIU) & (kind == JUN) & (qg[prov] > 0.0)
+    if not cand.any():   # 无清勾时不耗随机数，保持未行政令时的 P2 轨迹
+        ctx["darmy"] = np.zeros(3); return
+    sel = cand & (ctx["rng"].random(n) < qg[prov])
+    darmy = np.zeros(3, dtype=np.float64)
+    if sel.any():
+        idx = np.flatnonzero(sel)
+        darmy = np.bincount(prov[idx], weights=ding[idx] * wt[idx], minlength=3) / 1e4
+
+        # 勾回前记下原里，供同里在籍户连坐加怨
+        sel_li = np.unique(h["li"][idx])
+
+        h["status"][idx] = ST_ZAI
+        h["county"][idx] = h["home"][idx]
+        h["till"][idx] = float(par("settle_till"))
+        h["landlord"][idx] = -1
+
+        anger = h["anger"].astype(np.float64)
+        anger[idx] = np.clip(anger[idx] + float(par("qg_anger")), 0.0, 100.0)
+        same_li = ((h["status"] == ST_ZAI) & (~sel)
+                   & np.isin(h["li"], sel_li))
+        anger[same_li] = np.clip(anger[same_li] + float(par("qg_anger_li")), 0.0, 100.0)
+        h["anger"] = anger.astype(H_COLS["anger"])
+
+        h["status"] = h["status"].astype(H_COLS["status"])
+        h["county"] = h["county"].astype(H_COLS["county"])
+        h["till"] = h["till"].astype(H_COLS["till"])
+        h["landlord"] = h["landlord"].astype(H_COLS["landlord"])
+
+    ctx["darmy"] = darmy
+
+
+def e02_return(S, w, ctx):
+    """T-b 查案 E02：北直隶庄田按比例退佃，佃户升自耕农；删 abm.e02，记 ctx["e02_n"]。"""
+    h = S["h"]
+    n = len(h["prov"])
+    ctx["e02_n"] = np.zeros(3)
+    abm = w.get("abm") or {}
+    if not abm.get("e02"):
+        return
+
+    prov = h["prov"]
+    kind = h["kind"]
+    status = h["status"]
+    landlord = h["landlord"].astype(np.int64)
+    till = h["till"].astype(np.float64)
+    land_real = h["land_real"].astype(np.float64)
+    land_reg = h["land_reg"].astype(np.float64)
+
+    zhuang = np.flatnonzero((prov == 0) & (kind == ZHUANG))
+    budget = float(land_real[zhuang].sum() * float(par("e02_frac"))) if zhuang.size else 0.0
+    if budget > 0.0:
+        owner_is_zhuang = np.zeros(n, dtype=bool)
+        owner_is_zhuang[zhuang] = True
+        valid_owner = (landlord >= 0) & (landlord < n)
+        safe_owner = np.where(valid_owner, landlord, 0)
+        cand = np.flatnonzero((status == ST_ZAI) & valid_owner
+                              & owner_is_zhuang[safe_owner] & (till > 0.0))
+        if cand.size:
+            order = cand[ctx["rng"].permutation(cand.size)]
+            own = landlord[order]
+            amount = till[order]
+            cap = land_real[own]
+            fits_owner = _qinggou_owner_capacity_ok(own, amount, cap)
+
+            # 随机序上按预算取整户；遇到田主容量不足的户跳过，预算不足则后面不再取
+            asked = np.where(fits_owner, amount, 0.0)
+            within_budget = np.cumsum(asked) <= budget + 1e-9
+            take = fits_owner & within_budget
+            chosen = order[take]
+
+            if chosen.size:
+                sel_amount = till[chosen]
+                reduce = np.bincount(landlord[chosen], weights=sel_amount, minlength=n)
+                land_real = np.maximum(land_real - reduce, 0.0)
+                land_real[chosen] = sel_amount
+                land_reg[chosen] = sel_amount
+
+                h["kind"][chosen] = ZG
+                h["landlord"][chosen] = -1
+                h["land_real"] = land_real.astype(H_COLS["land_real"])
+                h["land_reg"] = land_reg.astype(H_COLS["land_reg"])
+                h["exempt"][chosen] = 0.0
+                anger = h["anger"].astype(np.float64)
+                anger[chosen] = np.clip(anger[chosen] - 15.0, 0.0, 100.0)
+                h["anger"] = anger.astype(H_COLS["anger"])
+                h["kind"] = h["kind"].astype(H_COLS["kind"])
+                h["landlord"] = h["landlord"].astype(H_COLS["landlord"])
+                h["exempt"] = h["exempt"].astype(H_COLS["exempt"])
+
+                ctx["e02_n"] = np.array([float(h["wt"][chosen].astype(np.float64).sum()), 0.0, 0.0])
+
+    del w["abm"]["e02"]
+
+
+
+def _relief_inject_prov_wt(h, pi):
+    """本省代表户的 wt（同省内相同；空省回落到 1）。"""
+    m = h["prov"] == pi
+    return float(h["wt"][m][0]) if m.any() else 1.0
+
+
+def relief_inject(S, w, ctx):
+    """T-c 赈灾落点：inj 粮入县市场，银给本省饥户；删 w["abm"]["inj"]，记 ctx["relief"]。"""
+    h = S["h"]; c = S["c"]
+    nc = len(c["cprov"])
+    relief = np.zeros(3, dtype=np.float64)
+    inj = (w.get("abm") or {}).get("inj")
+    if not inj:
+        ctx["relief"] = relief
+        return
+
+    prov = h["prov"].astype(np.int64)
+    county = h["county"].astype(np.int64)
+    status = h["status"]
+    hung = h["hung"].astype(np.float64)
+    kw = h["kou"].astype(np.float64) * h["wt"].astype(np.float64)
+    live = (status == ST_ZAI) | (status == ST_LIU)
+    cprov = c["cprov"].astype(np.int64)
+
+    for name, q in inj.items():
+        if name not in PROVS3:
+            continue
+        pi = PROVS3.index(name)
+        grain = max(0.0, float(q.get("g", 0.0)))
+        silver = max(0.0, float(q.get("s", 0.0)))
+        wt = _relief_inject_prov_wt(h, pi)
+        pm = prov == pi
+        pcm = cprov == pi
+
+        # ---- 粮：按县 hungry 在籍+流民口数分到县市场；全零则按在籍+流民口数 ----
+        if grain > 0.0:
+            sel = live & (hung > 0.1) & pm
+            cw = np.bincount(county[sel], weights=kw[sel], minlength=nc)
+            cw = np.where(pcm, cw, 0.0)
+            if cw.sum() <= 0.0:
+                sel = live & pm
+                cw = np.bincount(county[sel], weights=kw[sel], minlength=nc)
+                cw = np.where(pcm, cw, 0.0)
+            if cw.sum() <= 0.0:
+                cw = pcm.astype(np.float64)          # 无口可依时均分到本省各县
+            if cw.sum() > 0.0:
+                add = (grain / wt) * cw / cw.sum()
+                c["mstock"] = (c["mstock"].astype(np.float64) + add).astype(C_COLS["mstock"])
+
+        # ---- 银：平均发给本省在籍/流民饥户；无则给银最少的 10% ----
+        if silver > 0.0:
+            elig = pm & live & (hung > 0.05)
+            idx = np.flatnonzero(elig)
+            if idx.size == 0:
+                idxp = np.flatnonzero(pm)
+                if idxp.size:
+                    k = max(1, int(round(0.1 * idxp.size)))
+                    order = np.argsort(h["silver"][idxp].astype(np.float64), kind="stable")
+                    idx = idxp[order[:k]]
+            if idx.size:
+                sv = h["silver"].astype(np.float64)
+                sv[idx] += silver / wt / idx.size
+                h["silver"] = np.maximum(sv, 0.0).astype(H_COLS["silver"])
+
+        relief[pi] += grain + silver
+
+    del w["abm"]["inj"]
+    ctx["relief"] = relief
+
