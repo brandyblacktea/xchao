@@ -6,6 +6,8 @@ import numpy as np, sim, socsim as so
 ok = True
 def chk(c, msg):
     global ok; ok &= bool(c); print(("  ✓ " if c else "  ✗ ") + msg)
+def LEG():
+    w = sim.INIT(); w.pop("bal", None); return w   # 旧规则世界（P4 起 INIT 默认带平衡规则）
 def tick(w, n=1, ev=False):
     for _ in range(n):
         d = sim.Dice("%s|%d|p4" % (w["seed"], w["turn"])); notes = []
@@ -24,23 +26,22 @@ wc = copy.deepcopy(w); wc["active"] = [x for x in wc["active"] if x["id"] != e["
 tick(w, 6); tick(wc, 6)
 chk(w["prov"]["浙江"]["tax"] < tax0 and w["prov"]["浙江"]["pop"] < wc["prov"]["浙江"]["pop"], "势满 100：浙江税额 %.1f→%.1f、人口 %.1f（对照 %.1f）" % (tax0, w["prov"]["浙江"]["tax"], w["prov"]["浙江"]["pop"], wc["prov"]["浙江"]["pop"]))
 chk(w["tc"] < wc["tc"] - 10, "剿抚费：太仓 %.1f（对照 %.1f）" % (w["tc"], wc["tc"]))
-w0 = sim.INIT(); e0 = sim.new_ev(w0, t="浙江民变", who="兵部", k="rebel", s=95, due=0, p=0); tick(w0, 6)
+w0 = LEG(); e0 = sim.new_ev(w0, t="浙江民变", who="兵部", k="rebel", s=95, due=0, p=0); tick(w0, 6)
 chk(w0["prov"]["浙江"]["tax"] == tax0 and sim.find_ev(w0, e0["id"])["s"] == 100, "关闭时照旧（势满无后果）")
 
 print("2. 待圣裁久悬了结、丰年不复利、税入对民心敏感")
 w = sim.INIT(); w["bal"] = 1; tick(w, 9)
 chk(sim.find_ev(w, "E03") is None, "E03 逾期两月后了结（平衡开）")
-w = sim.INIT(); tick(w, 9); chk(sim.find_ev(w, "E03") is not None, "E03 关闭时照旧悬着")
+w = LEG(); tick(w, 9); chk(sim.find_ev(w, "E03") is not None, "E03 关闭时照旧悬着")
 class D:  # 固定掷出「丰」
     log = []
     def d(self, n, why): return next(lo for c, nm, lo, hi in sim.ev_table(w, 1) if c == "丰")
 for bal, want in ((1, "两旬税额"), (0, "太仓 5%")):
-    w = sim.INIT(); w["tc"] = 5000.0
-    if bal: w["bal"] = 1
+    w = sim.INIT() if bal else LEG(); w["tc"] = 5000.0
     sim.random_event(w, D(), [])
     add = w["tc"] - 5000.0
     chk(abs(add - (sum(p["tax"] for p in w["prov"].values()) / 18.0 if bal else 250.0)) < 0.2, "丰年加 %.1f 万两（%s）" % (add, want))
-w1 = sim.INIT(); w1["bal"] = 1; w2 = sim.INIT()
+w1 = sim.INIT(); w2 = LEG()
 for x in (w1, w2):
     for p in x["prov"].values(): p["min"] = 20
 tick(w1); tick(w2)
@@ -49,8 +50,8 @@ chk(w1["tc"] < w2["tc"], "民心 20 时税入：平衡开 %.1f < 关 %.1f" % (w1
 print("3. 查案经费与党争（CLI，临时目录）")
 d = tempfile.mkdtemp(); W = os.path.join(d, "world.json")
 cli = lambda *a: subprocess.run([sys.executable, os.path.join(DEV, "sim.py"), "--world", W] + list(a), capture_output=True, text=True)
-cli("init"); r0 = json.loads(cli("act", "--type", "查案", "--target", "E01", "--actor", "温若兰", "--seed", "3").stdout)
-cli("init", "--force"); cli("balance", "on"); r1 = json.loads(cli("act", "--type", "查案", "--target", "E01", "--actor", "温若兰", "--seed", "3").stdout)
+cli("init", "--legacy"); r0 = json.loads(cli("act", "--type", "查案", "--target", "E01", "--actor", "温若兰", "--seed", "3").stdout)
+cli("init", "--force", "--legacy"); cli("balance", "on"); r1 = json.loads(cli("act", "--type", "查案", "--target", "E01", "--actor", "温若兰", "--seed", "3").stdout)
 w = json.load(open(W)); chk(any("办案经费" in x for x in r1["注"]), "平衡开：查案耗办案经费（注：%s）" % [x for x in r1["注"] if "经费" in x])
 r = cli("status"); chk("平衡规则：开" in r.stdout, "status 显示平衡规则")
 cli("undo"); cli("undo"); w = json.load(open(W)); chk(not w.get("bal") and w["turn"] == 0, "undo 两步回到开关前")
@@ -76,6 +77,17 @@ w = sim.INIT(); S = so.init(w); h = S["h"]; m = np.flatnonzero(h["prov"] == 0)[:
 g0 = float(np.dot(h["grain"][m], h["wt"][m])); ctx = {}; w["abm"]["inj"] = {"北直隶": {"g": 1e5, "s": 0}}
 so.relief_inject(S, w, ctx); g1 = float(np.dot(S["h"]["grain"][m], S["h"]["wt"][m]))
 chk(g1 - g0 > 0.5 * 1e5 * so.par("relief_direct"), "赈粮直放饥户 %.0f 石（总赈 10 万石，直放比 %.1f）" % (g1 - g0, so.par("relief_direct")))
+
+print("4b. 新局默认平衡规则、北虏≥70 不漂移")
+chk(sim.INIT().get("bal") == 1, "INIT 默认 bal=1")
+for bal in (1, 0):
+    w = sim.INIT() if bal else LEG(); w["beilu"] = 75; w["turn"] = 1; tick(w)
+    chk(w["beilu"] == (75 if bal else 76), "北虏 75 结算一旬后 %d（%s）" % (w["beilu"], "平衡开：不漂" if bal else "旧规则：+1"))
+w = sim.INIT(); w["beilu"] = 60; w["turn"] = 1; tick(w); chk(w["beilu"] == 61, "北虏 <70 照常漂移")
+d2 = tempfile.mkdtemp(); W2 = os.path.join(d2, "world.json")
+r = subprocess.run([sys.executable, os.path.join(DEV, "sim.py"), "--world", W2, "init"], capture_output=True, text=True); chk(json.load(open(W2)).get("bal") == 1, "init 新局带平衡规则")
+subprocess.run([sys.executable, os.path.join(DEV, "sim.py"), "--world", W2, "init", "--force", "--legacy"], capture_output=True); chk("bal" not in json.load(open(W2)), "init --legacy 旧规则新局")
+shutil.rmtree(d2)
 
 print("5. play 政令（离线，模型打桩）")
 import play

@@ -80,6 +80,7 @@ def INIT():
              "done": {"min:浙江": 5, "tax:浙江": 5}, "src": "谢昭宁.md"},
         ],
         "acc": {"inc": 0, "mil": 0, "out": 0, "loss": 0, "rec": 0}, "lastm": None, "nid": 7,
+        "bal": 1,  # P4：新局默认平衡规则（init --legacy 或 balance off 回到旧规则）
     }
 
 # ---------------- 工具 ----------------
@@ -611,7 +612,7 @@ def settle(w, dice, notes):
         elif p["min"] < 55: p["min"] += 1
     if w["dang"] > 50: eff(w, "dang", -1)
     # 时代漂移：嘉靖初北虏渐强，倭寇渐起
-    if w["turn"] % 2 == 1: eff(w, "beilu", 1)
+    if w["turn"] % 2 == 1 and not (w.get("bal") and w["beilu"] >= 70): eff(w, "beilu", 1)  # 平衡规则：北虏 ≥70 不再自行漂移
     if w["turn"] % 3 == 2: eff(w, "wokou", 1)
     # 旗标
     fl = w["flags"]
@@ -948,7 +949,9 @@ def cmd_init(st, a):
     if not a.force and os.path.exists(st.path):
         print("world.json 已存在；确需重置请加 --force"); sys.exit(1)
     if os.path.exists(st.path): st.backup()
-    w = INIT(); st.save(w, backup=False)
+    w = INIT()
+    if getattr(a, "legacy", False): w.pop("bal")  # 旧规则新局（与 P4 前逐字节一致）
+    st.save(w, backup=False)
     if os.path.exists(st.npz): os.remove(st.npz)  # 重置后 ABM 关闭；旧 npz 已随备份保存，undo 可复原
     with open(st.log, "w", encoding="utf-8") as f: f.write(LOG_HEADER)
     print("已初始化：%s，第0回合（%d 字节）" % (w["date"], os.path.getsize(st.path)))
@@ -990,7 +993,7 @@ def cmd_policy(st, a):
     print(json.dumps({"回合": w["turn"], "政令": msg, "在行": w["abm"].get("pol", {})}, ensure_ascii=False, indent=1))
 
 def cmd_balance(st, a):
-    """P4 平衡规则开关（opt-in；关时一切照旧）：民心敏感税入、叛乱生灭与势极后果、查案经费、待圣裁久悬了结、丰年不复利。"""
+    """P4 平衡规则开关（新局默认开；off 回到旧规则，逐字节同 P4 前）：民心敏感税入、叛乱生灭与势极后果、查案经费、待圣裁久悬了结、丰年不复利、北虏≥70 不漂移。"""
     w = st.load()
     if (a.state == "on") == bool(w.get("bal")): print("平衡规则已%s" % ("开" if w.get("bal") else "关")); return
     if a.state == "on": w["bal"] = 1
@@ -1013,6 +1016,8 @@ def build_parser(argv=None):
     p = sp.add_parser("event"); p.add_argument("--seed", type=int)
     sp.add_parser("month"); sp.add_parser("undo")
     p = sp.add_parser("init"); p.add_argument("--force", action="store_true")
+    if "--legacy" in (sys.argv[1:] if argv is None else argv):  # 只在用到时登记
+        p.add_argument("--legacy", action="store_true", help="新局用旧规则（不开平衡规则）")
     if "abm" in (sys.argv[1:] if argv is None else argv):  # 只在用到时登记，使旧命令的 --help/报错输出逐字节不变
         p = sp.add_parser("abm", help="社会模拟层开关（试验）"); p.add_argument("state", choices=["on", "off"])
         p.add_argument("--n", type=int, default=30000, help="代表户数（开启时）")

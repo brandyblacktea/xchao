@@ -3,7 +3,9 @@
 在两份完全相同的沙盒里跑同一串命令，逐条比对 stdout / stderr / 退出码，
 每步后比对 world.json、log.md、backups/ 内容（按先后次序，文件名含时间戳故只比内容和回合后缀）
 以及目录清单（ABM 关闭时不得多出任何文件，如 abm_state.npz）。
-用法：python3 tools/regress.py [--turns 120] [--seed 1] [--keep]
+用法：python3 tools/regress.py [--turns 120] [--seed 1] [--keep] [--mode legacy|bal]
+  legacy（默认）：旧 sim_ref.py vs 新 sim.py，旧存档起跑，新侧 init 一律加 --legacy（旧规则新局），须逐字节同；
+  bal：P4 冻结基线（含北虏上限、新局默认平衡，20261021 重生成） ref/sim_p4c.py(+socsim) vs 新 sim.py，新局默认平衡规则，须逐字节同（防平衡规则回归）。
 只在 /workspace/xchao-sim-dev/_regress/ 下写文件。"""
 import argparse, glob, hashlib, os, random, shutil, subprocess, sys
 DEV = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -83,20 +85,28 @@ def snapshot(d):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--turns", type=int, default=120); ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--keep", action="store_true"); a = ap.parse_args()
+    ap.add_argument("--keep", action="store_true"); ap.add_argument("--mode", choices=["legacy", "bal", "default"], default="legacy"); a = ap.parse_args()
     shutil.rmtree(BOX, ignore_errors=True)
-    for side, src in (("old", os.path.join(DEV, "ref", "sim_ref.py")), ("new", os.path.join(DEV, "sim.py"))):
+    ref = os.path.join(DEV, "ref", "sim_p4c.py" if a.mode == "bal" else "sim_ref.py")   # default：旧版 vs 新版默认（记录有意的行为差异）
+    for side, src in (("old", ref), ("new", os.path.join(DEV, "sim.py"))):
         d = os.path.join(BOX, side); os.makedirs(os.path.join(d, "w"))
         shutil.copy2(src, os.path.join(d, "sim.py"))
-        if side == "new" and os.path.exists(os.path.join(DEV, "socsim.py")): shutil.copy2(os.path.join(DEV, "socsim.py"), d)
-        for f in ("world.json", "log.md"): shutil.copy2(os.path.join(DEV, "ref", "live_" + f), os.path.join(d, "w", f))
+        so = os.path.join(DEV, "socsim.py") if side == "new" else os.path.join(DEV, "ref", "socsim_p4c.py")
+        if os.path.exists(so) and (side == "new" or a.mode == "bal"): shutil.copy2(so, os.path.join(d, "socsim.py"))
+        if a.mode == "default": os.makedirs(os.path.join(d, "w"), exist_ok=True)
+        if a.mode == "legacy":
+            for f in ("world.json", "log.md"): shutil.copy2(os.path.join(DEV, "ref", "live_" + f), os.path.join(d, "w", f))
+        else:
+            subprocess.run([sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json"), "init"], cwd=d, capture_output=True, check=True)
     cmds = gen_cmds(a.turns, a.seed)
     nfail = 0; nact = 0; nerr = 0
+    import collections; tally = collections.Counter(); first = None
     for i, c in enumerate(cmds):
         outs = {}
         for side in ("old", "new"):
             d = os.path.join(BOX, side)
-            argv = [sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json")] + c
+            cc = c + ["--legacy"] if (a.mode == "legacy" and side == "new" and c[:1] == ["init"]) else c
+            argv = [sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json")] + cc
             env = dict(os.environ, PYTHONHASHSEED="0")
             p = subprocess.run(argv, cwd=d, capture_output=True, env=env)
             outs[side] = (p.returncode, p.stdout, p.stderr, snapshot(d))
@@ -111,12 +121,14 @@ def main():
             print("DIFF #%d %s : %s" % (i, " ".join(c), bad))
             if "stdout" in bad or "stderr" in bad:
                 print(" old:", (o[1] + o[2])[-400:].decode(errors="replace")); print(" new:", (n[1] + n[2])[-400:].decode(errors="replace"))
-            if nfail > 5: break
+            if nfail > 5 and a.mode != "default": break
+            if a.mode == "default": tally.update(bad); first = first if first is not None else i
     w = outs["old"][3]["world"] or b""
     import json; turn = json.loads(w)["turn"] if w else None
     print("commands=%d act=%d nonzero_exit=%d final_turn=%s backups=%d log_lines=%d -> %s" % (
         len(cmds), nact, nerr, turn, len(outs["old"][3]["backups"]), (outs["old"][3]["log"] or b"").count(b"\n"),
         "IDENTICAL" if nfail == 0 else "FAIL(%d)" % nfail))
+    if a.mode == "default": print("default 模式（有意差异）：首个差异在第 %s 条；各项差异条数 %s" % (first, dict(tally)))
     if not a.keep: shutil.rmtree(BOX, ignore_errors=True)
     sys.exit(1 if nfail else 0)
 
