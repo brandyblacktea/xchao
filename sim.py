@@ -492,7 +492,7 @@ def do_chaan(w, a, dice, notes):
     if amt > 0:
         paid, _ = pay(w, a.src, amt, notes); funded = paid >= 3
     elif w.get("bal"):  # P4：查案不再白查——无拨银也耗办案经费 2 万两
-        pay(w, a.src, 2, notes); notes.append("办案经费 2 万两")
+        pd, _ = pay(w, a.src, 2, notes); notes.append("办案经费 %.1f 万两" % pd)
     if w.get("bal"): eff(w, "dang", 1)  # P4：每查一案，朝议纷纷
     hits = e.get("hits")
     wei = wei_check(w, dice, hits == "silijian")
@@ -642,12 +642,12 @@ def settle(w, dice, notes):
         e["p"] = e.get("p", 0) + e.get("r", 0)
         e["due"] = e.get("due", 0) - 1
         if e["due"] < 0 and e["p"] < 100:
-            if e["k"] in ("case", "decide") and e["due"] % 3 == 0: eff(w, "dang", 1)
-            if e["due"] == -1: notes.append("%s %s 逾期" % (e["id"], e["t"]))
             if e["due"] <= -6 and e["k"] == "decide" and w.get("bal"):  # P4：待圣裁久悬两月，自行了结（党争、被涉派系坐大）
                 w["active"].remove(e); eff(w, "dang", 3)
                 if e.get("hits"): eff(w, "fac:" + e["hits"], 3)
                 notes.append("%s %s 圣意久悬，不了了之（党争+3）" % (e["id"], e["t"])); continue
+            if e["k"] in ("case", "decide") and e["due"] % 3 == 0: eff(w, "dang", 1)
+            if e["due"] == -1: notes.append("%s %s 逾期" % (e["id"], e["t"]))
             if e["due"] <= -6 and e["k"] in ("case", "project"):
                 w["active"].remove(e)
                 if e["k"] == "case":
@@ -680,7 +680,7 @@ def rebel_tick(w, e, ab, notes, rank):
     if e["s"] >= 100:
         e["ko"] = e.get("ko", 0) + 1
         if rank <= 2: eff(w, "tc", -2); w["acc"]["mil"] = r1(w["acc"]["mil"] + 2)
-        if pv and not abm_pv:
+        if pv and not abm_pv and e["ko"] <= 36:   # 州县损失以一年为限（之后僵持，只耗剿抚费）
             if e["ko"] % 3 == 1: eff(w, "tax:" + pv, -1)
             eff(w, "pop:" + pv, -r1(w["prov"][pv]["pop"] * 0.003))
         if e["ko"] % 3 == 1:
