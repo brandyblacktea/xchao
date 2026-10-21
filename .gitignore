@@ -1,0 +1,4 @@
+_regress/
+_smoke/
+__pycache__/
+backups/
