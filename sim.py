@@ -853,6 +853,7 @@ def cmd_undo(st, a):
     shutil.copy2(f, st.path); os.remove(f)
     if os.path.exists(f[:-5] + ".npz"): shutil.copy2(f[:-5] + ".npz", st.npz); os.remove(f[:-5] + ".npz")
     w = st.load()
+    if not w.get("abm") and os.path.exists(st.npz): os.remove(st.npz)  # 退回到 ABM 开启之前：不留孤儿 npz（关闭时此文件本不存在）
     st.append_log("- ↩ 撤销：第%d回合 → 回到第%d回合（%s）" % (cur["turn"], w["turn"], w["date"]))
     print("已回退到第%d回合（%s），余备份%d份" % (w["turn"], w["date"], len(files) - 1))
 
@@ -861,6 +862,7 @@ def cmd_init(st, a):
         print("world.json 已存在；确需重置请加 --force"); sys.exit(1)
     if os.path.exists(st.path): st.backup()
     w = INIT(); st.save(w, backup=False)
+    if os.path.exists(st.npz): os.remove(st.npz)  # 重置后 ABM 关闭；旧 npz 已随备份保存，undo 可复原
     with open(st.log, "w", encoding="utf-8") as f: f.write(LOG_HEADER)
     print("已初始化：%s，第0回合（%d 字节）" % (w["date"], os.path.getsize(st.path)))
 

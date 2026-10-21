@@ -124,7 +124,7 @@ def load(path, w):
         for k in z.files:
             g, name = k.split("_", 1); S[g][name] = z[k]
     if int(S["g"]["turn"]) != w["turn"]:
-        raise SystemExit("ABM 状态与 world.json 回合不符（npz 第%d回合，world 第%d回合）" % (int(S["g"]["turn"]), w["turn"]))
+        raise SystemExit("ABM 状态与 world.json 回合不符（npz 第%d回合，world 第%d回合）；可 undo 回到上一份一致快照" % (int(S["g"]["turn"]), w["turn"]))
     return S
 
 # ---------------- 初始化 ----------------

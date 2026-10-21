@@ -76,6 +76,13 @@ def main():
     rc, out, err, ms = run(["act"] + EDICTS[1]); check(rc == 0 and "socsim" not in err, "关闭后 act 照常、不跑 ABM")
     run(["undo"]); run(["undo"]); s7 = snap(); check(s7[0] == s4[0] and s7[1] == s4[1], "undo×2 回到开启状态（world 与 npz 皆复原）")
     rc, out, err, ms = run(["act"] + EDICTS[2]); check(rc == 0, "复原后继续 act")
+    import glob
+    for i in range(12): run(["act"] + EDICTS[i % len(EDICTS)])
+    bj = sorted(glob.glob(os.path.join(BOX, "w", "backups", "*.json"))); bn = sorted(glob.glob(os.path.join(BOX, "w", "backups", "*.npz")))
+    check(len(bj) == 10 and [x[:-5] for x in bj] == [x[:-4] for x in bn], "备份修剪：留 10 份，json 与 npz 一一对应 (%d/%d)" % (len(bj), len(bn)))
+    s8 = snap(); rc, *_ = run(["init", "--force"]); w = json.load(open(W))
+    check(rc == 0 and "abm" not in w and not os.path.exists(NPZ), "init --force：ABM 关闭、npz 移除")
+    run(["undo"]); s9 = snap(); check(s9[0] == s8[0] and s9[1] == s8[1], "init --force → undo：world 与 npz 皆复原")
     shutil.copy2(NPZ, NPZ + ".bak"); w = json.load(open(W)); w["turn"] += 1; open(W, "w").write(json.dumps(w, ensure_ascii=False))
     rc, out, err, ms = run(["act"] + EDICTS[0]); check(rc != 0 and "回合不符" in (out + err), "world/npz 回合不符时拒绝推进")
     print("\n冒烟测试：" + ("通过" if ok else "失败")); sys.exit(0 if ok else 1)
