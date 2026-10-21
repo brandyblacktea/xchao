@@ -141,8 +141,9 @@ def validate(sim, j, edict="", w=None):
         argv += [allowed[k2], str(v)]
     return "act", argv
 
-# ---------------- 数字校验 ----------------
+# ---------------- 汉字数字 / 成数 ----------------
 CN = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+DIG = "零一二三四五六七八九"
 def cn2num(s):
     total, cur, sec = 0, 0, 0
     for ch in s:
@@ -153,35 +154,175 @@ def cn2num(s):
         elif ch == "万": total += (sec + cur) * 10000; sec = cur = 0
     return total + sec + cur
 
+def cheng(v):
+    """进度/百分数 → 成数：20→二成，85→八成五，5→半成，0→零，100→十成。"""
+    try: v = int(round(float(v)))
+    except (TypeError, ValueError): return str(v)
+    v = max(0, min(100, v))
+    if v == 0: return "零"
+    if v == 100: return "十成"
+    if v == 5: return "半成"
+    a, b = divmod(v, 10)
+    return ("零成" if a == 0 else DIG[a] + "成") + (DIG[b] if b else "")
+
+CHENG_RE = re.compile(r"十成|半成|零成[一二三四五六七八九]|[一二三四五六七八九]成[一二三四五六七八九半]?")
+CNUM_RE = re.compile(r"[零〇一二三四五六七八九十百千两]+(?=[万千百]?[万两石旬名人件斤匹分])")
+def cheng2num(s):
+    if s == "十成": return 100
+    if s == "半成": return 5
+    if s.startswith("零成"): return CN[s[2]]
+    a = CN[s[0]] * 10
+    if len(s) > 2: a += 5 if s[2] == "半" else CN[s[2]]
+    return a
+
+def normalize(text):
+    """把旬报里的成数与带量词的汉字数字换成阿拉伯数字（校验用；不改原文）。"""
+    t = CHENG_RE.sub(lambda m: str(cheng2num(m.group(0))), text)
+    def _n(m):
+        s = m.group(0)
+        if s in ("一", "两") and not re.match(r"[万千百]", t[m.end():m.end() + 1]): return s  # 单字「一」「两」后不跟万千百，多为虚指/量词，不当数
+        return str(cn2num(s))
+    t = re.sub(r"(进度|势)\s*零(?![成〇一二三四五六七八九十])", r"\g<1>0", t)
+    return CNUM_RE.sub(_n, t)
+
+# ---------------- 要点（只挑主要变化，供写旬报；与 GM说明 第4节一致） ----------------
+RES_WORD = {"成": "事成", "败": "事败", "大成": "大成", "大败": "大败"}
+def _ab(v):
+    m = re.match(r"\s*(-?[\d.]+)→(-?[\d.]+)", str(v))
+    return (float(m.group(1)), float(m.group(2))) if m else None
+def _fmt(x): return ("%.1f" % x).rstrip("0").rstrip(".") if x != int(x) else str(int(x))
+def _show(k, v):
+    """变化值的写法：进度→成数，其余原样 a→b。"""
+    ab = _ab(v)
+    if ab and k.endswith("进度"): return "%s→%s" % (cheng(ab[0]), cheng(ab[1]))
+    return str(v).split("(")[0]
+
+def digest(res):
+    ch = dict(res.get("变化") or {}); ttl = res.get("旨", ""); tgt = ttl.split("·", 1)[1] if "·" in ttl else ttl
+    typ = ttl.split("·", 1)[0]
+    ids = set(re.findall(r"E\d+", tgt))
+    def is_main(k):
+        m = re.match(r"(E\d+)(.+?)(进度|势)$", k)
+        if m: return m.group(1) in ids or m.group(2) in tgt
+        if k.startswith("势·"): return typ in ("查案", "任免", "拨款", "赈灾", "出兵")
+        if typ == "赈灾" and (k == "太仓粮" or (k.endswith("民心") and len(k) > 2 and k[:-2] in tgt)): return True
+        if typ == "出兵" and k in ("京营", "宣大兵", "蓟镇兵", "新军"):
+            ab = _ab(ch[k]); return bool(ab and ab[1] < ab[0])  # 只记折损；告成增兵等算旁项
+        return False
+    guo = []
+    for k, v in ch.items():
+        if not is_main(k) or str(v) == "销": continue
+        guo.append("%s %s" % (re.sub(r"^E\d+", "", k).replace("势·", ""), _show(k, v)))
+    big_notes = [n for n in res.get("注", []) if re.search(r"告成|平定|自散|散去|攻陷|了结|不了了之|经费|败|溃", n)]
+    guo_notes = [n for n in big_notes if (set(re.findall(r"E\d+", n)) & ids) or "经费" in n]
+    zhang = []
+    a = res.get("账", {}); tc = ch.get("太仓")
+    zhang.append("太仓 %s（税入%s，军费%s）" % (str(tc).split("(")[0] if tc else "未动", a.get("税入"), a.get("军费")))
+    if "民心" in ch: zhang.append("民心 %s" % str(ch["民心"]).split("(")[0])
+    for k, v in ch.items():
+        if k in ("太仓", "民心") or is_main(k) or str(v) == "销": continue
+        ab = _ab(v)
+        if not ab: continue
+        d = abs(ab[1] - ab[0])
+        if k in ("北虏", "倭寇", "党争") and (d >= 3 or (ab[0] < 70 <= ab[1]) or (ab[0] < 80 <= ab[1])): zhang.append("%s %s" % (k, _show(k, v)))
+        elif k in ("内帑", "太仓粮") and d > 0: zhang.append("%s %s" % (k, _show(k, v)))
+        elif k.endswith("民心") and k != "其余诸省民心" and d >= 5: zhang.append("%s %s" % (k, _show(k, v)))
+        elif k.endswith("存粮") and d >= 2: zhang.append("%s %s" % (k, _show(k, v)))
+    ev = res.get("随机事件") or {}
+    shi = ["%s%s%s" % (ev.get("事件", "无事"), ("（%s）" % ev["省"]) if ev.get("省") else "", ("：" + ev["后果"]) if ev.get("后果") else "")]
+    shi += list(res.get("必发") or []) + [n for n in big_notes if n not in guo_notes]
+    j = res.get("判定") or {}; mod = sum((j.get("修正") or {}).values())
+    gu = "d20=%s，修正%+d，合%s，DC%s——%s" % (j.get("d20"), mod, j.get("合计"), j.get("DC"), RES_WORD.get(j.get("结果"), j.get("结果")))
+    wz = res.get("魏芷凝") or {}
+    if wz.get("触发"): gu = "魏芷凝d6=%s%s（DC%+d）；" % (wz.get("d6"), wz.get("效果", ""), wz.get("DC", 0)) + gu
+    dg = {"旬": res.get("旬"), "旨": ttl, "主办": res.get("主办"), "骰": gu, "果": guo + guo_notes, "账": zhang, "事": shi,
+          "待圣裁": res.get("待圣裁") or []}
+    if res.get("政令在行"): dg["政令在行"] = res["政令在行"]
+    if res.get("月账"):
+        m = res["月账"]; dg["月账"] = "%s：税入%s，军费%s，支出%s，净%s，太仓%s，民心%s" % (m.get("月"), m.get("税入"), m.get("军费"), m.get("支出"), m.get("净"), m.get("太仓"), m.get("民心"))
+    return dg
+
+def template_report(dg, edict):
+    """不调模型的旬报（模型失败时用；数字全取自要点）。"""
+    L = ["【%s·旬报】" % dg["旬"], "旨：%s（%s主办）%s" % (edict or dg["旨"], dg["主办"], ("；政令在行：" + dg["政令在行"]) if dg.get("政令在行") else ""),
+         "骰：" + dg["骰"] + "。", "果：" + ("；".join(dg["果"]) or "无大进退") + "。", "账：" + "；".join(dg["账"]) + "。",
+         "事：" + "；".join(dg["事"]) + "。", "待圣裁：" + ("；".join(dg["待圣裁"]) or "无") + "。"]
+    if dg.get("月账"): L.append("月账：" + dg["月账"] + "。")
+    return "\n".join(L[:8])
+
+# ---------------- 数字校验 ----------------
 def numbers_in(text):
-    vals = set()
-    for m in re.findall(r"\d+(?:\.\d+)?", text):
-        vals.add(round(float(m), 1))
-    return vals
+    return set(round(float(m), 1) for m in re.findall(r"\d+(?:\.\d+)?", text))
+
+def _strip(text, source):
+    for d in set(re.findall(r"嘉靖[元一二三四五六七八九十]+年[正一二三四五六七八九十]+月[上中下]旬|嘉靖[元一二三四五六七八九十]+年[正一二三四五六七八九十]+月", source)):
+        text = text.replace(d, "")
+    return re.sub(r"E\d+", "", re.sub(r"d(20|100|6)", "d", text))
 
 def bad_numbers(report, source):
-    """返回旬报里不见于结算输出的数字（阿拉伯数字，及带量词/十百千的汉字数字）。日期按结算里的日期串先剔除。"""
-    src_vals = numbers_in(source)
-    for m in re.findall(r"[零〇一二三四五六七八九十百千万]+", source): src_vals.add(float(cn2num(m)))
-    txt = report
-    for d in set(re.findall(r"嘉靖[元一二三四五六七八九十]+年[正一二三四五六七八九十]+月[上中下]旬", source)): txt = txt.replace(d, "")
-    txt = re.sub(r"E\d+", "", txt)  # 事项编号
-    bad = [m for m in re.findall(r"\d+(?:\.\d+)?", txt) if round(float(m), 1) not in src_vals]
-    for m in re.finditer(r"[零〇一二三四五六七八九十百千]+(?=[万两石成人名旬件分%％])|[一二三四五六七八九]?[十百千][零〇一二三四五六七八九十百千]*", txt):
-        s = m.group(0)
-        if len(s) == 1 and s in "一": continue
-        v = cn2num(s)
-        if float(v) not in src_vals and round(v / 10000.0, 1) not in src_vals: bad.append(s)
+    """旬报里不见于结算/要点的数字（汉字数字与成数先换成阿拉伯数字再查）。"""
+    src_vals = numbers_in(source) | numbers_in(normalize(source))  # 结算/原旨里的汉字数字也算数
+    src_vals |= set(-v for v in list(src_vals))
+    txt = normalize(_strip(report, source))
+    bad = []
+    for m in re.findall(r"\d+(?:\.\d+)?", txt):
+        v = round(float(m), 1)
+        if v not in src_vals and not (v >= 1000 and round(v / 10000.0, 1) in src_vals): bad.append(m)
     return bad
+
+def label_values(res, dg):
+    """标签 → 该标签名下允许出现的数（a、b、增减）。别名：去事项号、省名单独、势·派名。"""
+    lv = {}
+    def add(lbl, vals):
+        if lbl: lv.setdefault(lbl, set()).update(round(x, 1) for x in vals)
+    for k, v in (res.get("变化") or {}).items():
+        ab = _ab(v)
+        if not ab: continue
+        vals = [ab[0], ab[1], abs(ab[1] - ab[0])]
+        name = re.sub(r"^E\d+", "", k).replace("势·", "")
+        for al in {k, name, re.sub(r"(进度|势)$", "", name)}: add(al, vals)
+        pm = re.match(r"(北直隶|浙江|宣大|山西|陕西|河南|山东|南直隶|湖广|江西|福建|广东|广西|四川|云南|贵州)", name)
+        if pm: add(pm.group(1), vals)
+    a = res.get("账") or {}
+    for k in ("税入", "军费"):
+        if k in a: add(k, [float(a[k])])
+    return lv
+
+def misplaced(report, res, dg):
+    """数字挂错对象：果/账行里，数字归最近的前一个标签；不在该标签的值里、却是别的标签的值 → 报错配。"""
+    lv = label_values(res, dg); labels = sorted(lv, key=len, reverse=True); out = []
+    allv = {}
+    for l, vs in lv.items():
+        for x in vs: allv.setdefault(x, set()).add(l)
+    for line in report.splitlines():
+        if not re.match(r"\s*(果|账)[：:]", line): continue
+        body = normalize(_strip(line.split("：", 1)[-1] if "：" in line else line, json.dumps(res, ensure_ascii=False)))
+        for cl in re.split(r"[；;，,。（）()、]", body):
+            marks = []
+            i = 0
+            while i < len(cl):
+                hit = next((l for l in labels if cl.startswith(l, i)), None)
+                if hit: marks.append((i, hit)); i += len(hit)
+                else: i += 1
+            for m in re.finditer(r"\d+(?:\.\d+)?", cl):
+                pre = [h for p, h in marks if p < m.start()]
+                if not pre: continue
+                lbl = pre[-1]; v = round(float(m.group(0)), 1)
+                if v in lv[lbl]: continue
+                others = allv.get(v, set()) - {lbl}
+                out.append("%s=%s（%s）" % (lbl, m.group(0), ("应属" + "/".join(sorted(others))[:20]) if others else "该项无此数"))
+    return out
 
 # ---------------- 旬报 ----------------
 REPORT_SYS = "你是X朝起居注·判官，中立裁判，用浅古风写旬报。只输出旬报正文，不加解释。"
 
-def report_prompt(res, edict):
-    return ("皇上原旨：「%s」\n结算输出（唯一事实来源）：\n%s\n\n" % (edict, json.dumps(res, ensure_ascii=False)) +
-            "按下列格式写旬报，≤8 行，浅古风：\n【<旬>·旬报】\n旨：…（主办）\n骰：d20=…，修正…，合…，未及/已过 DC…——事成/事败/大成/大败。\n果：…\n账：太仓 a→b（税入…，军费…）；民心…；…\n事：随机事件…\n待圣裁：…\n"
-            "铁律：所有数字必须原样取自结算输出（可写阿拉伯数字），不得自行计算、换算、四舍五入或编造；进度写百分数也须是结算里原有的数。"
-            "日期照结算里的写法。修正写合计的修正值时只能用结算里出现的数，否则写「修正若干」。不美化、不改骰，失败照实写，代价写出来。若有月账，可另起一行「月账：…」（仍≤8 行）。")
+def report_prompt(dg, edict):
+    return ("皇上原旨：「%s」\n本旬要点（已按规矩挑好主要变化；唯一事实来源）：\n%s\n\n" % (edict, json.dumps(dg, ensure_ascii=False, indent=1)) +
+            "按下列格式写旬报，最多 8 行，浅古风：\n【<旬>·旬报】\n旨：<旨意大意>（<主办>主办）%s\n骰：…——事成/事败/大成/大败。\n"
+            "果：先用四到八字古风概括成败与代价（不带数字），再列要点「果」里的项\n账：只写要点「账」里的项\n事：…\n待圣裁：…\n%s"
+            % ("，句末加「政令在行：%s」" % dg["政令在行"] if dg.get("政令在行") else "", "月账：…（照要点月账）\n" if dg.get("月账") else "") +
+            "铁律：①所有数字原样取自要点，不得计算、换算、四舍五入或编造；②进度一律照要点写成数（如「二成→八成五」），不得改写成阿拉伯数字或百分数；"
+            "③每个数紧跟它所属的对象（省、事项、太仓、民心），不得张冠李戴；④不另列要点之外的进度或各省小增减；⑤不美化、不改骰，失败照实写，代价写出来。")
 
 def fallback_text(res):
     return "【旬报未成，以下为结算原文，请钦天监据此撰写】\n" + json.dumps(res, ensure_ascii=False, indent=1)
@@ -243,19 +384,21 @@ def run(sim, st, a):
         out["ok"] = True; out["结算"] = raw; finish(raw, [], 0)
     res = json.loads(raw); out["结算"] = res; out["ok"] = True
     wake = list(dict.fromkeys(res.get("唤醒", [])))
-    # 3. 旬报（数字须见于结算；不合格重写一次，否则回退）
+    # 3. 旬报：先按规矩挑要点（果/账只留主要变化、进度写成数）；数字须见于要点/结算且不得挂错对象；不合格重写一次，再不行用模板旬报
     text, src = None, None
-    src_text = json.dumps(res, ensure_ascii=False)
+    dg = digest(res); out["要点"] = dg
+    src_text = json.dumps(res, ensure_ascii=False) + json.dumps(dg, ensure_ascii=False) + edict  # 旨行可照录原旨里的数
     for attempt in range(2):
+        hint = "" if not attempt else "\n上一稿不合格：%s。照要点原样改正。" % out.get("旬报不合格")
         try:
-            r = call_model(sim, REPORT_SYS, report_prompt(res, edict) + ("" if not attempt else "\n上一稿出现了结算里没有的数字 %s，删去或改用结算原数。" % out.get("数字不符")), "report", usage)
+            r = call_model(sim, REPORT_SYS, report_prompt(dg, edict) + hint, "report", usage)
         except PlayError as e:
             out["旬报错误"] = str(e); break
         r = "\n".join(l for l in r.strip().strip("`").splitlines() if l.strip())
-        lines = r.splitlines()
-        bad = bad_numbers(r, src_text)
-        if len(lines) <= 8 and not bad: text, src = r, "模型"; break
-        out["数字不符"] = bad if bad else "超过8行(%d)" % len(lines)
-    if text is None: text, src = fallback_text(res), "回退"
+        lines = r.splitlines(); bad = bad_numbers(r, src_text); mis = misplaced(r, res, dg)
+        if len(lines) <= 8 and not bad and not mis: text, src = r, "模型"; break
+        out["旬报不合格"] = "；".join(x for x in ["结算里没有的数字 %s" % bad if bad else "", "数字挂错对象 %s" % mis if mis else "",
+                                               "超过8行(%d)" % len(lines) if len(lines) > 8 else ""] if x)
+    if text is None: text, src = template_report(dg, edict), "模板"
     out["旬报"] = text; out["旬报来源"] = src
     finish(text, wake, 0)
