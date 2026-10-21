@@ -13,7 +13,7 @@ def main():
     if a.seed: w["seed"] = a.seed
     S = None
     if not a.no_abm: S = socsim.init(w); sim._ABM["S"] = S
-    print("年 回合 实征率[北直,浙,宣大] 饥民% 平均不满 欠赋万两 账本民心 太仓 户均存粮石 灾")
+    print("年 回合 实征率[北直,浙,宣大] 饥民% 平均不满 欠赋万两 账本民心 太仓 户均存粮石 灾 | 粮价指数 流民% 兼并% 从乱万口 叛乱数 人口万")
     ts = []; zai = 0
     for t in range(a.years * 36):
         d = sim.Dice("%s|%d|longrun" % (w["seed"], w["turn"])); notes = []
@@ -23,12 +23,13 @@ def main():
         w["turn"] += 1; w["date"], _ = sim.date_of(w["turn"])
         if w["turn"] % 3 == 0: sim.month_report(w, "")
         sim.recompute_minxin(w)
-        if w["turn"] % 36 == 0:
+        if w["turn"] % 36 == 0 or (w["turn"] < 36 and w["turn"] % 9 == 0):
             if S is None:
                 print(w["turn"] // 36, w["turn"], [w["prov"][p]["min"] for p in socsim.PROVS3], w["tc"], zai, len([e for e in w["active"] if e.get("k") == "rebel"])); continue
             s = w["soc"]; st = socsim.aggregate(S)
-            print(w["turn"] // 36, w["turn"], s["征"], s["饥"], s["怨"], s["欠"], [w["prov"][p]["min"] for p in socsim.PROVS3], w["tc"],
-                  [round(float(x), 1) for x in st["grain_hh"]], zai)
+            print(round(w["turn"] / 36, 2), w["turn"], s["征"], s["饥"], s["怨"], s["欠"], [w["prov"][p]["min"] for p in socsim.PROVS3], w["tc"],
+                  [round(float(x), 1) for x in st["grain_hh"]], zai, "|", s.get("价"), s.get("流"), s.get("兼"), s.get("乱"),
+                  len([e for e in w["active"] if e.get("k") == "rebel"]), [w["prov"][p]["pop"] for p in socsim.PROVS3], s.get("因", ""))
     ts.sort(); print("settle(含 ABM) 每旬 中位 %.1f ms，最大 %.1f ms" % (ts[len(ts) // 2], ts[-1]))
 
 if __name__ == "__main__": main()

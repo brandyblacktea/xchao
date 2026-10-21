@@ -294,3 +294,86 @@ P1 实现 ①②③⑤(简化)⑨ 与不满简化；④⑥⑦⑧ 按方案 P2。
 10. **coef 相对 c0 归一**：`r/c0` 保证 r=c0 时回到旧值，但 r→1 时 coef→`(0.7+min0/200)/c0`（北≈1.087，未超 1.1）。**处理：有意为之（相对 c0，使基线 coef=账本初值）。**
 11. **宣大军户占 65% 且 land_reg=0、屯粮出模型**：税基仅约 146 万亩，5 万两税基本不随 ABM 波动。**处理：留 P2（开中/清丈）。**
 12. **灾叠加风险**：±15% 亩产抖动 × disaster 0.6 时，受灾县亩产可低至基线 ~0.34，自耕/佃户当年必断粮。**处理：留 P4；先看 zai 旗频率与 360 旬基线。**
+
+## 11. P2 机制（以 socsim.py 现行为准）
+
+### 11.1 每旬顺序（`step` 实际调用）
+```
+absorb_ledger_shocks → disband → apply_disaster → production → taxes → lending → land_shift
+→ junxu → market → migrate → demography → revolt → update_anger → aggregate → 回写
+```
+
+### 11.2 新状态
+- `C["mstock"]`：县市场商粮存量（代表户单位，石）；`C["inbound"]`：已发运、下旬到货；`C["msilver"]`：县商号银池（代表户单位，两，开局 `mstock×price`）。
+- `G["tun_stock"]`：宣大镇仓屯粮（实数石，`production` 中军户毛产×`tun_rate`×wt 入仓）；`G["pop_prev"]`：上次回写人口（万口）；`G["reg0"]`：开局税基（Σ`land_reg×tax_rate×wt`，两）。
+- `status`：0 在籍（纳粮当差、入市场）｜1 逃户（已离三省，退出一切计算）｜2 流民（在三省内游荡）｜3 从乱（不种不纳、不吃市场粮）。
+
+### 11.3 各机制
+- **market**：到货并入 → 自家粮自食（status 0/2）→ 余粮出售（留 `sell_keep` 年口粮，卖 `sell_rate`，受商号银池限制；银池低于 2R×价时由客商补足）→ 缺粮户与军需按县同比配给（买价 `price×(1+margin)`，军买银入商号池）→ 调价（`R=mstock0_xun` 旬县口粮，压力 `(Dt+R−avail)/(Dt+R+avail)`，步长 `price_step`，向 `price0` 回归 `price_revert`，夹在 `price_band`）→ 城市/外地需求（只外流超过 R 的商粮；价高于 `ext_import_at` 倍时外地输入，下旬到货、商号付银）→ 县际调运（本省最高价县；北直隶可发宣大，开中运费 `ship_cost_kz`、上限×2；晚一期到、跨省按 wt 换算）→ 损耗与银的非粮开销 → 商号超额银（超过 `2×(mstock+R)×价`）均分本县在籍商人。留 `_unmet` 与 `hung`。
+- **lending（含卖田）**：计息 `debt×(1+debt_rate−debt_writeoff)` → 留口粮后按 `repay_rate` 还债、银给债主 → 借银买粮（税后缺口，征期另加旧欠×0.5；额度=田产×田价×`loan_ltv`+口×`credit_kou`，扣旧债；贷方按 `lend_share×(银−lend_keep)` 出银，县内按缺口配给）→ 卖田：自耕农 `debt>sale_ratio×田价` 且债主在籍时全卖，田价先抵债，余额由债主以现金付卖方（付不出算贱卖损失）；田产与黄册过给债主，卖方转佃户、`landlord=债主`、`till` 不变。`ctx["sold"]` 计卖田户数×wt。
+- **land_shift**：诡寄——在籍自耕农/地主、`land_reg>0`，概率 `p_guiji×(1+guiji_arrear_k×[有欠])`，把 `guiji_frac` 黄册田挂到本县随机士绅，付 `挪走年税额×guiji_fee`（受现银限制）；实田不动，税基总量不变。投献——在籍自耕农、有实田且 `debt>0.2×田价` 或 `anger>touxian_anger`，概率 `p_touxian`，实田全给本县（无则本省）随机庄田主，`land_reg=0`；本户转佃户、`till` 不变、`exempt=1`、`anger−10`。`ctx["guiji"]/["touxian"]` 记户数×wt。
+- **migrate**：逃亡——在籍自耕农/佃户/军户，`p=flee_base+flee_hung×max(0,hung−0.1)+flee_anger×max(0,anger−70)/30+flee_debt×[债>信用]`；逃者欠赋与黄册田按同里其余在籍户 `land_reg+0.1` 摊赔（无人承接则核销），自种实田与 `till` 一并转给承接户，`status→2`。流民按 `move_p` 迁往本省最低价县（`home` 不变）；本县平均 `hung<settle_hung` 时按 `settle_p` 落籍为佃户，田主取本县出租户按可租余量加权，`till=min(settle_till, free)`，`li` 随田主、`jia` 随机 0–9、`anger−10`；`leave_p` 出三省转 `status=1`，`ctx["out_pop"]` 只计本旬出省者。
+- **demography**：在籍/流民中，饱食（`hung<0.05`）且口<9 按 `birth_p` 添口；口>1 按 `death_hung×hung` 减口；口数夹在 1–9。
+- **revolt/disband**：县流民率>`rev_liu` 且平均不满>`rev_anger` 时按 `rev_p` 起事，在籍/流民中 `anger>rev_join` 者转从乱；`ctx["revolt"]` 逐县记万口。每旬 `disband`：若账本 active 仍有「某省民变」（k=rebel），只按 `rev_disperse` 逃散/受抚；否则全部散尽。散者若有田或仍有田主则回籍，否则为流民，`anger−rev_calm`。
+- **junxu/开中**：军需=`宣大兵万×1e4×army_ration/36`（实数石）；先吃 `tun_stock`，超过一年军需部分清零；不足按宣大在籍县户数分为 `ctx["army_dem"]`（代表户单位），在 market 中军买。开中只读 `w["abm"]["kaizhong"]`，影响北直隶→宣大运费与运力上限。
+
+### 11.4 回写
+- 完纳系数：`rate=滚动一年实纳/应纳`（无应纳取 `c0`）；`bratio=当前在籍Σland_reg×tax_rate×wt / reg0`；`coef=clip(base_coef×rate/c0×bratio, coef_lo, coef_hi)`。诡寄不改变税基比，投献/抛荒使其下降，代赔使其回升。
+- 民心：`dmin=clip(round(min_abm−min_prev), ±min_cap)`，`min_prev+=dmin`；ABM 只把增量交账本。
+- 人口：`pop=Σkou×wt(status≠1)/1e4`；与 `pop_prev` 差≥0.1 万口才回写 `dpop[省]`。`abm_writeback` 将 `省 pop` 加 `dpop`、`其余诸省 pop` 反向减 `dpop`（出省者流入其余诸省）。
+- 民变：每省新增从乱≥`rev_min_kou` 才上报；已有「某省民变」则势+5，否则立案 `k=rebel、s=20+min(30,round(万口×10))、src=ABM`。本省从乱已散尽且本旬无新增，则移除 ABM 立的同名民变。
+- ABM 民变扣民心：账本结算时，ABM 立案的民变（前两件）只对不在 `dmin` 中的「其余诸省」扣 2；非 ABM 民变照旧扣全局民心。
+- `soc` 新增：`价`（省均粮价/price0）、`流`（流民率%）、`兼`（地主/士绅/庄田主占实田%）、`乱`（从乱万口）、`因`（≤3 条主因）；连同 `征/饥/怨/欠` 控制在 ≤300 字节。
+
+### 11.5 P2 参数表（全部游戏假设＝是）
+| 名 | 默认 | 下限 | 上限 | 单位/含义 | 游戏假设 |
+|---|---:|---:|---:|---|---|
+| price_step | 0.20 | 0.0 | 0.5 | 县粮价每旬最大变动比例 | 是 |
+| price_revert | 0.15 | 0.0 | 0.5 | 每旬向 price0 回归指数 | 是 |
+| price_band | (0.5,3.0) | 0.1 | 10.0 | 县粮价夹在 price0×(下,上) | 是 |
+| sell_keep | 0.5 | 0.2 | 3.0 | 农户自留几年口粮后出售余粮 | 是 |
+| sell_rate | 0.3 | 0.0 | 1.0 | 余粮每旬出售比例 | 是 |
+| margin | 0.05 | 0.0 | 0.5 | 商人加价（买价=县价×(1+margin)） | 是 |
+| city_rate | 0.05 | 0.0 | 0.2 | 商粮每旬流向城市/外地比例 | 是 |
+| ship_cost_in | 0.15 | 0.0 | 1.0 | 省内县际运费/价 | 是 |
+| ship_cost_bx | 0.35 | 0.0 | 1.0 | 北直隶→宣大运费/价 | 是 |
+| ship_cost_kz | 0.08 | 0.0 | 1.0 | 开中时北直隶→宣大运费/价 | 是 |
+| ship_cap | 0.2 | 0.0 | 1.0 | 每旬可外运商粮比例上限 | 是 |
+| mstock0_xun | 3.0 | 0.0 | 36.0 | 开局县商粮=几旬县口粮 | 是 |
+| debt_rate | 0.007 | 0.0 | 0.05 | 旬息（≈月息二分） | 是 |
+| debt_writeoff | 0.005 | 0.0 | 0.05 | 旧债每旬坏账核销比例 | 是 |
+| repay_rate | 0.5 | 0.0 | 1.0 | 闲银还债比例/旬 | 是 |
+| loan_ltv | 0.6 | 0.0 | 1.0 | 田产抵借额度/田价 | 是 |
+| credit_kou | 0.5 | 0.0 | 5.0 | 两/口 无田信用额度 | 是 |
+| lend_share | 0.5 | 0.0 | 1.0 | 放贷户闲银可出借比例 | 是 |
+| lend_keep | (20,50,100,20) | 0 | 1000 | 两，放贷户自留（地主/士绅/庄田主/商人） | 是 |
+| land_price_years | 2.0 | 0.5 | 10.0 | 田价=几年毛产值 | 是 |
+| sale_ratio | 0.3 | 0.05 | 1.0 | 债>田价×此比例即卖田 | 是 |
+| p_guiji | 0.0008 | 0.0 | 0.05 | 诡寄每旬基准概率 | 是 |
+| guiji_arrear_k | 4.0 | 0.0 | 20.0 | 有欠户诡寄概率倍增 | 是 |
+| guiji_frac | 0.5 | 0.0 | 1.0 | 每次诡寄挪走的黄册田比例 | 是 |
+| guiji_fee | 0.1 | 0.0 | 1.0 | 付士绅=挪走年税额×此比例 | 是 |
+| p_touxian | 0.003 | 0.0 | 0.05 | 投献每旬概率（满足条件者） | 是 |
+| touxian_anger | 75.0 | 0.0 | 100.0 | 投献不满阈值 | 是 |
+| flee_base | 0.0001 | 0.0 | 0.01 | 逃亡每旬基准概率 | 是 |
+| flee_hung | 0.05 | 0.0 | 0.5 | × max(0,hung−0.1) | 是 |
+| flee_anger | 0.01 | 0.0 | 0.2 | × max(0,anger−70)/30 | 是 |
+| flee_debt | 0.005 | 0.0 | 0.1 | 债超额度时加 | 是 |
+| move_p | 0.5 | 0.0 | 1.0 | 流民每旬迁往本省低价县概率 | 是 |
+| settle_hung | 0.15 | 0.0 | 1.0 | 县 hung 均值低于此才可落籍 | 是 |
+| settle_p | 0.05 | 0.0 | 0.5 | 流民每旬落籍为佃户概率 | 是 |
+| settle_till | 5.0 | 0.0 | 30.0 | 落籍佃种亩数 | 是 |
+| leave_p | 0.01 | 0.0 | 0.5 | 流民每旬出三省概率 | 是 |
+| rev_liu | 0.05 | 0.0 | 1.0 | 起事：县流民率阈值 | 是 |
+| rev_anger | 65.0 | 0.0 | 100.0 | 起事：县平均不满阈值 | 是 |
+| rev_p | 0.2 | 0.0 | 1.0 | 超阈值时每旬起事概率 | 是 |
+| rev_join | 85.0 | 0.0 | 100.0 | 不满超过此值者从乱 | 是 |
+| rev_calm | 25.0 | 0.0 | 100.0 | 平定后散为流民，不满降 | 是 |
+| ext_import | 0.08 | 0.0 | 1.0 | 粮价超阈时每旬外地输入上限=正常库存×此比例 | 是 |
+| ext_import_at | 1.5 | 1.0 | 3.0 | 粮价/price0 超过此值才有外地粮输入 | 是 |
+| silver_spend | 0.01 | 0.0 | 0.1 | 每旬非粮开销=存银×此比例 | 是 |
+| rev_min_kou | 0.5 | 0.0 | 10.0 | 一旬一省起事达此万口才立案/加势 | 是 |
+| rev_disperse | 0.04 | 0.0 | 0.5 | 从乱者每旬逃散/受抚概率（账本未平定） | 是 |
+| birth_p | 0.0012 | 0.0 | 0.01 | 饱食户每旬添一口概率（≈年增 0.8%） | 是 |
+| death_hung | 0.01 | 0.0 | 0.1 | 每旬减一口概率=此值×饥饿指数 | 是 |
+| army_ration | 6.0 | 2.0 | 12.0 | 石/兵/年 宣大军需（含马料） | 是 |

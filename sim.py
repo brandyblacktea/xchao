@@ -610,7 +610,10 @@ def settle(w, dice, notes):
     for e in list(w["active"]):
         if e.get("k") == "rebel":
             nreb += 1
-            if nreb <= 2: eff(w, "minxin", -2)
+            if nreb <= 2 and ab is not None and e.get("src") == "ABM":  # ABM 起事：本三省的民心已在 ABM 里算，只扣其余诸省
+                for n in w["prov"]:
+                    if n not in ab["dmin"]: eff(w, "min:" + n, -2)
+            elif nreb <= 2: eff(w, "minxin", -2)
             e["s"] = clamp(e["s"] + 5); continue
         e["p"] = e.get("p", 0) + e.get("r", 0)
         e["due"] = e.get("due", 0) - 1
@@ -626,6 +629,7 @@ def settle(w, dice, notes):
                 else:
                     if e.get("fund"): w["acc"]["loss"] = r1(w["acc"]["loss"] + e["fund"])
                     notes.append("%s %s 逾期两月，工程搁置，已拨%.1f万两付诸东流" % (e["id"], e["t"], e.get("fund", 0)))
+    if ab is not None: abm_writeback(w, ab, notes)  # ABM：人口外流、民变立案/加势
     close_events(w, notes)
     recompute_minxin(w)
     return {"税入": r1(inc), "军费": r1(mil)}
@@ -745,6 +749,21 @@ def abm_mod():
 def abm_step(w, notes):
     """跑一旬 ABM（状态须已由 cmd_act 读入 _ABM["S"]），回写 soc 键，返回 {"coef":{省:系数}, "dmin":{省:民心增量}}。"""
     return abm_mod().step(_ABM["S"], w, notes)
+
+def abm_writeback(w, ab, notes):
+    """ABM 回写账本：出三省的人口记入其余诸省；某省起事 → 已有「某省民变」则势+5，否则立案（k=rebel，出兵平叛照旧）。"""
+    for pv, d in ab.get("dpop", {}).items():
+        eff(w, "pop:" + pv, d); eff(w, "pop:其余诸省", -d)
+    for pv in ab.get("calm", []):  # ABM 起事者已散尽：社会模拟立的那件民变随之了结
+        e = find_ev(w, pv + "民变", ("rebel",))
+        if e and e.get("src") == "ABM":
+            w["active"].remove(e); notes.append("%s %s 从乱者散尽，民变平息" % (e["id"], e["t"]))
+    for rb in ab.get("rebel", []):
+        pv = rb["prov"]; old = find_ev(w, pv + "民变", ("rebel",))
+        if old: old["s"] = clamp(old["s"] + 5); notes.append("%s民变蔓延 %s 势+5（社会模拟：约%.1f万口从乱）" % (pv, old["id"], rb["kou"]))
+        else:
+            e = new_ev(w, t=pv + "民变", who="兵部", k="rebel", s=clamp(20 + min(30, round(rb["kou"] * 10))), due=0, p=0, src="ABM")
+            notes.append("%s饥民聚众起事 %s（社会模拟：约%.1f万口），势%d" % (pv, e["id"], rb["kou"], e["s"]))
 
 def cmd_abm(st, a):
     w = st.load()

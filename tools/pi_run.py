@@ -7,13 +7,20 @@ DEV = "/workspace/xchao-sim-dev"
 stage, label, prov, model, pf = sys.argv[1:6]
 tmo = int(sys.argv[6]) if len(sys.argv) > 6 else 900
 prompt = open(pf, encoding="utf-8").read()
+# 防重复：同阶段同标签已成功跑过则拒绝（FORCE=1 可强制）
+if not os.environ.get("FORCE") and os.path.exists(os.path.join(DEV, "pi_usage.jsonl")):
+    for l in open(os.path.join(DEV, "pi_usage.jsonl"), encoding="utf-8"):
+        r = json.loads(l)
+        if r.get("stage") == stage and r.get("label") == label and r.get("rc") == 0:
+            sys.exit("已跑过 %s/%s，拒绝重复（FORCE=1 强制）" % (stage, label))
+THINK = os.environ.get("PI_THINKING")
 ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 base = os.path.join(DEV, "pi_logs", "%s-%s-%s" % (ts, stage, label))
 t0 = time.time(); rc = None
 with open(base + ".jsonl", "w") as out, open(base + ".err", "w") as err:
     try:
         rc = subprocess.run(["/home/box/.local/bin/pi", "--provider", prov, "--model", model, "--no-session",
-                             "--mode", "json", "-p", prompt], cwd=DEV, stdin=subprocess.DEVNULL,
+                             "--mode", "json"] + (["--thinking", THINK] if THINK else []) + ["-p", prompt], cwd=DEV, stdin=subprocess.DEVNULL,
                             stdout=out, stderr=err, timeout=tmo).returncode
     except subprocess.TimeoutExpired:
         rc = "timeout"
@@ -31,6 +38,6 @@ for line in open(base + ".jsonl", errors="replace"):
 open(base + ".txt", "w").write(final)
 rec = {"ts": datetime.datetime.now().isoformat(timespec="seconds") + "+08:00", "stage": stage, "label": label,
        "provider": prov, "model": model, "rc": rc, "secs": round(time.time() - t0, 1), "assistant_msgs": nmsg,
-       "prompt_chars": len(prompt), "usage": tot}
+       "prompt_chars": len(prompt), "thinking": THINK, "usage": tot}
 with open(os.path.join(DEV, "pi_usage.jsonl"), "a") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 print(json.dumps(rec, ensure_ascii=False)); print("FINAL_TEXT_FILE", base + ".txt")
