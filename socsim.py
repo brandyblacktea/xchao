@@ -131,7 +131,7 @@ C_COLS = {"cprov": np.int8, "yield": np.float32, "price": np.float32, "disaster"
           "mstock": np.float64, "inbound": np.float64, "msilver": np.float64}   # P2：县商粮存量、下旬到货（代表户单位，石）
 # 省级（长度 3 或 3×36）：滚动一年应纳/实纳、民心基线、税率等
 G_KEYS = ("due_hist", "paid_hist", "min_prev", "base_coef", "c0", "tax_rate", "stats", "turn", "version",
-          "tun_stock", "pop_prev", "reg0")   # P2：宣大镇仓屯粮（实数石）、上次回写人口（万口）、开局税基（两）
+          "tun_stock", "pop_prev", "reg0", "out_acc")   # P2：宣大镇仓屯粮（实数石）、上次回写人口（万口）、开局税基（两）
 
 # ---------------- 工具 ----------------
 def rng_for(w, tag="step"):
@@ -220,6 +220,7 @@ def init_p2(S, w):
     if "tun_stock" not in g: g["tun_stock"] = np.array(float(w["army"]["xuanda"]) * 1e4 * par("army_ration") / 2.0)
     if "reg0" not in g:
         g["reg0"] = np.bincount(h["prov"], weights=h["land_reg"].astype(np.float64) * h["wt"], minlength=3) * g["tax_rate"]
+    if "out_acc" not in g: g["out_acc"] = np.zeros(3)   # 累计未回写的出省人口（万口）
     if "pop_prev" not in g:
         g["pop_prev"] = np.bincount(h["prov"], weights=h["kou"].astype(np.float64) * h["wt"] * (h["status"] != ST_TAO), minlength=3) / 1e4
 
@@ -402,6 +403,11 @@ def step(S, w, notes):
     for i, p in enumerate(PROVS3):
         dp = round(float(st["pop"][i] - g["pop_prev"][i]), 1)
         if abs(dp) >= 0.1: dpop[p] = dp; g["pop_prev"][i] += dp
+    # 出三省者才记入其余诸省（生死不转移）；累计到 0.1 万口再写
+    g["out_acc"] = g["out_acc"] + np.asarray(ctx.get("out_pop", np.zeros(3)))
+    dout = round(float(g["out_acc"].sum()), 1)
+    if dout >= 0.1: g["out_acc"] = g["out_acc"] * 0 + (float(g["out_acc"].sum()) - dout) / 3.0
+    else: dout = 0.0
     rebel = {}
     for pi_, ci, k in ctx.get("revolt", []): rebel[PROVS3[pi_]] = rebel.get(PROVS3[pi_], 0.0) + k
     rebel = {p: k for p, k in rebel.items() if k >= par("rev_min_kou")}   # 太小的聚众不上账（下旬由 disband 散去）
@@ -415,7 +421,7 @@ def step(S, w, notes):
         import sys; sys.stderr.write("socsim.step turn=%d %.1f ms\n" % (w["turn"], (time.perf_counter() - t0) * 1e3))
     return {"coef": {p: round(float(coef[i]), 4) for i, p in enumerate(PROVS3)},
             "dmin": {p: int(d[i]) for i, p in enumerate(PROVS3)},
-            "dpop": dpop, "rebel": [{"prov": p, "kou": round(k, 2)} for p, k in rebel.items()], "calm": calm, "why": why}
+            "dpop": dpop, "dout": dout, "rebel": [{"prov": p, "kou": round(k, 2)} for p, k in rebel.items()], "calm": calm, "why": why}
 
 def junxu(S, w, ctx):
     """宣大军需：先吃镇仓屯粮，不足按县户数摊成宣大各县市场上的军买（代表户单位）；军费账本已扣，不另扣银。"""

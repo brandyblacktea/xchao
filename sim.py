@@ -751,9 +751,9 @@ def abm_step(w, notes):
     return abm_mod().step(_ABM["S"], w, notes)
 
 def abm_writeback(w, ab, notes):
-    """ABM 回写账本：出三省的人口记入其余诸省；某省起事 → 已有「某省民变」则势+5，否则立案（k=rebel，出兵平叛照旧）。"""
-    for pv, d in ab.get("dpop", {}).items():
-        eff(w, "pop:" + pv, d); eff(w, "pop:其余诸省", -d)
+    """ABM 回写账本：三省人口按 ABM 增减，其中出三省者记入其余诸省；某省起事 → 已有「某省民变」则势+5，否则立案（k=rebel，出兵平叛照旧）。"""
+    for pv, d in ab.get("dpop", {}).items(): eff(w, "pop:" + pv, d)   # 三省人口：生死与外流
+    if ab.get("dout"): eff(w, "pop:其余诸省", ab["dout"])               # 只有出三省者记入其余诸省
     for pv in ab.get("calm", []):  # ABM 起事者已散尽：社会模拟立的那件民变随之了结
         e = find_ev(w, pv + "民变", ("rebel",))
         if e and e.get("src") == "ABM":
