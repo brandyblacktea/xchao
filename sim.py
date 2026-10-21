@@ -9,6 +9,7 @@
   python3 sim.py month                  # 本月/上月月账
   python3 sim.py undo                   # 回退到上一份备份
   python3 sim.py init --force           # 重置为初始状态并清空日志（慎用）
+  python3 sim.py abm on|off             # 社会模拟层（ABM，试验中，默认关闭；需 numpy；见 socsim_spec.md）
 全局参数：--world <路径>  使用另一份 world.json（试玩/测试用，log 与 backups 跟随其目录）
 """
 import argparse, copy, glob, json, os, random, shutil, sys, time
@@ -224,6 +225,7 @@ class Store:
         self.dir = os.path.dirname(self.path)
         self.log = os.path.join(self.dir, "log.md")
         self.bk = os.path.join(self.dir, "backups")
+        self.npz = os.path.join(self.dir, "abm_state.npz")  # ABM 户级状态；只在 world 有 abm 键时存在、随 world 一起备份/回退
     def load(self):
         with open(self.path, encoding="utf-8") as f: return json.load(f)
     def backup(self):
@@ -234,8 +236,11 @@ class Store:
         t = time.time()
         name = "world-%s%06d-t%04d.json" % (time.strftime("%Y%m%d%H%M%S", time.localtime(t)), int(t * 1e6) % 1000000, w["turn"])
         shutil.copy2(self.path, os.path.join(self.bk, name))
+        if w.get("abm") and os.path.exists(self.npz): shutil.copy2(self.npz, os.path.join(self.bk, name[:-5] + ".npz"))
         files = self.backups()
-        for f in files[:-10]: os.remove(f)
+        for f in files[:-10]:
+            os.remove(f)
+            if os.path.exists(f[:-5] + ".npz"): os.remove(f[:-5] + ".npz")
     def backups(self):
         """按写入先后排序的备份（旧→新）。兼容旧命名 world-回合-时间-微秒.json。"""
         def key(f):
@@ -244,8 +249,9 @@ class Store:
                 return (parts[1] + "%06d" % int(parts[2] or 0), b)
             return (parts[0], b)
         return sorted(glob.glob(os.path.join(self.bk, "world-*.json")), key=key)
-    def save(self, w, backup=True):
+    def save(self, w, backup=True, abm_state=None):
         if backup: self.backup()
+        if abm_state is not None: abm_mod().save(abm_state, self.npz)  # 先写 npz、后写 world，二者同属一份快照
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(dumps_world(w))
@@ -562,14 +568,22 @@ def close_events(w, notes):
 
 def settle(w, dice, notes):
     _, month = date_of(w["turn"])
-    inc = sum(p["tax"] * (0.7 + p["min"] / 200.0) for n, p in w["prov"].items()
-              if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
-    if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * (0.7 + w["prov"]["浙江"]["min"] / 200.0) / 36.0
+    ab = abm_step(w, notes) if w.get("abm") else None  # ABM 开启时：先跑一旬社会模拟，得各省完纳系数与民心增量
+    if ab is None:
+        inc = sum(p["tax"] * (0.7 + p["min"] / 200.0) for n, p in w["prov"].items()
+                  if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
+        if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * (0.7 + w["prov"]["浙江"]["min"] / 200.0) / 36.0
+    else:
+        cf = lambda n: ab["coef"][n] if n in ab["coef"] else (0.7 + w["prov"][n]["min"] / 200.0)
+        inc = sum(p["tax"] * cf(n) for n, p in w["prov"].items() if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
+        if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * cf("浙江") / 36.0
     ar = w["army"]; troops = ar["jingying"] + ar["xuanda"] + ar["jizhen"] + ar["newarmy"]
     mil = troops * 10 / 36.0
     eff(w, "tc", r1(inc - mil))
     w["acc"]["inc"] = r1(w["acc"]["inc"] + inc); w["acc"]["mil"] = r1(w["acc"]["mil"] + mil)
-    for p in w["prov"].values():
+    for n, p in w["prov"].items():
+        if ab is not None and n in ab["dmin"]:  # ABM 省：民心由 ABM 给增量（已封顶），停用向 55 回归
+            p["min"] = clamp(p["min"] + ab["dmin"][n]); continue
         if p["min"] > 55: p["min"] -= 1
         elif p["min"] < 55: p["min"] += 1
     if w["dang"] > 50: eff(w, "dang", -1)
@@ -581,6 +595,7 @@ def settle(w, dice, notes):
     for pv in list(fl.get("zai", {})):
         fl["zai"][pv] -= 1
         if fl["zai"][pv] <= 0:
+            if ab is not None and pv in ab["dmin"]: del fl["zai"][pv]; continue  # ABM 省：灾荒只在 ABM 里减产，不再扣 8
             eff(w, "min:" + pv, -8); del fl["zai"][pv]; notes.append(pv + "灾荒未赈，民心再挫")
     if fl.get("raid"):
         fl["raid"] -= 1
@@ -716,6 +731,36 @@ def pending(w):
             out.append("%s %s%s" % (e["id"], e["t"], "（逾期）" if e.get("due", 1) < 0 else ""))
     return out[:2]
 
+# ---------------- 社会模拟层（ABM）钩子：关闭时一概不走 ----------------
+_ABM = {}  # 本进程内：{"mod": socsim 模块, "S": 户级状态}
+
+def abm_mod():
+    if "mod" not in _ABM:
+        sys.path.insert(0, HERE)
+        import socsim  # 惰性导入（内含 numpy）；ABM 关闭时 sim.py 只用标准库
+        _ABM["mod"] = socsim
+    return _ABM["mod"]
+
+def abm_step(w, notes):
+    """跑一旬 ABM（状态须已由 cmd_act 读入 _ABM["S"]），回写 soc 键，返回 {"coef":{省:系数}, "dmin":{省:民心增量}}。"""
+    return abm_mod().step(_ABM["S"], w, notes)
+
+def cmd_abm(st, a):
+    w = st.load()
+    if a.state == "on":
+        if w.get("abm"): print("ABM 已开启（%d 户）" % w["abm"]["n"]); return
+        m = abm_mod(); S = m.init(w, n=a.n)
+        st.save(w, abm_state=S)
+        st.append_log("- R%d %s｜社会模拟（ABM）开启：%s %d 户" % (w["turn"], w["date"], "、".join(w["abm"]["provs"]), w["abm"]["n"]))
+        print("ABM 已开启：%s，%d 代表户（abm_state.npz %d 字节）" % ("、".join(w["abm"]["provs"]), w["abm"]["n"], os.path.getsize(st.npz)))
+    else:
+        if not w.get("abm"): print("ABM 未开启"); return
+        w.pop("abm"); w.pop("soc", None)
+        st.save(w)  # 备份里已带 npz，undo 可复原
+        if os.path.exists(st.npz): os.remove(st.npz)
+        st.append_log("- R%d %s｜社会模拟（ABM）关闭" % (w["turn"], w["date"]))
+        print("ABM 已关闭（undo 可复原）")
+
 # ---------------- 子命令 ----------------
 def cmd_status(st, a):
     w = st.load(); A = w["army"]
@@ -744,6 +789,7 @@ def cmd_act(st, a):
         print(json.dumps({"错误": "MVP 仅支持 " + "/".join(TYPES)}, ensure_ascii=False)); sys.exit(2)
     if not a.actor: raise SystemExit("须给 --actor 主办大臣")
     w = st.load(); before = flatten(w)
+    if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
     seed = "%s|%d|%s|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], a.type, a.target, a.amount, a.actor)
     dice = Dice(seed); notes = []
     start_date = w["date"]
@@ -765,7 +811,7 @@ def cmd_act(st, a):
            "骰": dice.log}
     if a.note: res["原旨"] = a.note
     if month: res["月账"] = month
-    st.save(w)
+    st.save(w, abm_state=_ABM.get("S") if w.get("abm") else None)
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
     st.append_log("- R%d %s｜%s %s %s（%s）｜d20=%d 合%d vs DC%d %s%s｜%s｜事件：%s%s" % (
         w["turn"], start_date, a.type, a.target or "", ("%s万两" % a.amount) if a.amount else "", a.actor,
@@ -805,6 +851,7 @@ def cmd_undo(st, a):
     if not files: print("无备份可回退"); sys.exit(1)
     cur = st.load(); f = files[-1]
     shutil.copy2(f, st.path); os.remove(f)
+    if os.path.exists(f[:-5] + ".npz"): shutil.copy2(f[:-5] + ".npz", st.npz); os.remove(f[:-5] + ".npz")
     w = st.load()
     st.append_log("- ↩ 撤销：第%d回合 → 回到第%d回合（%s）" % (cur["turn"], w["turn"], w["date"]))
     print("已回退到第%d回合（%s），余备份%d份" % (w["turn"], w["date"], len(files) - 1))
@@ -826,10 +873,13 @@ def main():
     p = sp.add_parser("event"); p.add_argument("--seed", type=int)
     sp.add_parser("month"); sp.add_parser("undo")
     p = sp.add_parser("init"); p.add_argument("--force", action="store_true")
+    if "abm" in sys.argv[1:]:  # 只在用到时登记，使旧命令的 --help/报错输出逐字节不变
+        p = sp.add_parser("abm", help="社会模拟层开关（试验）"); p.add_argument("state", choices=["on", "off"])
+        p.add_argument("--n", type=int, default=30000, help="代表户数（开启时）")
     a = ap.parse_args()
     st = Store(a.world)
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
-     "undo": cmd_undo, "init": cmd_init}[a.cmd](st, a)
+     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm}[a.cmd](st, a)
 
 if __name__ == "__main__":
     main()

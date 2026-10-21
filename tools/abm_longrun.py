@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""ABM 长跑（进程内、不写任何文件）：从开局账本起开 ABM，不下旨连跑 N 年，
+每旬照常 settle/随机事件/必发事件（同 sim.py act，但跳过旨意本身），按年打印三省指标。
+用法：python3 tools/abm_longrun.py [--years 10] [--seed 20261021] [--no-events]"""
+import argparse, json, os, sys, time
+DEV = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, DEV)
+import sim, socsim
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument("--years", type=int, default=10); ap.add_argument("--seed", type=int)
+    ap.add_argument("--no-events", action="store_true"); a = ap.parse_args()
+    w = sim.INIT()
+    if a.seed: w["seed"] = a.seed
+    S = socsim.init(w); sim._ABM["S"] = S
+    print("年 回合 实征率[北直,浙,宣大] 饥民% 平均不满 欠赋万两 账本民心 太仓 户均存粮石 灾")
+    ts = []; zai = 0
+    for t in range(a.years * 36):
+        d = sim.Dice("%s|%d|longrun" % (w["seed"], w["turn"])); notes = []
+        t0 = time.perf_counter(); sim.settle(w, d, notes); ts.append((time.perf_counter() - t0) * 1e3)
+        if not a.no_events:
+            ev = sim.random_event(w, d, notes); zai += ev["事件"] == "水旱蝗灾"; sim.forced_events(w, d, notes)
+        w["turn"] += 1; w["date"], _ = sim.date_of(w["turn"])
+        if w["turn"] % 3 == 0: sim.month_report(w, "")
+        sim.recompute_minxin(w)
+        if w["turn"] % 36 == 0:
+            s = w["soc"]; st = socsim.aggregate(S)
+            print(w["turn"] // 36, w["turn"], s["征"], s["饥"], s["怨"], s["欠"], [w["prov"][p]["min"] for p in socsim.PROVS3], w["tc"],
+                  [round(float(x), 1) for x in st["grain_hh"]], zai)
+    ts.sort(); print("settle(含 ABM) 每旬 中位 %.1f ms，最大 %.1f ms" % (ts[len(ts) // 2], ts[-1]))
+
+if __name__ == "__main__": main()
