@@ -14,7 +14,6 @@
 import argparse, copy, glob, json, os, random, shutil, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TYPES = ["拨款", "任免", "赈灾", "出兵", "查案"]
 DIFF = {"宽仁": {"dc": -2, "zai": 0.5, "ev": 1.0},
         "常例": {"dc": 0, "zai": 1.0, "ev": 1.0},
         "乱世": {"dc": 0, "zai": 1.0, "ev": 1.5}}
@@ -497,7 +496,57 @@ def do_chaan(w, a, dice, notes):
         notes.append("株连冤滥，舆情哗然")
     return j, wei, e
 
-HANDLERS = {"拨款": do_bokuan, "任免": do_renmian, "赈灾": do_zhenzai, "出兵": do_chubing, "查案": do_chaan}
+# ---------------- 旨意类型注册表 ----------------
+# ACT_ARGS：act 子命令的全部参数，(flags元组, kwargs字典, 用到它的旨意名集合或 None=通用)
+#   次序须与 argparse 输出/原有次序一致；第三个元素仅作登记说明。
+ACT_ARGS = [
+    (("--type",), {"required": True}, None),
+    (("--target",), {}, None),
+    (("--amount",), {}, {"拨款", "赈灾", "出兵", "查案"}),
+    (("--actor",), {}, None),
+    (("--note",), {}, None),  # 原旨，各类通用；任免另据此推断 任/免
+    (("--src",), {"default": "太仓", "help": "太仓|内帑"}, {"拨款", "赈灾", "出兵", "查案"}),
+    (("--need",), {"help": "拨款：工程所需（万两），缺省取事项 cost 或拨数"}, {"拨款"}),
+    (("--level",), {"choices": list(LEVEL_DC), "help": "手动指定 常/难/大"},
+     {"拨款", "任免", "赈灾", "出兵", "查案"}),
+    (("--mode",), {"choices": ["任", "免"]}, {"任免"}),
+    (("--post",), {}, {"任免"}),
+    (("--faction",), {"help": "任免对象或新案所涉派系：内阁/司礼监/都察院/锦衣卫/内廷"},
+     {"拨款", "任免", "赈灾", "出兵", "查案"}),
+    (("--grain",), {"help": "赈灾：拨粮（万石）"}, {"赈灾"}),
+    (("--troops",), {"help": "出兵：兵数（万）"}, {"出兵"}),
+    (("--on-done",), {"dest": "on_done", "help": "新工程告成效果，如 beilu=-5,min:宣大=3（有上限）"},
+     {"拨款"}),
+    (("--seed",), {"type": int}, None),
+    (("--text",), {"action": "store_true", "help": "简明文本输出"}, None),
+]
+# EDICTS：cat「旨意」= 掷骰并推进一旬；「政令」= P3 预留（只登记政策参数、不推进回合，
+#   如 加派/蠲免/清丈/开中/清勾），现在一项也不加。
+EDICTS = [
+    {"name": "拨款", "cat": "旨意", "fn": do_bokuan, "doc": "拨银办工程或新政，掷骰推进进度"},
+    {"name": "任免", "cat": "旨意", "fn": do_renmian, "doc": "任免官员，牵动忠诚、派系与党争"},
+    {"name": "赈灾", "cat": "旨意", "fn": do_zhenzai, "doc": "拨银粮赈济灾区，可解灾情"},
+    {"name": "出兵", "cat": "旨意", "fn": do_chubing, "doc": "调兵征讨北虏、倭寇或叛乱"},
+    {"name": "查案", "cat": "旨意", "fn": do_chaan, "doc": "立案查办案件，追赃并牵连派系"},
+]
+
+def _rebuild():
+    global TYPES, HANDLERS
+    TYPES = [e["name"] for e in EDICTS if e["cat"] == "旨意"]
+    HANDLERS = {e["name"]: e["fn"] for e in EDICTS if e["cat"] == "旨意"}
+
+def register_edict(name, fn, cat="旨意", doc="", args=()):
+    """登记一类旨意/政令，并重建 TYPES/HANDLERS（供 socsim/政令登记用）。
+    args 为该类新增的 act 参数（同 ACT_ARGS 项格式），追加到 ACT_ARGS 末尾。"""
+    EDICTS.append({"name": name, "cat": cat, "fn": fn, "doc": doc})
+    ACT_ARGS.extend(args)
+    _rebuild()
+
+def add_act_args(p):
+    for flags, kw, _used in ACT_ARGS:
+        p.add_argument(*flags, **kw)
+
+_rebuild()
 
 # ---------------- 每旬结算 ----------------
 def close_events(w, notes):
@@ -773,17 +822,7 @@ def main():
     ap.add_argument("--world", default=os.path.join(HERE, "world.json"))
     sp = ap.add_subparsers(dest="cmd", required=True)
     sp.add_parser("status")
-    p = sp.add_parser("act")
-    p.add_argument("--type", required=True)
-    p.add_argument("--target"); p.add_argument("--amount"); p.add_argument("--actor")
-    p.add_argument("--note"); p.add_argument("--src", default="太仓", help="太仓|内帑")
-    p.add_argument("--need", help="拨款：工程所需（万两），缺省取事项 cost 或拨数")
-    p.add_argument("--level", choices=list(LEVEL_DC), help="手动指定 常/难/大")
-    p.add_argument("--mode", choices=["任", "免"]); p.add_argument("--post")
-    p.add_argument("--faction", help="任免对象或新案所涉派系：内阁/司礼监/都察院/锦衣卫/内廷")
-    p.add_argument("--grain", help="赈灾：拨粮（万石）"); p.add_argument("--troops", help="出兵：兵数（万）")
-    p.add_argument("--on-done", dest="on_done", help="新工程告成效果，如 beilu=-5,min:宣大=3（有上限）")
-    p.add_argument("--seed", type=int); p.add_argument("--text", action="store_true", help="简明文本输出")
+    p = sp.add_parser("act"); add_act_args(p)
     p = sp.add_parser("event"); p.add_argument("--seed", type=int)
     sp.add_parser("month"); sp.add_parser("undo")
     p = sp.add_parser("init"); p.add_argument("--force", action="store_true")
