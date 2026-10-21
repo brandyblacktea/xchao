@@ -9,6 +9,7 @@
   python3 sim.py month                  # 本月/上月月账
   python3 sim.py undo                   # 回退到上一份备份
   python3 sim.py init --force           # 重置为初始状态并清空日志（慎用）
+  python3 sim.py play "旨意原文" [--json]  # 模型解析旨意→本地结算→模型写旬报（试验；需 pi；见 play.py）
   python3 sim.py abm on|off             # 社会模拟层（ABM，试验中，默认关闭；需 numpy；见 socsim_spec.md）
 全局参数：--world <路径>  使用另一份 world.json（试玩/测试用，log 与 backups 跟随其目录）
 """
@@ -866,7 +867,12 @@ def cmd_init(st, a):
     with open(st.log, "w", encoding="utf-8") as f: f.write(LOG_HEADER)
     print("已初始化：%s，第0回合（%d 字节）" % (w["date"], os.path.getsize(st.path)))
 
-def main():
+def cmd_play(st, a):
+    sys.path.insert(0, HERE)
+    import play  # 惰性导入；只有 play 子命令才会调用模型
+    play.run(sys.modules[__name__], st, a)
+
+def build_parser():
     ap = argparse.ArgumentParser(description="X朝 模拟引擎 MVP")
     ap.add_argument("--world", default=os.path.join(HERE, "world.json"))
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -878,10 +884,17 @@ def main():
     if "abm" in sys.argv[1:]:  # 只在用到时登记，使旧命令的 --help/报错输出逐字节不变
         p = sp.add_parser("abm", help="社会模拟层开关（试验）"); p.add_argument("state", choices=["on", "off"])
         p.add_argument("--n", type=int, default=30000, help="代表户数（开启时）")
+    if "play" in sys.argv[1:]:  # 同上，只在用到时登记
+        p = sp.add_parser("play", help="以皇上原话下旨（模型解析+本地结算+模型写旬报）"); p.add_argument("edict")
+        p.add_argument("--json", action="store_true", help="结构化输出")
+    return ap
+
+def main():
+    ap = build_parser()
     a = ap.parse_args()
     st = Store(a.world)
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
-     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm}[a.cmd](st, a)
+     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play}[a.cmd](st, a)
 
 if __name__ == "__main__":
     main()
