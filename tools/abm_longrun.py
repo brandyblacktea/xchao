@@ -9,9 +9,15 @@ import sim, socsim
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--years", type=int, default=10); ap.add_argument("--seed", type=int)
     ap.add_argument("--no-events", action="store_true"); ap.add_argument("--no-abm", action="store_true")
+    ap.add_argument("--set", action="append", default=[], help="覆盖 socsim 参数，如 --set side_income=0.8 --set rent_rate=[0.5,0.5,0.45]")
+    ap.add_argument("--world", help="从此 world.json 起跑（只读，不写回）"); ap.add_argument("--bal", action="store_true", help="开平衡开关 w['bal']=1")
     ap.add_argument("--pol", help='P3 政令，逗号分隔，如 加派:北直隶=0.2,一条鞭:浙江,开中（均直到取消）'); a = ap.parse_args()
-    w = sim.INIT()
+    for kv in a.set:
+        k, _, v = kv.partition("="); v = json.loads(v); v = tuple(v) if isinstance(v, list) else v
+        socsim.PARAM[k] = (v,) + tuple(socsim.PARAM[k][1:])
+    w = json.load(open(a.world, encoding="utf-8")) if a.world else sim.INIT()
     if a.seed: w["seed"] = a.seed
+    if a.bal: w["bal"] = 1
     S = None
     if not a.no_abm: S = socsim.init(w); sim._ABM["S"] = S
     if a.pol and S is not None:

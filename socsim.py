@@ -31,9 +31,9 @@ PARAM = {
     "price0":       ((0.6, 0.7, 0.9), 0.2, 3.0, "两/石（P1 固定县价）", True),
     "summer_share": ((0.4, 0.3, 0.3), 0.0, 0.7, "夏收占全年产量", True),
     "seed_cost":    (0.10, 0.0, 0.3, "毛产比例", True),
-    "rent_rate":    (0.5, 0.3, 0.7, "佃户毛产交租比例", True),
+    "rent_rate":    ((0.5, 0.5, 0.4), 0.3, 0.7, "佃户毛产交租比例（按省；P4：宣大地瘠租轻）", True),
     "tun_rate":     (0.2, 0.0, 0.5, "军户屯粮/毛产", True),
-    "side_income":  (0.7, 0.0, 3.0, "石/口/年 副业（折银按县价）", True),
+    "side_income":  (1.0, 0.0, 3.0, "石/口/年 副业（折银按县价；P4 0.7→1.0，佃户常年小亏是十年衰退主因）", True),
     "merchant_inc": (12.0, 0.0, 100.0, "两/户/年", True),
     "xuli_inc":     (3.0, 0.0, 30.0, "两/户/年（另加浮收）", True),
     "food_need":    (2.6, 1.8, 3.6, "石/口/年", True),
@@ -126,6 +126,11 @@ PARAM = {
     "kz_salt":      (0.5, 0.0, 5.0, "开中：运司盐银每旬少收（万两，太仓）", True),
     "e02_frac":     (0.3, 0.0, 1.0, "查案E02告成：北直隶庄田可退还佃户的比例", True),
     "army_ration":  (6.0, 2.0, 12.0, "石/兵/年 宣大军需（含马料）", True),
+    # ---- P4 平衡 ----（全部游戏假设）
+    "levy_anger":   (1.5, 0.0, 10.0, "加派：每旬本省在籍户不满 +此值×加派成数（稳态约 +v×50）", True),
+    "crisis_famine":(0.5, 0.0, 2.0, "完纳系数 ×(1 − 此值×饥民率)（危机当旬即见，不等滚动一年）", True),
+    "crisis_luan":  (3.0, 0.0, 10.0, "完纳系数 ×(1 − 此值×从乱口/人口)", True),
+    "crisis_floor": (0.5, 0.0, 1.0, "危机折减下限", True),
 }
 def par(k): return PARAM[k][0]
 
@@ -305,8 +310,11 @@ def init_households(S, w, n, rng):
             continue  # 本县无出租田：佃户 till=0、landlord=-1
         dw = ding[ten].astype(np.float64)
         till[ten] = total * dw / dw.sum()
-        lw = rent[rt]
-        landlord[ten] = rng.choice(rt, size=ten.size, replace=True, p=lw / lw.sum()).astype(np.int32)
+        # P4：按累计田亩顺次配佃（随机次序），每个田主出佃≈其出租田，消除开局「超租」（原为按租田加权随机抽田主）
+        tp = ten[rng.permutation(ten.size)]; rp = rt[rng.permutation(rt.size)]
+        mid = np.cumsum(till[tp]) - till[tp] / 2.0
+        k = np.minimum(np.searchsorted(np.cumsum(rent[rp]), mid), rp.size - 1)
+        landlord[tp] = rp[k].astype(np.int32)
 
     # ---- 6. 黄册登记田 ----
     reg_ratio = np.asarray(par("reg_ratio"), dtype=np.float64)
@@ -408,7 +416,10 @@ def step(S, w, notes):
     bratio = np.where(g["reg0"] > 0, base / np.maximum(g["reg0"], 1e-9), 1.0)
     pf = (1.0 + np.asarray(ctx.get("levy", np.zeros(3)))) * (1.0 - np.asarray(ctx.get("juan", np.zeros(3))))
     # P3：税基比与加派/蠲免乘在夹值之外（清丈、加派的增收不被 coef_hi 截掉）
-    coef = np.clip(g["base_coef"] * rate / g["c0"], par("coef_lo"), par("coef_hi")) * bratio * pf
+    # P4：危机当旬折减（饥民、从乱），滚动一年实征率太迟钝
+    luan_frac = st["luan"] / np.maximum(st["pop"], 1e-9)
+    crisis = np.clip(1.0 - par("crisis_famine") * st["famine"] - par("crisis_luan") * luan_frac, par("crisis_floor"), 1.0)
+    coef = np.clip(g["base_coef"] * rate / g["c0"], par("coef_lo"), par("coef_hi")) * bratio * pf * crisis
     # 民心增量（封顶，取整；余数留到下旬）
     cap = par("min_cap")
     d = np.clip(np.round(st["min_abm"] - g["min_prev"]), -cap, cap)
@@ -528,7 +539,7 @@ def production(S, ctx):
     # ---- ② 种子、地租、屯粮：净产入本户 grain；佃租按 bincount 汇总到田主 ----
     net = gross * (1.0 - par("seed_cost"))
     m_dian = (kind == DIAN) & (h["landlord"] >= 0)
-    rent = np.where(m_dian, gross * par("rent_rate"), 0.0)
+    rent = np.where(m_dian, gross * np.asarray(par("rent_rate"), dtype=np.float64)[prov], 0.0)
     net -= rent
     m_jun = kind == JUN
     tun = np.where(m_jun, gross * par("tun_rate"), 0.0)
@@ -1590,6 +1601,10 @@ def policy_apply(S, w, ctx):
         _policy_apply_qingzhang(S, pi, v, t, qz_gain)
 
     ctx["levy"] = levy
+    if levy.any():   # P4：加派的民怨代价（此前只经逋欠催比间接体现，过轻）
+        m = (status == ST_ZAI) & (levy[prov] > 0)
+        an = h["anger"].astype(np.float64); an[m] = np.clip(an[m] + par("levy_anger") * levy[prov][m], 0.0, 100.0)
+        h["anger"] = an.astype(H_COLS["anger"])
     ctx["juan"] = np.clip(juan, 0.0, 1.0)
     ctx["tiaobian"] = tiaobian
     ctx["kaizhong"] = kaizhong

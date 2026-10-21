@@ -491,6 +491,9 @@ def do_chaan(w, a, dice, notes):
     amt = num(a.amount, "--amount")
     if amt > 0:
         paid, _ = pay(w, a.src, amt, notes); funded = paid >= 3
+    elif w.get("bal"):  # P4：查案不再白查——无拨银也耗办案经费 2 万两
+        pay(w, a.src, 2, notes); notes.append("办案经费 2 万两")
+    if w.get("bal"): eff(w, "dang", 1)  # P4：每查一案，朝议纷纷
     hits = e.get("hits")
     wei = wei_check(w, dice, hits == "silijian")
     j = roll(w, dice, dc, actor_mods(w, a.actor, None, funded), wei)
@@ -585,7 +588,11 @@ def close_events(w, notes):
 def settle(w, dice, notes):
     _, month = date_of(w["turn"])
     ab = abm_step(w, notes) if w.get("abm") else None  # ABM 开启时：先跑一旬社会模拟，得各省完纳系数与民心增量
-    if ab is None:
+    if w.get("bal"):  # P4 平衡规则（opt-in）：民心对税入更敏感（55→1.0，30→0.75，0→0.45），危机有痛感
+        cf = lambda n: ab["coef"][n] if ab is not None and n in ab["coef"] else (0.45 + w["prov"][n]["min"] / 100.0)
+        inc = sum(p["tax"] * cf(n) for n, p in w["prov"].items() if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
+        if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * cf("浙江") / 36.0
+    elif ab is None:
         inc = sum(p["tax"] * (0.7 + p["min"] / 200.0) for n, p in w["prov"].items()
                   if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
         if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * (0.7 + w["prov"]["浙江"]["min"] / 200.0) / 36.0
@@ -623,6 +630,8 @@ def settle(w, dice, notes):
     # 在办事项
     nreb = 0
     for e in list(w["active"]):
+        if e.get("k") == "rebel" and w.get("bal"):
+            rebel_tick(w, e, ab, notes); continue
         if e.get("k") == "rebel":
             nreb += 1
             if nreb <= 2 and ab is not None and e.get("src") == "ABM":  # ABM 起事：本三省的民心已在 ABM 里算，只扣其余诸省
@@ -635,6 +644,10 @@ def settle(w, dice, notes):
         if e["due"] < 0 and e["p"] < 100:
             if e["k"] in ("case", "decide") and e["due"] % 3 == 0: eff(w, "dang", 1)
             if e["due"] == -1: notes.append("%s %s 逾期" % (e["id"], e["t"]))
+            if e["due"] <= -6 and e["k"] == "decide" and w.get("bal"):  # P4：待圣裁久悬两月，自行了结（党争、被涉派系坐大）
+                w["active"].remove(e); eff(w, "dang", 3)
+                if e.get("hits"): eff(w, "fac:" + e["hits"], 3)
+                notes.append("%s %s 圣意久悬，不了了之（党争+3）" % (e["id"], e["t"])); continue
             if e["due"] <= -6 and e["k"] in ("case", "project"):
                 w["active"].remove(e)
                 if e["k"] == "case":
@@ -648,6 +661,28 @@ def settle(w, dice, notes):
     close_events(w, notes)
     recompute_minxin(w)
     return {"税入": r1(inc), "军费": r1(mil)}
+
+def rebel_tick(w, e, ab, notes):
+    """P4 平衡规则下的叛乱一旬：省内民变只扣本省民心，本省民心≥45 则渐衰、<45 则坐大；
+    势到 0 散去；势满 100 则攻陷州县（太仓剿抚费−2、该省税额−1%、人口−1 万），宗藩/边将之乱扣全国民心。"""
+    pv = next((n for n in w["prov"] if e["t"].startswith(n)), None)
+    if pv:
+        if not (ab is not None and pv in ab["dmin"] and e.get("src") == "ABM"): eff(w, "min:" + pv, -2)
+        grow = 5 if w["prov"][pv]["min"] < 45 else -4
+    else:
+        eff(w, "minxin", -1); grow = 3
+    e["s"] = clamp(e["s"] + grow)
+    if e["s"] <= 0:
+        w["active"].remove(e); notes.append("%s %s 民心稍定，从乱者渐散" % (e["id"], e["t"])); return
+    if e["s"] >= 100:
+        e["ko"] = e.get("ko", 0) + 1
+        eff(w, "tc", -2); w["acc"]["mil"] = r1(w["acc"]["mil"] + 2)
+        if pv: eff(w, "tax:" + pv, -1); eff(w, "pop:" + pv, -1)
+        else:
+            eff(w, "minxin", -1)
+            if e["t"].startswith("边将"): eff(w, "beilu", 1)
+        if e["ko"] % 3 == 1:
+            notes.append("%s %s 势极，攻陷州县：剿抚费太仓−2/旬，%s" % (e["id"], e["t"], ("%s税额−1%%、人口−1万/旬" % pv) if pv else "全国民心再−1/旬"))
 
 def ev_table(w, month):
     m = SEASON_MOD[season(month)]; mult = DIFF[w["diff"]]["ev"]
@@ -706,7 +741,8 @@ def random_event(w, dice, notes):
             eff(w, "minxin", -5)
             out["后果"] = "侦缉失手(d20=%d%+d<14)，%s起事 %s，民心−5，每旬再−2" % (r, jm, src, e["id"])
     elif code == "丰":
-        add = r1(max(0, w["tc"]) * 0.05); eff(w, "tc", add); eff(w, "minxin", 3)
+        add = r1(max(0, w["tc"]) * 0.05) if not w.get("bal") else r1(sum(p["tax"] for p in w["prov"].values()) / 18.0)  # P4：按两旬税额，不再按太仓 5% 复利
+        eff(w, "tc", add); eff(w, "minxin", 3)
         w["acc"]["inc"] = r1(w["acc"]["inc"] + add)
         out["后果"] = "太仓+%.1f，民心+3" % add
     return out
@@ -822,6 +858,15 @@ def cmd_status(st, a):
     if w["flags"].get("wo"): fl.append("倭扰浙")
     if fl: L.append("警：" + "；".join(fl))
     print("\n".join(L[:15]))
+    X = []  # 试验层（ABM/政令/平衡规则）只在开启时多印，关闭时输出不变
+    if w.get("abm"):
+        so = w.get("soc") or {}
+        if so: X.append("社会（北直/浙/宣大）：饥%s%% 价%s 流%s%% 乱%s万口 欠%s万两" % (so.get("饥"), so.get("价"), so.get("流"), so.get("乱"), so.get("欠")))
+        if so.get("因"): X.append("主因：" + "；".join(so["因"]))
+        pol = w["abm"].get("pol") or {}
+        if pol: X.append("政令：" + "，".join("%s%g（%s）" % (k, v["v"], "余%d旬" % v["t"] if v["t"] > 0 else "常行") for k, v in pol.items()))
+    if w.get("bal"): X.append("平衡规则：开")
+    if X: print("\n".join(X))
 
 def cmd_act(st, a):
     if a.type not in TYPES:
@@ -941,12 +986,22 @@ def cmd_policy(st, a):
     st.append_log("- R%d %s｜政令：%s" % (w["turn"], w["date"], msg))
     print(json.dumps({"回合": w["turn"], "政令": msg, "在行": w["abm"].get("pol", {})}, ensure_ascii=False, indent=1))
 
+def cmd_balance(st, a):
+    """P4 平衡规则开关（opt-in；关时一切照旧）：民心敏感税入、叛乱生灭与势极后果、查案经费、待圣裁久悬了结、丰年不复利。"""
+    w = st.load()
+    if (a.state == "on") == bool(w.get("bal")): print("平衡规则已%s" % ("开" if w.get("bal") else "关")); return
+    if a.state == "on": w["bal"] = 1
+    else: w.pop("bal")
+    st.save(w)
+    st.append_log("- R%d %s｜平衡规则%s" % (w["turn"], w["date"], "开启" if a.state == "on" else "关闭"))
+    print("平衡规则已%s（undo 可复原）" % ("开启" if a.state == "on" else "关闭"))
+
 def cmd_play(st, a):
     sys.path.insert(0, HERE)
     import play  # 惰性导入；只有 play 子命令才会调用模型
     play.run(sys.modules[__name__], st, a)
 
-def build_parser():
+def build_parser(argv=None):
     ap = argparse.ArgumentParser(description="X朝 模拟引擎 MVP")
     ap.add_argument("--world", default=os.path.join(HERE, "world.json"))
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -955,14 +1010,16 @@ def build_parser():
     p = sp.add_parser("event"); p.add_argument("--seed", type=int)
     sp.add_parser("month"); sp.add_parser("undo")
     p = sp.add_parser("init"); p.add_argument("--force", action="store_true")
-    if "abm" in sys.argv[1:]:  # 只在用到时登记，使旧命令的 --help/报错输出逐字节不变
+    if "abm" in (sys.argv[1:] if argv is None else argv):  # 只在用到时登记，使旧命令的 --help/报错输出逐字节不变
         p = sp.add_parser("abm", help="社会模拟层开关（试验）"); p.add_argument("state", choices=["on", "off"])
         p.add_argument("--n", type=int, default=30000, help="代表户数（开启时）")
-    if "policy" in sys.argv[1:]:  # 同上，只在用到时登记
+    if "policy" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
         p = sp.add_parser("policy", help="政令（须 ABM 开启；只登记、不推进回合）")
         p.add_argument("--set", help="如 加派:北直隶=0.1、开中、清丈:浙江=0.5")
         p.add_argument("--clear", help="如 加派:北直隶"); p.add_argument("--turns", type=int, help="持续旬数，-1=直到取消")
-    if "play" in sys.argv[1:]:  # 同上，只在用到时登记
+    if "balance" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
+        p = sp.add_parser("balance", help="P4 平衡规则开关（试验）"); p.add_argument("state", choices=["on", "off"])
+    if "play" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
         p = sp.add_parser("play", help="以皇上原话下旨（模型解析+本地结算+模型写旬报）"); p.add_argument("edict")
         p.add_argument("--json", action="store_true", help="结构化输出")
     return ap
@@ -972,7 +1029,7 @@ def main():
     a = ap.parse_args()
     st = Store(a.world)
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
-     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy}[a.cmd](st, a)
+     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance}[a.cmd](st, a)
 
 if __name__ == "__main__":
     main()

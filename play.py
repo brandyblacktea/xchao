@@ -71,7 +71,9 @@ def parse_prompt(sim, w, edict):
                                      "，所需%s万两" % e["cost"] if e.get("cost") else "") for e in w["active"])
     roster = "、".join("%s(%s)" % (n, v[0]) for n, v in sim.ROSTER.items())
     types = "；".join("%s：%s" % (e["name"], e["doc"]) for e in sim.EDICTS if e["cat"] == "旨意")
-    return ("皇上原话：「%s」\n\n" % edict +
+    abm = bool(w.get("abm"))
+    reject_words = "走 policy" if abm else "加赋、减税"
+    text = ("皇上原话：「%s」\n\n" % edict +
             "可用命令 cmd：act（下旨，推进一旬）、status（问国势）、undo（收回成命）、reject（无法映射或含糊）。\n"
             "act 的 type 只能是：%s。\n" % types +
             "act 的参数（键名照写，值一律用字符串）：%s。\n" % "，".join(acts) +
@@ -79,17 +81,46 @@ def parse_prompt(sim, w, edict):
             "规则：target 优先用在办事项 id；拨款/查案对新事项写名称；出兵 target 只能是 北虏、倭寇 或叛乱事项 id；赈灾 target 是省名。"
             "旨意没说钱数就不填 amount（不替皇上加钱）；皇上说「酌拨」才按事项所需拨。数额单位万两/万石/万人，写阿拉伯数字（三十万两→\"30\"）。"
             "actor 必填，按职掌选一位（户部 顾惜珠、兵部 秦惊鸿、工部 陆璇玑、都察院 温若兰、锦衣卫 萧寒烟、内帑 苏婉诗、吏部 林婉清）。"
-            "一旨含多事只取最主要一件。以下一律 cmd=reject（宁可 reject，不得硬套到五类）：开海、通商、选秀、加赋、减税、科举、立法、改制、赏赐财物、营建以外的杂事；"
+            "一旨含多事只取最主要一件。以下一律 cmd=reject（宁可 reject，不得硬套到五类）：开海、通商、选秀、%s、科举、立法、改制、赏赐财物、营建以外的杂事；" % reject_words +
             "没有明确对象或含糊到无法定对象（如「那件事」）。reject 时在 why 里用一句话说明。\n"
             "note 填皇上原话。\n输出格式：{\"cmd\":\"act|status|undo|reject\",\"args\":{\"type\":\"…\",\"target\":\"…\",…},\"why\":\"一句话\"}")
+    if abm:
+        pols = []
+        for e in sim.EDICTS:
+            if e["cat"] != "政令": continue
+            t = "%d旬" % e["turns"] if e["turns"] > 0 else "直到取消"
+            pols.append("%s（省：%s；取值：%g–%g；%s；%s）" % (e["name"], "、".join(e["provs"]), e["rng"][0], e["rng"][1], t, e["doc"]))
+        text += ("\n可用 cmd 多一个 policy（登记政令，不推进回合）。已登记政令：%s。\n" % "；".join(pols) +
+                 "policy 的 args 只用 set/clear/turns：登记用 set（\"政令名:省=成数\"，可带 turns），取消用 clear（\"政令名:省\"）。没说成数/期限就不填（脚本用默认）。\n"
+                 "输出格式：{\"cmd\":\"policy\",\"args\":{\"set\":\"加派:北直隶=0.1\",\"turns\":\"9\"}} 或 {\"cmd\":\"policy\",\"args\":{\"clear\":\"加派:北直隶\"}}")
+    return text
 
 # 原话须含与所定类别相符的字眼（防模型把无关旨意硬套成某类）
 TYPE_WORDS = {"拨款": "拨银两款修建造筑办工饷帑", "任免": "任免罢擢升命兼授革黜调留宥赏", "赈灾": "赈济灾荒饥粮",
               "出兵": "兵征讨剿击平伐战出", "查案": "查案审究劾办治鞫察"}
+POLICY_WORDS = {"加派": "加派征赋饷", "蠲免": "蠲免减", "清丈": "清丈量田", "开中": "开中盐引纳粮",
+                "清勾": "清勾逃军伍", "一条鞭": "一条鞭役银"}
 
-def validate(sim, j, edict=""):
-    if not isinstance(j, dict) or j.get("cmd") not in ("act", "status", "undo", "reject"):
+def validate(sim, j, edict="", w=None):
+    if not isinstance(j, dict) or j.get("cmd") not in ("act", "status", "undo", "reject", "policy"):
         raise PlayError("模型给出的命令不合法")
+    if j["cmd"] == "policy":
+        if not (w and w.get("abm")): raise PlayError("政令须先开启社会模拟层")
+        a = j.get("args") or {}
+        if not isinstance(a, dict): raise PlayError("参数不合法")
+        names = {e["name"] for e in sim.EDICTS if e["cat"] == "政令"}
+        argv = ["policy"]
+        for k, v in a.items():
+            if k not in ("set", "clear", "turns"): raise PlayError("参数 %s 不在登记之列" % k)
+            if v is None or v == "": continue
+            if isinstance(v, bool) or not isinstance(v, (str, int, float)): raise PlayError("参数 %s 的值不合法" % k)
+            if k in ("set", "clear"):
+                name = str(v).partition("=")[0].partition(":")[0]
+                if name not in names: raise PlayError("政令「%s」不在登记之列" % name)
+                if edict and not any(ch in edict for ch in POLICY_WORDS.get(name, "")):
+                    raise PlayError("原旨未见%s之意，模型所拟政令恐非圣意，请皇上明示" % name)
+            argv += ["--" + k, str(v)]
+        return "policy", argv
     if j["cmd"] != "act": return j["cmd"], []
     a = j.get("args") or {}
     if not isinstance(a, dict): raise PlayError("参数不合法")
@@ -177,7 +208,7 @@ def run(sim, st, a):
         try:
             j = extract_json(call_model(sim, PARSE_SYS, parse_prompt(sim, st.load(), edict), "parse", usage))
             out["模型解析"] = j
-            cmd, argv = validate(sim, j, edict); how = "模型"
+            cmd, argv = validate(sim, j, edict, st.load()); how = "模型"
             if cmd == "reject":
                 out["错误"] = j.get("why") or "旨意含糊"
                 finish("此旨未能施行：%s（本旬未推进、未写档）" % out["错误"].rstrip("。"), [], 3)
@@ -191,6 +222,9 @@ def run(sim, st, a):
             if cmd == "act":
                 ns = sim.build_parser().parse_args(["--world", st.path] + argv)
                 sim.cmd_act(st, ns)
+            elif cmd == "policy":
+                ns = sim.build_parser(["policy"]).parse_args(["--world", st.path] + argv)
+                sim.cmd_policy(st, ns)
             elif cmd == "status": sim.cmd_status(st, a)
             else: sim.cmd_undo(st, a)
         except SystemExit as e:
@@ -202,6 +236,9 @@ def run(sim, st, a):
         try: msg = json.loads(raw).get("错误", raw)
         except ValueError: msg = raw
         finish("此旨未能施行：%s（本旬未推进、未写档）" % msg.splitlines()[0] if msg else "此旨未能施行（本旬未推进、未写档）", [], 3)
+    if cmd == "policy":
+        res = json.loads(raw); out["ok"] = True; out["结算"] = res
+        finish("政令已登记：%s（不推进回合，下一道旨意结算起生效）" % res.get("政令", raw), [], 0)
     if cmd != "act":
         out["ok"] = True; out["结算"] = raw; finish(raw, [], 0)
     res = json.loads(raw); out["结算"] = res; out["ok"] = True
