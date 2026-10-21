@@ -8,10 +8,11 @@ import sim, socsim
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--years", type=int, default=10); ap.add_argument("--seed", type=int)
-    ap.add_argument("--no-events", action="store_true"); a = ap.parse_args()
+    ap.add_argument("--no-events", action="store_true"); ap.add_argument("--no-abm", action="store_true"); a = ap.parse_args()
     w = sim.INIT()
     if a.seed: w["seed"] = a.seed
-    S = socsim.init(w); sim._ABM["S"] = S
+    S = None
+    if not a.no_abm: S = socsim.init(w); sim._ABM["S"] = S
     print("年 回合 实征率[北直,浙,宣大] 饥民% 平均不满 欠赋万两 账本民心 太仓 户均存粮石 灾")
     ts = []; zai = 0
     for t in range(a.years * 36):
@@ -23,6 +24,8 @@ def main():
         if w["turn"] % 3 == 0: sim.month_report(w, "")
         sim.recompute_minxin(w)
         if w["turn"] % 36 == 0:
+            if S is None:
+                print(w["turn"] // 36, w["turn"], [w["prov"][p]["min"] for p in socsim.PROVS3], w["tc"], zai, len([e for e in w["active"] if e.get("k") == "rebel"])); continue
             s = w["soc"]; st = socsim.aggregate(S)
             print(w["turn"] // 36, w["turn"], s["征"], s["饥"], s["怨"], s["欠"], [w["prov"][p]["min"] for p in socsim.PROVS3], w["tc"],
                   [round(float(x), 1) for x in st["grain_hh"]], zai)

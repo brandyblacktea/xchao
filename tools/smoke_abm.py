@@ -5,8 +5,8 @@ abm on → 连跑 N 回合 act（计时、子进程峰值内存、socsim.step �
 import argparse, hashlib, json, os, re, shutil, statistics, subprocess, sys, time
 DEV = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOX = os.path.join(DEV, "_smoke"); W = os.path.join(BOX, "w", "world.json"); NPZ = os.path.join(BOX, "w", "abm_state.npz")
-EDICTS = [["--type", "拨款", "--target", "E04", "--amount", "10", "--actor", "秦惊鸿"],
-          ["--type", "查案", "--target", "E01", "--actor", "温若兰"],
+EDICTS = [["--type", "拨款", "--target", "宣府烽堠", "--amount", "10", "--actor", "秦惊鸿"],
+          ["--type", "查案", "--target", "马价银案", "--actor", "温若兰"],
           ["--type", "赈灾", "--target", "北直隶", "--amount", "5", "--actor", "顾惜珠"],
           ["--type", "任免", "--target", "林婉清", "--mode", "任", "--post", "东阁大学士", "--actor", "沈清漪"],
           ["--type", "出兵", "--target", "北虏", "--troops", "3", "--amount", "6", "--actor", "秦惊鸿"],

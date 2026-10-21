@@ -19,8 +19,8 @@ PARAM = {
     "n_county":     ((15, 15, 8), 4, 40, "县/省", True),
     "kind_share":   (((45, 35, 6, 2, 0.5, 8, 2, 1.5),
                       (40, 42, 7, 3, 0.2, 3, 4, 0.8),
-                      (15, 10, 3, 1, 0.5, 65, 4, 1.5)), 0, 100, "%（按户类 KINDS 次序）", True),
-    "land_real":    (((20, 10, 25), (0, 0, 0), (60, 40, 60), (150, 100, 120), (1000, 600, 800),
+                      (10, 15, 3, 1, 0.5, 65, 4, 1.5)), 0, 100, "%（按户类 KINDS 次序）", True),
+    "land_real":    (((20, 10, 25), (0, 0, 0), (60, 40, 60), (150, 100, 120), (400, 250, 300),
                       (25, 12, 30), (5, 3, 5), (5, 3, 5)), 0, 5000, "亩/户（户类×省）", True),
     "self_till":    (((20, 10, 20)), 0, 100, "亩/户 地主自种", True),
     "reg_ratio":    ((0.95, 1.0, 0.85, 0.6, 0.0, 0.0, 1.0, 1.0), 0.0, 1.0, "黄册登记/实田（户类）", True),
@@ -31,7 +31,7 @@ PARAM = {
     "seed_cost":    (0.10, 0.0, 0.3, "毛产比例", True),
     "rent_rate":    (0.5, 0.3, 0.7, "佃户毛产交租比例", True),
     "tun_rate":     (0.2, 0.0, 0.5, "军户屯粮/毛产", True),
-    "side_income":  (1.0, 0.0, 3.0, "石/口/年 副业（折银按县价）", True),
+    "side_income":  (0.7, 0.0, 3.0, "石/口/年 副业（折银按县价）", True),
     "merchant_inc": (12.0, 0.0, 100.0, "两/户/年", True),
     "xuli_inc":     (3.0, 0.0, 30.0, "两/户/年（另加浮收）", True),
     "food_need":    (2.6, 1.8, 3.6, "石/口/年", True),
@@ -54,11 +54,17 @@ PARAM = {
     "famine_hung":  (0.2, 0.05, 0.9, "hung 超过此值计为饥民", True),
     "min_famine_k": (30.0, 0.0, 100.0, "民心 = 100 − 平均不满 − k×饥民率", True),
     "min_cap":      (3, 1, 10, "每旬民心增量封顶 ±", True),
-    "c0":           ((0.92, 0.95, 0.85), 0.5, 1.0, "目标实征率（第 0 年）", True),
+    "c0":           ((0.93, 0.91, 0.92), 0.5, 1.0, "目标实征率（第 0 年）", True),
     "coef_lo":      (0.4, 0.2, 0.7, "完纳系数下限", True),
     "coef_hi":      (1.1, 1.0, 1.3, "完纳系数上限", True),
     "zai_county":   ((0.3, 0.6), 0.0, 1.0, "灾旗时受灾县比例 U(a,b)", True),
     "zai_cut":      ((0.3, 0.6), 0.0, 0.9, "受灾县减产 U(a,b)", True),
+    "pay_prop":     ((0.95, 0.95, 0.85, 0.5, 1.0, 1.0, 0.9, 0.7), 0.3, 1.0, "当期田赋肯交比例（户类；豪强拖欠）", True),
+    "arrear_collect": (0.03, 0.0, 0.5, "征期每旬追缴旧欠比例", True),
+    "arrear_writeoff": (0.02, 0.0, 0.1, "旧欠每旬豁免/坏账比例", True),
+    "grain_rot":    (0.003, 0.0, 0.02, "存粮每旬损耗（≈10%/年）", True),
+    "export_keep":  (1.5, 0.5, 5.0, "存粮超过几年口粮的部分外卖", True),
+    "export_rate":  (0.1, 0.0, 0.5, "超额存粮每旬外卖比例（按县价×0.9 得银）", True),
     "lizhang_duty": (0.5, 0.0, 5.0, "两/户/年 里长户每年均摊的里甲役折银", True),
 }
 def par(k): return PARAM[k][0]
@@ -294,6 +300,7 @@ def step(S, w, notes):
     month, xun, yi = month_of(w["turn"])
     ctx = {"turn": w["turn"], "month": month, "xun": xun, "yi": yi, "rng": rng_for(w),
            "zai": [p in (w["flags"].get("zai") or {}) for p in PROVS3]}
+    absorb_ledger_shocks(S, w)
     apply_disaster(S, ctx)
     production(S, ctx)
     taxes(S, ctx)
@@ -315,6 +322,17 @@ def step(S, w, notes):
         import sys; sys.stderr.write("socsim.step turn=%d %.1f ms\n" % (w["turn"], (time.perf_counter() - t0) * 1e3))
     return {"coef": {p: round(float(coef[i]), 4) for i, p in enumerate(PROVS3)},
             "dmin": {p: int(d[i]) for i, p in enumerate(PROVS3)}}
+
+def absorb_ledger_shocks(S, w):
+    """账本这旬对三省民心的冲击（旨意、事件、叛乱等：账本 min − 上旬 ABM 回写值）折成该省各户不满的等量变化，
+    由 ABM 的回落机制慢慢消化（代替被停用的「向 55 回归」）。"""
+    g = S["g"]; h = S["h"]
+    for i, p in enumerate(PROVS3):
+        shock = float(w["prov"][p]["min"]) - float(g["min_prev"][i])
+        if shock:
+            m = h["prov"] == i
+            h["anger"][m] = np.clip(h["anger"][m] - shock, 0, 100)
+            g["min_prev"][i] = float(w["prov"][p]["min"])
 
 def apply_disaster(S, ctx):
     """账本 zai 旗 → 该省随机部分县 disaster=U(zai_cut)（每省一次，直到收获后清零）。"""
@@ -398,7 +416,8 @@ def taxes(S, ctx):
                * g["tax_rate"].astype(np.float64)[prov] * share)
         owed = due + arrear_old
         liq = silver + np.maximum(grain - keep, 0.0) * price
-        pay = np.minimum(owed, liq / (1.0 + f))
+        want = due * np.asarray(par("pay_prop"))[kind] + arrear_old * par("arrear_collect")  # 豪强拖欠：只交一部分
+        pay = np.minimum(np.minimum(want, owed), liq / (1.0 + f))
         outlay = pay * (1.0 + f)
     else:
         due = np.zeros(N, dtype=np.float64)
@@ -422,7 +441,9 @@ def taxes(S, ctx):
         arrear = np.maximum(owed - pay, 0.0)
     else:
         arrear = arrear_old
-    h["_arrear_flag"] = (share > 0.0) & (arrear > 0.01)
+    arrear = arrear * (1.0 - par("arrear_writeoff"))
+    # 催比只落在「想交而交不出」的户（被逼）；豪强有意拖欠不算
+    h["_arrear_flag"] = (share > 0.0) & (pay < np.minimum(want, owed) - 0.01) if share > 0.0 else np.zeros(N, dtype=bool)
 
     # ---- 记账：本旬实际应纳/实纳（两，跨省乘 wt 汇总）----
     g["due_hist"][:, ctx["yi"]] = np.bincount(
@@ -493,6 +514,10 @@ def consume(S, ctx):
 
     # ---- 写回并留临时列 ----
     h["_unmet"] = unmet
+    # 存粮损耗与外卖（P1 简化的出口/城市需求；P2 由县际市场取代）
+    grain = grain * (1.0 - par("grain_rot"))
+    exc = np.maximum(grain - par("export_keep") * kou * par("food_need"), 0.0) * par("export_rate")
+    grain = grain - exc; silver = silver + exc * price * 0.9
     h["grain"] = grain.astype(H_COLS["grain"])
     h["silver"] = silver.astype(H_COLS["silver"])
     h["hung"] = hung.astype(H_COLS["hung"])
