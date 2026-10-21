@@ -631,7 +631,7 @@ def settle(w, dice, notes):
     nreb = 0
     for e in list(w["active"]):
         if e.get("k") == "rebel" and w.get("bal"):
-            rebel_tick(w, e, ab, notes); continue
+            nreb += 1; rebel_tick(w, e, ab, notes, nreb); continue
         if e.get("k") == "rebel":
             nreb += 1
             if nreb <= 2 and ab is not None and e.get("src") == "ABM":  # ABM 起事：本三省的民心已在 ABM 里算，只扣其余诸省
@@ -662,27 +662,29 @@ def settle(w, dice, notes):
     recompute_minxin(w)
     return {"税入": r1(inc), "军费": r1(mil)}
 
-def rebel_tick(w, e, ab, notes):
-    """P4 平衡规则下的叛乱一旬：省内民变只扣本省民心，本省民心≥45 则渐衰、<45 则坐大；
-    势到 0 散去；势满 100 则攻陷州县（太仓剿抚费−2、该省税额−1%、人口−1 万），宗藩/边将之乱扣全国民心。"""
+def rebel_tick(w, e, ab, notes, rank):
+    """P4 平衡规则下的叛乱一旬（rank=本旬第几件叛乱，只有前两件扣民心/耗军费，同旧例）：
+    省内民变扣本省民心 1；本省民心 <40 则坐大（势+5），≥40 则渐衰（势−5）；宗藩/边将之乱扣全国民心 1，全国民心 <40 坐大（+3）否则渐衰（−3）。
+    势到 0 散去；势满 100 则攻陷州县：剿抚费太仓 −2/旬，非 ABM 省每 3 旬税额 −1%、人口 −0.3%/旬。"""
     pv = next((n for n in w["prov"] if e["t"].startswith(n)), None)
+    abm_pv = ab is not None and pv in ab["dmin"]
     if pv:
-        if not (ab is not None and pv in ab["dmin"] and e.get("src") == "ABM"): eff(w, "min:" + pv, -2)
-        grow = 5 if w["prov"][pv]["min"] < 45 else -4
+        if rank <= 2 and not (abm_pv and e.get("src") == "ABM"): eff(w, "min:" + pv, -1)
+        grow = 5 if w["prov"][pv]["min"] < 40 else -5
     else:
-        eff(w, "minxin", -1); grow = 3
+        if rank <= 2: eff(w, "minxin", -1)
+        grow = 3 if w["minxin"] < 40 else -3
     e["s"] = clamp(e["s"] + grow)
     if e["s"] <= 0:
         w["active"].remove(e); notes.append("%s %s 民心稍定，从乱者渐散" % (e["id"], e["t"])); return
     if e["s"] >= 100:
         e["ko"] = e.get("ko", 0) + 1
-        eff(w, "tc", -2); w["acc"]["mil"] = r1(w["acc"]["mil"] + 2)
-        if pv: eff(w, "tax:" + pv, -1); eff(w, "pop:" + pv, -1)
-        else:
-            eff(w, "minxin", -1)
-            if e["t"].startswith("边将"): eff(w, "beilu", 1)
+        if rank <= 2: eff(w, "tc", -2); w["acc"]["mil"] = r1(w["acc"]["mil"] + 2)
+        if pv and not abm_pv:
+            if e["ko"] % 3 == 1: eff(w, "tax:" + pv, -1)
+            eff(w, "pop:" + pv, -r1(w["prov"][pv]["pop"] * 0.003))
         if e["ko"] % 3 == 1:
-            notes.append("%s %s 势极，攻陷州县：剿抚费太仓−2/旬，%s" % (e["id"], e["t"], ("%s税额−1%%、人口−1万/旬" % pv) if pv else "全国民心再−1/旬"))
+            notes.append("%s %s 势极，攻陷州县（剿抚费太仓−2/旬%s）" % (e["id"], e["t"], ("，%s税额、人口日减" % pv) if pv and not abm_pv else ""))
 
 def ev_table(w, month):
     m = SEASON_MOD[season(month)]; mult = DIFF[w["diff"]]["ev"]
@@ -809,6 +811,7 @@ def abm_writeback(w, ab, notes):
         if key: eff(w, "army:" + key, d); notes.append("清勾%s逃军 %.2f 万丁归伍" % (pv, d))
     for pv, d in ab.get("dpop", {}).items(): eff(w, "pop:" + pv, d)   # 三省人口：生死与外流
     if ab.get("dout"): eff(w, "pop:其余诸省", ab["dout"])               # 只有出三省者记入其余诸省
+    w["abm"]["lpop"] = [w["prov"][p]["pop"] for p in ab["dmin"]]       # 记下回写后的三省账本人口，下旬 ABM 吸收其间的账本人口冲击
     for pv in ab.get("calm", []):  # ABM 起事者已散尽：社会模拟立的那件民变随之了结
         e = find_ev(w, pv + "民变", ("rebel",))
         if e and e.get("src") == "ABM":

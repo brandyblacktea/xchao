@@ -127,10 +127,11 @@ PARAM = {
     "e02_frac":     (0.3, 0.0, 1.0, "查案E02告成：北直隶庄田可退还佃户的比例", True),
     "army_ration":  (6.0, 2.0, 12.0, "石/兵/年 宣大军需（含马料）", True),
     # ---- P4 平衡 ----（全部游戏假设）
-    "levy_anger":   (1.5, 0.0, 10.0, "加派：每旬本省在籍户不满 +此值×加派成数（稳态约 +v×50）", True),
+    "levy_anger":   (1.0, 0.0, 10.0, "加派：每旬本省在籍户不满 +此值×加派成数（稳态约 +v×33）", True),
     "crisis_famine":(0.5, 0.0, 2.0, "完纳系数 ×(1 − 此值×饥民率)（危机当旬即见，不等滚动一年）", True),
     "crisis_luan":  (3.0, 0.0, 10.0, "完纳系数 ×(1 − 此值×从乱口/人口)", True),
     "crisis_floor": (0.5, 0.0, 1.0, "危机折减下限", True),
+    "relief_direct":(0.6, 0.0, 1.0, "赈粮直放饥户的比例（其余入县市场平粜）", True),
 }
 def par(k): return PARAM[k][0]
 
@@ -315,6 +316,8 @@ def init_households(S, w, n, rng):
         mid = np.cumsum(till[tp]) - till[tp] / 2.0
         k = np.minimum(np.searchsorted(np.cumsum(rent[rp]), mid), rp.size - 1)
         landlord[tp] = rp[k].astype(np.int32)
+        asg = np.bincount(k, weights=till[tp], minlength=rp.size)          # 边界户溢出的部分按田主比例削去
+        till[tp] *= np.minimum(1.0, np.divide(rent[rp], asg, out=np.ones(rp.size), where=asg > 0))[k]
 
     # ---- 6. 黄册登记田 ----
     reg_ratio = np.asarray(par("reg_ratio"), dtype=np.float64)
@@ -508,6 +511,18 @@ def absorb_ledger_shocks(S, w):
             m = h["prov"] == i
             h["anger"][m] = np.clip(h["anger"][m] - shock, 0, 100)
             g["min_prev"][i] = float(w["prov"][p]["min"])
+    # P4：账本对三省人口的冲击（北虏入寇 −2 万等，上旬回写后发生）折成本省在籍户减口，免得账本人口与户籍脱节
+    lp = (w.get("abm") or {}).get("lpop")
+    if lp:
+        rng = rng_for(w, "popshock")
+        for i, p in enumerate(PROVS3):
+            gap = float(lp[i]) - float(w["prov"][p]["pop"])
+            m = np.flatnonzero((h["prov"] == i) & (h["status"] == ST_ZAI) & (h["kou"] > 1))
+            if gap < 0.1 or m.size == 0: continue
+            k = min(m.size, int(round(gap * 1e4 / float(h["wt"][m[0]]))))
+            pick = m[rng.permutation(m.size)[:k]]
+            h["kou"][pick] = h["kou"][pick] - 1
+            g["pop_prev"][i] -= gap      # 已在账本上扣过，回写时不再重复
 
 def apply_disaster(S, ctx):
     """账本 zai 旗 → 该省随机部分县 disaster=U(zai_cut)（每省一次，直到收获后清零）。"""
@@ -1793,6 +1808,13 @@ def relief_inject(S, w, ctx):
         pm = prov == pi
         pcm = cprov == pi
 
+        # ---- P4：粮先按口直放饥户（放赈/施粥，比例 relief_direct），余粮再入县市场平粜 ----
+        if grain > 0.0:
+            fed = np.flatnonzero(pm & live & (hung > 0.05))
+            if fed.size:
+                gd = grain * par("relief_direct"); kf = h["kou"][fed].astype(np.float64)
+                gr = h["grain"].astype(np.float64); gr[fed] += gd / wt * kf / kf.sum()
+                h["grain"] = gr.astype(H_COLS["grain"]); grain -= gd
         # ---- 粮：按县 hungry 在籍+流民口数分到县市场；全零则按在籍+流民口数 ----
         if grain > 0.0:
             sel = live & (hung > 0.1) & pm
@@ -1823,7 +1845,7 @@ def relief_inject(S, w, ctx):
                 sv[idx] += silver / wt / idx.size
                 h["silver"] = np.maximum(sv, 0.0).astype(H_COLS["silver"])
 
-        relief[pi] += grain + silver
+        relief[pi] += max(0.0, float(q.get("g", 0.0))) + silver
 
     del w["abm"]["inj"]
     ctx["relief"] = relief
