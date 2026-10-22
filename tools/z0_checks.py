@@ -40,7 +40,9 @@ bad = {"XCHAO_PI": "/bin/false"}
 rc, out, _ = cli(d, "play", "着张居正接任户部", env=bad); w = W(d); r = {x["name"]: x for x in w["roster"]}
 chk(rc == 0 and "人事已办" in out and r.get("张居正", {}).get("post") == "户部" and "林知夏" not in r, "play「着张居正接任户部」→ 本地 roster replace（不调模型）：%s" % out.strip().splitlines()[0])
 chk("圣旨：着张居正接任户部" in open(os.path.join(d, "log.md"), encoding="utf-8").read(), "决议出处记为圣旨原文")
-rc2, out2, _ = cli(d, "play", "户部由海瑞接任", env=bad); chk(rc2 == 3 and "已在名册" in out2, "play「户部由海瑞接任」→ 本地；海瑞已在名册 → rc=3 不写档")
+rc2, out2, _ = cli(d, "play", "户部由海瑞接任", env=bad); r2 = {x["name"]: x for x in W(d)["roster"]}
+chk(rc2 == 0 and "调任" in out2 and r2["海瑞"]["post"] == "户部" and "张居正" not in r2 and not any(x["post"] == "都察院" and x["name"] == "海瑞" for x in W(d)["roster"]),
+    "play「户部由海瑞接任」→ 海瑞已在名册 → 调任（原都察院出缺、忠/好照旧）：%s" % out2.strip().splitlines()[0])
 rc3, out3, _ = cli(d, "play", "罢冯保，着张鲸接任司礼监", env=bad); chk(rc3 == 0 and W(d)["roster"] and sim.wei_name(W(d)) == "张鲸", "play「罢冯保，着张鲸接任司礼监」→ 张鲸接任")
 rc, out, _ = cli(d, "undo"); rc, out, _ = cli(d, "roster", "list"); chk(J(out)["来源"] == "存档 roster", "undo 逐步回退")
 d0 = mk("z0b-"); rc, out, _ = cli(d0, "play", "着林知夏接任户部", env=bad)

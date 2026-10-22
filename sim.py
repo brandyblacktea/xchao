@@ -37,6 +37,7 @@ ROSTER = {
 }
 DEFAULT_LOY = [65, 50]
 ROSTER_META = {"苏婉诗": ("总会", "总裁"), "陆清晏": ("总会", "CFO"), "沈知微": ("总会", "COO")}  # 名册物化时的所属/分管
+ROSTER_FIX = {"谢昭宁": ("次辅·内阁", "neige"), "沈知微": ("德妃·总会 COO", "neiwan")}  # 新名册默认值更正（皇上 10:50）；ROSTER 常量不动，旧档回退照旧
 
 def roster_map(w=None):
     """名册：存档有 roster 用存档（Z0 人事动态化），否则用 ROSTER 常量（旧存档逐字节不变）。{姓名: (职务, 派系)}"""
@@ -920,7 +921,8 @@ def cmd_act(st, a):
     if not a.actor: raise SystemExit("须给 --actor 主办大臣")
     w = st.load(); before = flatten(w)
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
-    if w.get("zh") and getattr(a, "src", None) == "总会": zh_mod().gate(w, a)  # 总会出钱：大额须总裁加签（不合则退出码 3、不写档）
+    if w.get("zh") and getattr(a, "src", None) == "总会": zh_mod().gate(w, a)
+    if w.get("zh") and a.type == "查案": zh_mod().audit_gate(w, a)  # 户部不共管总会账，只合投账可互查
     seed = "%s|%d|%s|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], a.type, a.target, a.amount, a.actor)
     dice = Dice(seed); notes = []
     start_date = w["date"]
