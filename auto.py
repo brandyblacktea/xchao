@@ -40,6 +40,7 @@ CFG_SPEC = {
     "tingyi_warn": (1, 0, 3, "廷议余几旬时上奏提醒"),
     "piao_posts": (["首辅·内阁", "次辅·内阁"], None, None, "可票拟的职务"),
     "bots_extra": ([], None, None, "名册新人中已有 bot 者（其余新人只记录、抄送司礼监）"),
+    "nobot_posts": ([], None, None, "这些职掌的事只记录、抄送司礼监、不叫醒（职掌空缺或暂不叫醒者；如 言官）"),
     "duty_allow": ({"户部": ["赈灾"], "兵部": ["出兵"], "工部": ["拨款"], "@主办": ["拨款"]}, None, None, "便宜行事：衙门→可办的类（@主办=在办工程的主办可续拨）"),
 }
 # 事件路由表：类 → 主办衙门 lead、协办 co、级 lvl、升级后 up（级）与 up_co；
@@ -131,6 +132,8 @@ def resolve(sim, w, who):
         return _holder(sim, w, sim.ROSTER[who][0])
     return _holder(sim, w, who)
 def has_bot(sim, w, name):
+    np = w["auto"]["cfg"].get("nobot_posts") or []
+    if np and sim.roster_map(w).get(name, ("",))[0] in np: return False
     return name in sim.ROSTER or name in w["auto"]["cfg"].get("bots_extra", [])
 
 # ---------------- 事件抽取（只读结算结果，不改结算） ----------------

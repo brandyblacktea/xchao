@@ -40,4 +40,18 @@ T(d2, "zou", "--who", "陆璇玑", "--text", "续拨一", "--kind", "河工", "-
 chk(len(Z(d2)) == 2, "两件都带拟办命令者不合并（各自准驳）")
 # undo 复原顺延队列
 T(d2, "zou", "--who", "林婉清", "--text", "三", "--kind", "丙"); chk(len(W(d2)["auto"]["zq"]) == 1, "第 3 件顺延")
+# nobot_posts：某职掌的事只记录、抄送司礼监（皇上 11:48：言官）
+import copy
+d3 = mk("a6c-"); T(d3, "auto", "on", "--by", "x"); chk(W(d3)["auto"]["cfg"]["nobot_posts"] == [], "nobot_posts 初值空")
+rc, out, _ = T(d3, "auto", "set", "nobot_posts", "言官", "--by", "测试 言官归司礼监抄送"); chk(rc == 0 and W(d3)["auto"]["cfg"]["nobot_posts"] == ["言官"], "auto set nobot_posts 言官 --by")
+sys.path.insert(0, d3)
+import sim, auto
+w = W(d3)
+r = auto.route(sim, w, auto.extract(sim, w, {"随机事件": {"d100": 1, "事件": "党争弹章", "被劾": "谢昭宁", "后果": ""}, "必发": [], "注": []}), 7)
+r2 = auto.route(sim, w, auto.extract(sim, w, {"随机事件": {"d100": 1, "事件": "党争弹章", "被劾": "秦惊鸿", "后果": ""}, "必发": [], "注": []}), 7)
+chk(r[0]["to"] == "谢昭宁" and r[0].get("无bot") and not r[0]["wake"] and r[0]["cc"] == ["魏芷凝"], "言官（谢昭宁）的事：只记录、抄送司礼监")
+w0 = copy.deepcopy(w); w0["auto"]["cfg"]["nobot_posts"] = []; w0["dang"] = 85
+r3 = auto.route(sim, w0, auto.extract(sim, w0, {"随机事件": {"d100": 1, "事件": "水旱蝗灾", "省": "浙江", "后果": ""}, "必发": [], "注": []}), 7)
+chk(r3[0]["wake"] and not r3[0].get("无bot"), "其余职掌照常叫醒")
+chk(not auto.has_bot(sim, w, "谢昭宁") and auto.has_bot(sim, w, "秦惊鸿"), "has_bot 依 nobot_posts")
 print("A6 检查：" + ("通过" if OK[0] else "失败"))
