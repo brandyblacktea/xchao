@@ -1,7 +1,7 @@
 """Z0–Z5 检查共用：在正式存档拷贝（只读取线上 world/log/npz）上装开发版代码。"""
 import os, sys, json, shutil, subprocess, tempfile, hashlib
 DEV = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); LIVE = "/workspace/xchao-sim"
-CODE = ("sim.py", "socsim.py", "play.py", "openedict.py", "opennorm.py", "zonghui.py")
+CODE = ("sim.py", "socsim.py", "play.py", "openedict.py", "opennorm.py", "zonghui.py") + (("auto.py",) if os.path.exists(os.path.join(DEV, "auto.py")) else ())
 OK = [True]
 def chk(c, m):
     OK[0] &= bool(c); print(("✓ " if c else "✗ ") + m); return c

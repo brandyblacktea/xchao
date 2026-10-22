@@ -342,6 +342,16 @@ def _tingyi_hit(tingyi, edict):
         if any(name[i:i + 2] in edict for i in range(max(1, len(name) - 1))): return e
     return tingyi[-1] if len(edict) <= 6 else None
 
+def _zou_hit(w, edict):
+    zs = [e for e in w["active"] if e.get("src") == "zou" and e.get("stage") == "待圣裁"]
+    if not zs: return None
+    m = re.search(r"E\d+", edict)
+    if m: return next((e for e in zs if e["id"] == m.group(0)), None)
+    for e in reversed(zs):
+        name = e["t"].replace("奏·", "")
+        if any(name[i:i + 2] in edict for i in range(max(1, len(name) - 1))): return e
+    return zs[-1] if len(edict) <= 6 and len(zs) == 1 else None
+
 def _settle(sim, st, a, cmd, argv):
     """本地结算（照常代码路径；捕获其输出）。返回 (退出码, 原文)。"""
     buf = io.StringIO(); code = 0
@@ -356,6 +366,9 @@ def _settle(sim, st, a, cmd, argv):
             elif cmd == "open":
                 ns = sim.build_parser(["open"]).parse_args(["--world", st.path] + argv)
                 sim.cmd_open(st, ns)
+            elif cmd == "zou":
+                ns = sim.build_parser(["zou"]).parse_args(["--world", st.path] + argv)
+                sim.auto_mod().cmd_zou(sim, st, ns)
             elif cmd in ("roster", "zh"):
                 ns = sim.build_parser([cmd]).parse_args(["--world", st.path] + argv)
                 (sim.zh_mod().cmd_roster if cmd == "roster" else sim.zh_mod().cmd_zh)(sim, st, ns)
@@ -447,6 +460,10 @@ def run(sim, st, a):
         m = ZHUZI_RE.search(edict); amt = m.group("amt") or m.group("amt2")
         amt = amt if re.match(r"[\d.]+$", amt) else str(cn2num(amt))
         cmd, argv, how = "zh", ["zh", "inject", amt, "--by", "圣旨：" + edict], "本地·注资"
+    elif w.get("auto") and len(edict) <= 24 and (CONFIRM_RE.search(edict) or VETO_RE.search(edict)) and _zou_hit(w, edict):
+        e = _zou_hit(w, edict)  # 自动推进：皇上准驳上奏（本地办，不调模型）；准则原奏人主办、照常掷骰推进
+        if VETO_RE.search(edict): cmd, argv, how = "zou", ["zou", "--veto", e["id"]], "本地·驳奏"
+        else: cmd, argv, how = "zou", ["zou", "--confirm", e["id"]], "本地·准奏"
     elif open_on and tingyi and len(edict) <= 24 and (CONFIRM_RE.search(edict) or VETO_RE.search(edict)) and _tingyi_hit(tingyi, edict):
         e = _tingyi_hit(tingyi, edict)
         if VETO_RE.search(edict):
@@ -506,6 +523,9 @@ def run(sim, st, a):
         finish("%s已办：%s（不推进回合）" % ("人事" if cmd == "roster" else "总会", res.get("人事") or res.get("总会")), [], 0)
     if cmd == "open" and "--veto" in argv:
         out["ok"] = True; out["结算"] = raw; finish(raw, [], 0)
+    if cmd == "zou":
+        if not raw.lstrip().startswith("{"): out["ok"] = True; out["结算"] = raw; finish(raw, [], 0)  # 驳/无拟办之准：不推进
+        cmd = "act"  # 准奏有拟办：已照常结算一旬，照 act 写旬报
     if cmd not in ("act", "open"):
         out["ok"] = True; out["结算"] = raw; finish(raw, [], 0)
     return _report(sim, st, a, out, finish, edict, raw, usage)

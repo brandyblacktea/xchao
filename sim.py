@@ -831,6 +831,12 @@ def zh_mod():
     import zonghui  # 惰性导入：只有名册/总会命令或存档有 zh 时才用
     return zonghui
 
+AUTO_WORDS = ("auto", "tick", "inbox", "reply", "hui", "zou", "piao", "pihong", "duty")
+def auto_mod():
+    if HERE not in sys.path: sys.path.insert(0, HERE)
+    import auto  # 惰性导入：只有自动推进命令或存档有 auto 时才用
+    return auto
+
 def abm_mod():
     if "mod" not in _ABM:
         sys.path.insert(0, HERE)
@@ -920,12 +926,14 @@ def cmd_act(st, a):
         print(json.dumps({"错误": "MVP 仅支持 " + "/".join(TYPES)}, ensure_ascii=False)); sys.exit(2)
     if not a.actor: raise SystemExit("须给 --actor 主办大臣")
     w = st.load(); before = flatten(w)
+    if w.get("auto"): auto_mod().lock(st, w); w = st.load(); auto_mod().pre_advance(sys.modules[__name__], w); before = flatten(w)  # 自动推进：读档→存档持锁
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
     if w.get("zh") and getattr(a, "src", None) == "总会": zh_mod().gate(w, a)
     if w.get("zh") and a.type == "查案": zh_mod().audit_gate(w, a)  # 户部不共管总会账，只合投账可互查
     seed = "%s|%d|%s|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], a.type, a.target, a.amount, a.actor)
     dice = Dice(seed); notes = []
     start_date = w["date"]
+    if w.get("auto"): auto_mod().run_duties(sys.modules[__name__], w, notes, a.seed if a.seed is not None else w["seed"])  # 便宜行事排队者先结算（各用己骰）
     j, wei, e = HANDLERS[a.type](w, a, dice, notes)
     close_events(w, notes)
     led = settle(w, dice, notes)
@@ -944,12 +952,14 @@ def cmd_act(st, a):
            "骰": dice.log}
     if a.note: res["原旨"] = a.note
     if month: res["月账"] = month
+    recs = auto_mod().post_advance(sys.modules[__name__], st, w, res, "act") if w.get("auto") else None
     st.save(w, abm_state=_ABM.get("S") if w.get("abm") else None)
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
     st.append_log("- R%d %s｜%s %s %s（%s）｜d20=%d 合%d vs DC%d %s%s｜%s｜事件：%s%s" % (
         w["turn"], start_date, a.type, a.target or "", ("%s万两" % a.amount) if a.amount else "", a.actor,
         j["d20"], j["合计"], j["DC"], j["结果"], ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "",
         chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
+    if w.get("auto"): auto_mod().after_save(st, w, res, recs)
     if a.text: print_text(res)
     else: print(json.dumps(res, ensure_ascii=False, indent=1))
 
@@ -984,11 +994,16 @@ def cmd_undo(st, a):
     files = st.backups()
     if not files: print("无备份可回退"); sys.exit(1)
     cur = st.load(); f = files[-1]
+    if cur.get("auto"):  # 自动推进：空旬不可收回（--force 才撤）；被撤之旬的收件作废
+        auto_mod().lock(st, cur)
+        if cur["auto"].get("last_kind") == "tick" and not getattr(a, "force", False):
+            print("天时已过，空旬不可收回（只撤旨意，不撤空旬；确需撤回：sim.py undo --force）"); sys.exit(3)
     shutil.copy2(f, st.path); os.remove(f)
     if os.path.exists(f[:-5] + ".npz"): shutil.copy2(f[:-5] + ".npz", st.npz); os.remove(f[:-5] + ".npz")
     w = st.load()
     if not w.get("abm") and os.path.exists(st.npz): os.remove(st.npz)  # 退回到 ABM 开启之前：不留孤儿 npz（关闭时此文件本不存在）
     st.append_log("- ↩ 撤销：第%d回合 → 回到第%d回合（%s）" % (cur["turn"], w["turn"], w["date"]))
+    if cur.get("auto"): auto_mod().void_after(st, w["turn"]); auto_mod().unlock()
     print("已回退到第%d回合（%s），余备份%d份" % (w["turn"], w["date"], len(files) - 1))
 
 def cmd_init(st, a):
@@ -1051,6 +1066,7 @@ def cmd_open(st, a):
             st.append_log("- R%d %s｜开放旨意开启（默认开，存档未改）" % (w["turn"], w["date"])); print("开放旨意已开（默认）")
         return
     w = st.load(); om = open_mod(); S = sys.modules[__name__]
+    if w.get("auto"): auto_mod().lock(st, w); w = st.load(); auto_mod().pre_advance(S, w)
     if a.veto:  # 罢议：销去廷议，不推进回合（undo 可复原）
         e = ev_by_id(w, a.veto)
         if not e or e.get("src") != "open" or e.get("k") != "decide": print(json.dumps({"错误": "无此待圣裁廷议：%s" % a.veto}, ensure_ascii=False)); sys.exit(3)
@@ -1081,6 +1097,7 @@ def cmd_open(st, a):
     if mode == "confirm": w["active"].remove(e)
     seed = "%s|%d|开放|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], mode, om.cache_key(edict or a.plan or a.confirm), P["actor"])
     dice = Dice(seed); notes = []; start_date = w["date"]
+    if w.get("auto"): auto_mod().run_duties(S, w, notes, a.seed if a.seed is not None else w["seed"])
     if mode == "tingyi": j, wei, e2, ids, summ = om.open_tingyi(S, w, a, dice, notes, P, pr, edict)
     elif mode == "piaoni": j, wei, e2, ids, summ = om.open_piaoni(S, w, a, dice, notes, P, pr, edict)
     else: j, wei, e2, ids, summ = om.settle_open(S, w, a, dice, notes, P, pr, extra)
@@ -1104,6 +1121,7 @@ def cmd_open(st, a):
         res["状态"] = "待票拟"; res["唤醒"] = [n for n in (next((k for k, v in roster_map(w).items() if v[0] == "首辅·内阁"), None), wei_name(w)) if n]
     if edict: res["原旨"] = edict
     if month: res["月账"] = month
+    recs = auto_mod().post_advance(S, st, w, res, "open") if w.get("auto") else None
     st.save(w, abm_state=_ABM.get("S") if w.get("abm") else None)
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
     if mode == "piaoni":
@@ -1113,6 +1131,7 @@ def cmd_open(st, a):
         st.append_log("- R%d %s｜开放%s %s（%s）｜d20=%d 合%d vs DC%d %s%s｜%s｜事件：%s%s" % (
             w["turn"], start_date, res["开放"]["方式"], e2["t"], P["actor"], j["d20"], j["合计"], j["DC"], j["结果"],
             ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "", chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
+    if w.get("auto"): auto_mod().after_save(st, w, res, recs)
     if a.text: print_text(res)
     else: print(json.dumps(res, ensure_ascii=False, indent=1))
 
@@ -1138,7 +1157,9 @@ def build_parser(argv=None):
     sp.add_parser("status")
     p = sp.add_parser("act"); add_act_args(p)
     p = sp.add_parser("event"); p.add_argument("--seed", type=int)
-    sp.add_parser("month"); sp.add_parser("undo")
+    sp.add_parser("month"); pu = sp.add_parser("undo")
+    if "undo" in (sys.argv[1:] if argv is None else argv) and "--force" in (sys.argv[1:] if argv is None else argv):  # 只在用到时登记
+        pu.add_argument("--force", action="store_true", help="连空旬一并撤回（自动推进）")
     p = sp.add_parser("init"); p.add_argument("--force", action="store_true")
     if "--legacy" in (sys.argv[1:] if argv is None else argv):  # 只在用到时登记
         p.add_argument("--legacy", action="store_true", help="新局用旧规则（不开平衡规则）")
@@ -1161,6 +1182,8 @@ def build_parser(argv=None):
         p.add_argument("--json", action="store_true", help="结构化输出")
     if "roster" in (sys.argv[1:] if argv is None else argv) or "zh" in (sys.argv[1:] if argv is None else argv):  # Z0/Z1：同上，只在用到时登记
         zh_mod().add_parsers(sp)
+    if any(x in AUTO_WORDS for x in (sys.argv[1:] if argv is None else argv)):  # A：同上，只在用到时登记
+        auto_mod().add_parsers(sp, sys.argv[1:] if argv is None else argv)
     return ap
 
 def main():
@@ -1169,7 +1192,8 @@ def main():
     st = Store(a.world)
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
      "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance, "open": cmd_open,
-     "roster": lambda st, a: zh_mod().cmd_roster(sys.modules[__name__], st, a), "zh": lambda st, a: zh_mod().cmd_zh(sys.modules[__name__], st, a)}[a.cmd](st, a)
+     "roster": lambda st, a: zh_mod().cmd_roster(sys.modules[__name__], st, a), "zh": lambda st, a: zh_mod().cmd_zh(sys.modules[__name__], st, a),
+     **{k: (lambda k: lambda st, a: auto_mod().CMDS[k](sys.modules[__name__], st, a))(k) for k in AUTO_WORDS}}[a.cmd](st, a)
 
 if __name__ == "__main__":
     main()
