@@ -346,6 +346,7 @@ def _trial(sim, st, plan):
     try: argv = shlex.split(plan)
     except ValueError: _fail("--plan 写法不合法")
     if not argv or argv[0] not in ("act", "open"): _fail("--plan 只能是 act … 或 open --plan … 命令")
+    if any(x == "--world" or x.startswith("--world=") or x == "--seed" for x in argv): _fail("--plan 不得指定 --world/--seed")
     if argv[0] == "open" and ("--confirm" in argv or "--veto" in argv or (len(argv) > 1 and argv[1] in ("on", "off"))): _fail("--plan 不得是开关或准驳")
     d = tempfile.mkdtemp(prefix="zou-")
     try:

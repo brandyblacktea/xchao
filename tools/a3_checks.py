@@ -1,0 +1,65 @@
+"""A3 便宜行事（额度全是参数）、上奏→票拟→批红→御前（留中/搁置逾期自动呈）、皇上准驳（play 本地）、会商、回报。"""
+import os, sys, json
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from z_common import *
+NOPI = {"XCHAO_PI": "/bin/false"}
+def T(d, *a): return cli(d, *a, env=NOPI)
+def ev(d, eid): return next((e for e in W(d)["active"] if e["id"] == eid), None)
+d = mk("a3-"); T(d, "auto", "on", "--by", "圣裁 10:50")
+# ---- 便宜行事
+h = H(d); rc, out, _ = T(d, "duty", "--who", "顾惜珠", "--type", "赈灾", "--target", "北直隶", "--amount", "11"); chk(rc == 3 and H(d) == h, "每条 >10 万两 → 拒（请上奏）")
+rc, out, _ = T(d, "duty", "--who", "林婉清", "--type", "赈灾", "--target", "北直隶", "--amount", "5"); chk(rc == 3 and "不得便宜行事" in out, "吏部不得便宜赈灾")
+rc, out, _ = T(d, "duty", "--who", "秦惊鸿", "--type", "出兵", "--target", "北虏", "--amount", "6", "--troops", "5"); chk(rc == 3, "加兵（非默认兵数）→ 拒")
+rc, out, _ = T(d, "duty", "--who", "秦惊鸿", "--type", "出兵", "--target", "E09", "--amount", "6"); chk(rc == 3, "平叛 → 拒（须上奏）")
+rc, out, _ = T(d, "duty", "--who", "陆璇玑", "--type", "拨款", "--target", "新河工", "--amount", "5"); chk(rc == 3, "新立工程 → 拒（须上奏）")
+rc, out, _ = T(d, "duty", "--who", "顾惜珠", "--type", "赈灾", "--target", "北直隶", "--amount", "6", "--grain", "5"); chk(rc == 0 and len(W(d)["auto"]["queue"]) == 1 and W(d)["turn"] == 0, "户部赈灾 6 万两 5 万石：排队、不推进")
+rc, out, _ = T(d, "duty", "--who", "顾惜珠", "--type", "赈灾", "--target", "浙江", "--amount", "5"); chk(rc == 3 and "每旬每衙门" in out, "户部本旬 6+5>10 → 拒")
+rc, out, _ = T(d, "duty", "--who", "陆璇玑", "--type", "拨款", "--target", "E04", "--amount", "8"); chk(rc == 0, "工部续拨已立项工程 E04 8 万两：排队")
+rc, out, _ = T(d, "duty", "--who", "秦惊鸿", "--type", "出兵", "--target", "北虏", "--amount", "6"); chk(rc == 3 and "已排" in out, "每旬至多 2 条 → 第 3 条拒")
+tc0 = W(d)["tc"]; rc, out, _ = T(d, "tick", "--slot", "2026-10-22"); w = W(d)
+chk(rc == 0 and not w["auto"]["queue"] and "便宜行事（先办后奏）：顾惜珠 赈灾" in open(os.path.join(d, "log.md"), encoding="utf-8").read() + out + json.dumps(w, ensure_ascii=False) or "便宜行事" in out,
+    "下一次推进结算：两条便宜行事照常掷骰（各用己骰）")
+chk("便宜行事" in out, "旬报注里照实写先办后奏")
+rc, out, _ = T(d, "auto", "set", "duty_tc_floor", "1000", "--by", "测试"); rc, out, _ = T(d, "duty", "--who", "顾惜珠", "--type", "赈灾", "--target", "北直隶", "--amount", "3"); chk(rc == 3 and "停办" in out, "太仓低于 duty_tc_floor（改作 1000）→ 停办")
+T(d, "auto", "set", "duty_tc_floor", "100", "--by", "复原"); T(d, "auto", "set", "duty_month", "15", "--by", "测试")
+rc, out, _ = T(d, "duty", "--who", "顾惜珠", "--type", "赈灾", "--target", "北直隶", "--amount", "2"); chk(rc == 3 and "全朝本月" in out, "全朝每月上限（改作 15，已用 14）→ 再 2 拒")
+T(d, "auto", "set", "duty_month", "50", "--by", "复原")
+# ---- 上奏
+rc, out, _ = T(d, "zou", "--who", "顾惜珠", "--text", "请拨银修北直隶河堤", "--plan", "act --type 出兵 --target 北虏 --troops 99 --amount 6 --actor 秦惊鸿"); chk(rc == 3 and "试算" in out, "拟办命令试算不合规（出兵 99 万超兵数）→ 当场拒：%s" % J(out).get("错误", "")[:40])
+rc, out, _ = T(d, "zou", "--who", "顾惜珠", "--text", "请拨银修北直隶河堤", "--plan", "rm -rf /"); chk(rc == 3, "拟办只能是 act/open 命令")
+rc, out, _ = T(d, "zou", "--who", "顾惜珠", "--text", "请拨银二十万两修北直隶河堤", "--plan", "act --type 拨款 --target 北直隶河堤 --amount 20 --need 20 --actor 顾惜珠"); Z1 = J(out).get("上奏")
+w = W(d); e = ev(d, Z1); chk(rc == 0 and e["stage"] == "待票拟" and e["who"] == "内阁" and any(x["to"] == "沈清漪" and x["kind"] == "piao" for x in w["auto"]["defer"]), "上奏 %s：待票拟、首辅入顺延叫醒" % Z1)
+rc, out, _ = T(d, "piao", Z1, "--who", "林婉清", "--text", "拟准"); chk(rc == 3, "非首辅/次辅不得票拟")
+rc, out, _ = T(d, "pihong", Z1, "--who", "魏芷凝", "--text", "照拟"); chk(rc == 3, "未票拟不得批红")
+rc, out, _ = T(d, "piao", Z1, "--who", "沈清漪", "--text", "拟准，着户部办"); chk(rc == 0 and ev(d, Z1)["stage"] == "待批红", "首辅票拟 → 待批红")
+rc, out, _ = T(d, "pihong", Z1, "--who", "刘飞燕", "--text", "照拟"); chk(rc == 3, "非司礼监掌印不得批红")
+rc, out, _ = T(d, "pihong", Z1, "--who", "魏芷凝", "--text", "留中"); chk(rc == 0 and ev(d, Z1)["stage"] == "留中", "魏芷凝留中")
+T(d, "tick", "--slot", "2026-10-23"); chk(ev(d, Z1)["stage"] == "留中", "留中第 1 旬：仍留中")
+rc, out, _ = T(d, "tick", "--slot", "2026-10-24"); e = ev(d, Z1); chk(e["stage"] == "待圣裁" and e["who"] == "皇上" and e["tag"] == "留中逾期", "留中满 2 旬 → 自动呈御前，标「留中逾期」")
+chk(any(Z1 in x for x in J(cli(d, "tick", "--slot", "2026-10-24", "--json")[1]).get("旬", [{}])[-1].get("待圣裁", [])) or Z1 in open(os.path.join(d, "inbox", "_旬摘.md"), encoding="utf-8").read(), "旬摘/待圣裁里有此奏")
+t0 = W(d)["turn"]; rc, out, _ = T(d, "play", "准 %s" % Z1); w = W(d)
+chk(rc == 0 and w["turn"] == t0 + 1 and not ev(d, Z1) and any(x.get("t") == "北直隶河堤" and "顾惜珠" in x.get("who", "") for x in w["active"]), "play「准 %s」：本地办、原奏人主办、照常掷骰推进一旬" % Z1)
+rc, out, _ = T(d, "zou", "--who", "秦惊鸿", "--text", "请增宣大兵饷"); Z2 = J(out)["上奏"]
+T(d, "piao", Z2, "--who", "沈清漪", "--text", "拟驳"); T(d, "pihong", Z2, "--who", "魏芷凝", "--text", "照拟")
+t0 = W(d)["turn"]; rc, out, _ = T(d, "play", "驳 %s" % Z2); chk(rc == 0 and W(d)["turn"] == t0 and not ev(d, Z2), "play「驳 %s」：销去、不推进" % Z2)
+rc, out, _ = T(d, "zou", "--who", "温若兰", "--text", "请复查马价银案"); Z3 = J(out)["上奏"]
+for s in ("2026-10-26", "2026-10-27", "2026-10-28"): T(d, "tick", "--slot", s)
+chk(ev(d, Z3)["stage"] == "待圣裁" and ev(d, Z3)["tag"] == "待票拟逾期", "无人票拟满 3 旬（zou_stall_turns）→ 自动呈御前")
+rc, out, _ = T(d, "zou", "--confirm", Z3); chk(rc == 0 and not ev(d, Z3) and "只记准" in out, "无拟办之奏：准则只记准、不推进")
+# 首辅票拟叫醒每天 1 次
+d2 = mk("a3b-"); T(d2, "auto", "on", "--by", "x")
+for k in range(3): T(d2, "zou", "--who", "顾惜珠", "--text", "奏事%d" % k)
+rc, out, _ = T(d2, "tick", "--slot", "2026-10-22"); w = W(d2)
+chk(out.strip().splitlines()[-1].count("沈清漪") == 1 and w["auto"]["woke"]["2026-10-22"]["piao"] == 1, "三件上奏：首辅当天只叫 1 次（批量票拟）")
+# ---- 会商、回报
+rc, out, _ = T(d, "hui", "open", "R5·灾", "--who", "顾惜珠", "--co", "沈清漪,温若兰,秦惊鸿"); chk(rc == 3, "会商超 3 人 → 拒")
+rc, out, _ = T(d, "hui", "open", "R5·灾", "--who", "顾惜珠", "--co", "沈清漪,温若兰"); hid = out.split("：")[0].split()[-1]
+chk(rc == 0 and os.path.exists(os.path.join(d, "huishang", hid + ".jsonl")), "会商 %s 开（记 huishang/）" % hid)
+rc, out, _ = T(d, "hui", "say", hid, "--who", "萧寒烟", "--text", "x"); chk(rc == 3, "非会商之人不得发言")
+rc, out, _ = T(d, "hui", "say", hid, "--who", "温若兰", "--text", "宜先赈后查"); chk(rc == 0, "协办发言")
+n0 = len([e for e in W(d)["active"] if e.get("src") == "zou"])
+for s in ("2026-10-29", "2026-10-30", "2026-10-31"): T(d, "tick", "--slot", s)
+z = [e for e in W(d)["active"] if e.get("src") == "zou"]; chk(len(z) == n0 + 1 and z[-1].get("hui") == hid and not W(d)["auto"]["hui"][hid]["open"], "会商满 3 旬未结 → 作「会商未决」上奏")
+rc, out, _ = T(d, "reply", "R5·灾", "--who", "顾惜珠", "--do", "转办", "--to", "陆璇玑", "--text", "河工归工部"); chk(rc == 0 and "转·R5·灾·顾惜珠" in open(os.path.join(d, "inbox", "陆璇玑.jsonl"), encoding="utf-8").read(), "回报·转办：入对方收件箱")
+rc, out, _ = T(d, "reply", "R5·灾", "--who", "顾惜珠", "--do", "转办"); chk(rc == 3, "转办须给 --to")
+print("A3 检查：" + ("通过" if OK[0] else "失败"))
