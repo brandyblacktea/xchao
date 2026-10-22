@@ -153,11 +153,12 @@ def rent_of(w, s):
 def tick(sim, w, dice, notes):
     """每旬：租入 → 管理费 → 在办推进 → 租约到期 → 季结 → 年结三分。不新掷主骰；暗标出事用本旬骰。"""
     z = w["zh"]; R = z["rule"]
-    rent = sum(rent_of(w, s) for s in z["assets"])
-    if rent: z["cash"] = r1(z["cash"] + r1(rent)); _led(w, "rent", rent, "租入")
-    fee = sum(s.get("val", 0) for s in z["assets"]) * R["fee"] / 36.0
+    fr = z.setdefault("frac", {"rent": 0.0, "fee": 0.0})  # 不足一钱（0.1 万两）的零头结转下旬，不丢不凭空
+    fr["rent"] += sum(rent_of(w, s) for s in z["assets"]); rent = int(fr["rent"] * 10 + 1e-9) / 10.0; fr["rent"] = round(fr["rent"] - rent, 6)
+    if rent: z["cash"] = r1(z["cash"] + rent); _led(w, "rent", rent, "租入")
+    fr["fee"] += sum(s.get("val", 0) for s in z["assets"]) * R["fee"] / 36.0; fee = int(fr["fee"] * 10 + 1e-9) / 10.0
     if fee:
-        f = r1(min(fee, max(0.0, z["cash"]))); z["cash"] = r1(z["cash"] - f); _led(w, "cost", -f, "管理费")
+        f = r1(min(fee, max(0.0, z["cash"]))); fr["fee"] = round(fr["fee"] - f, 6); z["cash"] = r1(z["cash"] - f); _led(w, "cost", -f, "管理费")
     for q in list(z["pipe"]):
         q["p"] = min(100, round(q["p"] + 100.0 / q["turns"] * (1 if q.get("open") else R["dark_speed"]), 1))
         if not q.get("open") and dice.r.random() < R["dark_risk"]:
