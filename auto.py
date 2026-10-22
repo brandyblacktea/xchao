@@ -24,6 +24,8 @@ CFG_SPEC = {
     "liuzhong_turns": (2, 1, 36, "司礼监留中几旬后自动呈御前"),
     "zou_stall_turns": (3, 1, 36, "上奏几旬未票拟/批红即自动呈御前"),
     "zou_due": (6, 1, 36, "呈到御前后的圣裁期限（旬）"),
+    "zou_per_xun": (2, 1, 20, "每旬最多新进几件上奏（超出顺延到下一旬，按先后）"),
+    "zou_merge": (1, 0, 1, "同类上奏合并成一件（1=合并：同类且尚在待票拟或顺延中者并入；0=不合并）"),
     "hui_max": (3, 2, 6, "会商最多几人（含主办）"),
     "hui_turns": (3, 1, 36, "会商最长几旬，到期未结即作「会商未决」上奏"),
     "inbox_lines": (8, 1, 50, "inbox 每次最多显示几条"),
@@ -365,6 +367,7 @@ def zou_present(sim, w, e, tag):
     e["who"] = "皇上"; e["stage"] = "待圣裁"; e["due"] = int(w["auto"]["cfg"]["zou_due"]); e["tag"] = tag
 def zou_timers(sim, w, notes):
     C = w["auto"]["cfg"]; t = w["turn"]
+    zou_release(sim, w, notes)
     for e in w["active"]:
         if e.get("src") != "zou" or e.get("stage") == "待圣裁": continue
         if e.get("stage") == "留中" and t - e.get("lz", t) >= C["liuzhong_turns"]:
@@ -373,8 +376,53 @@ def zou_timers(sim, w, notes):
             zou_present(sim, w, e, e["stage"] + "逾期"); notes.append("%s %s %s逾%d旬，自动呈御前" % (e["id"], e["t"], e["stage"], C["zou_stall_turns"]))
     for hid, h in list(w["auto"]["hui"].items()):
         if h.get("open") and t - h["t0"] >= C["hui_turns"]:
-            h["open"] = 0; e = _new_zou(sim, w, h["lead"], "会商未决：" + h.get("ref", hid), None, hui=hid)
-            notes.append("会商 %s 满%d旬未结，作「会商未决」上奏 %s" % (hid, C["hui_turns"], e["id"]))
+            h["open"] = 0; how, e = zou_gate(sim, w, h["lead"], "会商未决：" + h.get("ref", hid), None, hui=hid)
+            notes.append("会商 %s 满%d旬未结，作「会商未决」上奏（%s %s）" % (hid, C["hui_turns"], how, e.get("id", "下一旬")))
+_RID = re.compile(r"R\d+·([^\s·：:，,；;）)]+)")
+def zou_kind(kind, text, hui=None):
+    """上奏的「类」：--kind 明写者为准；否则取奏文里所引收件箱事项（R12·民变·浙江 → 民变）；会商未决自成一类；都没有则不归类、不合并。"""
+    if kind: return kind.strip()
+    if hui: return "会商未决"
+    m = _RID.search(text or "")
+    return m.group(1) if m else None
+def _zcfg(w, k): return w["auto"]["cfg"].get(k, CFG_SPEC[k][0])
+def zou_gate(sim, w, who, text, plan, kind=None, hui=None):
+    """所有上奏的总闸：同类合并 → 每旬上限 → 新立。返回 (状态, 事项或排队记录)。状态：新立/并入/顺延。"""
+    A = w["auto"]; t = w["turn"]; zq = A.setdefault("zq", []); zn = A.setdefault("zn", {})
+    kd = zou_kind(kind, text, hui)
+    item = {"who": who, "text": text[:300], "plan": plan, "kind": kd, "hui": hui, "t": t}
+    if kd and int(_zcfg(w, "zou_merge")):
+        e = next((e for e in w["active"] if e.get("src") == "zou" and e.get("kind") == kd and e.get("stage") == "待票拟"
+                  and not (plan and e.get("plan"))), None)
+        if e:
+            e.setdefault("merged", []).append({k: item[k] for k in ("who", "text", "plan", "t")})
+            e["text"] = (e["text"] + "；又%s奏：%s" % (who, text))[:600]
+            if plan and not e.get("plan"): e["plan"] = plan; e["by"] = who
+            e["t"] = ("奏·%s（并%d）" % (kd, 1 + len(e["merged"])))[:14]
+            return "并入", e
+        q = next((q for q in zq if q.get("kind") == kd and not (plan and q.get("plan"))), None)
+        if q:
+            q.setdefault("merged", []).append({k: item[k] for k in ("who", "text", "plan", "t")})
+            if plan and not q.get("plan"): q["plan"] = plan; q["who"] = who
+            return "并入顺延", q
+    if zn.get(str(t), 0) >= int(_zcfg(w, "zou_per_xun")):
+        zq.append(item); return "顺延", item
+    zn[str(t)] = zn.get(str(t), 0) + 1
+    for k in [k for k in zn if int(k) < t - 36]: zn.pop(k)
+    e = _new_zou(sim, w, who, text, plan, hui=hui)
+    if kd: e["kind"] = kd
+    return "新立", e
+def zou_release(sim, w, notes):
+    """新一旬开头：顺延的上奏按先后放行，至多 zou_per_xun 件。"""
+    zq = w["auto"].get("zq") or []
+    while zq and w["auto"].setdefault("zn", {}).get(str(w["turn"]), 0) < int(_zcfg(w, "zou_per_xun")):
+        q = zq.pop(0); w["auto"]["zn"][str(w["turn"])] = w["auto"]["zn"].get(str(w["turn"]), 0) + 1
+        text = q["text"] + "".join("；又%s奏：%s" % (m["who"], m["text"]) for m in q.get("merged", []))
+        e = _new_zou(sim, w, q["who"], text, q.get("plan"), hui=q.get("hui"))
+        if q.get("kind"): e["kind"] = q["kind"]
+        if q.get("merged"): e["merged"] = q["merged"]; e["t"] = ("奏·%s（并%d）" % (q["kind"], 1 + len(q["merged"])))[:14]
+        notes.append("E上奏顺延放行 %s %s（第%d回合所奏）" % (e["id"], e["t"], q["t"]))
+    if zq: notes.append("E上奏仍顺延 %d 件（每旬上限 %d）" % (len(zq), int(_zcfg(w, "zou_per_xun"))))
 def _new_zou(sim, w, who, text, plan, hui=None):
     e = sim.new_ev(w, t=("奏·" + text)[:14], who="内阁", k="decide", src="zou", by=who, text=text[:300], plan=plan, stage="待票拟",
                    t0=w["turn"], due=int(w["auto"]["cfg"]["zou_due"]) + int(w["auto"]["cfg"]["zou_stall_turns"]), p=0, r=0)
@@ -416,9 +464,14 @@ def cmd_zou(sim, st, a):
     if a.plan:
         _trial(sim, st, a.plan); plan = a.plan
         w = st.load()
-    e = _new_zou(sim, w, who, a.text.strip(), plan)
-    st.save(w); st.append_log("- R%d %s｜上奏 %s %s（%s%s）→ 待内阁票拟" % (w["turn"], w["date"], e["id"], e["t"], who, "；附拟办命令" if plan else "")); unlock()
-    print(json.dumps({"回合": w["turn"], "上奏": e["id"], "题": e["t"], "状态": "待票拟", "拟办": plan}, ensure_ascii=False, indent=1))
+    how, e = zou_gate(sim, w, who, a.text.strip(), plan, kind=a.kind)
+    eid = e.get("id"); st.save(w)
+    if how == "新立": st.append_log("- R%d %s｜上奏 %s %s（%s%s）→ 待内阁票拟" % (w["turn"], w["date"], eid, e["t"], who, "；附拟办命令" if plan else ""))
+    elif how == "并入": st.append_log("- R%d %s｜上奏并入 %s %s（%s 同类合并）" % (w["turn"], w["date"], eid, e["t"], who))
+    else: st.append_log("- R%d %s｜上奏%s（%s；本旬已满 %d 件，下一旬放行）" % (w["turn"], w["date"], how, who, int(_zcfg(w, "zou_per_xun"))))
+    unlock()
+    print(json.dumps({"回合": w["turn"], "上奏": eid, "题": e.get("t") or ("奏·" + (e.get("kind") or e["text"]))[:14], "状态": {"新立": "待票拟", "并入": "并入同类 %s" % eid}.get(how, how + "到下一旬"),
+                      "类": e.get("kind"), "拟办": plan}, ensure_ascii=False, indent=1))
 _PENDING = {}
 def pre_advance(sim, w):
     """act/open 读档之后：准奏的那件先销去（与本次结算同一份存档、同一次备份）。"""
@@ -660,7 +713,7 @@ def cmd_auto(sim, st, a):
         if not w.get("auto"): print(json.dumps({"自动推进": "关", "存有旧设": bool(w.get("auto_saved"))}, ensure_ascii=False)); return
         A = w["auto"]
         print(json.dumps({"自动推进": "开", "参数": {k: {"值": A["cfg"][k], "说明": CFG_SPEC[k][3]} for k in CFG_SPEC}, "路由": A["route"],
-                          "排队": A["queue"], "顺延": A["defer"], "上次推进": A["last_adv"], "改动": A["cfg_log"][-10:]}, ensure_ascii=False, indent=1)); return
+                          "排队": A["queue"], "顺延": A["defer"], "上奏顺延": A.get("zq", []), "上次推进": A["last_adv"], "改动": A["cfg_log"][-10:]}, ensure_ascii=False, indent=1)); return
     by = _need_by(a)
     if op == "on":
         if w.get("auto"): _fail("自动推进已开")
@@ -718,7 +771,7 @@ def add_parsers(sp, argv):
         p.add_argument("--co"); p.add_argument("--text")
     if "zou" in argv:
         p = sp.add_parser("zou"); p.add_argument("--who"); p.add_argument("--text"); p.add_argument("--plan"); p.add_argument("--confirm"); p.add_argument("--veto")
-        p.add_argument("--note")
+        p.add_argument("--note"); p.add_argument("--kind")
     if "piao" in argv or "pihong" in argv:
         for nm in ("piao", "pihong"):
             if nm in argv:

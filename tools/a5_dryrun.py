@@ -55,6 +55,9 @@ for abm, seed, sc in [(x, y, "常") for x in (True, False) for y in (1, 2, 3)] +
                     st["liuzhong_due"] += e.get("tag") == "留中逾期"; rc, o, _ = T(d, "play", "准 %s" % e["id"]); st["zhun"] += rc == 0
         w = W(d); s = w["auto"]["spent"]
         if s.get("all", 0) > w["auto"]["cfg"]["duty_month"] + 1e-9: bad.append("月额超 %s" % s)
+        for kx, v in (w["auto"].get("zn") or {}).items():
+            if v > w["auto"]["cfg"]["zou_per_xun"]: bad.append("旬上奏超 %s %s" % (kx, v))
+        st["zou_new_max_xun"] = max((w["auto"].get("zn") or {"_": 0}).values()); st["zou_left"] = len(w["auto"].get("zq") or [])
         for kx, v in (s.get("xun") or {}).items():
             if v > w["auto"]["cfg"]["duty_xun_org"] + 1e-9: bad.append("旬衙门额超 %s %s" % (kx, v))
         pu = os.path.join(d, "pi_usage.jsonl"); st["calls"] = sum(1 for _ in open(pu)) if os.path.exists(pu) else 0
