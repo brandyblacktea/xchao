@@ -658,6 +658,7 @@ def settle(w, dice, notes):
                 else:
                     if e.get("fund"): w["acc"]["loss"] = r1(w["acc"]["loss"] + e["fund"])
                     notes.append("%s %s 逾期两月，工程搁置，已拨%.1f万两付诸东流" % (e["id"], e["t"], e.get("fund", 0)))
+    if any(e.get("src") == "open" for e in w["active"]): open_mod().tick(sys.modules[__name__], w, notes)  # 开放事项/政令（无则不导入）
     if ab is not None: abm_writeback(w, ab, notes)  # ABM：人口外流、民变立案/加势
     close_events(w, notes)
     recompute_minxin(w)
@@ -793,6 +794,11 @@ def pending(w):
 # ---------------- 社会模拟层（ABM）钩子：关闭时一概不走 ----------------
 _ABM = {}  # 本进程内：{"mod": socsim 模块, "S": 户级状态}
 
+def open_mod():
+    if HERE not in sys.path: sys.path.insert(0, HERE)
+    import openedict  # 惰性导入：只有开放旨意/开放事项才用
+    return openedict
+
 def abm_mod():
     if "mod" not in _ABM:
         sys.path.insert(0, HERE)
@@ -870,6 +876,10 @@ def cmd_status(st, a):
         pol = w["abm"].get("pol") or {}
         if pol: X.append("政令：" + "，".join("%s%g（%s）" % (k, v["v"], "余%d旬" % v["t"] if v["t"] > 0 else "常行") for k, v in pol.items()))
     if w.get("bal"): X.append("平衡规则：开")
+    op = [e for e in w["active"] if e.get("src") == "open"]
+    if op: X.append("开放：" + "；".join("%s %s（%s）" % (e["id"], e["t"], {"project": "事项%d%%·已付%.0f/%d" % (e["p"], e.get("fund", 0), e.get("cost", 0)),
+                                                         "decree": "政令余%d旬·维持%.1f/旬" % (e["due"], e.get("upkeep", 0)), "decide": "廷议待圣裁"}.get(e["k"], e["k"])) for e in op))
+    if w.get("open_off"): X.append("开放旨意：关")
     if X: print("\n".join(X))
 
 def cmd_act(st, a):
@@ -992,6 +1002,65 @@ def cmd_policy(st, a):
     st.append_log("- R%d %s｜政令：%s" % (w["turn"], w["date"], msg))
     print(json.dumps({"回合": w["turn"], "政令": msg, "在行": w["abm"].get("pol", {})}, ensure_ascii=False, indent=1))
 
+def cmd_open(st, a):
+    """开放旨意：--plan 原语JSON（模型只给档位）/ --confirm 廷议id；open on|off 开关（默认开）。"""
+    if a.state:
+        w = st.load()
+        if a.state == "off":
+            if w.get("open_off"): print("开放旨意已关"); return
+            w["open_off"] = 1; st.save(w); st.append_log("- R%d %s｜开放旨意关闭" % (w["turn"], w["date"])); print("开放旨意已关闭（undo 可复原）")
+        elif w.get("open_off"):
+            w.pop("open_off"); st.save(w); st.append_log("- R%d %s｜开放旨意开启" % (w["turn"], w["date"])); print("开放旨意已开启（undo 可复原）")
+        else:
+            st.append_log("- R%d %s｜开放旨意开启（默认开，存档未改）" % (w["turn"], w["date"])); print("开放旨意已开（默认）")
+        return
+    w = st.load(); om = open_mod(); S = sys.modules[__name__]
+    if w.get("open_off"): print(json.dumps({"错误": "开放旨意已关（sim.py open on 开启）"}, ensure_ascii=False)); sys.exit(3)
+    edict = a.note or ""; extra = None
+    try:
+        if a.confirm:
+            e = ev_by_id(w, a.confirm)
+            if not e or e.get("src") != "open" or e.get("k") != "decide": raise om.OpenError("无此待圣裁廷议：%s" % a.confirm)
+            P = e["plan"]; edict = edict or e.get("edict", "")
+            om.cards(w, P); pr = om.price(S, w, P); extra = {"廷议": e["tdc"]}; mode = "confirm"
+        else:
+            if not a.plan: raise om.OpenError("须给 --plan 或 --confirm")
+            P = om.validate(S, w, json.loads(a.plan), edict); om.cards(w, P); pr = om.price(S, w, P)
+            mode = "tingyi" if P["tier"] >= 3 else "do"
+    except om.OpenError as ex:
+        print(json.dumps({"错误": str(ex)}, ensure_ascii=False)); sys.exit(3)
+    except ValueError:
+        print(json.dumps({"错误": "--plan 不是合法 JSON"}, ensure_ascii=False)); sys.exit(3)
+    before = flatten(w)
+    if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
+    if mode == "confirm": w["active"].remove(e)
+    seed = "%s|%d|开放|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], mode, om.cache_key(edict or a.plan or a.confirm), P["actor"])
+    dice = Dice(seed); notes = []; start_date = w["date"]
+    if mode == "tingyi": j, wei, e2, ids, summ = om.open_tingyi(S, w, a, dice, notes, P, pr, edict)
+    else: j, wei, e2, ids, summ = om.settle_open(S, w, a, dice, notes, P, pr, extra)
+    close_events(w, notes)
+    led = settle(w, dice, notes)
+    ev = random_event(w, dice, notes)
+    forced = forced_events(w, dice, notes)
+    w["turn"] += 1
+    w["date"], _ = date_of(w["turn"])
+    month = month_report(w, date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
+    recompute_minxin(w)
+    after = flatten(w)
+    wake = [P["actor"]] + (["魏芷凝"] if wei.get("唤醒") else [])
+    res = {"回合": w["turn"], "旬": start_date, "下旬": w["date"], "旨": "开放·%s" % e2["t"], "主办": P["actor"], "判定": j, "魏芷凝": wei,
+           "账": led, "变化": diff(before, after), "随机事件": ev, "必发": forced, "注": notes, "唤醒": wake, "待圣裁": pending(w),
+           "骰": dice.log, "主项": ids, "开放": dict(summ, 方式={"do": "施行", "tingyi": "廷议", "confirm": "准行"}[mode])}
+    if edict: res["原旨"] = edict
+    if month: res["月账"] = month
+    st.save(w, abm_state=_ABM.get("S") if w.get("abm") else None)
+    chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
+    st.append_log("- R%d %s｜开放%s %s（%s）｜d20=%d 合%d vs DC%d %s%s｜%s｜事件：%s%s" % (
+        w["turn"], start_date, res["开放"]["方式"], e2["t"], P["actor"], j["d20"], j["合计"], j["DC"], j["结果"],
+        ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "", chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
+    if a.text: print_text(res)
+    else: print(json.dumps(res, ensure_ascii=False, indent=1))
+
 def cmd_balance(st, a):
     """P4 平衡规则开关（新局默认开；off 回到旧规则，逐字节同 P4 前）：民心敏感税入、叛乱生灭与势极后果、查案经费、待圣裁久悬了结、丰年不复利、北虏≥70 不漂移。"""
     w = st.load()
@@ -1027,6 +1096,11 @@ def build_parser(argv=None):
         p.add_argument("--clear", help="如 加派:北直隶"); p.add_argument("--turns", type=int, help="持续旬数，-1=直到取消")
     if "balance" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
         p = sp.add_parser("balance", help="P4 平衡规则开关（试验）"); p.add_argument("state", choices=["on", "off"])
+    if "open" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
+        p = sp.add_parser("open", help="开放旨意（原语+档位，程序定数结算）；open on|off 开关")
+        p.add_argument("state", nargs="?", choices=["on", "off"]); p.add_argument("--plan", help="原语 JSON（只给档位）")
+        p.add_argument("--confirm", help="准行廷议：待圣裁 id"); p.add_argument("--note", help="原旨")
+        p.add_argument("--seed", type=int); p.add_argument("--text", action="store_true")
     if "play" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
         p = sp.add_parser("play", help="以皇上原话下旨（模型解析+本地结算+模型写旬报）"); p.add_argument("edict")
         p.add_argument("--json", action="store_true", help="结构化输出")
@@ -1037,7 +1111,7 @@ def main():
     a = ap.parse_args()
     st = Store(a.world)
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
-     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance}[a.cmd](st, a)
+     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance, "open": cmd_open}[a.cmd](st, a)
 
 if __name__ == "__main__":
     main()
