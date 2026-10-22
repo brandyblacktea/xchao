@@ -382,7 +382,7 @@ def open_parse(sim, st, w, edict, usage, out):
             return plan
         except om.OpenError as e:
             hint = str(e)
-            if any(x in str(e) for x in ("世外", "无白得", "至多", "已在办")): raise PlayError(str(e))  # 规矩性拒办：不再重拆
+            if any(x in str(e) for x in ("世外", "白得之利", "至多", "已在办")): raise PlayError(str(e))  # 规矩性拒办：不再重拆
     raise PlayError("开放旨意拆解不合规：%s" % hint)
 
 class ModelDown(PlayError):

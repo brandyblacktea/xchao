@@ -1015,6 +1015,12 @@ def cmd_open(st, a):
             st.append_log("- R%d %s｜开放旨意开启（默认开，存档未改）" % (w["turn"], w["date"])); print("开放旨意已开（默认）")
         return
     w = st.load(); om = open_mod(); S = sys.modules[__name__]
+    if a.veto:  # 罢议：销去廷议，不推进回合（undo 可复原）
+        e = ev_by_id(w, a.veto)
+        if not e or e.get("src") != "open" or e.get("k") != "decide": print(json.dumps({"错误": "无此待圣裁廷议：%s" % a.veto}, ensure_ascii=False)); sys.exit(3)
+        w["active"].remove(e); eff(w, "dang", 1); st.save(w)
+        st.append_log("- R%d %s｜罢议 %s %s" % (w["turn"], w["date"], e["id"], e["t"]))
+        print("已罢议：%s %s（党争+1；不推进回合，undo 可复原）" % (e["id"], e["t"])); return
     if w.get("open_off"): print(json.dumps({"错误": "开放旨意已关（sim.py open on 开启）"}, ensure_ascii=False)); sys.exit(3)
     edict = a.note or ""; extra = None
     try:
@@ -1100,7 +1106,7 @@ def build_parser(argv=None):
     if "open" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
         p = sp.add_parser("open", help="开放旨意（原语+档位，程序定数结算）；open on|off 开关")
         p.add_argument("state", nargs="?", choices=["on", "off"]); p.add_argument("--plan", help="原语 JSON（只给档位）")
-        p.add_argument("--confirm", help="准行廷议：待圣裁 id"); p.add_argument("--note", help="原旨")
+        p.add_argument("--confirm", help="准行廷议：待圣裁 id"); p.add_argument("--veto", help="罢议：待圣裁 id"); p.add_argument("--note", help="原旨")
         p.add_argument("--seed", type=int); p.add_argument("--text", action="store_true")
     if "play" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
         p = sp.add_parser("play", help="以皇上原话下旨（模型解析+本地结算+模型写旬报）"); p.add_argument("edict")

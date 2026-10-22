@@ -31,6 +31,7 @@ KEYMAP = {"民心": "min", "税": "tax", "人口": "pop", "存粮": "pgrain", "�
 FORBID = ("太仓", "内帑", "太仓粮", "银", "粮", "兵", "tc", "nt", "grain", "army")
 WORLDLY = ("点石成金", "长生", "不死", "成仙", "呼风唤雨", "撒豆成兵", "死而复生", "起死回生", "移山", "炼丹求仙", "天降")
 OTHER_PROVS = ("福建", "广东", "广西", "南直隶", "南京", "江南", "山西", "陕西", "湖广", "江西", "四川", "云南", "贵州", "河南", "山东", "辽东", "闽", "粤", "全国各省")
+NOFREE_RE = re.compile(r"不费|无需|无须|不遣|不行一政|空言|不劳|免费|零两|分文|一钱不|一文不|凭空|自行充|自足|一夕|无中生有|不出钱|不花|不动帑|不费国帑")
 OPS = ("spend", "adj", "project", "decree", "favor", "reject", "story")
 
 class OpenError(Exception):
@@ -148,12 +149,8 @@ def validate(sim, w, plan, edict=""):
             if op == "spend":
                 src = o.get("src") or "太仓"
                 if src not in ("太仓", "内帑", "太仓粮"): raise OpenError("spend 来源须为 太仓/内帑/太仓粮")
-                amt = o.get("amt")
-                if amt not in (None, ""):
-                    amt = float(amt)
-                    if not 0 < amt <= 1000: raise OpenError("spend 数额须在 0–1000 万")
-                    if edict and not _amt_in_edict(sim, amt, edict): raise OpenError("数额 %g 不见于原旨（模型不得自定钱数）" % amt)
-                else: amt = None
+                amt = _amt(sim, o.get("amt"), edict)
+                if amt is not None and not 0 < amt <= 1000: raise OpenError("spend 数额须在 0–1000 万")
                 out["spend"].append({"src": src, "amt": amt})
             elif op in ("adj", "favor"):
                 if op == "favor":
@@ -183,6 +180,7 @@ def validate(sim, w, plan, edict=""):
                 out["story"] = True
         except (TypeError, ValueError):
             raise OpenError("原语字段不合法：%s" % json.dumps(o, ensure_ascii=False)[:60])
+    out["nocost"] = bool(edict and NOFREE_RE.search(edict))  # 圣意明言不出代价
     for k in list(out["adj"]):
         out["adj"][k] = max(-KEY_CAP, min(KEY_CAP, out["adj"][k]))
     if out["story"] and not out["projects"] and not out["spend"]:  # 纯礼仪也须实花：按小档礼仪事项记代价
@@ -190,6 +188,23 @@ def validate(sim, w, plan, edict=""):
     if not (out["adj"] or out["projects"] or out["decrees"] or out["spend"]):
         raise OpenError("此旨无可施行之项" + ("：" + "；".join(out["dropped"][:2]) if out["dropped"] else ""))
     return out
+
+def _amt(sim, a, edict):
+    """spend 数额 → 万两。只认原旨里明说的数：「1」「10000」（两）「二两」「1万两」都对照原旨；对不上即拒（模型不得自定钱数）。"""
+    if a in (None, ""): return None
+    import play
+    s = play.normalize(str(a)) if isinstance(a, str) else str(a)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(万)?\s*(两|文|石)?", s)
+    if not m: raise OpenError("spend 数额不合法：%s" % a)
+    v = float(m.group(1)); unit = m.group(2), m.group(3)
+    if not unit[0] and not unit[1] and edict:  # 裸数：看原旨里这个数后面跟的是「万」还是「两」
+        ne = play.normalize(edict); num = m.group(1).rstrip("0").rstrip(".") if "." in m.group(1) else m.group(1)
+        if re.search(r"(?<![\d.])%s两" % re.escape(num), ne) and not re.search(r"(?<![\d.])%s万" % re.escape(num), ne): unit = (None, "两")
+    cands = [v] if unit[0] else ([v / 10000.0] if unit[1] == "两" else [v / 1e7] if unit[1] == "文" else [v, v / 10000.0])
+    for c in cands:
+        if c > 0 and (not edict or _amt_in_edict(sim, c, edict) or (c < 1 and _amt_in_edict(sim, c * 10000, edict))):
+            return round(c, 4)
+    raise OpenError("数额 %s 不见于原旨（模型不得自定钱数）" % a)
 
 def _amt_in_edict(sim, amt, edict):
     try:
@@ -235,6 +250,7 @@ def price(sim, w, P):
             else: cost += x
     factor = 1.0; verdict = "足"
     if benefit > 0 and cost <= 0: raise OpenError("此旨只有好处而无任何代价，天下无白得之利，不予施行")
+    if P.get("nocost") and (benefit > 0 or P["projects"] or P["decrees"]): raise OpenError("圣意明言不出代价，而天下无白得之利，不予施行")
     if benefit > CONSERVE * cost: factor = round(CONSERVE * cost / benefit, 2); verdict = "折"
     # 递减：同类开放旨意 6 旬内重复
     sig = signature(P); k = sum(1 for h in w.get("openh", []) if h["sig"] == sig and w["turn"] - h["turn"] < REPEAT_WIN)
