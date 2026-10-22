@@ -278,7 +278,8 @@ def settle_open(sim, w, a, dice, notes, P, pr, extra_dc=None):
         for k, v in p["done"]:
             done[k] = done.get(k, 0) + (round(v * f, 1) if is_benefit(k, v) else v)
         done = {k: (round(v, 1) if k.startswith("tax:") else int(round(v))) for k, v in done.items() if abs(v) >= 0.5 or k.startswith("tax:")}
-        e = sim.new_ev(w, t=p["name"], who=P["actor"], k="project", due=p["turns"], p=0, r=0, cost=p["need"], fund=sim.r1(share),
+        due = int(-(-p["turns"] // m)) if m > 0 else p["turns"]  # 办得不顺（败，进度减半）则期限相应放宽；钱不到位仍会搁置
+        e = sim.new_ev(w, t=p["name"], who=P["actor"], k="project", due=due, p=0, r=0, cost=p["need"], fund=sim.r1(share),
                        src="open", om=m, turns=p["turns"], pf=0.0, done=done,
                        per=[[k, round(v * LIFE_MULT / p["turns"], 3), 0.0] for k, v in p["per"]])
         ids.append(e["id"]); notes.append("立项 %s %s（所需%d万两，%d旬；已付%.1f）" % (e["id"], p["name"], p["need"], p["turns"], share))

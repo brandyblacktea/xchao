@@ -1022,7 +1022,8 @@ def cmd_open(st, a):
             e = ev_by_id(w, a.confirm)
             if not e or e.get("src") != "open" or e.get("k") != "decide": raise om.OpenError("无此待圣裁廷议：%s" % a.confirm)
             P = e["plan"]; edict = edict or e.get("edict", "")
-            om.cards(w, P); pr = om.price(S, w, P); extra = {"廷议": e["tdc"]}; mode = "confirm"
+            om.cards(w, P); pr = om.price(S, w, P); mode = "confirm"
+            extra = {"廷议": max(8, min(20, pr["dc"] + e["tdc"])) - pr["dc"]}  # 廷议增减后仍夹在 8–20
         else:
             if not a.plan: raise om.OpenError("须给 --plan 或 --confirm")
             P = om.validate(S, w, json.loads(a.plan), edict); om.cards(w, P); pr = om.price(S, w, P)
