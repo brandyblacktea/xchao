@@ -144,9 +144,9 @@ def _jq(w, prov):
     return 0.7 + p["min"] / 200.0
 def rent_of(w, s):
     z = w["zh"]; R = z["rule"]; lease = next((l for l in z["leases"] if l["asset"] == s["id"]), None); jq = _jq(w, s.get("prov", "北直隶"))
-    if s.get("abm") and w.get("abm") and R["zh_frac"] > 0: base = 0.0  # 清单皇庄 × ABM：待 10/25 清单接线（接口留空）
-    elif s.get("mu") and R["mu_rent"] > 0: base = s["mu"] * R["mu_rent"]  # 万亩 × 两/亩 = 万两/年
-    else: base = s.get("val", 0) * R["yield"]
+    if s.get("src") == "10/25清单":  # 清单资产：只按亩租（mu_rent，未定=0）收；不按估值×收益率，免得一纸清单凭空生银
+        base = 0.0 if (s.get("abm") and w.get("abm") and R["zh_frac"] > 0) else s.get("mu", 0) * R["mu_rent"]  # ABM 庄田切租：接口留空，待清单
+    else: base = s.get("val", 0) * R["yield"]  # 竞拍置产（已实付估值）：按收益率
     if lease: return (lease["base"] + lease["share"] * base * jq) / 36.0
     return base * jq / 36.0
 
