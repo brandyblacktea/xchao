@@ -9,15 +9,16 @@ interface Mile { label: string; who: string; text: string; state: string }
 interface Pend { who: string; text: string; since: string }
 interface Matter { id: string; title: string; who: string; progress: number; due: number }
 interface Clause { who: string; field: string; text: string; updated: string }
+interface Ruling { date: string; text: string }
 interface NtPoint { turn: number; nt: number }
 interface Fund {
   takenAt: string; turn: number; date: string; summary: string; tiles: Tile[]; people: Person[];
   estates: Estate[]; e02Frac: number | null; charter: Charter[]; timeline: Mile[]; pending: Pend[];
-  matters: Matter[]; clauses: Clause[]; ntHistory: NtPoint[]; sources: string[]; missing: string[]; huangchan: string;
+  matters: Matter[]; clauses: Clause[]; ntHistory: NtPoint[]; sources: string[]; missing: string[]; huangchan: string; rulings: Ruling[];
 }
 
 const DATA: Fund = {
- "takenAt": "2026-10-22 10:08 (UTC+8 上海)",
+ "takenAt": "2026-10-22 10:14 (UTC+8 上海)",
  "turn": 0,
  "date": "嘉靖元年正月上旬",
  "summary": "内帑皇产总会（皇家基金会）：内帑 150.0 万两（模拟值），资产总表：待10/25刘飞燕皇庄/皇店清单。下面是班子分工、章程、日程和模拟里的庄田估算。",
@@ -316,12 +317,6 @@ const DATA: Fund = {
   {
    "who": "沈清漪",
    "field": "新旨",
-   "text": "户部协理管账，稽核院年审",
-   "updated": "10/18"
-  },
-  {
-   "who": "沈清漪",
-   "field": "新旨",
    "text": "章程并入10/28方案",
    "updated": "10/18"
   },
@@ -411,7 +406,33 @@ const DATA: Fund = {
   "预算、分红、季报数字：无（只有规矩：盈余三分、季报张榜）",
   "陆清晏、沈知微、林知夏 无各自状态文件"
  ],
- "huangchan": "待10/25刘飞燕皇庄/皇店清单"
+ "huangchan": "待10/25刘飞燕皇庄/皇店清单",
+ "rulings": [
+  {
+   "date": "10/22",
+   "text": "户部不共管总会账；只有双方合投的账可以互查。沈清漪 10/18 所记「户部协理管账」作废。"
+  },
+  {
+   "date": "10/22",
+   "text": "年度盈余三分：内帑 4、再投资 4、储备 2，按年分红。"
+  },
+  {
+   "date": "10/22",
+   "text": "内帑注资总会不算「动内帑」，内廷势力不扣。"
+  },
+  {
+   "date": "10/22",
+   "text": "大额支出贵妃加签门槛：5 万两。"
+  },
+  {
+   "date": "10/22",
+   "text": "林知夏、温婉宁入名册；10/25 清单到前不挂暂定皇庄。"
+  },
+  {
+   "date": "10/22",
+   "text": "以上比例与门槛，日后按董事会决议调整。"
+  }
+ ]
 };
 
 export default function App() {
@@ -432,6 +453,12 @@ export default function App() {
           ))}
         </Grid>
       </Section>
+
+      {D.rulings.length > 0 ? (
+        <Section heading="定规（皇上圣裁，日后按董事会决议调整）">
+          <Table columns={["日期", "规矩"]} rows={D.rulings.map((r: Ruling) => [r.date, r.text])} />
+        </Section>
+      ) : null}
 
       {D.ntHistory.length >= 2 ? (
         <Section heading="内帑走势（万两）">

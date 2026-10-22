@@ -162,6 +162,18 @@ def estates(copy, w):
     return {"rows": rows, "e02_frac": float(ss.par("e02_frac")) if "e02_frac" in ss.PARAM else None}
 
 
+# 皇上直接定的规矩（2026-10-22）；以后改动以董事会决议为准，改这里即可。
+RULINGS = [
+    {"date": "10/22", "text": "户部不共管总会账；只有双方合投的账可以互查。沈清漪 10/18 所记「户部协理管账」作废。"},
+    {"date": "10/22", "text": "年度盈余三分：内帑 4、再投资 4、储备 2，按年分红。"},
+    {"date": "10/22", "text": "内帑注资总会不算「动内帑」，内廷势力不扣。"},
+    {"date": "10/22", "text": "大额支出贵妃加签门槛：5 万两。"},
+    {"date": "10/22", "text": "林知夏、温婉宁入名册；10/25 清单到前不挂暂定皇庄。"},
+    {"date": "10/22", "text": "以上比例与门槛，日后按董事会决议调整。"},
+]
+SUPERSEDED = ("户部协理",)
+
+
 def extract(status=STATUS, sim=SIM, copy=COPY):
     taken = datetime.datetime.now(TZ)
     os.makedirs(copy, exist_ok=True)
@@ -170,6 +182,8 @@ def extract(status=STATUS, sim=SIM, copy=COPY):
     sc = os.path.join(copy, "sim")
     w = json.load(open(os.path.join(sc, "world.json"), encoding="utf-8"))
     files, clauses, timeline, charter, pending = scan_status(os.path.join(copy, "status"))
+    _ok = lambda x: not any(k in x.get("text", "") for k in SUPERSEDED)
+    clauses = [c for c in clauses if _ok(c)]; timeline = [t for t in timeline if _ok(t)]; pending = [q for q in pending if _ok(q)]
     missing = []
     est = None
     if w.get("abm"):
@@ -196,7 +210,7 @@ def extract(status=STATUS, sim=SIM, copy=COPY):
                 "neiwan_strength": w.get("fac", {}).get("neiwan"), "huangchan": huang, "matters": matters,
                 "neitang_history": [{"turn": t, "nt": v} for t, v in sorted(hist.items())], "note": w.get("_note")},
         "estates": est, "people": PEOPLE, "charter": charter, "timeline": timeline, "pending": pending,
-        "clauses": clauses, "files": files, "missing": missing,
+        "clauses": clauses, "files": files, "missing": missing, "rulings": RULINGS,
     }
 
 
@@ -212,11 +226,12 @@ interface Mile { label: string; who: string; text: string; state: string }
 interface Pend { who: string; text: string; since: string }
 interface Matter { id: string; title: string; who: string; progress: number; due: number }
 interface Clause { who: string; field: string; text: string; updated: string }
+interface Ruling { date: string; text: string }
 interface NtPoint { turn: number; nt: number }
 interface Fund {
   takenAt: string; turn: number; date: string; summary: string; tiles: Tile[]; people: Person[];
   estates: Estate[]; e02Frac: number | null; charter: Charter[]; timeline: Mile[]; pending: Pend[];
-  matters: Matter[]; clauses: Clause[]; ntHistory: NtPoint[]; sources: string[]; missing: string[]; huangchan: string;
+  matters: Matter[]; clauses: Clause[]; ntHistory: NtPoint[]; sources: string[]; missing: string[]; huangchan: string; rulings: Ruling[];
 }
 
 const DATA: Fund = /*__DATA__*/null as unknown as Fund;
@@ -239,6 +254,12 @@ export default function App() {
           ))}
         </Grid>
       </Section>
+
+      {D.rulings.length > 0 ? (
+        <Section heading="定规（皇上圣裁，日后按董事会决议调整）">
+          <Table columns={["日期", "规矩"]} rows={D.rulings.map((r: Ruling) => [r.date, r.text])} />
+        </Section>
+      ) : null}
 
       {D.ntHistory.length >= 2 ? (
         <Section heading="内帑走势（万两）">
@@ -332,7 +353,7 @@ def canvas_view(d):
         "clauses": [{k: c[k] for k in ("who", "field", "text", "updated")} for c in d["clauses"]],
         "ntHistory": s["neitang_history"],
         "sources": ["/workspace/xchao-status/（" + "、".join(f["file"] for f in d["files"]) + "）", "/workspace/xchao-sim/world.json", "/workspace/xchao-sim/abm_state.npz"],
-        "missing": d["missing"], "huangchan": str(s["huangchan"]),
+        "missing": d["missing"], "huangchan": str(s["huangchan"]), "rulings": d.get("rulings", []),
     }
 
 
