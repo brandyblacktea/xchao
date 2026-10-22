@@ -46,12 +46,12 @@ BAD = [
  ("模型自定钱数", A({"op": "spend", "src": "太仓", "amt": 50}, adj("民心:浙江", "+")), "赏浙江百姓"),
  ("reject 原语", A({"op": "reject", "why": "含糊"}), ""),
  ("空方案", A(), ""),
- ("在建期写收益", A({"op": "project", "name": "x", "tier": "小", "per": [adj("民心:浙江", "+")]}), ""),
  ("政令无效果", A({"op": "decree", "name": "y", "tier": "小", "per": []}), ""),
  ("求长生", A({"op": "project", "name": "炼丹", "tier": "中"}), "朕欲炼丹求仙，求长生"),
 ]
 for n, p, ed in BAD:
     r, m, _ = run(p, ed); chk(r == "rej", "拒：%s — %s" % (n, m))
+r, P, pr = run(A({"op": "project", "name": "x", "tier": "小", "per": [adj("民心:浙江", "+")]}), "x"); chk(r == "ok" and not P["projects"][0]["per"] and P["dropped"], "在建期写收益 → 删去该项并记「不行之项」")
 # 有代价 → 折
 r, P, pr = run(A({"op": "spend", "src": "太仓", "amt": 5}, adj("民心:全国", "+", "大")), "发银5万两犒赏天下"); chk(r == "ok" and pr["factor"] < 1, "有代价而收益过大 → 折 %s" % (pr and pr["factor"]))
 r, P, pr = run(A({"op": "spend", "src": "太仓", "amt": 50}, adj("民心:全国", "+", "小")), "发银50万两"); chk(r == "ok" and pr["factor"] == 1, "代价足 → 不折")

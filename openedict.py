@@ -30,6 +30,7 @@ KEYMAP = {"民心": "min", "税": "tax", "人口": "pop", "存粮": "pgrain", "�
           "北虏": "beilu", "倭寇": "wokou", "党争": "dang"}
 FORBID = ("太仓", "内帑", "太仓粮", "银", "粮", "兵", "tc", "nt", "grain", "army")
 WORLDLY = ("点石成金", "长生", "不死", "成仙", "呼风唤雨", "撒豆成兵", "死而复生", "起死回生", "移山", "炼丹求仙", "天降")
+OTHER_PROVS = ("福建", "广东", "广西", "南直隶", "南京", "江南", "山西", "陕西", "湖广", "江西", "四川", "云南", "贵州", "河南", "山东", "辽东", "闽", "粤", "全国各省")
 OPS = ("spend", "adj", "project", "decree", "favor", "reject", "story")
 
 class OpenError(Exception):
@@ -82,6 +83,8 @@ def _key(sim, w, k):
     if pre in ("beilu", "wokou", "dang"): return pre
     if pre == "min" and arg in ("", "全国"): return "minxin"
     if pre in ("min", "tax", "pop", "pgrain"):
+        if arg not in sim.PROVS: arg = next((p for p in sim.PROVS if p[:2] in arg), arg)  # 浙闽→浙江、北直→北直隶
+        if arg not in sim.PROVS and arg in OTHER_PROVS: arg = "其余诸省"
         if arg not in sim.PROVS: raise OpenError("省名须为：" + "、".join(sim.PROVS))
         return "%s:%s" % (pre, arg)
     if pre == "fac":
@@ -94,6 +97,13 @@ def _key(sim, w, k):
 def _sign(d):
     if d not in ("+", "-", "−"): raise OpenError("dir 须为 + 或 -")
     return 1 if d == "+" else -1
+
+def _effs(sim, w, lst, dropped):
+    out = []
+    for d in lst or []:
+        try: out.append(_eff(sim, w, d))
+        except OpenError as ex: dropped.append(str(ex))
+    return out
 
 def _eff(sim, w, e, scope_default=None):
     """{key, dir, tier} → (eff键, 数值)。"""
@@ -125,6 +135,8 @@ def validate(sim, w, plan, edict=""):
         raise OpenError(next(o.get("why") or "此旨不可施行" for o in ops if o.get("op") == "reject"))
     if len(ops) > MAX_OPS: raise OpenError("一道旨意至多 %d 项原语（收到 %d），请皇上分旨下达" % (MAX_OPS, len(ops)))
     actor = plan.get("actor")
+    if isinstance(actor, str) and actor not in sim.ROSTER:  # 「礼部 柳如烟」→ 柳如烟
+        actor = next((n for n in sim.ROSTER if n in actor), actor)
     if actor not in sim.ROSTER: raise OpenError("主办须为在朝大臣（收到：%s）" % actor)
     title = str(plan.get("title") or edict or "开放旨意")[:16]
     out = {"title": title, "actor": actor, "story": bool(plan.get("story")), "spend": [], "adj": {}, "projects": [], "decrees": [],
@@ -147,19 +159,23 @@ def validate(sim, w, plan, edict=""):
                 if op == "favor":
                     who = o.get("who") or ""
                     o = dict(o, key=("势:" + who) if who in sim.FAC_ALIAS or who in sim.FAC_CN.values() else ("好:" + who))
-                k, v = _eff(sim, w, o)
+                try: k, v = _eff(sim, w, o)
+                except OpenError as ex:
+                    if "档位" in str(ex): raise
+                    out["dropped"].append(str(ex)); continue
                 out["tier"] = max(out["tier"], tidx(o.get("tier", "小")))
                 out["adj"][k] = out["adj"].get(k, 0) + v
             elif op == "project":
                 t = tidx(o.get("tier", "小")); out["tier"] = max(out["tier"], t)
-                done = [_eff(sim, w, d) for d in (o.get("done") or [])][:3]
-                per = [_eff(sim, w, d) for d in (o.get("per") or [])][:2]
-                if any(is_benefit(k, v) for k, v in per): raise OpenError("在建期每旬效果只能是代价（役、费），收益写在告成里")
+                done = _effs(sim, w, o.get("done"), out["dropped"])[:3]
+                per = _effs(sim, w, o.get("per"), out["dropped"])[:2]
+                if any(is_benefit(k, v) for k, v in per):  # 在建期只许代价；收益项删去（不挪进告成，免模型借此加码）
+                    out["dropped"].append("在建期收益不计"); per = [(k, v) for k, v in per if not is_benefit(k, v)]
                 out["projects"].append({"name": str(o.get("name") or title)[:12], "kind": o.get("kind") or "工程", "t": t,
                                         "need": PROJ_COST[t], "turns": PROJ_TURNS[t], "done": done, "per": per})
             elif op == "decree":
                 t = tidx(o.get("tier", "小")); out["tier"] = max(out["tier"], t)
-                per = [_eff(sim, w, d) for d in (o.get("per") or [])][:3]
+                per = _effs(sim, w, o.get("per"), out["dropped"])[:3]
                 if not per: raise OpenError("政令须有每旬效果")
                 out["decrees"].append({"name": str(o.get("name") or title)[:12], "t": t, "upkeep": DECREE_UPKEEP[t],
                                        "turns": DECREE_TURNS[t], "per": per})
@@ -169,8 +185,10 @@ def validate(sim, w, plan, edict=""):
             raise OpenError("原语字段不合法：%s" % json.dumps(o, ensure_ascii=False)[:60])
     for k in list(out["adj"]):
         out["adj"][k] = max(-KEY_CAP, min(KEY_CAP, out["adj"][k]))
+    if out["story"] and not out["projects"] and not out["spend"]:  # 纯礼仪也须实花：按小档礼仪事项记代价
+        out["projects"].append({"name": title[:8], "kind": "礼仪", "t": 0, "need": PROJ_COST[0], "turns": PROJ_TURNS[0], "done": [], "per": []})
     if not (out["adj"] or out["projects"] or out["decrees"] or out["spend"]):
-        raise OpenError("此旨无可施行之项")
+        raise OpenError("此旨无可施行之项" + ("：" + "；".join(out["dropped"][:2]) if out["dropped"] else ""))
     return out
 
 def _amt_in_edict(sim, amt, edict):
@@ -293,6 +311,7 @@ def settle_open(sim, w, a, dice, notes, P, pr, extra_dc=None):
         sim.eff(w, "minxin", -2); sim.eff(w, "loy:" + P["actor"], -5); notes.append("举措失当，朝野非议")
     if f < 1:
         notes.append("折：收益折为%s（代价%.1f、收益%.1f%s）" % (_cheng(f), pr["cost"], pr["benefit"], "，同类六旬内重复" if pr["repeat"] else ""))
+    if P.get("dropped"): notes.append("不行之项：" + "；".join(P["dropped"][:2]))
     if P["story"] and not any(is_benefit(k, v) for k, v in P["adj"].items()): notes.append("此旨重在礼仪，只记代价，不添国力")
     h = [x for x in w.get("openh", []) if w["turn"] - x["turn"] < REPEAT_WIN]
     h.append({"sig": pr["sig"], "turn": w["turn"]}); w["openh"] = h
@@ -359,7 +378,8 @@ def open_prompt(sim, w, edict, hint=""):
             "- favor：人事好恶 {\"op\":\"favor\",\"who\":\"派系名或大臣名\",\"dir\":\"+|-\",\"tier\":\"…\"}\n"
             "- story：纯礼仪/剧情，无国力收益 {\"op\":\"story\"}\n"
             "- reject：{\"op\":\"reject\",\"why\":\"一句话\"}（世外之事如点石成金、求长生；含糊到无从办；违背铁律）\n"
-            "adj 的 key 只许：民心:省 或 民心:全国、税:省（税额 %）、人口:省（只许减）、存粮:省（只许减）、势:派系、忠:大臣、好:大臣、北虏、倭寇、党争。"
+            "adj 的 key 只许：民心:省 或 民心:全国、税:省（税额，按百分比）、人口:省（只许减）、存粮:省（只许减）、势:派系、忠:大臣、好:大臣、北虏、倭寇、党争。"
             "**不得**直接加太仓、内帑、粮、兵（钱粮只能花，不能变出来）。\n"
             "照实写代价：伤及谁就写谁 -；有好处必有代价（花钱、民怨、派系不满、边患）。纯剧情旨意写 story，只记代价。\n"
-            "输出：{\"title\":\"≤8字\",\"actor\":\"主办\",\"ops\":[…]}%s" % (("\n上一稿不合格：" + hint + "，请改正。") if hint else ""))
+            "key 要写具体对象，例：\"民心:浙江\"、\"民心:全国\"、\"税:浙江\"、\"势:内阁\"、\"好:沈清漪\"；done/per 里每项同 adj 格式。actor 只写人名（如 \"顾惜珠\"）。\n"
+            "输出：{\"title\":\"≤8字\",\"actor\":\"人名\",\"ops\":[…]}%s" % (("\n上一稿不合格：" + hint + "，请改正。") if hint else ""))

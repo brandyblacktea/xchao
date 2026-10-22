@@ -195,12 +195,13 @@ def _show(k, v):
     """变化值的写法：进度→成数，其余原样 a→b。"""
     ab = _ab(v)
     if ab and k.endswith("进度"): return "%s→%s" % (cheng(ab[0]), cheng(ab[1]))
+    if str(v).startswith("新:") and k.endswith("进度"): return "新立，已%s" % cheng(str(v)[2:])
     return str(v).split("(")[0]
 
 def digest(res):
     ch = dict(res.get("变化") or {}); ttl = res.get("旨", ""); tgt = ttl.split("·", 1)[1] if "·" in ttl else ttl
     typ = ttl.split("·", 1)[0]
-    ids = set(re.findall(r"E\d+", tgt))
+    ids = set(re.findall(r"E\d+", tgt)) | set(res.get("主项") or [])
     def is_main(k):
         m = re.match(r"(E\d+)(.+?)(进度|势)$", k)
         if m: return m.group(1) in ids or m.group(2) in tgt
@@ -211,10 +212,10 @@ def digest(res):
         return False
     guo = []
     for k, v in ch.items():
-        if not is_main(k) or str(v) == "销": continue
+        if not is_main(k) or str(v) in ("销", "新:0"): continue  # 新颁政令/廷议无进度可言
         guo.append("%s %s" % (re.sub(r"^E\d+", "", k).replace("势·", ""), _show(k, v)))
-    big_notes = [n for n in res.get("注", []) if re.search(r"告成|平定|自散|散去|攻陷|了结|不了了之|经费|败|溃", n)]
-    guo_notes = [n for n in big_notes if (set(re.findall(r"E\d+", n)) & ids) or "经费" in n]
+    big_notes = [n for n in res.get("注", []) if re.search(r"告成|平定|自散|散去|攻陷|了结|不了了之|经费|败|溃|折：|立项|颁行|廷议|未得颁行|未及动工|礼仪|非议|实付|停罢|期满", n)]
+    guo_notes = [n for n in big_notes if (set(re.findall(r"E\d+", n)) & ids) or re.search(r"经费|折：|未得颁行|未及动工|礼仪|非议|实付", n)]
     zhang = []
     a = res.get("账", {}); tc = ch.get("太仓")
     zhang.append("太仓 %s（税入%s，军费%s）" % (str(tc).split("(")[0] if tc else "未动", a.get("税入"), a.get("军费")))
@@ -235,7 +236,7 @@ def digest(res):
     gu = "d20=%s，修正%+d，合%s，DC%s——%s" % (j.get("d20"), mod, j.get("合计"), j.get("DC"), RES_WORD.get(j.get("结果"), j.get("结果")))
     wz = res.get("魏芷凝") or {}
     if wz.get("触发"): gu = "魏芷凝d6=%s%s（DC%+d）；" % (wz.get("d6"), wz.get("效果", ""), wz.get("DC", 0)) + gu
-    dg = {"旬": res.get("旬"), "旨": ttl, "主办": res.get("主办"), "骰": gu, "果": guo + guo_notes, "账": zhang, "事": shi,
+    dg = {"旬": res.get("旬"), "旨": re.sub(r"^开放·", "", ttl), "主办": res.get("主办"), "骰": gu, "果": guo + guo_notes, "账": zhang, "事": shi,
           "待圣裁": res.get("待圣裁") or []}
     if res.get("政令在行"): dg["政令在行"] = res["政令在行"]
     if res.get("月账"):
@@ -328,6 +329,65 @@ def fallback_text(res):
     return "【旬报未成，以下为结算原文，请钦天监据此撰写】\n" + json.dumps(res, ensure_ascii=False, indent=1)
 
 # ---------------- 主流程 ----------------
+CONFIRM_RE = re.compile(r"(准行|准奏|照准|依议|允行|准其|着即施行|准)")
+VETO_RE = re.compile(r"(不准|不允|勿|罢|驳|否|不必|作罢|寝其议)")
+
+def _tingyi_hit(tingyi, edict):
+    """旨意指向哪件廷议：题名里任两字连写出现在旨意中；或旨意极短（如「准奏」「依议」）则指最近一件。"""
+    for e in reversed(tingyi):
+        name = e["t"].replace("廷议·", "")
+        if any(name[i:i + 2] in edict for i in range(max(1, len(name) - 1))): return e
+    return tingyi[-1] if len(edict) <= 6 else None
+
+def _settle(sim, st, a, cmd, argv):
+    """本地结算（照常代码路径；捕获其输出）。返回 (退出码, 原文)。"""
+    buf = io.StringIO(); code = 0
+    with contextlib.redirect_stdout(buf):
+        try:
+            if cmd == "act":
+                ns = sim.build_parser().parse_args(["--world", st.path] + argv)
+                sim.cmd_act(st, ns)
+            elif cmd == "policy":
+                ns = sim.build_parser(["policy"]).parse_args(["--world", st.path] + argv)
+                sim.cmd_policy(st, ns)
+            elif cmd == "open":
+                ns = sim.build_parser(["open"]).parse_args(["--world", st.path] + argv)
+                sim.cmd_open(st, ns)
+            elif cmd == "status": sim.cmd_status(st, a)
+            else: sim.cmd_undo(st, a)
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 1
+            if not isinstance(e.code, int) and e.code: buf.write(str(e.code))
+    return code, buf.getvalue().strip()
+
+def _errmsg(raw):
+    try: msg = json.loads(raw).get("错误", raw)
+    except ValueError: msg = raw
+    return msg.splitlines()[0] if msg else ""
+
+def open_parse(sim, st, w, edict, usage, out):
+    """开放路径：模型拆原语（只给档位）→ 本地预校验（不写档）；不合格重拆一次。返回 plan；拒办抛 PlayError；模型不可用抛 ModelDown。"""
+    om = sim.open_mod(); hint = ""
+    for attempt in range(2):
+        try: txt = call_model(sim, om.OPEN_SYS, om.open_prompt(sim, w, edict, hint), "open", usage)
+        except PlayError as e: raise ModelDown(str(e))
+        try: plan = extract_json(txt)
+        except PlayError as e: hint = str(e); continue
+        out.setdefault("开放拆解", []).append(plan)
+        ops = plan.get("ops") if isinstance(plan, dict) else None
+        if isinstance(ops, list) and any(isinstance(o, dict) and o.get("op") == "reject" for o in ops):
+            raise PlayError(next(o.get("why") or "此旨不可施行" for o in ops if o.get("op") == "reject"))
+        try:
+            P = om.validate(sim, w, plan, edict); om.cards(w, P); om.price(sim, w, P)
+            return plan
+        except om.OpenError as e:
+            hint = str(e)
+            if any(x in str(e) for x in ("世外", "无白得", "至多", "已在办")): raise PlayError(str(e))  # 规矩性拒办：不再重拆
+    raise PlayError("开放旨意拆解不合规：%s" % hint)
+
+class ModelDown(PlayError):
+    pass
+
 def run(sim, st, a):
     edict = (a.edict or "").strip()
     usage, t0 = [], time.time()
@@ -340,52 +400,69 @@ def run(sim, st, a):
         if a.json: print(json.dumps(out, ensure_ascii=False, indent=1))
         else: print(text.rstrip() + "\n唤醒谁: " + ("、".join(wake) if wake else "无"))
         sys.exit(code)
+    def refuse(msg): finish("此旨未能施行：%s（本旬未推进、未写档）" % str(msg).rstrip("。"), [], 3)
+    def down(msg): finish("模型不可用：%s（本旬未推进、未写档；请改走 act 旧流程）" % msg, [], 4)
     if not edict:
         out["错误"] = "未给旨意原文"; finish("未奉旨意原文，无从施行。", [], 3)
-    # 1. 解析
+    w = st.load(); open_on = not w.get("open_off")
+    tingyi = [e for e in w["active"] if e.get("src") == "open" and e.get("k") == "decide"]
+    cmd = None
+    # 1. 解析：撤回/国势 本地；准行廷议 本地；开放缓存命中 本地；否则模型
     if UNDO_RE.search(edict) and len(edict) <= 12: cmd, argv, how = "undo", [], "本地"
     elif STATUS_RE.match(edict): cmd, argv, how = "status", [], "本地"
-    else:
+    elif open_on and tingyi and len(edict) <= 24 and (CONFIRM_RE.search(edict) or VETO_RE.search(edict)) and _tingyi_hit(tingyi, edict):
+        e = _tingyi_hit(tingyi, edict)
+        if VETO_RE.search(edict):
+            cmd, argv, how = "open", ["open", "--veto", e["id"], "--note", edict], "本地·罢议"
+        else:
+            cmd, argv, how = "open", ["open", "--confirm", e["id"], "--note", edict], "本地·准行廷议"
+    elif open_on and sim.open_mod().cache_get(st.dir, edict):
+        plan = sim.open_mod().cache_get(st.dir, edict)["plan"]
+        cmd, argv, how = "open", ["open", "--plan", json.dumps(plan, ensure_ascii=False), "--note", edict], "缓存"
+    if cmd is None:
+        fast_err = None
         try:
-            txt = call_model(sim, PARSE_SYS, parse_prompt(sim, st.load(), edict), "parse", usage)
+            txt = call_model(sim, PARSE_SYS, parse_prompt(sim, w, edict), "parse", usage)
         except PlayError as e:  # 模型不可用（超时/出错）：退出码 4，钦天监改走旧 act 流程
-            out["错误"] = str(e); finish("模型不可用：%s（本旬未推进、未写档；请改走 act 旧流程）" % e, [], 4)
+            out["错误"] = str(e); down(e)
         try:
             j = extract_json(txt)
             out["模型解析"] = j
-            cmd, argv = validate(sim, j, edict, st.load()); how = "模型"
-            if cmd == "reject":
-                out["错误"] = j.get("why") or "旨意含糊"
-                finish("此旨未能施行：%s（本旬未推进、未写档）" % out["错误"].rstrip("。"), [], 3)
+            cmd, argv = validate(sim, j, edict, w); how = "模型"
+            if cmd == "reject": fast_err = j.get("why") or "旨意含糊"; cmd = None
         except PlayError as e:
-            out["错误"] = str(e); finish("此旨未能施行：%s（本旬未推进、未写档）" % e, [], 3)
+            fast_err = str(e); cmd = None
+        if cmd == "act":  # 快速路径先试结算；脚本报错（如缺数额）再看开放路径
+            code, raw = _settle(sim, st, a, cmd, argv)
+            if code:
+                fast_err = _errmsg(raw) or "命令不合规"; cmd = None
+            else:
+                out["命令"] = {"cmd": cmd, "argv": argv, "解析": how}
+                return _report(sim, st, a, out, finish, edict, raw, usage)
+        if cmd is None:
+            if not open_on: out["错误"] = fast_err; refuse(fast_err)
+            try:
+                plan = open_parse(sim, st, w, edict, usage, out)
+            except ModelDown as e:
+                out["错误"] = str(e); down(e)
+            except PlayError as e:
+                out["错误"] = str(e); out["快速路径"] = fast_err; refuse(e)
+            sim.open_mod().cache_put(st.dir, edict, plan)
+            cmd, argv, how = "open", ["open", "--plan", json.dumps(plan, ensure_ascii=False), "--note", edict], "模型·开放"
     out["命令"] = {"cmd": cmd, "argv": argv, "解析": how}
-    # 2. 本地结算（照常代码路径；捕获其输出）
-    buf = io.StringIO(); code = 0
-    with contextlib.redirect_stdout(buf):
-        try:
-            if cmd == "act":
-                ns = sim.build_parser().parse_args(["--world", st.path] + argv)
-                sim.cmd_act(st, ns)
-            elif cmd == "policy":
-                ns = sim.build_parser(["policy"]).parse_args(["--world", st.path] + argv)
-                sim.cmd_policy(st, ns)
-            elif cmd == "status": sim.cmd_status(st, a)
-            else: sim.cmd_undo(st, a)
-        except SystemExit as e:
-            code = e.code if isinstance(e.code, int) else 1
-            if not isinstance(e.code, int) and e.code: buf.write(str(e.code))
-    raw = buf.getvalue().strip()
+    code, raw = _settle(sim, st, a, cmd, argv)
     if code:
-        out["错误"] = raw
-        try: msg = json.loads(raw).get("错误", raw)
-        except ValueError: msg = raw
-        finish("此旨未能施行：%s（本旬未推进、未写档）" % msg.splitlines()[0] if msg else "此旨未能施行（本旬未推进、未写档）", [], 3)
+        out["错误"] = raw; refuse(_errmsg(raw) or "命令不合规")
     if cmd == "policy":
         res = json.loads(raw); out["ok"] = True; out["结算"] = res
         finish("政令已登记：%s（不推进回合，下一道旨意结算起生效）" % res.get("政令", raw), [], 0)
-    if cmd != "act":
+    if cmd == "open" and "--veto" in argv:
         out["ok"] = True; out["结算"] = raw; finish(raw, [], 0)
+    if cmd not in ("act", "open"):
+        out["ok"] = True; out["结算"] = raw; finish(raw, [], 0)
+    return _report(sim, st, a, out, finish, edict, raw, usage)
+
+def _report(sim, st, a, out, finish, edict, raw, usage):
     res = json.loads(raw); out["结算"] = res; out["ok"] = True
     wake = list(dict.fromkeys(res.get("唤醒", [])))
     # 3. 旬报：先按规矩挑要点（果/账只留主要变化、进度写成数）；数字须见于要点/结算且不得挂错对象；不合格重写一次，再不行用模板旬报
