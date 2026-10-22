@@ -33,7 +33,7 @@ w = copy.deepcopy(W0); c = [(n, 1, "x%d" % i, "灾") for i, n in enumerate(["顾
 k1, df = auto.pick_wakes(sim, w, c, "2026-10-22", 1); chk(len(k1) == 2 and len(df) == 3, "每旬 ≤2 人（同人合并），余 3 人顺延：%s" % k1)
 k2, df2 = auto.pick_wakes(sim, w, [(x["to"], x["lvl"], x["id"], x["kind"]) for x in df], "2026-10-22", 1); chk(len(k2) == 1 and len(df2) == 2, "同日再一旬：每天 ≤3 人 → 只再叫 1 人")
 k3, _ = auto.pick_wakes(sim, w, [(x["to"], x["lvl"], x["id"], x["kind"]) for x in df2], "2026-10-23", 1); chk(len(k3) == 2, "次日顺延者照叫")
-k4, _ = auto.pick_wakes(sim, w, [("魏芷凝", 3, "y", "灾")], "2026-10-24", 1); chk(k4 == [], "魏芷凝不计、不叫（她本在 20:41 醒着）")
+k4, _ = auto.pick_wakes(sim, w, [("魏芷凝", 3, "y", "灾")], "2026-10-24", 1); chk(k4 == [], "魏芷凝不计、不叫（她本在 routine 里醒着）")
 w["auto"]["cfg"]["wake_per_xun"] = 1; k5, _ = auto.pick_wakes(sim, w, c, "2026-10-25", 1); chk(len(k5) == 1, "上限是参数（wake_per_xun=1）")
 # 路由表改动
 rc, out, _ = cli(d, "auto", "route", "set", "灾", "--lead", "工部"); chk(rc == 3, "route set 不带 --by 拒")

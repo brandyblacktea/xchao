@@ -9,7 +9,9 @@ import json, os, re, sys, time, datetime, shlex, shutil, subprocess, tempfile, c
 CFG_SPEC = {
     "xun_per_tick": (1, 1, 3, "每次 tick 推几旬（1=每天一旬 R1；3=每天一月 R2）"),
     "every_days": (1, 1, 7, "几天推一次（1=每天；2=隔天 R3）"),
-    "time": ("20:41", None, None, "推进时刻（魏芷凝 routine 的时刻；tick 本身不看钟）"),
+    "time": ("19:00", None, None, "推进时刻（魏芷凝晚间 routine 跑 tick 的时刻；tick 本身不看钟）"),
+    "dispatch_slots": (["早", "12:00"], None, None, "只派单不推进（dispatch）的时刻：早=魏芷凝现有早间 routine；其余 HH:MM"),
+    "dispatch_per_run": (2, 0, 10, "每次 dispatch 最多叫醒几人（与 tick 共用每天上限 wake_per_day）"),
     "skip_if_edict": (1, 0, 1, "当天已下过旨（回合已被旨意推进）就不空推"),
     "wake_per_xun": (2, 0, 10, "每旬最多叫醒几人（不算魏芷凝）"),
     "wake_per_day": (3, 0, 20, "每天最多叫醒几人（不算魏芷凝）"),
@@ -41,6 +43,7 @@ CFG_SPEC = {
     "piao_posts": (["首辅·内阁", "次辅·内阁"], None, None, "可票拟的职务"),
     "bots_extra": ([], None, None, "名册新人中已有 bot 者（其余新人只记录、抄送司礼监）"),
     "nobot_posts": ([], None, None, "这些职掌的事只记录、抄送司礼监、不叫醒（职掌空缺或暂不叫醒者；如 言官）"),
+    "unit_heads": ({"总会": "总裁", "朝廷": "首辅", "后宫": "贵妃"}, None, None, "各所属的首长（按名册 分管/职务 含此字样找人）；人事重叠等交首长定夺"),
     "duty_allow": ({"户部": ["赈灾"], "兵部": ["出兵"], "工部": ["拨款"], "@主办": ["拨款"]}, None, None, "便宜行事：衙门→可办的类（@主办=在办工程的主办可续拨）"),
 }
 # 事件路由表：类 → 主办衙门 lead、协办 co、级 lvl、升级后 up（级）与 up_co；
@@ -134,6 +137,9 @@ def resolve(sim, w, who):
 def has_bot(sim, w, name):
     np = w["auto"]["cfg"].get("nobot_posts") or []
     if np and sim.roster_map(w).get(name, ("",))[0] in np: return False
+    row = next((r for r in w.get("roster") or [] if r["name"] == name), None)
+    if row is not None and "bot" in row:  # roster sync 写入：有 bot_id 者可叫醒，无则只记录
+        return bool(row["bot"]) or name in w["auto"]["cfg"].get("bots_extra", [])
     return name in sim.ROSTER or name in w["auto"]["cfg"].get("bots_extra", [])
 
 # ---------------- 事件抽取（只读结算结果，不改结算） ----------------
@@ -233,12 +239,19 @@ def route(sim, w, evs, t):
     A["seen"] = {k: v for k, v in A["seen"].items() if t - v[0] < 36}
     return recs
 
-def pick_wakes(sim, w, cands, day, nxun):
+def unit_head(sim, w, org):
+    """所属 → 首长（auto 参数 unit_heads：按名册 分管/职务 含该字样找人）；找不到返回 None。"""
+    key = ((w.get("auto") or {}).get("cfg") or {}).get("unit_heads", CFG_SPEC["unit_heads"][0]).get(org)
+    if not key: return None
+    for r in w.get("roster") or []:
+        if key in (r.get("fen") or "") or key in r["post"]: return r["name"]
+    return None
+def pick_wakes(sim, w, cands, day, nxun, per_run=None):
     """候选 [(name, lvl, id, kind)] → 本次叫醒名单（每旬/每天上限，同人同日合并，超出顺延到 defer）。"""
     A = w["auto"]; C = A["cfg"]; wei = sim.wei_name(w)
     woke = A["woke"].setdefault(day, {"n": [], "piao": 0})
     A["woke"] = {d: v for d, v in A["woke"].items() if d >= (datetime.date.fromisoformat(day) - datetime.timedelta(days=7)).isoformat()} if re.match(r"\d{4}-\d\d-\d\d$", day) else A["woke"]
-    cands = sorted(cands, key=lambda c: -c[1]); out = []; defer = []; per_xun = C["wake_per_xun"] * max(1, nxun)
+    cands = sorted(cands, key=lambda c: -c[1]); out = []; defer = []; per_xun = C["wake_per_xun"] * max(1, nxun) if per_run is None else per_run
     for name, lvl, rid, kind in cands:
         if not name or name == wei: continue
         if name in woke["n"] or name in out: continue  # 同人同日：并成一次
@@ -249,6 +262,31 @@ def pick_wakes(sim, w, cands, day, nxun):
         if kind == "piao": woke["piao"] += 1
     woke["n"] += out
     return out, defer
+
+def renshi_overlap(sim, st, w, a_name, b_name, duty, by):
+    """名册同步发现职掌重叠：生成待定人事事项，交所属首长（unit_heads），抄送司礼监，入顺延待叫。返回 (rec 或 None, 说明)。"""
+    A = w["auto"]; rs = A.setdefault("renshi", [])
+    if any(x["open"] and {x["a"], x["b"]} == {a_name, b_name} for x in rs): return None, "已有未结"
+    R = {r["name"]: r for r in w["roster"]}; ra, rb = R[a_name], R[b_name]; org = ra.get("org")
+    head = unit_head(sim, w, org); wei = sim.wei_name(w); to = head or wei
+    title = (A["cfg"].get("unit_heads", CFG_SPEC["unit_heads"][0]).get(org, "首长") if head else "司礼监（%s无首长，代为转呈）" % org)
+    def desc(r): return "%s，%s" % (r["post"], (r.get("fen") or r["post"]).split("：")[0])
+    text = ("人事待定：%s（%s）与 %s（%s）职掌重叠（%s）。请%s %s定夺：可自行以董事会决议处置——留任／改任／调任／去职，"
+            "用现有 sim.py roster replace|remove|add 命令执行并带 --by \"董事会决议 …\"；或上奏皇上议处（sim.py zou --who %s --kind 人事 --text …）。"
+            "未定之前 %s 留在名册、职务不变。") % (a_name, desc(ra), b_name, desc(rb), duty, title, to, to, b_name)
+    rid = "R%d·人事重叠·%s·%s" % (w["turn"], a_name, b_name)
+    rec = {"id": rid, "t": w["turn"], "date": w["date"], "lvl": 2, "kind": "人事重叠", "to": to, "role": R.get(to, {}).get("post", "司礼监"), "co": [],
+           "cc": [wei] if wei and wei != to else [], "text": text, "refs": [a_name, b_name], "wake": bool(to and to != wei and has_bot(sim, w, to))}
+    if not head: rec["无主"] = 1
+    rs.append({"id": rid, "a": a_name, "b": b_name, "duty": duty, "head": to, "t": w["turn"], "open": 1, "by": by})
+    if rec["wake"]: A["defer"].append({"to": to, "lvl": 2, "id": rid, "kind": "人事重叠"})
+    return rec, "交 %s" % to
+def renshi_close(w, dup):
+    """重叠已不在（一方去职/改任）→ 事项自结。dup = 现存重叠对集合。"""
+    out = []
+    for x in (w.get("auto") or {}).get("renshi", []):
+        if x["open"] and frozenset((x["a"], x["b"])) not in dup: x["open"] = 0; x["closed_t"] = w["turn"]; out.append(x["id"])
+    return out
 
 # ---------------- 收件箱文件 ----------------
 def _ibdir(st): return os.path.join(st.dir, "inbox")
@@ -513,8 +551,12 @@ def cmd_reply(sim, st, a):
     if a.do == "转办" and (not a.to or a.to not in sim.roster_map(w)): _fail("转办须给 --to 名册中人")
     rec = {"reply": a.id, "who": a.who, "do": a.do, "text": (a.text or "")[:200], "t": w["turn"], "at": now()}
     write_raw(st, a.who, rec)
-    if a.do == "转办": write_raw(st, a.to, {"id": "转·%s·%s" % (a.id, a.who), "t": w["turn"], "date": w["date"], "lvl": 1, "kind": "转办", "to": a.to, "co": [], "cc": [],
-                                            "text": "%s 转办 %s：%s" % (a.who, a.id, rec["text"]), "refs": [a.id], "wake": False})
+    if a.do == "转办":
+        rid = "转·%s·%s" % (a.id, a.who)
+        write_raw(st, a.to, {"id": rid, "t": w["turn"], "date": w["date"], "lvl": 1, "kind": "转办", "to": a.to, "co": [], "cc": [],
+                             "text": "%s 转办 %s：%s" % (a.who, a.id, rec["text"]), "refs": [a.id], "wake": True})
+        if has_bot(sim, w, a.to):  # 转办：叫接办者（入顺延，下一次 dispatch/tick 按上限叫）
+            lock(st, w); w = st.load(); w["auto"]["defer"].append({"to": a.to, "lvl": 1, "id": rid, "kind": "转办"}); st.save(w, backup=False); unlock()
     print("已回报：%s %s %s" % (a.id, a.do, a.who))
 def write_raw(st, name, rec):
     d = _ibdir(st); os.makedirs(d, exist_ok=True)
@@ -674,6 +716,19 @@ def cmd_tick(sim, st, a):
     if a.json: print(json.dumps({"旬": reports, "收件": allrecs, "唤醒": wake, "顺延": defer}, ensure_ascii=False, indent=1))
     else: print(text)
 
+def cmd_dispatch(sim, st, a):
+    """只派单、不推进：把顺延待叫的（人事重叠、上奏待票拟、转办、超额顺延者）按上限叫醒；不动回合、钱粮、日志，不留备份。"""
+    w = st.load()
+    if not w.get("auto"): _fail("自动推进未开（sim.py auto on --by …），未派单")
+    lock(st, w); w = st.load(); A = w["auto"]; C = A["cfg"]; day = today()
+    n0 = len(A["defer"])
+    wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, 1, per_run=int(C.get("dispatch_per_run", 2)))
+    A["defer"] = defer
+    if wake: st.save(w, backup=False)
+    out = "派单（不推进；第%d回合 %s）：待叫 %d 件，本次叫 %d 人，顺延 %d 件；今日已叫 %d/%d 人\n唤醒谁: %s" % (
+        w["turn"], w["date"], n0, len(wake), len(defer), len(A["woke"].get(day, {}).get("n", [])), C["wake_per_day"], "、".join(wake) if wake else "无")
+    _tick_log(st, {"slot": "%s %s" % (day, a.slot or ""), "r": "派单", "turn": w["turn"], "wake": wake, "at": now()}); unlock(); print(out)
+
 def report(sim, w, r, recs):
     """空旬旬报（模板，不调模型，≤8 行，数字全取自结算）。"""
     ch = r["变化"]; tc = ch.get("太仓"); ev = r["随机事件"]
@@ -694,7 +749,14 @@ def report(sim, w, r, recs):
 def _parse_val(k, v):
     d, lo, hi, _ = CFG_SPEC[k]
     if isinstance(d, list):
-        return [x for x in v.replace("，", ",").split(",") if x]
+        L = [x.strip() for x in v.replace("，", ",").split(",") if x.strip()]
+        if k == "dispatch_slots" and any(x != "早" and not re.match(r"([01]\d|2[0-3]):[0-5]\d$", x) for x in L): _fail("dispatch_slots 须为 早 或 HH:MM，逗号分隔")
+        return L
+    if isinstance(d, dict) and k == "unit_heads":
+        try: x = json.loads(v)
+        except ValueError: _fail("unit_heads 须为 JSON 对象，如 {\"总会\": \"总裁\"}")
+        if not isinstance(x, dict) or not all(isinstance(t, str) and t for t in x.values()): _fail("unit_heads 须为 {所属: 首长职名}")
+        return x
     if isinstance(d, dict):
         try: x = json.loads(v)
         except ValueError: _fail("%s 须为 JSON 对象" % k)
@@ -715,7 +777,7 @@ def cmd_auto(sim, st, a):
     if op == "show":
         if not w.get("auto"): print(json.dumps({"自动推进": "关", "存有旧设": bool(w.get("auto_saved"))}, ensure_ascii=False)); return
         A = w["auto"]
-        print(json.dumps({"自动推进": "开", "参数": {k: {"值": A["cfg"][k], "说明": CFG_SPEC[k][3]} for k in CFG_SPEC}, "路由": A["route"],
+        print(json.dumps({"自动推进": "开", "参数": {k: dict({"值": A["cfg"].get(k, CFG_SPEC[k][0]), "说明": CFG_SPEC[k][3]}, **({} if k in A["cfg"] else {"注": "存档未设，取初值"})) for k in CFG_SPEC}, "路由": A["route"],
                           "排队": A["queue"], "顺延": A["defer"], "上奏顺延": A.get("zq", []), "上次推进": A["last_adv"], "改动": A["cfg_log"][-10:]}, ensure_ascii=False, indent=1)); return
     by = _need_by(a)
     if op == "on":
@@ -735,7 +797,7 @@ def cmd_auto(sim, st, a):
         if k not in CFG_SPEC: _fail("无此参数：%s（可用：%s）" % (k, "、".join(CFG_SPEC)))
         x = _parse_val(k, v)
         if k == "wake_per_xun" and x > w["auto"]["cfg"]["wake_per_day"]: pass
-        lock(st, w); w = st.load(); A = w["auto"]; old = A["cfg"].get(k); A["cfg"][k] = x
+        lock(st, w); w = st.load(); A = w["auto"]; old = A["cfg"].get(k, CFG_SPEC[k][0]); A["cfg"][k] = x
         A["cfg_log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": by, "at": now()})
         msg = "自动推进参数 %s：%s → %s" % (k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False))
     elif op == "route":
@@ -779,8 +841,10 @@ def add_parsers(sp, argv):
         for nm in ("piao", "pihong"):
             if nm in argv:
                 p = sp.add_parser(nm); p.add_argument("eid"); p.add_argument("--who", required=True); p.add_argument("--text", required=True)
+    if "dispatch" in argv:
+        p = sp.add_parser("dispatch", help="只派单不推进（叫醒顺延待叫者，按上限）"); p.add_argument("--slot")
     if "duty" in argv:
         p = sp.add_parser("duty"); p.add_argument("--who", required=True); p.add_argument("--type", required=True, choices=["赈灾", "出兵", "拨款"])
         p.add_argument("--target"); p.add_argument("--amount"); p.add_argument("--grain"); p.add_argument("--troops"); p.add_argument("--text")
-CMDS = {"auto": cmd_auto, "tick": cmd_tick, "inbox": cmd_inbox, "reply": cmd_reply, "hui": cmd_hui, "zou": cmd_zou, "piao": cmd_piao, "pihong": cmd_pihong, "duty": cmd_duty}
+CMDS = {"auto": cmd_auto, "tick": cmd_tick, "dispatch": cmd_dispatch, "inbox": cmd_inbox, "reply": cmd_reply, "hui": cmd_hui, "zou": cmd_zou, "piao": cmd_piao, "pihong": cmd_pihong, "duty": cmd_duty}
 WORDS = tuple(CMDS)

@@ -1,5 +1,5 @@
 """四例原语（O1/O2/O4 共用）。"""
-LIVE = "/workspace/xchao-sim"
+LIVE = __import__("os").environ.get("XCHAO_TEST_BASE", "/workspace/xchao-sim-archive/20261022-120810")  # 线上 12:08 已开 auto，测试以 A 上线前快照为底
 A = lambda *ops, actor="顾惜珠", **kw: dict({"title": "测", "actor": actor, "ops": list(ops)}, **kw)
 adj = lambda k, d, t="小": {"op": "adj", "key": k, "dir": d, "tier": t}
 EX = {

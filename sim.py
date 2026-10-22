@@ -831,7 +831,7 @@ def zh_mod():
     import zonghui  # 惰性导入：只有名册/总会命令或存档有 zh 时才用
     return zonghui
 
-AUTO_WORDS = ("auto", "tick", "inbox", "reply", "hui", "zou", "piao", "pihong", "duty")
+AUTO_WORDS = ("auto", "tick", "inbox", "reply", "hui", "zou", "piao", "pihong", "duty", "dispatch")
 def auto_mod():
     if HERE not in sys.path: sys.path.insert(0, HERE)
     import auto  # 惰性导入：只有自动推进命令或存档有 auto 时才用

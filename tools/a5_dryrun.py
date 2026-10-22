@@ -46,7 +46,7 @@ for abm, seed, sc in [(x, y, "常") for x in (True, False) for y in (1, 2, 3)] +
                 if p in ("沈清漪", "谢昭宁"):
                     for e in [e for e in W(d)["active"] if e.get("src") == "zou" and e.get("stage") == "待票拟"]:
                         st["piao"] += T(d, "piao", e["id"], "--who", p, "--text", "拟准")[0] == 0
-            # 魏芷凝 20:41：批红（每第三件留中）
+            # 魏芷凝 19:00：批红（每第三件留中）
             for i, e in enumerate([e for e in W(d)["active"] if e.get("src") == "zou" and e.get("stage") == "待批红"]):
                 st["pihong"] += T(d, "pihong", e["id"], "--who", "魏芷凝", "--text", "留中" if (st["pihong"] % 3 == 2) else "照拟")[0] == 0
             # 皇上每三日看一次待圣裁之奏，准之（无拟办只记准）

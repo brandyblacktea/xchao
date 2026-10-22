@@ -64,7 +64,9 @@ def cmd_roster(sim, st, a):
         src = "存档 roster" if "roster" in w else "ROSTER 常量（存档无 roster）"
         rows = w["roster"] if "roster" in w else [{"name": n, "post": p, "fac": f, "org": sim.ROSTER_META.get(n, ("朝廷",))[0]} for n, (p, f) in sim.ROSTER.items()]
         print(json.dumps({"来源": src, "名册": rows, "去职": w.get("roster_gone", []), "人事决议": len(w.get("roster_hist", []))}, ensure_ascii=False, indent=1)); return
-    by = _need_by(a); made = materialize(sim, w); R = w["roster"]; idx = {r["name"]: r for r in R}; moved = []
+    by = _need_by(a)
+    if op == "sync": return roster_sync(sim, st, w, by)
+    made = materialize(sim, w); R = w["roster"]; idx = {r["name"]: r for r in R}; moved = []
     if op == "init":
         if not made: _fail("名册已在存档里")
         msg = "名册入档（据 ROSTER 常量 %d 人）" % len(R)
@@ -125,9 +127,89 @@ def cmd_roster(sim, st, a):
         _fail("roster 子命令：list|init|add|replace|remove")
     if made and op != "init": msg = "名册入档；" + msg
     w["roster_hist"].append({"t": w["turn"], "op": op, "names": names, "by": by, "moved": moved})
+    if any(x.get("open") for x in (w.get("auto") or {}).get("renshi", [])):  # 人事待定：一方去职/改任后重叠不在 → 自结
+        closed = sim.auto_mod().renshi_close(w, overlap_pairs(R))
+        if closed: msg += "；人事事项自结 " + "、".join(closed)
     st.save(w)
     st.append_log("- R%d %s｜人事：%s%s（据：%s）" % (w["turn"], w["date"], msg, ("；在办交接 " + "、".join(moved)) if moved else "", by))
     print(json.dumps({"回合": w["turn"], "人事": msg, "交接": moved, "名册人数": len(R)}, ensure_ascii=False, indent=1))
+
+BOT_KEYS = ("姓名", "职务", "派系", "所属", "分管", "bot_id")
+def load_bots(st):
+    p = os.path.join(st.dir, "bots.json")
+    if not os.path.exists(p): _fail("找不到 %s（Pi 管理员维护的 bot 登记表）" % p)
+    try: L = json.load(open(p, encoding="utf-8"))
+    except ValueError as e: _fail("bots.json 不是合法 JSON：%s" % e)
+    if isinstance(L, dict): L = L.get("bots", [])
+    names = set()
+    for b in L:
+        miss = [k for k in BOT_KEYS if k not in b]
+        if miss: _fail("bots.json 条目缺 %s：%s" % ("、".join(miss), json.dumps(b, ensure_ascii=False)[:80]))
+        if b["所属"] not in ("朝廷", "总会", "后宫"): _fail("所属须为 朝廷/总会/后宫：%s" % b["姓名"])
+        if b["姓名"] in names: _fail("bots.json 重名：%s" % b["姓名"])
+        names.add(b["姓名"])
+    return L
+def overlap_pairs(R):
+    dup = set()
+    for x in R:
+        for y in R:
+            if x is not y and x.get("org") == y.get("org") and (x["post"] == y["post"] or (x.get("duty") and x.get("duty") == y.get("duty"))):
+                dup.add(frozenset((x["name"], y["name"])))
+    return dup
+def roster_sync(sim, st, w, by):
+    """bots.json → 名册：新人 add（忠/好取默认）；职务变了改任；有 bot_id 记入名册（自动可叫醒），无则只记录；
+    名册里有而 bots.json 无者不删，只列出待圣裁；职掌重叠（同所属且同职务或同「职掌」）→ 交所属首长定夺的待定人事事项。"""
+    L = load_bots(st); made = materialize(sim, w); R = w["roster"]; idx = {r["name"]: r for r in R}
+    added, moved, botset = [], [], []
+    for b in L:
+        n = b["姓名"]; fac = sim.fac_key(b["派系"]); bot = (b.get("bot_id") or None)
+        if n not in idx:
+            row = {"name": n, "post": b["职务"], "fac": fac, "org": b["所属"], "fen": b["分管"] or b["职务"], "since": w["turn"], "by": by, "bot": bot}
+            if b.get("职掌"): row["duty"] = b["职掌"]
+            if b.get("上级"): row["boss"] = b["上级"]
+            R.append(row); idx[n] = row; added.append(n)
+            if n not in w["loy"]: w["loy"][n] = list(sim.DEFAULT_LOY)
+            if n in w.get("roster_gone", []): w["roster_gone"].remove(n)
+        else:
+            row = idx[n]
+            if row["post"] != b["职务"]:
+                moved.append("%s %s→%s" % (n, row["post"], b["职务"])); row.update(post=b["职务"], fac=fac, since=w["turn"], by=by, **{"from": row["post"]})
+            row["org"] = b["所属"]; row["fen"] = b["分管"] or row["fen"]; row["bot"] = bot
+            if b.get("职掌"): row["duty"] = b["职掌"]
+            if b.get("上级"): row["boss"] = b["上级"]
+        if bot: botset.append(n)
+    listed = {b["姓名"] for b in L}
+    extra = [r["name"] for r in R if r["name"] not in listed]
+    # 职掌重叠：新进有 bot 者 vs 名册其余人，同所属且（同职务或同职掌）
+    dup = set(); pairs = []
+    for x in R:
+        for y in R:
+            if x is y or x.get("org") != y.get("org"): continue
+            same = (x["post"] == y["post"]) or (x.get("duty") and x.get("duty") == y.get("duty"))
+            if same: dup.add(frozenset((x["name"], y["name"])))
+            if same and x["name"] in added and x.get("bot") and (y["name"] not in added or not y.get("bot")):
+                pairs.append((x["name"], y["name"], x.get("duty") or x["post"]))
+    recs, notes = [], []
+    if w.get("auto"):
+        am = sim.auto_mod()
+        closed = am.renshi_close(w, dup)
+        if closed: notes.append("人事事项自结：" + "、".join(closed))
+        for a_, b_, d_ in pairs:
+            rec, how = am.renshi_overlap(sim, st, w, a_, b_, d_, by)
+            if rec: recs.append(rec); notes.append("职掌重叠 %s/%s（%s）→ %s（%s）" % (a_, b_, d_, how, rec["id"]))
+    else:
+        notes += ["职掌重叠 %s/%s（%s）→ 自动推进未开，未生成事项，请首长定夺" % p for p in pairs]
+    msg = "名册同步 bots.json（%d 条）：%s%s有 bot %d 人%s%s" % (
+        len(L), ("名册入档；" if made else ""), ("添 %s；" % "、".join(added)) if added else "",
+        len(botset), ("；改任 " + "、".join(moved)) if moved else "", ("；名册有而 bots.json 无（不删，待圣裁）：" + "、".join(extra)) if extra else "")
+    if notes: msg += "；" + "；".join(notes)
+    w["roster_hist"].append({"t": w["turn"], "op": "sync", "names": added, "by": by, "moved": moved, "extra": extra, "overlap": [list(p) for p in pairs]})
+    st.save(w)
+    if recs: sim.auto_mod().write_inbox(st, recs)
+    st.append_log("- R%d %s｜人事：%s（据：%s）" % (w["turn"], w["date"], msg, by))
+    print(json.dumps({"回合": w["turn"], "人事": msg, "新进": added, "改任": moved, "有bot": botset, "无bot": [r["name"] for r in R if not r.get("bot")],
+                      "待圣裁（不在 bots.json）": extra, "人事待定": [{"id": r["id"], "交": r["to"], "抄送": r["cc"], "文": r["text"]} for r in recs],
+                      "名册人数": len(R)}, ensure_ascii=False, indent=1))
 
 # ---------------- Z1 总会账本 ----------------
 def _led(w, k, amt, memo):
@@ -372,7 +454,7 @@ def cmd_zh(sim, st, a):
 
 def add_parsers(sp):
     p = sp.add_parser("roster", help="名册（人事动态化）：list|init|add|replace|remove；改动须 --by 决议出处")
-    p.add_argument("op", choices=["list", "init", "add", "replace", "remove"]); p.add_argument("names", nargs="*")
+    p.add_argument("op", choices=["list", "init", "add", "replace", "remove", "sync"]); p.add_argument("names", nargs="*")
     p.add_argument("--post"); p.add_argument("--fac"); p.add_argument("--org", choices=["朝廷", "总会"]); p.add_argument("--fen"); p.add_argument("--by")
     p = sp.add_parser("zh", help="内帑皇产总会：show|on|off|inject|bid|post|lease|rule|load；改动须 --by 决议出处")
     p.add_argument("op", nargs="?", choices=["show", "on", "off", "inject", "bid", "post", "lease", "sell", "rule", "load"]); p.add_argument("args", nargs="*")

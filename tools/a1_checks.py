@@ -9,7 +9,7 @@ d = mk("a1-"); h0 = H(d)
 rc, out, _ = T(d, "tick"); chk(rc == 3 and H(d) == h0 and not os.path.exists(os.path.join(d, "ticks.jsonl")), "auto 关时 tick → 3「自动推进未开」，不写档")
 rc, out, _ = T(d, "auto", "on"); chk(rc == 3 and H(d) == h0, "auto on 不带 --by → 拒")
 rc, out, _ = T(d, "auto", "on", "--by", "圣裁 2026-10-22 10:50"); w = W(d)
-chk(rc == 0 and w["auto"]["cfg"]["xun_per_tick"] == 1 and w["auto"]["cfg"]["time"] == "20:41" and w["turn"] == 0, "auto on：六条初值入档（每天一旬、20:41），不推进")
+chk(rc == 0 and w["auto"]["cfg"]["xun_per_tick"] == 1 and w["auto"]["cfg"]["time"] == "19:00" and w["turn"] == 0, "auto on：六条初值入档（每天一旬、19:00（12:08 改）），不推进")
 C = w["auto"]["cfg"]
 chk((C["wake_per_xun"], C["wake_per_day"], C["duty_item"], C["duty_xun_org"], C["duty_month"], C["duty_tc_floor"], C["liuzhong_turns"]) == (2, 3, 10.0, 10.0, 50.0, 100.0, 2), "叫醒 2/旬 3/天；便宜行事 10/10/50、太仓<100停；留中 2 旬")
 chk("据：圣裁 2026-10-22 10:50" in lines(d, "log.md")[-1], "开关记 log 带出处")
