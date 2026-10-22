@@ -475,8 +475,9 @@ def cmd_inbox(sim, st, a):
         rows = [o for o in L if o.get("id") and o["id"] not in void]
     read = json.load(open(rp, encoding="utf-8")) if os.path.exists(rp) else {}
     mine = set(read.get(a.who, []))
-    if a.new: rows = [o for o in rows if o["id"] not in mine]
-    rows = rows[-int(w["auto"]["cfg"]["inbox_lines"]):]
+    N = int(w["auto"]["cfg"]["inbox_lines"])
+    if a.new: rows = [o for o in rows if o["id"] not in mine][:N]  # 未读：从最早的起，每次 N 条（可翻页）
+    else: rows = rows[-N:]  # 默认：最近 N 条
     for o in rows:
         print("%s %s［%d级·%s·%s］%s%s" % ("·" if o["id"] in mine else "●", o["id"], o.get("lvl", 0), LVL_CN.get(o.get("lvl", 0), ""), o.get("身份", "主办"), o.get("text", ""),
                                          ("（协办：%s）" % "、".join(o["co"])) if o.get("co") else ""))
