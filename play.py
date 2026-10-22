@@ -416,6 +416,7 @@ def renshi_argv(sim, w, edict):
         if old: return ["roster", "replace", old, new, "--by", "圣旨：" + edict]
         return None
     return None
+ZH_PAY_RE = re.compile(r"(由|着|命|从|自|以|令)总会.{0,3}(出银|出|拨|支|垫|筹)|总会.{0,2}(出银|出资|拨银|支银|拨款)")
 ZHUZI_RE = re.compile(r"内帑.{0,6}(注资|拨|出|入).{0,4}总会.{0,4}?(?P<amt>[\d.]+|[一二三四五六七八九十百千两零]+)万两|(?:以|从|自)内帑.{0,4}?(?P<amt2>[\d.]+|[一二三四五六七八九十百千两零]+)万两.{0,4}(注资|注入|拨入|入)总会")
 
 def run(sim, st, a):
@@ -455,6 +456,11 @@ def run(sim, st, a):
     elif open_on and sim.open_mod().cache_get(st.dir, edict):
         plan = sim.open_mod().cache_get(st.dir, edict)["plan"]
         cmd, argv, how = "open", ["open", "--plan", json.dumps(plan, ensure_ascii=False), "--note", edict], "缓存"
+    if cmd is None and w.get("zh"):  # 总会开时：账本铁律先查（不是内容判断），不调模型
+        zf = sim.open_mod().ZH_FORBID_RE.search(edict)
+        ab = sim.zh_mod().audit_block(sim, w, edict)
+        if ab: out["错误"] = ab; refuse(ab)
+        if zf: out["错误"] = "总会账本铁律"; refuse("总会账本铁律：总会不得凭空生银、太仓不入总会、分红只在年结按三分（%s）" % zf.group(0))
     if cmd is None:
         fast_err = None
         try:
@@ -468,6 +474,9 @@ def run(sim, st, a):
             if cmd == "reject": fast_err = j.get("why") or "旨意含糊"; cmd = None
         except PlayError as e:
             fast_err = str(e); cmd = None
+        if cmd == "act" and w.get("zh") and ZH_PAY_RE.search(edict) and argv[argv.index("--type") + 1] in ("拨款", "赈灾", "出兵", "查案"):
+            if "--src" in argv: argv[argv.index("--src") + 1] = "总会"
+            else: argv += ["--src", "总会"]  # 原旨明言总会出银：钱从总会出（模型五类提示不识总会，本地补）
         if cmd == "act":  # 快速路径先试结算；脚本报错（如缺数额）再看开放路径
             code, raw = _settle(sim, st, a, cmd, argv)
             if code:

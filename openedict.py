@@ -135,7 +135,8 @@ def val(w, k, v):
 def validate(sim, w, plan, edict=""):
     """模型原语 → 程序方案（含全部数值）。不合规抛 OpenError（拒办）。"""
     if not isinstance(plan, dict): raise OpenError("方案须为 JSON 对象")
-    if edict and ZH_FORBID_RE.search(edict): raise OpenError("总会账本铁律：总会不得凭空生银、太仓不入总会、分红只在年结按三分（%s）" % ZH_FORBID_RE.search(edict).group(0))
+    if edict and w.get("zh") and sim.zh_mod().audit_block(sim, w, edict): raise OpenError("总会账本铁律：" + sim.zh_mod().audit_block(sim, w, edict))
+    if edict and w.get("zh") and ZH_FORBID_RE.search(edict): raise OpenError("总会账本铁律：总会不得凭空生银、太仓不入总会、分红只在年结按三分（%s）" % ZH_FORBID_RE.search(edict).group(0))
     ops = plan.get("ops")
     if not isinstance(ops, list) or not ops: raise OpenError("方案无原语")
     if any(isinstance(o, dict) and o.get("op") == "reject" for o in ops):
