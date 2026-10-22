@@ -350,7 +350,8 @@ def _zou_hit(w, edict):
     for e in reversed(zs):
         name = e["t"].replace("奏·", "")
         if any(name[i:i + 2] in edict for i in range(max(1, len(name) - 1))): return e
-    return zs[-1] if len(edict) <= 6 and len(zs) == 1 else None
+    bare = re.match(r"^(准|准奏|照准|依议|允行|准行|驳|驳回|不准|不允|罢|作罢)[。！!]?$", edict.strip())
+    return zs[-1] if bare and len(zs) == 1 and not any(e.get("src") == "open" and e.get("k") == "decide" for e in w["active"]) else None  # 只说「准奏」且只此一件、又无廷议时才指它
 
 def _settle(sim, st, a, cmd, argv):
     """本地结算（照常代码路径；捕获其输出）。返回 (退出码, 原文)。"""
