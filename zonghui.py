@@ -1,0 +1,323 @@
+# -*- coding: utf-8 -*-
+"""Z0 人事动态化（world.roster）+ Z1–Z5 内帑皇产总会（world.zh）。纯标准库；只在 roster/zh 命令或存档里已有 roster/zh 时由 sim.py 惰性导入。
+铁律：内帑与总会之间只走「注资」（inject）与「年结分红」（三分）两条路；太仓永不入总会；所有比例/门槛都是 zh.rule 里的参数，
+只按董事会决议改（zh rule set … --by），每次改动记 log。"""
+import json, os, sys
+
+# ---------------- 参数（存档 zh.rule；以下只是新开时的初值） ----------------
+RULE_SPEC = {  # 键: (初值, 下限, 上限, 说明)
+    "split": ([0.4, 0.4, 0.2], None, None, "年度盈余三分：内帑/再投资/储备（和为 1；圣裁 10/22 10:13）"),
+    "big": (5.0, 0.0, 1000.0, "大额支出贵妃加签门槛（万两；圣裁 10/22 10:13）"),
+    "yield": (0.08, 0.0, 0.2, "置产自营年收益率（暂定，待清单校）"),
+    "lease_cap": (0.15, 0.0, 0.3, "招租底租年额上限（占资产估值）"),
+    "share_cap": (0.5, 0.0, 0.8, "招租分成上限"),
+    "fee": (0.01, 0.0, 0.1, "管理费（年，占资产估值）"),
+    "bid_turns": (6, 1, 72, "竞拍置产工期（旬）"),
+    "dark_risk": (0.03, 0.0, 0.5, "暗标（未张榜）每旬出弊案的概率"),
+    "dark_speed": (1.5, 1.0, 3.0, "暗标进度倍数"),
+    "q_min": (1, 0, 3, "季账张榜：北直隶民心加（有租入的季才加）"),
+    "div_neiwan": (1, 0, 3, "年结分红入内帑时内廷势加"),
+    "zh_frac": (0.0, 0.0, 1.0, "皇庄占 ABM 庄田主的比例（10/25 清单定；0=不从 ABM 取租）"),
+    "mu_rent": (0.0, 0.0, 1.0, "清单皇庄每亩年租（两；ABM 关时用；0=未定）"),
+    "joint_audit": (1, 0, 1, "合投账可与户部互查（户部不共管总会账；圣裁 10/22 10:11）"),
+    "audit_month": (None, 1, 12, "首次查账月（待皇上定）"),
+}
+def new_zh():
+    return {"v": 1, "cash": 0.0, "reserve": 0.0, "grain": 0.0, "assets": [], "leases": [], "holders": [{"who": "内帑", "pct": 100}],
+            "pipe": [], "ledger": [], "acc": {"q": {}, "y": {}, "all": {}}, "nid": 1,
+            "rule": {k: (list(v[0]) if isinstance(v[0], list) else v[0]) for k, v in RULE_SPEC.items()}, "rule_log": []}
+NEW_STAFF = [  # 圣裁 10/22 10:13 第5条：进名册
+    {"name": "林知夏", "post": "贤妃·总会", "fac": "neiwan", "org": "总会", "fen": "CIO·看地、估价、竞拍"},
+    {"name": "温婉宁", "post": "总会人力", "fac": "neiwan", "org": "总会", "fen": "总人力资源官"},
+]
+INFLOW = ("xfer_in", "rent", "sale")          # 进总会（注资来自内帑；租入/卖股来自外部）
+class ZhError(Exception):
+    pass
+
+def r1(x): return round(x + 0.0, 1)
+def _fail(msg):
+    print(json.dumps({"错误": msg}, ensure_ascii=False)); sys.exit(3)
+def _need_by(a):
+    if not (getattr(a, "by", None) or "").strip(): _fail("须带 --by \"决议出处\"（董事会/圣裁/旨意）")
+    return a.by.strip()
+
+# ---------------- Z0 名册 ----------------
+def materialize(sim, w):
+    if "roster" in w: return False
+    w["roster"] = [{"name": n, "post": p, "fac": f, "org": sim.ROSTER_META.get(n, ("朝廷", p))[0], "fen": sim.ROSTER_META.get(n, (None, p))[1],
+                    "since": 0, "by": "ROSTER 常量"} for n, (p, f) in sim.ROSTER.items()]
+    w.setdefault("roster_hist", [])
+    return True
+def holder(w, post=None, fen=None):
+    for r in w.get("roster", []):
+        if (post and r["post"] == post) or (fen and fen in (r.get("fen") or "")): return r["name"]
+    return None
+def cosigner(sim, w):
+    """大额加签人：总会总裁（无名册时为苏婉诗）。"""
+    if "roster" not in w: return "苏婉诗"
+    return holder(w, fen="总裁")
+
+def cmd_roster(sim, st, a):
+    w = st.load(); op = a.op; names = a.names or []
+    if op == "list":
+        src = "存档 roster" if "roster" in w else "ROSTER 常量（存档无 roster）"
+        rows = w["roster"] if "roster" in w else [{"name": n, "post": p, "fac": f, "org": sim.ROSTER_META.get(n, ("朝廷",))[0]} for n, (p, f) in sim.ROSTER.items()]
+        print(json.dumps({"来源": src, "名册": rows, "去职": w.get("roster_gone", []), "人事决议": len(w.get("roster_hist", []))}, ensure_ascii=False, indent=1)); return
+    by = _need_by(a); made = materialize(sim, w); R = w["roster"]; idx = {r["name"]: r for r in R}; moved = []
+    if op == "init":
+        if not made: _fail("名册已在存档里")
+        msg = "名册入档（据 ROSTER 常量 %d 人）" % len(R)
+    elif op == "add":
+        if len(names) != 1 or not a.post: _fail("用法：roster add 姓名 --post 职务 [--fac 派系] [--org 朝廷|总会] [--fen 分管] --by …")
+        n = names[0]
+        if n in idx: _fail("%s 已在名册（%s）" % (n, idx[n]["post"]))
+        org = a.org or ("总会" if "总会" in a.post else "朝廷")
+        fac = sim.fac_key(a.fac) if a.fac else next((r["fac"] for r in R if r["post"] == a.post),
+                                                     next((f for p, f in sim.ROSTER.values() if p == a.post), "neiwan" if org == "总会" else None))
+        if fac not in sim.FAC_CN: _fail("须给 --fac（内阁/司礼监/都察院/锦衣卫/内廷）")
+        R.append({"name": n, "post": a.post, "fac": fac, "org": org, "fen": a.fen or a.post, "since": w["turn"], "by": by})
+        w["loy"][n] = list(sim.DEFAULT_LOY)
+        if n in w.get("roster_gone", []): w["roster_gone"].remove(n)
+        msg = "添 %s 任 %s（%s·%s）" % (n, a.post, org, sim.FAC_CN[fac])
+    elif op == "replace":
+        if len(names) != 2: _fail("用法：roster replace 旧人 新人 --by …")
+        old, new = names
+        if old not in idx: _fail("名册无 %s" % old)
+        if new in idx: _fail("%s 已在名册（%s）；调任请先 remove 或用任免" % (new, idx[new]["post"]))
+        r = idx[old]; R[R.index(r)] = dict(r, name=new, since=w["turn"], by=by)
+        w["loy"].pop(old, None); w["loy"][new] = list(sim.DEFAULT_LOY)
+        w.setdefault("roster_gone", []).append(old) if old not in w.get("roster_gone", []) else None
+        if new in w["roster_gone"]: w["roster_gone"].remove(new)
+        for e in w["active"]:
+            who = str(e.get("who", "")).split("/")
+            if old in who: e["who"] = "/".join(new if x == old else x for x in who); moved.append("%s→%s" % (e["id"], new))
+        msg = "%s 由 %s 接任（继承 %s；忠/好取默认 %d/%d）" % (r["post"], new, r["post"], sim.DEFAULT_LOY[0], sim.DEFAULT_LOY[1])
+    elif op == "remove":
+        if len(names) != 1: _fail("用法：roster remove 姓名 --by …")
+        n = names[0]
+        if n not in idx: _fail("名册无 %s" % n)
+        r = idx[n]; R.remove(r)
+        w["loy"].pop(n, None)
+        if n not in w.setdefault("roster_gone", []): w["roster_gone"].append(n)
+        succ = next((x["name"] for x in R if x["post"] == r["post"]), None)
+        for e in w["active"]:
+            who = str(e.get("who", "")).split("/")
+            if n not in who: continue
+            rest = [x for x in who if x != n]
+            if succ: e["who"] = "/".join(rest + ([succ] if succ not in rest else [])); moved.append("%s→%s" % (e["id"], succ))
+            elif rest: e["who"] = "/".join(rest); moved.append("%s→%s" % (e["id"], "/".join(rest)))
+            else: e["who"] = "皇上"; e["vacant"] = n; moved.append("%s→待圣裁（主办出缺）" % e["id"])
+        msg = "去 %s（%s）" % (n, r["post"])
+    else:
+        _fail("roster 子命令：list|init|add|replace|remove")
+    if made and op != "init": msg = "名册入档；" + msg
+    w["roster_hist"].append({"t": w["turn"], "op": op, "names": names, "by": by, "moved": moved})
+    st.save(w)
+    st.append_log("- R%d %s｜人事：%s%s（据：%s）" % (w["turn"], w["date"], msg, ("；在办交接 " + "、".join(moved)) if moved else "", by))
+    print(json.dumps({"回合": w["turn"], "人事": msg, "交接": moved, "名册人数": len(R)}, ensure_ascii=False, indent=1))
+
+# ---------------- Z1 总会账本 ----------------
+def _led(w, k, amt, memo):
+    z = w["zh"]; amt = r1(amt)
+    if not amt: return
+    z["ledger"].append({"t": w["turn"], "k": k, "amt": amt, "memo": memo})
+    for b in ("q", "y", "all"): z["acc"][b][k] = r1(z["acc"][b].get(k, 0) + amt)
+    if len(z["ledger"]) > 36: del z["ledger"][:-36]
+def pay(w, amt, notes=None):
+    """总会出钱（act/开放 spend 的 --src 总会）：先银库后储备；不碰太仓、内帑；不计入朝廷月账支出。"""
+    z = w["zh"]; amt = max(0.0, amt); a1 = r1(min(amt, max(0.0, z["cash"]))); a2 = r1(min(amt - a1, max(0.0, z["reserve"])))
+    z["cash"] = r1(z["cash"] - a1); z["reserve"] = r1(z["reserve"] - a2); paid = r1(a1 + a2)
+    sign = cosigner(None, w) if paid >= z["rule"]["big"] else None
+    _led(w, "spend", -paid, "总会出银%s" % ("（%s加签）" % sign if sign else ""))
+    if notes is not None and paid: notes.append("总会出银%.1f万两%s" % (paid, "，%s加签" % sign if sign else ""))
+    return paid, "总会"
+def gate(w, a):
+    """act --src 总会：大额须总裁加签（名册里须有总裁）；不合即拒、不写档。"""
+    z = w["zh"]
+    try: amt = float(str(a.amount or 0).replace("万两", "").replace("万", "") or 0)
+    except ValueError: return  # 数额不合法由原流程报错
+    if amt >= z["rule"]["big"] and not cosigner(None, w): _fail("总会大额支出（≥%g万两）须总裁加签，名册无总裁" % z["rule"]["big"])
+    if amt > z["cash"] + z["reserve"] + 1e-9 and amt > 0: pass  # 不足照旧按实付（与太仓/内帑一致）
+
+def _jq(w, prov):
+    p = w["prov"].get(prov) or w["prov"]["其余诸省"]
+    return 0.7 + p["min"] / 200.0
+def rent_of(w, s):
+    z = w["zh"]; R = z["rule"]; lease = next((l for l in z["leases"] if l["asset"] == s["id"]), None); jq = _jq(w, s.get("prov", "北直隶"))
+    if s.get("abm") and w.get("abm") and R["zh_frac"] > 0: base = 0.0  # 清单皇庄 × ABM：待 10/25 清单接线（接口留空）
+    elif s.get("mu") and R["mu_rent"] > 0: base = s["mu"] * R["mu_rent"]  # 万亩 × 两/亩 = 万两/年
+    else: base = s.get("val", 0) * R["yield"]
+    if lease: return (lease["base"] + lease["share"] * base * jq) / 36.0
+    return base * jq / 36.0
+
+def tick(sim, w, dice, notes):
+    """每旬：租入 → 管理费 → 在办推进 → 租约到期 → 季结 → 年结三分。不新掷主骰；暗标出事用本旬骰。"""
+    z = w["zh"]; R = z["rule"]
+    rent = sum(rent_of(w, s) for s in z["assets"])
+    if rent: z["cash"] = r1(z["cash"] + r1(rent)); _led(w, "rent", rent, "租入")
+    fee = sum(s.get("val", 0) for s in z["assets"]) * R["fee"] / 36.0
+    if fee:
+        f = r1(min(fee, max(0.0, z["cash"]))); z["cash"] = r1(z["cash"] - f); _led(w, "cost", -f, "管理费")
+    for q in list(z["pipe"]):
+        q["p"] = min(100, round(q["p"] + 100.0 / q["turns"] * (1 if q.get("open") else R["dark_speed"]), 1))
+        if not q.get("open") and dice.r.random() < R["dark_risk"]:
+            e = sim.new_ev(w, t="总会暗标弊案·" + q["name"], who=holder(w, post="都察院") or "温若兰", k="case", due=6, p=0, r=0, lv=14,
+                           hits="neiwan", loot=0, src="zh")
+            notes.append("总会暗标「%s」生弊，立案 %s" % (q["name"], e["id"]))
+        if q["p"] >= 100:
+            z["pipe"].remove(q); aid = "Z%02d" % z["nid"]; z["nid"] += 1
+            z["assets"].append({"id": aid, "k": q["kind"], "name": q["name"], "prov": q["prov"], "mu": 0, "jian": 0, "val": q["need"],
+                                "mode": "自营", "src": "竞拍", "abm": 0})
+            notes.append("总会竞拍告成：%s %s（估值%.1f万两）" % (aid, q["name"], q["need"]))
+    for l in list(z["leases"]):
+        l["left"] -= 1
+        if l["left"] <= 0: z["leases"].remove(l); notes.append("总会租约 %s 期满" % l["id"])
+    t = w["turn"] + 1
+    if t % 9 == 0:
+        qr = z["acc"]["q"].get("rent", 0)
+        if z["assets"] and qr > 0:
+            notes.append("总会季账张榜：季租入%.1f万两" % qr)
+            if R["q_min"] and w["prov"]["北直隶"]["min"] < 70: sim.eff(w, "min:北直隶", R["q_min"])
+            sim.eff(w, "fac:neiwan", 1)
+        z["acc"]["q"] = {}
+    if t % 36 == 0:
+        y = z["acc"]["y"]; s = r1(y.get("rent", 0) + y.get("cost", 0) + y.get("spend", 0))
+        sp = R["split"] or [None] * 3
+        if s > 0 and None not in sp:
+            div = r1(min(s * sp[0], max(0.0, z["cash"]))); rs = r1(min(s * sp[2], max(0.0, z["cash"] - div)))
+            z["cash"] = r1(z["cash"] - div); w["nt"] = r1(w["nt"] + div); _led(w, "div", -div, "年结分红入内帑")
+            z["cash"] = r1(z["cash"] - rs); z["reserve"] = r1(z["reserve"] + rs)  # 内部转储备，不入流水合计
+            z.setdefault("to_res", 0.0); z["to_res"] = r1(z["to_res"] + rs)
+            if div and R["div_neiwan"]: sim.eff(w, "fac:neiwan", R["div_neiwan"])
+            notes.append("总会年结：盈余%.1f万两，分红内帑%.1f、转储备%.1f、再投资留%.1f" % (s, div, rs, r1(s - div - rs)))
+        elif s <= 0 and (y.get("rent") or y.get("cost")):
+            notes.append("总会年结：无盈余（%.1f万两），不分红" % s)
+        z["acc"]["y"] = {}
+
+def status_lines(w):
+    X = []
+    if "roster" in w:
+        n1 = sum(1 for r in w["roster"] if r.get("org") != "总会"); n2 = len(w["roster"]) - n1
+        X.append("名册：朝廷%d人·总会%d人（人事决议%d次）" % (n1, n2, len(w.get("roster_hist", []))))
+    z = w.get("zh")
+    if z:
+        rent = sum(rent_of(w, s) for s in z["assets"]); sp = z["rule"]["split"]
+        nxt = (w["turn"] // 36 + 1) * 36
+        X.append("总会 银%.1f 储%.1f 粮%.0f · 资产%d处 · 旬租入%.1f · 在办%d · 下次分红：第%d旬（%s）" % (
+            z["cash"], z["reserve"], z["grain"], len(z["assets"]), rent, len(z["pipe"]), nxt,
+            "三分 %s" % "/".join("%g" % (x * 10) for x in sp) if sp and None not in sp else "三分待定"))
+    return X
+def month_view(w):
+    z = w["zh"]; q = z["acc"]["q"]
+    return {"银库": z["cash"], "储备": z["reserve"], "本季": q, "资产": len(z["assets"]), "在办": len(z["pipe"])}
+
+# ---------------- Z1/Z3 总会命令（只登记、不推进回合；有备份，可 undo） ----------------
+def _num(v, what, lo=0.0, hi=1e6):
+    try: x = float(str(v).replace("万两", "").replace("万", ""))
+    except (TypeError, ValueError): _fail("%s须为数" % what)
+    if x != x or not lo <= x <= hi: _fail("%s须在 %g–%g" % (what, lo, hi))
+    return x
+def cmd_zh(sim, st, a):
+    w = st.load(); op = a.op or "show"; args = a.args or []
+    if op == "show":
+        print(json.dumps(w.get("zh") or {"总会": "功能关（sim.py zh on --by … 开启）"}, ensure_ascii=False, indent=1)); return
+    if op == "rule" and (not args or args[0] == "list"):
+        z = w.get("zh") or new_zh()
+        print(json.dumps({k: {"值": z["rule"].get(k), "说明": v[3]} for k, v in RULE_SPEC.items()}, ensure_ascii=False, indent=1)); return
+    by = _need_by(a)
+    if op == "on":
+        if w.get("zh"): _fail("总会已开")
+        w["zh"] = w.pop("zh_saved", None) or new_zh(); made = materialize(sim, w); added = []
+        for s in NEW_STAFF:
+            if s["name"] not in {r["name"] for r in w["roster"]}:
+                w["roster"].append(dict(s, since=w["turn"], by="圣裁 2026-10-22 10:13 第5条")); w["loy"][s["name"]] = list(sim.DEFAULT_LOY); added.append(s["name"])
+        if added: w["roster_hist"].append({"t": w["turn"], "op": "add", "names": added, "by": "圣裁 2026-10-22 10:13 第5条", "moved": []})
+        msg = "总会入引擎（开）" + ("；名册入档" if made else "") + ("；%s 进名册" % "、".join(added) if added else "")
+    elif op == "off":
+        if not w.get("zh"): _fail("总会本未开")
+        w["zh_saved"] = w.pop("zh"); msg = "总会出引擎（关；账本存于 zh_saved，zh on 复原）"
+    else:
+        if not w.get("zh"): _fail("总会功能关（先 sim.py zh on --by …）")
+        z = w["zh"]; R = z["rule"]
+        if op == "inject":
+            if len(args) != 1: _fail("用法：zh inject 数额 --by …")
+            amt = r1(_num(args[0], "注资数额", 0.1, 1e5))
+            if amt > w["nt"] + 1e-9: _fail("内帑只余%.1f万两，不足注资%.1f" % (w["nt"], amt))
+            w["nt"] = r1(w["nt"] - amt); z["cash"] = r1(z["cash"] + amt); _led(w, "xfer_in", amt, "内帑注资（%s）" % by)
+            z["holders"] = z["holders"] or [{"who": "内帑", "pct": 100}]
+            msg = "内帑注资总会%.1f万两（不算动内帑，内廷不扣）" % amt
+        elif op == "bid":
+            if len(args) != 1 or a.need is None: _fail("用法：zh bid 名称 --need 数额 [--prov 省] [--kind 货栈|铺面|码头地|仓房] [--open] --by …")
+            cio = holder(w, fen="CIO")
+            if not cio: _fail("名册无总会 CIO（看地、估价、竞拍），不能竞拍置产")
+            need = r1(_num(a.need, "竞拍数额", 0.5, 1e4))
+            if need > z["cash"] + 1e-9: _fail("总会银库只余%.1f万两，不足竞拍%.1f" % (z["cash"], need))
+            sign = cosigner(sim, w) if need >= R["big"] else None
+            if need >= R["big"] and not sign: _fail("大额（≥%g万两）须总裁加签，名册无总裁" % R["big"])
+            prov = a.prov or "北直隶"
+            if prov not in sim.PROVS: _fail("省名只有：" + "、".join(sim.PROVS))
+            z["cash"] = r1(z["cash"] - need); _led(w, "capex", -need, "竞拍置产 %s%s" % (args[0], "（%s加签）" % sign if sign else ""))
+            qid = "Q%02d" % z["nid"]; z["nid"] += 1
+            z["pipe"].append({"id": qid, "k": "竞拍", "by": cio, "name": args[0][:12], "kind": a.kind or "货栈", "prov": prov, "need": need,
+                              "p": 0, "turns": int(a.turns or R["bid_turns"]), "open": 1 if a.open else 0})
+            msg = "%s 竞拍置产 %s %s（%.1f万两%s，%s）" % (cio, qid, args[0], need, "，%s加签" % sign if sign else "", "张榜" if a.open else "暗标")
+        elif op == "post":
+            q = next((x for x in z["pipe"] if args and x["id"] == args[0]), None)
+            if not q: _fail("无此在办：%s" % (args[0] if args else ""))
+            q["open"] = 1; msg = "%s %s 张榜" % (q["id"], q["name"])
+        elif op == "lease":
+            s = next((x for x in z["assets"] if args and x["id"] == args[0]), None)
+            if not s: _fail("无此资产：%s" % (args[0] if args else ""))
+            if any(l["asset"] == s["id"] for l in z["leases"]): _fail("%s 已有租约" % s["id"])
+            base = r1(_num(a.base or 0, "底租（年）", 0, max(0.0, s.get("val", 0)) * R["lease_cap"]))
+            share = _num(a.share or 0, "分成", 0, R["share_cap"])
+            lid = "L%02d" % z["nid"]; z["nid"] += 1
+            z["leases"].append({"id": lid, "asset": s["id"], "who": a.who or "商行", "base": base, "share": share, "left": int(a.turns or 36), "good": 1})
+            s["mode"] = "租"; msg = "%s %s 招租与%s：底租%.1f万两/年+分成%g（%d旬）" % (lid, s["name"], a.who or "商行", base, share, int(a.turns or 36))
+        elif op == "rule":
+            if len(args) != 3 or args[0] != "set": _fail("用法：zh rule set 键 值 --by \"董事会决议出处\"；zh rule list")
+            k, v = args[1], args[2]
+            if k not in RULE_SPEC: _fail("无此参数：%s（可用：%s）" % (k, "、".join(RULE_SPEC)))
+            d, lo, hi, _ = RULE_SPEC[k]
+            if k == "split":
+                try: x = [float(t) for t in v.replace("/", ",").split(",")]
+                except ValueError: _fail("split 须为三个数，如 0.4,0.4,0.2")
+                if len(x) != 3 or any(t < 0 for t in x) or abs(sum(x) - 1) > 1e-6: _fail("split 须为三个非负数且和为 1")
+            elif v in ("null", "none", "未定"): x = None
+            else:
+                x = _num(v, k, lo, hi)
+                if isinstance(d, int) or k == "audit_month": x = int(x)
+            old = R.get(k); R[k] = x; z["rule_log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": by})
+            msg = "总会规矩 %s：%s → %s" % (k, json.dumps(old), json.dumps(x))
+        elif op == "load":
+            if len(args) != 1: _fail("用法：zh load 清单.json --by …")
+            try: L = json.load(open(args[0], encoding="utf-8"))
+            except (OSError, ValueError) as e: _fail("清单读不出：%s" % e)
+            L = L.get("assets", L) if isinstance(L, dict) else L
+            if not isinstance(L, list): _fail("清单须为资产列表")
+            keep = [s for s in z["assets"] if s.get("src") != "10/25清单"]; new = []
+            for i, s in enumerate(L):
+                if not isinstance(s, dict) or not s.get("name"): _fail("第%d项缺名称" % (i + 1))
+                prov = s.get("prov") or "其余诸省"
+                if prov not in sim.PROVS: prov = "其余诸省"
+                vals = {f: _num(s.get(f, 0) or 0, "%s.%s" % (s["name"], f), 0, 1e5) for f in ("mu", "jian", "val")}
+                new.append({"id": "Z%02d" % (z["nid"] + i), "k": s.get("k") or "皇庄", "name": str(s["name"])[:16], "prov": prov, "mu": vals["mu"],
+                            "jian": vals["jian"], "val": vals["val"], "mode": s.get("mode") or "佃", "src": "10/25清单", "abm": 1 if s.get("abm") else 0})
+            z["nid"] += len(new); z["assets"] = keep + new
+            msg = "清单入账：%d 处（替换旧清单项）" % len(new)
+        else:
+            _fail("zh 子命令：show|on|off|inject|bid|post|lease|rule|load")
+    st.save(w)
+    st.append_log("- R%d %s｜总会：%s（据：%s）" % (w["turn"], w["date"], msg, by))
+    out = {"回合": w["turn"], "总会": msg}
+    if w.get("zh"): out.update({"银库": w["zh"]["cash"], "储备": w["zh"]["reserve"], "内帑": w["nt"]})
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+
+def add_parsers(sp):
+    p = sp.add_parser("roster", help="名册（人事动态化）：list|init|add|replace|remove；改动须 --by 决议出处")
+    p.add_argument("op", choices=["list", "init", "add", "replace", "remove"]); p.add_argument("names", nargs="*")
+    p.add_argument("--post"); p.add_argument("--fac"); p.add_argument("--org", choices=["朝廷", "总会"]); p.add_argument("--fen"); p.add_argument("--by")
+    p = sp.add_parser("zh", help="内帑皇产总会：show|on|off|inject|bid|post|lease|rule|load；改动须 --by 决议出处")
+    p.add_argument("op", nargs="?", choices=["show", "on", "off", "inject", "bid", "post", "lease", "rule", "load"]); p.add_argument("args", nargs="*")
+    p.add_argument("--by"); p.add_argument("--need"); p.add_argument("--prov"); p.add_argument("--kind"); p.add_argument("--turns", type=int)
+    p.add_argument("--open", action="store_true"); p.add_argument("--who"); p.add_argument("--base"); p.add_argument("--share")

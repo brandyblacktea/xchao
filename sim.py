@@ -36,6 +36,25 @@ ROSTER = {
     "苏婉诗": ("贵妃·总会", "neiwan"), "陆清晏": ("淑妃", "neiwan"), "沈知微": ("内廷", "neiwan"),
 }
 DEFAULT_LOY = [65, 50]
+ROSTER_META = {"苏婉诗": ("总会", "总裁"), "陆清晏": ("总会", "CFO"), "沈知微": ("总会", "COO")}  # 名册物化时的所属/分管
+
+def roster_map(w=None):
+    """名册：存档有 roster 用存档（Z0 人事动态化），否则用 ROSTER 常量（旧存档逐字节不变）。{姓名: (职务, 派系)}"""
+    if w is None or "roster" not in w: return ROSTER
+    return {r["name"]: (r["post"], r["fac"]) for r in w["roster"]}
+
+def duty_text(w, duty):
+    """「按职掌」主办名单（play/开放提示词用）：[(职掌名, 职务)] → 「户部 顾惜珠、…」；出缺者略去。"""
+    R = roster_map(w); out = []
+    for lbl, post in duty:
+        n = next((k for k, v in R.items() if v[0] == post), None)
+        if n: out.append("%s %s" % (lbl, n))
+    return "、".join(out)
+
+def wei_name(w):
+    """司礼监掣肘之人：无名册 → 魏芷凝；有名册 → 现任司礼监（出缺则无人掣肘）。"""
+    if "roster" not in w: return "魏芷凝"
+    return next((r["name"] for r in w["roster"] if r["post"] == "司礼监"), None)
 PROVS = ["北直隶", "浙江", "宣大", "其余诸省"]
 EV_BASE = [("灾", "水旱蝗灾", 8), ("虏", "北虏扰边", 6), ("倭", "倭寇犯浙闽", 4),
            ("党", "党争弹章", 8), ("贪", "贪墨案发", 4), ("逆", "宗藩边将谋逆苗头", 2),
@@ -103,10 +122,11 @@ def clamp(v, lo=0, hi=100):
 def r1(x):
     return round(x + 0.0, 1)
 
-def faction_of(name, override=None):
+def faction_of(name, override=None, w=None):
     if override: return fac_key(override)
+    R = roster_map(w)
     for n in str(name).split("/"):
-        if n in ROSTER: return ROSTER[n][1]
+        if n in R: return R[n][1]
     return "neige"
 
 def recompute_minxin(w):
@@ -171,7 +191,9 @@ def eff(w, key, d, notes=None):
     elif key.startswith("fac:"):
         f = key[4:]; w["fac"][f] = clamp(round(w["fac"][f] + d))
     elif key.startswith("loy:") or key.startswith("fav:"):
-        n = key[4:]; L = w["loy"].setdefault(n, list(DEFAULT_LOY)); i = 0 if key[0] == "l" else 1
+        n = key[4:]
+        if n in w.get("roster_gone", ()) and n not in w["loy"]: return  # 已去职者：不再记忠好（Z0）
+        L = w["loy"].setdefault(n, list(DEFAULT_LOY)); i = 0 if key[0] == "l" else 1
         L[i] = clamp(round(L[i] + d))
     elif key.startswith("army:"):
         a = key[5:]; w["army"][a] = r1(max(0, w["army"][a] + d))
@@ -281,18 +303,20 @@ def dumps_world(w):
 # ---------------- 判定 ----------------
 def actor_mods(w, actor, fac_override=None, funded=None):
     L = w["loy"].get(actor.split("/")[0], DEFAULT_LOY)
-    f = faction_of(actor, fac_override)
+    f = faction_of(actor, fac_override, w)
     m = {"忠诚": round((L[0] - 50) / 10.0), "本派势力": clamp(round((w["fac"][f] - 50) / 10.0), -2, 2)}
     if funded is True: m["拨银足额"] = 2
     elif funded is False: m["拨银不足"] = -3
     return m
 
 def wei_check(w, dice, hurts_silijian):
-    fav = w["loy"]["魏芷凝"][1]
+    wn = wei_name(w)
+    if wn is None: return {"触发": False, "DC": 0}  # 司礼监出缺
+    fav = w["loy"][wn][1] if wn in w["loy"] else DEFAULT_LOY[1]
     trig = fav < 40 or w["fac"]["silijian"] < 50 or hurts_silijian
     if not trig: return {"触发": False, "DC": 0}
     why = "好感<40" if fav < 40 else ("司礼监势衰" if w["fac"]["silijian"] < 50 else "旨意伤及司礼监")
-    v = dice.d(6, "魏芷凝掣肘")
+    v = dice.d(6, wn + "掣肘")
     if v <= 2: return {"触发": True, "因": why, "d6": v, "效果": "暗中掣肘", "DC": 3, "唤醒": True}
     if v == 6: return {"触发": True, "因": why, "d6": v, "效果": "全力推动", "DC": -3, "唤醒": True}
     return {"触发": True, "因": why, "d6": v, "效果": "观望不语", "DC": 0, "唤醒": False}
@@ -310,6 +334,7 @@ def roll(w, dice, dc, mods, wei, extra=None):
     return {"d20": nat, "修正": mods, "合计": tot, "DC": dce, "DC构成": "基%d%+d难度%+d魏" % (dc, DIFF[w["diff"]]["dc"], wei["DC"]) + "".join("%+d%s" % (v, k) for k, v in extra.items()), "结果": out}
 
 def pay(w, src, amt, notes=None):
+    if src == "总会" and w.get("zh"): return zh_mod().pay(w, amt, notes)  # 总会功能开：从总会银库出；关时照旧扣太仓
     key = "nt" if src in ("内帑", "nt") else "tc"
     avail = max(0.0, w[key]); paid = r1(max(0.0, min(amt, avail)))
     eff(w, key, -paid); w["acc"]["out"] = r1(w["acc"]["out"] + paid)
@@ -382,7 +407,7 @@ def do_renmian(w, a, dice, notes):
     tgt = a.target
     if not tgt: raise SystemExit("任免须给 --target 人名")
     mode = a.mode or ("免" if a.note and "免" in a.note else "任")
-    tf = faction_of(tgt, a.faction)
+    tf = faction_of(tgt, a.faction, w)
     dc = level_dc(a.level, 14)
     wei = wei_check(w, dice, tf == "silijian" and mode == "免")
     j = roll(w, dice, dc, actor_mods(w, a.actor), wei, {"大礼议": 1} if w["dang"] >= 60 else None)
@@ -395,7 +420,7 @@ def do_renmian(w, a, dice, notes):
             eff(w, "loy:" + tgt, -20); eff(w, "fac:" + tf, -5)
             w["posts"][tgt] = "免"
         eff(w, "dang", -3 if o == "大成" else (2 if mode == "任" else 4))
-        if tf == "silijian" and mode == "免": eff(w, "fav:魏芷凝", -5)
+        if tf == "silijian" and mode == "免" and wei_name(w): eff(w, "fav:" + wei_name(w), -5)
     else:
         eff(w, "dang", 5); eff(w, "fav:" + a.actor.split("/")[0], -3); eff(w, "fac:" + tf, 2)
         notes.append("廷臣封驳，%s未行" % mode)
@@ -582,7 +607,7 @@ def close_events(w, notes):
             if e.get("k") == "case":
                 if e.get("loot"): eff(w, "tc", e["loot"]); w["acc"]["rec"] = r1(w["acc"]["rec"] + e["loot"]); notes.append("%s 追赃 %.1f 万两入太仓" % (e["id"], e["loot"]))
                 if e.get("hits"): eff(w, "fac:" + e["hits"], -5)
-                if e.get("hits") == "silijian": eff(w, "fav:魏芷凝", -3)
+                if e.get("hits") == "silijian" and wei_name(w): eff(w, "fav:" + wei_name(w), -3)
             apply_done(w, e, notes)
             w["active"].remove(e)
 
@@ -658,6 +683,7 @@ def settle(w, dice, notes):
                 else:
                     if e.get("fund"): w["acc"]["loss"] = r1(w["acc"]["loss"] + e["fund"])
                     notes.append("%s %s 逾期两月，工程搁置，已拨%.1f万两付诸东流" % (e["id"], e["t"], e.get("fund", 0)))
+    if w.get("zh"): zh_mod().tick(sys.modules[__name__], w, dice, notes)  # 总会每旬结算（无 zh 键则不导入）
     if any(e.get("src") == "open" for e in w["active"]): open_mod().tick(sys.modules[__name__], w, notes)  # 开放事项/政令（无则不导入）
     if ab is not None: abm_writeback(w, ab, notes)  # ABM：人口外流、民变立案/加势
     close_events(w, notes)
@@ -722,7 +748,7 @@ def random_event(w, dice, notes):
     elif code == "党":
         f1, f2 = dice.r.sample(sorted(w["fac"]), 2)
         eff(w, "fac:" + f1, 5); eff(w, "fac:" + f2, -5); eff(w, "dang", 3)
-        who = dice.pick(sorted(set(w["loy"]) | set(ROSTER)))
+        who = dice.pick(sorted((set(w["loy"]) - set(w.get("roster_gone", ()))) | set(roster_map(w))))
         eff(w, "loy:" + who, -3)
         out["后果"] = "%s+5、%s−5；%s遭弹劾(忠−3)；党争+3" % (FAC_CN[f1], FAC_CN[f2], who)
         out["被劾"] = who
@@ -798,6 +824,11 @@ def open_mod():
     if HERE not in sys.path: sys.path.insert(0, HERE)
     import openedict  # 惰性导入：只有开放旨意/开放事项才用
     return openedict
+
+def zh_mod():
+    if HERE not in sys.path: sys.path.insert(0, HERE)
+    import zonghui  # 惰性导入：只有名册/总会命令或存档有 zh 时才用
+    return zonghui
 
 def abm_mod():
     if "mod" not in _ABM:
@@ -878,8 +909,9 @@ def cmd_status(st, a):
     if w.get("bal"): X.append("平衡规则：开")
     op = [e for e in w["active"] if e.get("src") == "open"]
     if op: X.append("开放：" + "；".join("%s %s（%s）" % (e["id"], e["t"], {"project": "事项%d%%·已付%.0f/%d" % (e["p"], e.get("fund", 0), e.get("cost", 0)),
-                                                         "decree": "政令余%d旬·维持%.1f/旬" % (e["due"], e.get("upkeep", 0)), "decide": "廷议待圣裁"}.get(e["k"], e["k"])) for e in op))
+                                                         "decree": "政令余%d旬·维持%.1f/旬" % (e["due"], e.get("upkeep", 0)), "decide": "世外·待票拟批红" if e.get("sw") else "廷议待圣裁"}.get(e["k"], e["k"])) for e in op))
     if w.get("open_off"): X.append("开放旨意：关")
+    if "roster" in w or w.get("zh"): X += zh_mod().status_lines(w)
     if X: print("\n".join(X))
 
 def cmd_act(st, a):
@@ -888,6 +920,7 @@ def cmd_act(st, a):
     if not a.actor: raise SystemExit("须给 --actor 主办大臣")
     w = st.load(); before = flatten(w)
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
+    if w.get("zh") and getattr(a, "src", None) == "总会": zh_mod().gate(w, a)  # 总会出钱：大额须总裁加签（不合则退出码 3、不写档）
     seed = "%s|%d|%s|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], a.type, a.target, a.amount, a.actor)
     dice = Dice(seed); notes = []
     start_date = w["date"]
@@ -902,7 +935,7 @@ def cmd_act(st, a):
     recompute_minxin(w)
     after = flatten(w)
     wake = [a.actor.split("/")[0]]
-    if wei.get("唤醒"): wake.append("魏芷凝")
+    if wei.get("唤醒"): wake.append(wei_name(w))
     res = {"回合": w["turn"], "旬": start_date, "下旬": w["date"], "旨": "%s·%s" % (a.type, e.get("t", a.target)),
            "主办": a.actor, "判定": j, "魏芷凝": wei, "账": led, "变化": diff(before, after),
            "随机事件": ev, "必发": forced, "注": notes, "唤醒": wake, "待圣裁": pending(w),
@@ -941,8 +974,9 @@ def cmd_event(st, a):
     print(json.dumps(res, ensure_ascii=False, indent=1))
 
 def cmd_month(st, a):
-    w = st.load()
-    print(json.dumps({"本月累计(未结)": w["acc"], "上月月账": w["lastm"], "太仓": w["tc"], "内帑": w["nt"]}, ensure_ascii=False, indent=1))
+    w = st.load(); m = {"本月累计(未结)": w["acc"], "上月月账": w["lastm"], "太仓": w["tc"], "内帑": w["nt"]}
+    if w.get("zh"): m["总会"] = zh_mod().month_view(w)
+    print(json.dumps(m, ensure_ascii=False, indent=1))
 
 def cmd_undo(st, a):
     files = st.backups()
@@ -1018,9 +1052,11 @@ def cmd_open(st, a):
     if a.veto:  # 罢议：销去廷议，不推进回合（undo 可复原）
         e = ev_by_id(w, a.veto)
         if not e or e.get("src") != "open" or e.get("k") != "decide": print(json.dumps({"错误": "无此待圣裁廷议：%s" % a.veto}, ensure_ascii=False)); sys.exit(3)
-        w["active"].remove(e); eff(w, "dang", 1); st.save(w)
+        w["active"].remove(e)
+        if not e.get("sw"): eff(w, "dang", 1)  # 世外票拟被驳：程序不加减（不判准驳）
+        st.save(w)
         st.append_log("- R%d %s｜罢议 %s %s" % (w["turn"], w["date"], e["id"], e["t"]))
-        print("已罢议：%s %s（党争+1；不推进回合，undo 可复原）" % (e["id"], e["t"])); return
+        print("已罢议：%s %s（%s不推进回合，undo 可复原）" % (e["id"], e["t"], "" if e.get("sw") else "党争+1；")); return
     if w.get("open_off"): print(json.dumps({"错误": "开放旨意已关（sim.py open on 开启）"}, ensure_ascii=False)); sys.exit(3)
     edict = a.note or ""; extra = None
     try:
@@ -1029,11 +1065,11 @@ def cmd_open(st, a):
             if not e or e.get("src") != "open" or e.get("k") != "decide": raise om.OpenError("无此待圣裁廷议：%s" % a.confirm)
             P = e["plan"]; edict = edict or e.get("edict", "")
             om.cards(w, P); pr = om.price(S, w, P); mode = "confirm"
-            extra = {"廷议": max(8, min(20, pr["dc"] + e["tdc"])) - pr["dc"]}  # 廷议增减后仍夹在 8–20
+            extra = None if e.get("sw") else {"廷议": max(8, min(20, pr["dc"] + e["tdc"])) - pr["dc"]}  # 廷议增减后仍夹在 8–20；世外票拟准行不加减
         else:
             if not a.plan: raise om.OpenError("须给 --plan 或 --confirm")
             P = om.validate(S, w, json.loads(a.plan), edict); om.cards(w, P); pr = om.price(S, w, P)
-            mode = "tingyi" if P["tier"] >= 3 else "do"
+            mode = "piaoni" if P.get("shiwai") else ("tingyi" if P["tier"] >= 3 else "do")
     except om.OpenError as ex:
         print(json.dumps({"错误": str(ex)}, ensure_ascii=False)); sys.exit(3)
     except ValueError:
@@ -1044,6 +1080,7 @@ def cmd_open(st, a):
     seed = "%s|%d|开放|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], mode, om.cache_key(edict or a.plan or a.confirm), P["actor"])
     dice = Dice(seed); notes = []; start_date = w["date"]
     if mode == "tingyi": j, wei, e2, ids, summ = om.open_tingyi(S, w, a, dice, notes, P, pr, edict)
+    elif mode == "piaoni": j, wei, e2, ids, summ = om.open_piaoni(S, w, a, dice, notes, P, pr, edict)
     else: j, wei, e2, ids, summ = om.settle_open(S, w, a, dice, notes, P, pr, extra)
     close_events(w, notes)
     led = settle(w, dice, notes)
@@ -1054,17 +1091,26 @@ def cmd_open(st, a):
     month = month_report(w, date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
     recompute_minxin(w)
     after = flatten(w)
-    wake = [P["actor"]] + (["魏芷凝"] if wei.get("唤醒") else [])
+    wake = [P["actor"]] + ([wei_name(w)] if wei.get("唤醒") else [])
     res = {"回合": w["turn"], "旬": start_date, "下旬": w["date"], "旨": "开放·%s" % e2["t"], "主办": P["actor"], "判定": j, "魏芷凝": wei,
            "账": led, "变化": diff(before, after), "随机事件": ev, "必发": forced, "注": notes, "唤醒": wake, "待圣裁": pending(w),
-           "骰": dice.log, "主项": ids, "开放": dict(summ, 方式={"do": "施行", "tingyi": "廷议", "confirm": "准行"}[mode])}
+           "骰": dice.log, "主项": ids, "开放": dict(summ, 方式={"do": "施行", "tingyi": "廷议", "confirm": "准行", "piaoni": "票拟"}[mode])}
+    if mode in ("tingyi", "piaoni"):  # 本旬新开的廷议/票拟列在「待圣裁」之首
+        tag = "（世外·%s）" % om.PIAONI if mode == "piaoni" else "（廷议待圣裁）"
+        res["待圣裁"] = ["%s %s%s" % (e2["id"], e2["t"], tag)] + [x for x in res["待圣裁"] if not x.startswith(e2["id"] + " ")]
+    if mode == "piaoni":  # 唤醒票拟（内阁首辅）、批红（司礼监）二人；准驳由皇上定
+        res["状态"] = "待票拟"; res["唤醒"] = [n for n in (next((k for k, v in roster_map(w).items() if v[0] == "首辅·内阁"), None), wei_name(w)) if n]
     if edict: res["原旨"] = edict
     if month: res["月账"] = month
     st.save(w, abm_state=_ABM.get("S") if w.get("abm") else None)
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
-    st.append_log("- R%d %s｜开放%s %s（%s）｜d20=%d 合%d vs DC%d %s%s｜%s｜事件：%s%s" % (
-        w["turn"], start_date, res["开放"]["方式"], e2["t"], P["actor"], j["d20"], j["合计"], j["DC"], j["结果"],
-        ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "", chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
+    if mode == "piaoni":
+        st.append_log("- R%d %s｜开放票拟 %s（%s）｜世外·%s｜%s｜事件：%s%s" % (
+            w["turn"], start_date, e2["t"], P["actor"], om.PIAONI, chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
+    else:
+        st.append_log("- R%d %s｜开放%s %s（%s）｜d20=%d 合%d vs DC%d %s%s｜%s｜事件：%s%s" % (
+            w["turn"], start_date, res["开放"]["方式"], e2["t"], P["actor"], j["d20"], j["合计"], j["DC"], j["结果"],
+            ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "", chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
     if a.text: print_text(res)
     else: print(json.dumps(res, ensure_ascii=False, indent=1))
 
@@ -1111,6 +1157,8 @@ def build_parser(argv=None):
     if "play" in (sys.argv[1:] if argv is None else argv):  # 同上，只在用到时登记
         p = sp.add_parser("play", help="以皇上原话下旨（模型解析+本地结算+模型写旬报）"); p.add_argument("edict")
         p.add_argument("--json", action="store_true", help="结构化输出")
+    if "roster" in (sys.argv[1:] if argv is None else argv) or "zh" in (sys.argv[1:] if argv is None else argv):  # Z0/Z1：同上，只在用到时登记
+        zh_mod().add_parsers(sp)
     return ap
 
 def main():
@@ -1118,7 +1166,8 @@ def main():
     a = ap.parse_args()
     st = Store(a.world)
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
-     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance, "open": cmd_open}[a.cmd](st, a)
+     "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance, "open": cmd_open,
+     "roster": lambda st, a: zh_mod().cmd_roster(sys.modules[__name__], st, a), "zh": lambda st, a: zh_mod().cmd_zh(sys.modules[__name__], st, a)}[a.cmd](st, a)
 
 if __name__ == "__main__":
     main()

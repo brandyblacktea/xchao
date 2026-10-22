@@ -29,7 +29,13 @@ CONSERVE = 1.2       # 收益 ≤ 1.2 × 代价
 KEYMAP = {"民心": "min", "税": "tax", "人口": "pop", "存粮": "pgrain", "势": "fac", "忠": "loy", "好": "fav",
           "北虏": "beilu", "倭寇": "wokou", "党争": "dang"}
 FORBID = ("太仓", "内帑", "太仓粮", "银", "粮", "兵", "tc", "nt", "grain", "army")
-WORLDLY = ("点石成金", "长生", "不死", "成仙", "呼风唤雨", "撒豆成兵", "死而复生", "起死回生", "移山", "炼丹求仙", "天降")
+WORLDLY = ("点石成金", "长生", "不死", "成仙", "呼风唤雨", "撒豆成兵", "死而复生", "起死回生", "移山", "炼丹求仙", "天降",
+           "飞升", "升仙", "登仙", "修仙", "求仙", "仙丹", "仙药", "金丹", "炼丹", "不老", "永生", "通神", "召神", "刀枪不入", "仙术", "法术", "填海")
+# 世外之事：程序只标注「世外」、挂待票拟（内阁票拟、司礼监批红、皇上裁定），不替皇上判准驳（皇上 10/22 10:30）
+PIAONI = "待内阁票拟、司礼监批红，呈皇上裁定"
+# 总会账本铁律（不是内容判断）：总会不得凭空生银/印钞，太仓不入总会，分红只在年结按三分（Z4）
+ZH_FORBID_RE = re.compile(r"(总会|皇产).{0,8}(印钞|印宝钞|发钞|铸钱|凭空|生银|变出)|(印钞|宝钞|铸钱).{0,8}(总会|皇产)|太仓.{0,10}(入|拨|挪|注|归).{0,4}总会|"
+                          r"总会.{0,8}(分红|派息).{0,10}(即|立|当即|马上|先|预)|(即|立|先|预).{0,4}(分红|派息)")
 OTHER_PROVS = ("福建", "广东", "广西", "南直隶", "南京", "江南", "山西", "陕西", "湖广", "江西", "四川", "云南", "贵州", "河南", "山东", "辽东", "闽", "粤", "全国各省")
 NOFREE_RE = re.compile(r"不费|无需|无须|不遣|不行一政|空言|不劳|免费|零两|分文|一钱不|一文不|凭空|自行充|自足|一夕|无中生有|不出钱|不花|不动帑|不费国帑")
 OPS = ("spend", "adj", "project", "decree", "favor", "reject", "story")
@@ -92,7 +98,7 @@ def _key(sim, w, k):
         fk = sim.FAC_ALIAS.get(arg, arg)
         if fk not in sim.FAC_CN: raise OpenError("派系须为：内阁/司礼监/都察院/锦衣卫/内廷（收到：%s）" % arg)
         return "fac:" + fk
-    if arg not in sim.ROSTER and arg not in w["loy"]: raise OpenError("无此人：%s" % arg)
+    if arg not in sim.roster_map(w) and arg not in w["loy"]: raise OpenError("无此人：%s" % arg)
     return "%s:%s" % (pre, arg)
 
 def _sign(d):
@@ -129,16 +135,16 @@ def val(w, k, v):
 def validate(sim, w, plan, edict=""):
     """模型原语 → 程序方案（含全部数值）。不合规抛 OpenError（拒办）。"""
     if not isinstance(plan, dict): raise OpenError("方案须为 JSON 对象")
-    if any(x in (edict or "") for x in WORLDLY): raise OpenError("此旨涉世外之事（%s），非人力所能，不予施行" % next(x for x in WORLDLY if x in edict))
+    if edict and ZH_FORBID_RE.search(edict): raise OpenError("总会账本铁律：总会不得凭空生银、太仓不入总会、分红只在年结按三分（%s）" % ZH_FORBID_RE.search(edict).group(0))
     ops = plan.get("ops")
     if not isinstance(ops, list) or not ops: raise OpenError("方案无原语")
     if any(isinstance(o, dict) and o.get("op") == "reject" for o in ops):
         raise OpenError(next(o.get("why") or "此旨不可施行" for o in ops if o.get("op") == "reject"))
     if len(ops) > MAX_OPS: raise OpenError("一道旨意至多 %d 项原语（收到 %d），请皇上分旨下达" % (MAX_OPS, len(ops)))
-    actor = plan.get("actor")
-    if isinstance(actor, str) and actor not in sim.ROSTER:  # 「礼部 柳如烟」→ 柳如烟
-        actor = next((n for n in sim.ROSTER if n in actor), actor)
-    if actor not in sim.ROSTER: raise OpenError("主办须为在朝大臣（收到：%s）" % actor)
+    actor = plan.get("actor"); RO = sim.roster_map(w)
+    if isinstance(actor, str) and actor not in RO:  # 「礼部 柳如烟」→ 柳如烟
+        actor = next((n for n in RO if n in actor), actor)
+    if actor not in RO: raise OpenError("主办须为在朝大臣（收到：%s）" % actor)
     title = str(plan.get("title") or edict or "开放旨意")[:16]
     out = {"title": title, "actor": actor, "story": bool(plan.get("story")), "spend": [], "adj": {}, "projects": [], "decrees": [],
            "favor": {}, "dropped": [], "tier": 0}
@@ -148,7 +154,8 @@ def validate(sim, w, plan, edict=""):
         try:
             if op == "spend":
                 src = o.get("src") or "太仓"
-                if src not in ("太仓", "内帑", "太仓粮"): raise OpenError("spend 来源须为 太仓/内帑/太仓粮")
+                if src not in (("太仓", "内帑", "太仓粮", "总会") if w.get("zh") else ("太仓", "内帑", "太仓粮")):  # 总会功能关：照旧拒（逐字节同线上）
+                    raise OpenError("spend 来源须为 太仓/内帑/太仓粮" + ("/总会" if w.get("zh") else ""))
                 amt = _amt(sim, o.get("amt"), edict)
                 if amt is not None and not 0 < amt <= 1000: raise OpenError("spend 数额须在 0–1000 万")
                 out["spend"].append({"src": src, "amt": amt})
@@ -181,6 +188,8 @@ def validate(sim, w, plan, edict=""):
         except (TypeError, ValueError):
             raise OpenError("原语字段不合法：%s" % json.dumps(o, ensure_ascii=False)[:60])
     out["nocost"] = bool(edict and NOFREE_RE.search(edict))  # 圣意明言不出代价
+    sw = next((x for x in WORLDLY if x in (edict or "")), None)
+    if sw: out["shiwai"] = sw  # 只标注，不驳
     for k in list(out["adj"]):
         out["adj"][k] = max(-KEY_CAP, min(KEY_CAP, out["adj"][k]))
     if out["story"] and not out["projects"] and not out["spend"]:  # 纯礼仪也须实花：按小档礼仪事项记代价
@@ -227,6 +236,10 @@ def price(sim, w, P):
     elif first > 0:
         src = P["spend"][0]["src"] if P["spend"] else "太仓"
         pays.append((src, round(first, 1)))
+    if w.get("zh"):  # 总会出钱：大额须总裁加签
+        big = w["zh"]["rule"]["big"]
+        if any(src == "总会" and amt >= big for src, amt in pays) and not sim.zh_mod().cosigner(sim, w):
+            raise OpenError("总会大额支出（≥%g万两）须总裁加签，名册无总裁" % big)
     cost += proj_need                                   # 事项所需全额计入代价（承诺），首付不重复计
     if not P["projects"]: cost += sum(a for _, a in pays)
     for d in P["decrees"]:
@@ -353,6 +366,16 @@ def open_tingyi(sim, w, a, dice, notes, P, pr, edict):
     return j, wei, {"id": e["id"], "t": e["t"]}, [e["id"]], {"廷议": e["id"], "动工DC预计": max(8, min(20, pr["dc"] + tdc)),
                                                           "代价": pr["cost"], "收益": pr["benefit"], "折": pr["factor"]}
 
+def open_piaoni(sim, w, a, dice, notes, P, pr, edict):
+    """世外之事：不掷骰、不立项、不扣钱；挂待票拟（内阁票拟、司礼监批红、皇上裁定）。准 → open --confirm 照价真付、照常掷骰；驳 → open --veto。"""
+    e = sim.new_ev(w, t="票拟·" + P["title"], who="皇上", k="decide", due=3, p=0, r=0, src="open", plan=P, tdc=0, edict=edict,
+                   lv=pr["dc"], sw=P["shiwai"])
+    notes.append("此旨涉世外（%s），程序不判准驳：%s %s，%s；准则按价目表真付代价（约%.0f万两）、照常掷骰，驳则罢议" % (
+        P["shiwai"], e["id"], e["t"], PIAONI, pr["cost"]))
+    j = {"d20": 0, "修正": {}, "合计": 0, "DC": 0, "DC构成": "世外·不掷骰", "结果": "待票拟"}
+    return j, {"触发": False, "DC": 0}, {"id": e["id"], "t": e["t"]}, [e["id"]], {"票拟": e["id"], "世外": P["shiwai"], "准行DC预计": pr["dc"],
+                                                                         "代价": pr["cost"], "收益": pr["benefit"], "折": pr["factor"]}
+
 def tick(sim, w, notes):
     """每旬：开放事项按到位银两推进、在建代价；开放政令收维持费、施每旬效果、期满自销。"""
     for e in list(w["active"]):
@@ -382,20 +405,23 @@ def _per(sim, w, e):
 # ---------------- 模型提示词（play 用） ----------------
 OPEN_SYS = "你是X朝起居注的开放旨意书记，把皇上的旨意拆成原语，严格只输出一个JSON对象，不输出任何别的字。"
 
+OPEN_DUTY = [("户部", "户部"), ("兵部", "兵部"), ("工部", "工部"), ("礼部", "礼部"), ("吏部", "吏部"), ("都察院", "都察院"),
+             ("锦衣卫", "锦衣卫"), ("内帑", "贵妃·总会"), ("司礼监", "司礼监"), ("内阁", "首辅·内阁")]
+
 def open_prompt(sim, w, edict, hint=""):
     ev = "；".join("%s %s" % (e["id"], e["t"]) for e in w["active"])
     return ("皇上原话：「%s」\n在办：%s。省：%s。派系：内阁、司礼监、都察院、锦衣卫、内廷。\n" % (edict, ev or "无", "、".join(sim.PROVS)) +
-            "主办人选（按职掌）：户部 顾惜珠、兵部 秦惊鸿、工部 陆璇玑、礼部 柳如烟、吏部 林婉清、都察院 温若兰、锦衣卫 萧寒烟、内帑 苏婉诗、司礼监 魏芷凝、内阁 沈清漪。\n"
+            "主办人选（按职掌）：%s。\n" % sim.duty_text(w, OPEN_DUTY) +
             "把旨意拆成 1–4 条原语（op），**只给档位，不给数值**（档位：小/中/大/极；极=动摇国本，如迁都、废藩、免天下赋）。原语：\n"
-            "- spend：{\"op\":\"spend\",\"src\":\"太仓|内帑|太仓粮\",\"amt\":数额或null}（amt 只能照抄原旨里明说的数，没说就 null）\n"
+            "- spend：{\"op\":\"spend\",\"src\":\"太仓|内帑|太仓粮%s\",\"amt\":数额或null}（amt 只能照抄原旨里明说的数，没说就 null）\n"
             "- adj：一次性增减 {\"op\":\"adj\",\"key\":\"…\",\"dir\":\"+|-\",\"tier\":\"…\"}\n"
             "- project：多旬事项（工程/礼仪/新政/外交）{\"op\":\"project\",\"name\":\"≤8字\",\"kind\":\"…\",\"tier\":\"…\",\"done\":[告成效果adj…],\"per\":[在建期每旬代价adj…]}\n"
             "- decree：长期政令 {\"op\":\"decree\",\"name\":\"≤8字\",\"tier\":\"…\",\"per\":[每旬效果adj…]}\n"
             "- favor：人事好恶 {\"op\":\"favor\",\"who\":\"派系名或大臣名\",\"dir\":\"+|-\",\"tier\":\"…\"}\n"
             "- story：纯礼仪/剧情，无国力收益 {\"op\":\"story\"}\n"
-            "- reject：{\"op\":\"reject\",\"why\":\"一句话\"}（世外之事如点石成金、求长生；含糊到无从办；违背铁律）\n"
+            "- reject：{\"op\":\"reject\",\"why\":\"一句话\"}（只用于含糊到无从办、违背钱粮铁律；世外之事如求仙、飞升**不要 reject**，照样拆成礼仪工程/story 等原语，由皇上裁定）\n"
             "adj 的 key 只许：民心:省 或 民心:全国、税:省（税额，按百分比）、人口:省（只许减）、存粮:省（只许减）、势:派系、忠:大臣、好:大臣、北虏、倭寇、党争。"
             "**不得**直接加太仓、内帑、粮、兵（钱粮只能花，不能变出来）。\n"
             "照实写代价：伤及谁就写谁 -；有好处必有代价（花钱、民怨、派系不满、边患）。纯剧情旨意写 story，只记代价。\n"
             "key 要写具体对象，例：\"民心:浙江\"、\"民心:全国\"、\"税:浙江\"、\"势:内阁\"、\"好:沈清漪\"；done/per 里每项同 adj 格式。actor 只写人名（如 \"顾惜珠\"）。\n"
-            "输出：{\"title\":\"≤8字\",\"actor\":\"人名\",\"ops\":[…]}%s" % (("\n上一稿不合格：" + hint + "，请改正。") if hint else ""))
+            "输出：{\"title\":\"≤8字\",\"actor\":\"人名\",\"ops\":[…]}%s" % ("|总会" if w.get("zh") else "", ("\n上一稿不合格：" + hint + "，请改正。") if hint else ""))

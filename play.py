@@ -69,7 +69,7 @@ def parse_prompt(sim, w, edict):
         acts.append("%s%s%s" % (name, ("（仅 " + "/".join(sorted(used)) + "）") if used and len(used) < 5 else "", ("：" + kw["help"]) if kw.get("help") else ""))
     ev = "；".join("%s %s（%s%s）" % (e["id"], e["t"], {"case": "案件", "decide": "待圣裁", "project": "工程", "policy": "新政", "rebel": "叛乱"}.get(e.get("k"), e.get("k")),
                                      "，所需%s万两" % e["cost"] if e.get("cost") else "") for e in w["active"])
-    roster = "、".join("%s(%s)" % (n, v[0]) for n, v in sim.ROSTER.items())
+    roster = "、".join("%s(%s)" % (n, v[0]) for n, v in sim.roster_map(w).items())
     types = "；".join("%s：%s" % (e["name"], e["doc"]) for e in sim.EDICTS if e["cat"] == "旨意")
     abm = bool(w.get("abm"))
     reject_words = "走 policy" if abm else "加赋、减税"
@@ -80,7 +80,7 @@ def parse_prompt(sim, w, edict):
             "在办事项：%s。\n省名只有：%s。\n主办人选（按职掌）：%s。\n" % (ev or "无", "、".join(sim.PROVS), roster) +
             "规则：target 优先用在办事项 id；拨款/查案对新事项写名称；出兵 target 只能是 北虏、倭寇 或叛乱事项 id；赈灾 target 是省名。"
             "旨意没说钱数就不填 amount（不替皇上加钱）；皇上说「酌拨」才按事项所需拨。数额单位万两/万石/万人，写阿拉伯数字（三十万两→\"30\"）。"
-            "actor 必填，按职掌选一位（户部 顾惜珠、兵部 秦惊鸿、工部 陆璇玑、都察院 温若兰、锦衣卫 萧寒烟、内帑 苏婉诗、吏部 林婉清）。"
+            "actor 必填，按职掌选一位（%s）。" % sim.duty_text(w, PLAY_DUTY) +
             "一旨含多事只取最主要一件。以下一律 cmd=reject（宁可 reject，不得硬套到五类）：开海、通商、选秀、%s、科举、立法、改制、赏赐财物、营建以外的杂事；" % reject_words +
             "没有明确对象或含糊到无法定对象（如「那件事」）。reject 时在 why 里用一句话说明。\n"
             "note 填皇上原话。\n输出格式：{\"cmd\":\"act|status|undo|reject\",\"args\":{\"type\":\"…\",\"target\":\"…\",…},\"why\":\"一句话\"}")
@@ -94,6 +94,8 @@ def parse_prompt(sim, w, edict):
                  "policy 的 args 只用 set/clear/turns：登记用 set（\"政令名:省=成数\"，可带 turns），取消用 clear（\"政令名:省\"）。没说成数/期限就不填（脚本用默认）。\n"
                  "输出格式：{\"cmd\":\"policy\",\"args\":{\"set\":\"加派:北直隶=0.1\",\"turns\":\"9\"}} 或 {\"cmd\":\"policy\",\"args\":{\"clear\":\"加派:北直隶\"}}")
     return text
+
+PLAY_DUTY = [("户部", "户部"), ("兵部", "兵部"), ("工部", "工部"), ("都察院", "都察院"), ("锦衣卫", "锦衣卫"), ("内帑", "贵妃·总会"), ("吏部", "吏部")]
 
 # 原话须含与所定类别相符的字眼（防模型把无关旨意硬套成某类）
 TYPE_WORDS = {"拨款": "拨银两款修建造筑办工饷帑", "任免": "任免罢擢升命兼授革黜调留宥赏", "赈灾": "赈济灾荒饥粮",
@@ -214,8 +216,8 @@ def digest(res):
     for k, v in ch.items():
         if not is_main(k) or str(v) in ("销", "新:0"): continue  # 新颁政令/廷议无进度可言
         guo.append("%s %s" % (re.sub(r"^E\d+", "", k).replace("势·", ""), _show(k, v)))
-    big_notes = [n for n in res.get("注", []) if re.search(r"告成|平定|自散|散去|攻陷|了结|不了了之|经费|败|溃|折：|立项|颁行|廷议|未得颁行|未及动工|礼仪|非议|实付|停罢|期满", n)]
-    guo_notes = [n for n in big_notes if (set(re.findall(r"E\d+", n)) & ids) or re.search(r"经费|折：|未得颁行|未及动工|礼仪|非议|实付", n)]
+    big_notes = [n for n in res.get("注", []) if re.search(r"告成|平定|自散|散去|攻陷|了结|不了了之|经费|败|溃|折：|立项|颁行|廷议|未得颁行|未及动工|礼仪|非议|实付|停罢|期满|世外", n)]
+    guo_notes = [n for n in big_notes if (set(re.findall(r"E\d+", n)) & ids) or re.search(r"经费|折：|未得颁行|未及动工|礼仪|非议|实付|世外", n)]
     zhang = []
     a = res.get("账", {}); tc = ch.get("太仓")
     zhang.append("太仓 %s（税入%s，军费%s）" % (str(tc).split("(")[0] if tc else "未动", a.get("税入"), a.get("军费")))
@@ -234,6 +236,7 @@ def digest(res):
     shi += list(res.get("必发") or []) + [n for n in big_notes if n not in guo_notes]
     j = res.get("判定") or {}; mod = sum((j.get("修正") or {}).values())
     gu = "d20=%s，修正%+d，合%s，DC%s——%s" % (j.get("d20"), mod, j.get("合计"), j.get("DC"), RES_WORD.get(j.get("结果"), j.get("结果")))
+    if j.get("结果") == "待票拟": gu = "世外之事，不掷骰——待内阁票拟、司礼监批红，呈皇上裁定"
     wz = res.get("魏芷凝") or {}
     if wz.get("触发"): gu = "魏芷凝d6=%s%s（DC%+d）；" % (wz.get("d6"), wz.get("效果", ""), wz.get("DC", 0)) + gu
     dg = {"旬": res.get("旬"), "旨": re.sub(r"^开放·", "", ttl), "主办": res.get("主办"), "骰": gu, "果": guo + guo_notes, "账": zhang, "事": shi,
@@ -335,7 +338,7 @@ VETO_RE = re.compile(r"(不准|不允|勿|罢|驳|否|不必|作罢|寝其议)")
 def _tingyi_hit(tingyi, edict):
     """旨意指向哪件廷议：题名里任两字连写出现在旨意中；或旨意极短（如「准奏」「依议」）则指最近一件。"""
     for e in reversed(tingyi):
-        name = e["t"].replace("廷议·", "")
+        name = e["t"].replace("廷议·", "").replace("票拟·", "")
         if any(name[i:i + 2] in edict for i in range(max(1, len(name) - 1))): return e
     return tingyi[-1] if len(edict) <= 6 else None
 
@@ -353,6 +356,9 @@ def _settle(sim, st, a, cmd, argv):
             elif cmd == "open":
                 ns = sim.build_parser(["open"]).parse_args(["--world", st.path] + argv)
                 sim.cmd_open(st, ns)
+            elif cmd in ("roster", "zh"):
+                ns = sim.build_parser([cmd]).parse_args(["--world", st.path] + argv)
+                (sim.zh_mod().cmd_roster if cmd == "roster" else sim.zh_mod().cmd_zh)(sim, st, ns)
             elif cmd == "status": sim.cmd_status(st, a)
             else: sim.cmd_undo(st, a)
         except SystemExit as e:
@@ -375,6 +381,12 @@ def open_parse(sim, st, w, edict, usage, out):
         except PlayError as e: hint = str(e); continue
         out.setdefault("开放拆解", []).append(plan)
         ops = plan.get("ops") if isinstance(plan, dict) else None
+        sw = any(x in edict for x in om.WORLDLY)
+        if sw and (not isinstance(ops, list) or any(isinstance(o, dict) and o.get("op") == "reject" for o in ops)):
+            # 世外之事：模型若拒，程序不替皇上判——按小档礼仪事项+剧情记，挂待票拟
+            actor = next((n for n, v in sim.roster_map(w).items() if v[0] == "礼部"), None) or next(iter(sim.roster_map(w)))
+            plan = {"title": re.sub(r"[，。！!、\s]", "", edict)[:8], "actor": actor, "ops": [{"op": "project", "name": re.sub(r"[，。！!、\s]", "", edict)[:8], "kind": "礼仪", "tier": "小"}, {"op": "story"}]}
+            out.setdefault("开放拆解", []).append({"世外兜底": plan}); ops = plan["ops"]
         if isinstance(ops, list) and any(isinstance(o, dict) and o.get("op") == "reject" for o in ops):
             raise PlayError(next(o.get("why") or "此旨不可施行" for o in ops if o.get("op") == "reject"))
         try:
@@ -382,11 +394,29 @@ def open_parse(sim, st, w, edict, usage, out):
             return plan
         except om.OpenError as e:
             hint = str(e)
-            if any(x in str(e) for x in ("世外", "白得之利", "至多", "已在办")): raise PlayError(str(e))  # 规矩性拒办：不再重拆
+            if any(x in str(e) for x in ("白得之利", "至多", "已在办", "总会账本铁律")): raise PlayError(str(e))  # 规矩性拒办：不再重拆
     raise PlayError("开放旨意拆解不合规：%s" % hint)
 
 class ModelDown(PlayError):
     pass
+
+# Z0 人事旨意（存档有 roster 才走；否则照旧交模型）：「着林知夏接任户部」「户部由林知夏接任」「罢顾惜珠，着林知夏接任」
+RENSHI_RE = [re.compile(r"着(?P<new>[\u4e00-\u9fff]{2,4}?)(?:接任|接替|接掌|署理)(?P<post>[\u4e00-\u9fff·]{2,8}?)(?:之职|一职|事|职)?[。！!]?$"),
+             re.compile(r"(?P<post>[\u4e00-\u9fff·]{2,8}?)(?:之职|一职)?[，,]?(?:着|命|由)(?P<new>[\u4e00-\u9fff]{2,4}?)(?:接任|接替|接掌|署理)[。！!]?$")]
+def renshi_argv(sim, w, edict):
+    """人事旨意 → roster replace/add 参数；对不上名册职务就返回 None（交回原流程）。"""
+    e = re.sub(r"^(罢|免|革)[\u4e00-\u9fff]{2,4}?[，,]", "", edict.strip())
+    for rx in RENSHI_RE:
+        m = rx.search(e)
+        if not m: continue
+        new, post = m.group("new"), m.group("post")
+        R = sim.roster_map(w)
+        old = post if post in R else next((n for n, v in R.items() if v[0] == post), None) or next((n for n, v in R.items() if post in v[0] or v[0] in post), None)
+        if old and old.strip() == new: return None
+        if old: return ["roster", "replace", old, new, "--by", "圣旨：" + edict]
+        return None
+    return None
+ZHUZI_RE = re.compile(r"内帑.{0,6}(注资|拨|出|入).{0,4}总会.{0,4}?(?P<amt>[\d.]+|[一二三四五六七八九十百千两零]+)万两|(?:以|从|自)内帑.{0,4}?(?P<amt2>[\d.]+|[一二三四五六七八九十百千两零]+)万两.{0,4}(注资|注入|拨入|入)总会")
 
 def run(sim, st, a):
     edict = (a.edict or "").strip()
@@ -410,12 +440,18 @@ def run(sim, st, a):
     # 1. 解析：撤回/国势 本地；准行廷议 本地；开放缓存命中 本地；否则模型
     if UNDO_RE.search(edict) and len(edict) <= 12: cmd, argv, how = "undo", [], "本地"
     elif STATUS_RE.match(edict): cmd, argv, how = "status", [], "本地"
+    elif "roster" in w and renshi_argv(sim, w, edict):
+        cmd, argv, how = "roster", renshi_argv(sim, w, edict), "本地·人事"
+    elif w.get("zh") and ZHUZI_RE.search(edict):
+        m = ZHUZI_RE.search(edict); amt = m.group("amt") or m.group("amt2")
+        amt = amt if re.match(r"[\d.]+$", amt) else str(cn2num(amt))
+        cmd, argv, how = "zh", ["zh", "inject", amt, "--by", "圣旨：" + edict], "本地·注资"
     elif open_on and tingyi and len(edict) <= 24 and (CONFIRM_RE.search(edict) or VETO_RE.search(edict)) and _tingyi_hit(tingyi, edict):
         e = _tingyi_hit(tingyi, edict)
         if VETO_RE.search(edict):
             cmd, argv, how = "open", ["open", "--veto", e["id"], "--note", edict], "本地·罢议"
         else:
-            cmd, argv, how = "open", ["open", "--confirm", e["id"], "--note", edict], "本地·准行廷议"
+            cmd, argv, how = "open", ["open", "--confirm", e["id"], "--note", edict], "本地·准行票拟" if e.get("sw") else "本地·准行廷议"
     elif open_on and sim.open_mod().cache_get(st.dir, edict):
         plan = sim.open_mod().cache_get(st.dir, edict)["plan"]
         cmd, argv, how = "open", ["open", "--plan", json.dumps(plan, ensure_ascii=False), "--note", edict], "缓存"
@@ -456,6 +492,9 @@ def run(sim, st, a):
     if cmd == "policy":
         res = json.loads(raw); out["ok"] = True; out["结算"] = res
         finish("政令已登记：%s（不推进回合，下一道旨意结算起生效）" % res.get("政令", raw), [], 0)
+    if cmd in ("roster", "zh"):
+        res = json.loads(raw); out["ok"] = True; out["结算"] = res
+        finish("%s已办：%s（不推进回合）" % ("人事" if cmd == "roster" else "总会", res.get("人事") or res.get("总会")), [], 0)
     if cmd == "open" and "--veto" in argv:
         out["ok"] = True; out["结算"] = raw; finish(raw, [], 0)
     if cmd not in ("act", "open"):
@@ -477,9 +516,12 @@ def _report(sim, st, a, out, finish, edict, raw, usage):
             out["旬报错误"] = str(e); break
         r = "\n".join(l for l in r.strip().strip("`").splitlines() if l.strip())
         lines = r.splitlines(); bad = bad_numbers(r, src_text); mis = misplaced(r, res, dg)
-        if len(lines) <= 8 and not bad and not mis: text, src = r, "模型"; break
+        pn = res.get("状态") == "待票拟" and not all("待内阁票拟、司礼监批红，呈皇上裁定" in "".join(l for l in lines if l.startswith(h)) for h in ("骰", "待圣裁"))
+        if len(lines) <= 8 and not bad and not mis and not pn: text, src = r, "模型"; break
         out["旬报不合格"] = "；".join(x for x in ["结算里没有的数字 %s" % bad if bad else "", "数字挂错对象 %s" % mis if mis else "",
-                                               "超过8行(%d)" % len(lines) if len(lines) > 8 else ""] if x)
+                                               "超过8行(%d)" % len(lines) if len(lines) > 8 else "",
+                                               "骰行与待圣裁行须照录「待内阁票拟、司礼监批红，呈皇上裁定」" if pn else ""] if x)
     if text is None: text, src = template_report(dg, edict), "模板"
     out["旬报"] = text; out["旬报来源"] = src
+    if res.get("状态") == "待票拟": out["状态"] = "待票拟"; finish(text, wake, 5)  # 世外：已推进一旬、已写档；待内阁票拟、司礼监批红、皇上裁定
     finish(text, wake, 0)

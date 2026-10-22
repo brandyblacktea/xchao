@@ -174,6 +174,26 @@ RULINGS = [
 SUPERSEDED = ("户部协理",)
 
 
+def people_of(w):
+    """总会班子：存档有 roster（Z0）就取 org=总会 的人（职务=分管）；否则退回 PEOPLE 常量。魏芷凝（皇上助理）照 PEOPLE 附上。"""
+    if "roster" not in w: return PEOPLE
+    dflt = {p["name"]: p for p in PEOPLE}
+    out = [{"name": r["name"], "role": (r.get("fen") or r["post"]).split("·")[0], "duty": dflt.get(r["name"], {}).get("duty") or r.get("fen") or r["post"],
+            "src": "world.json roster（%s）" % r.get("by", "")} for r in w["roster"] if r.get("org") == "总会"]
+    if not any(p["name"] == "魏芷凝" for p in out) and any(r["name"] == "魏芷凝" for r in w["roster"]): out.append(dflt["魏芷凝"])
+    return out
+
+def rulings_of(w):
+    """规矩：RULINGS（圣裁）为底；存档 zh.rule_log 里的董事会决议改动追加在后。"""
+    z = w.get("zh") or {}
+    return RULINGS + [{"date": "R%d" % x["t"], "text": "%s：%s → %s（据：%s）" % (x["k"], json.dumps(x["old"], ensure_ascii=False), json.dumps(x["new"], ensure_ascii=False), x["by"])}
+                      for x in z.get("rule_log", [])]
+
+def zh_view(w):
+    z = w["zh"]
+    return {"cash": z["cash"], "reserve": z["reserve"], "grain": z["grain"], "assets": z["assets"], "leases": z["leases"], "holders": z["holders"],
+            "pipe": z["pipe"], "ledger": z["ledger"][-12:], "rule": z["rule"], "acc_all": z["acc"].get("all", {})}
+
 def extract(status=STATUS, sim=SIM, copy=COPY):
     taken = datetime.datetime.now(TZ)
     os.makedirs(copy, exist_ok=True)
@@ -209,8 +229,9 @@ def extract(status=STATUS, sim=SIM, copy=COPY):
         "sim": {"turn": w["turn"], "date": w["date"], "neitang": w["nt"], "neitang_note": "暂定初值，暂无进项（rules.md）",
                 "neiwan_strength": w.get("fac", {}).get("neiwan"), "huangchan": huang, "matters": matters,
                 "neitang_history": [{"turn": t, "nt": v} for t, v in sorted(hist.items())], "note": w.get("_note")},
-        "estates": est, "people": PEOPLE, "charter": charter, "timeline": timeline, "pending": pending,
-        "clauses": clauses, "files": files, "missing": missing, "rulings": RULINGS,
+        "estates": est, "people": people_of(w), "charter": charter, "timeline": timeline, "pending": pending,
+        "clauses": clauses, "files": files, "missing": missing, "rulings": rulings_of(w),
+        **({"zonghui": zh_view(w)} if w.get("zh") else {}),
     }
 
 

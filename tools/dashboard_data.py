@@ -161,14 +161,17 @@ def extract(live=LIVE, copy=COPY):
     except Exception as e:
         missing.append("sim.py 无法导入（%s），派系名/官职用内置表" % e)
     fac_cn = getattr(sim, "FAC_CN", FAC_CN_FALLBACK)
-    roster = getattr(sim, "ROSTER", {})
+    # 班子表：存档有 roster（Z0 人事动态化）就读存档，否则退回 sim.py 的 ROSTER 常量
+    roster = ({r["name"]: (r["post"], r["fac"]) for r in w["roster"]} if "roster" in w
+              else (sim.roster_map(w) if hasattr(sim, "roster_map") else getattr(sim, "ROSTER", {})))
 
     provs = []
     for name, p in w.get("prov", {}).items():
         provs.append({"name": name, "minxin": p.get("min"), "tax": p.get("tax"), "grain": p.get("grain"), "pop": p.get("pop")})
 
     officials = []
-    for name, v in w.get("loy", {}).items():
+    for name, v in (w.get("loy", {}).items() if "roster" not in w else  # 有名册：列整个班子（未记忠好者取默认）
+                    [(r["name"], w.get("loy", {}).get(r["name"], getattr(sim, "DEFAULT_LOY", [65, 50]))) for r in w["roster"]]):
         post, fac = roster.get(name, (None, None))
         officials.append({"name": name, "loyalty": v[0], "favor": v[1], "post": w.get("posts", {}).get(name) or post,
                           "faction": fac_cn.get(fac, fac) if fac else None})
@@ -232,6 +235,8 @@ def extract(live=LIVE, copy=COPY):
         "current": {
             "turn": w["turn"], "date": w["date"], "diff": w.get("diff"), "note": w.get("_note"), "unit": w.get("_unit"),
             "taicang": w["tc"], "neitang": w["nt"], "grain": w["grain"],
+            **({"zonghui": {"cash": w["zh"]["cash"], "reserve": w["zh"]["reserve"], "assets": len(w["zh"]["assets"]), "pipe": len(w["zh"]["pipe"])}}
+               if w.get("zh") else {}),
             "minxin": w["minxin"], "beilu": w["beilu"], "wokou": w["wokou"], "dang": w["dang"],
             "provinces": provs,
             "factions": [{"key": k, "name": fac_cn.get(k, k), "strength": v} for k, v in w.get("fac", {}).items()],
