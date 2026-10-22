@@ -10,7 +10,7 @@
 import argparse, glob, hashlib, os, random, shutil, subprocess, sys
 DEV = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOX = os.path.join(DEV, "_regress")
-assert "/xchao-sim-dev/" in BOX + "/"
+assert "/xchao-sim-dev/" in BOX + "/" or "/xchao-sim-dev-a/" in BOX + "/"
 
 ACTORS = ["顾惜珠", "秦惊鸿", "温若兰", "沈清漪", "魏芷凝", "苏婉诗", "林婉清", "萧寒烟", "秦惊鸿/陆璇玑", "无名氏"]
 PROVS = ["北直隶", "浙江", "宣大", "其余诸省"]
