@@ -99,7 +99,7 @@
 - 注资：`zh inject 50 --by "圣旨…"`（或 play「内帑注资总会五十万两」，本地办，不推进）。**不算动内帑，内廷不扣**。
 - 出钱：`act … --src 总会`（拨款/赈灾/出兵/查案；赈灾先动常平储备）；play 原旨明言「由总会出银」也自动走总会。≥5 万两须总裁（苏婉诗）加签，总裁出缺则拒（退出码 3，不写档）。**总会关时 `--src 总会` 照旧扣太仓。**
 - 置产：`zh bid 名称 --need 数额 [--prov 省] [--kind 货栈|铺面|码头地|仓房] [--open] --by …`（CIO 林知夏主持；不加 `--open` 为暗标，快而有弊案风险，`zh post Q…` 改张榜）；招租 `zh lease 资产 --base 底租 --share 分成 --who 承租 --by …`（底租、分成有上限）；卖股 `zh sell 股数 --need 价银 --who 认购人 --by …`（COO 主持，内帑须留过半，价须按账面 0.5–1.5 倍）。
-- 10/25 清单：`zh load 清单.json --by …`（列表，每项 name/prov/mu/jian/val/mode；只入账，清单资产的租入按 `mu_rent` 参数，未定前为 0，不凭空生银）。
+- 皇庄清单（期约 C01，刘飞燕）：`zh load 清单.json --by …`（列表，每项 name/prov/mu/jian/val/mode；只入账，清单资产的租入按 `mu_rent` 参数，未定前为 0，不凭空生银）。
 - 年结（每 36 旬）：盈余三分 内帑4/再投资4/储备2（按股，外股那份付给合投股东），分红入内帑；季账张榜。
 - **规矩参数都在存档里**：`zh rule list` 看；`zh rule set 键 值 --by "董事会决议出处"` 改（三分 split、加签门槛 big、收益率 yield、底租上限 lease_cap、分成上限 share_cap、管理费 fee、竞拍旬数 bid_turns、暗标风险 dark_risk 等），每改记 log 与 rule_log。**不要改代码**。
 - 账本铁律（拒办 3，不是内容判断）：总会印钞/凭空生银、太仓入总会、未到年结先分红、户部查总会账（户部不共管总会账，只有合投账可以互查：有合投股东后写明「查总会合投账」可办）。
@@ -114,13 +114,13 @@
 - **只记录的职掌**：`nobot_posts`（如 言官）所属之事只记录、抄送司礼监、不叫醒；新进名册而无 bot 者同（`bots_extra` 不加）。
 - **参数都在存档里**：`auto show` 看；`auto set 键 值 --by "出处"` 改（节奏 xun_per_tick/every_days、时刻 time、叫醒 wake_per_xun/wake_per_day/piao_wake_per_day、便宜行事各级额度 duty_*、留中 liuzhong_turns、事件升级阈值 zai_up_min/dang_up/rebel_up/abm_*）；路由 `auto route set 类 --lead 衙门 --co 甲,乙 --lvl 0-3 --by …`。每改记 log。**不要改代码**。
 - 收件箱：`sim.py inbox --who 某 [--new]`；旬摘 `inbox/_旬摘.md`（≤8 行，魏芷凝原样并进奏本）。
-- **每日三槽（初值关；开发版，未上线）**：`auto preset tri [早,12:00,19:00] --by …` 一次改成「每天三槽，每槽推一月（3 旬）」，`auto preset daily --by …` 复原日推；逐项记 cfg_log 与日志。参数：`cadence`（day|slots）、`tick_slots`（槽表，早=魏芷凝早间 routine，余 HH:MM）、`xun_per_tick`（3=一月）、`wake_per_tick`（每次 tick 叫醒上限；0=旧法 每旬×旬数）、`wake_per_day`（每真实日）、`wake_person_per_day`（同人每日几次）、`deadline_mode`（xun|ticks）。三槽制下 `every_days`、`time` 不用；`dispatch_slots` 预设为空（dispatch 命令仍可用）。
+- **每日三槽（初值关；2026-10-23 19:41 圣裁已在线上开：tri，deadline_mode=ticks）**：`auto preset tri [早,12:00,19:00] --by …` 一次改成「每天三槽，每槽推一月（3 旬）」，`auto preset daily --by …` 复原日推；逐项记 cfg_log 与日志。参数：`cadence`（day|slots）、`tick_slots`（槽表，早=魏芷凝早间 routine，余 HH:MM）、`xun_per_tick`（3=一月）、`wake_per_tick`（每次 tick 叫醒上限；0=旧法 每旬×旬数）、`wake_per_day`（每真实日）、`wake_person_per_day`（同人每日几次）、`deadline_mode`（xun|ticks）。三槽制下 `every_days`、`time` 不用；`dispatch_slots` 预设为空（dispatch 命令仍可用）。
   - 槽名 `YYYY-MM-DD@早` / `@12:00` / `@19:00`（`tick --slot 早`，不带日期取今天；不带 `--slot` 取今天时刻已到的最后一槽，早 视为 00:00）；同槽不重推；漏掉的槽只记「缺」不补。
   - 上一次 tick（推进或已奉旨）之后皇上下过旨，本槽就不空推，只叫顺延的人（输出「本槽已奉旨推进」）。「下过旨」= act/open，**或**起居注里本回合推进行之后有出处以 `edict_by_prefixes`（初值 圣谕、圣裁、旨）开头的 `--by` 条目（zh/人事/期约等）；董事会决议不算，自动推进参数改动不算；一道旨只顶一槽（日推制同此）。
   - 一次推三旬：逐旬依次结算（便宜行事、事件、期限、留中、月额都按旬），合一份月报（≤8 行）与一行「唤醒谁」；日志仍逐旬一条。
   - `deadline_mode=ticks`：留中/上奏停滞/会商/去重/ABM 同类间隔都按 tick 数（=参数×xun_per_tick 旬）；案、待圣裁（含上奏、廷议）、灾待赈、扰边待应 的余旬每次 tick 只走一格，逾期罚则也按 tick（不重复）；工程进度、政令、民变、钱粮照旬走。
 
-### 2h. 期约账（游戏时日的承诺；存档无 `qi` 键即不生效，开发版，未上线）
+### 2h. 期约账（游戏时日的承诺；存档无 `qi` 键即不生效；2026-10-23 19:41 圣裁上线，旧真实日期承诺迁为 C01–C06）
 - **戏中一切期限一律用游戏时日**：「两旬内」「一月内」「嘉靖元年二月上旬前」。不得在戏中援引真实日期（10/25、25号、周五等）；`qi add --due` 收到真实日期会拒。
 - 谁许下有期限的差事（或奉旨/董事会决议定了期限），当场登记：`sim.py qi add --who 主人 --what "事" --due 2旬|1月|嘉靖元年二月上旬 [--refs mu_rent,Q01] --by "出处"`。限=该旬旬末；N旬/N月/N年 从本旬（含）起算。
 - 交差：`qi done C01 --who 主人 --text "交了什么"`（只主人本人）；改期：`qi extend C01 --due … --by "圣裁/董事会决议…"`（必带出处，记起居注与期约日志）；查：`qi list [--all] [--who 人]`。

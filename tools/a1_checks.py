@@ -2,6 +2,12 @@
 import os, sys, json, subprocess, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from z_common import *
+_mk = mk
+def mk(prefix="z-", abm=True):
+    """底本 R1 有 18:27 圣谕（zh on）条目；edict_by_prefixes 上线后它会让「当天已下旨」顶掉本检查的空推（行为本当如此，见 e1_checks）。本检查测 tick 机制，故把底本该条出处改作董事会决议。"""
+    d = _mk(prefix, abm); f = os.path.join(d, "log.md")
+    open(f, "w", encoding="utf-8").write(open(f, encoding="utf-8").read().replace("（据：圣谕", "（据：董事会决议"))
+    return d
 NOPI = {"XCHAO_PI": "/bin/false"}
 def T(d, *a): return cli(d, *a, env=NOPI)
 def lines(d, f): p = os.path.join(d, f); return open(p, encoding="utf-8").read().splitlines() if os.path.exists(p) else []
@@ -32,7 +38,7 @@ rc, out, _ = T(d, "auto", "set", "nosuch", "1", "--by", "x"); chk(rc == 3, "无�
 rc, out, _ = T(d, "auto", "set", "time", "25:00", "--by", "x"); chk(rc == 3, "时刻格式拒")
 rc, out, _ = T(d, "auto", "set", "xun_per_tick", "3", "--by", "圣裁 R2 试行"); w = W(d)
 chk(rc == 0 and w["auto"]["cfg"]["xun_per_tick"] == 3 and w["auto"]["cfg_log"][-1]["by"] == "圣裁 R2 试行" and "据：圣裁 R2 试行" in lines(d, "log.md")[-1], "auto set 改节奏：记 cfg_log 与 log")
-t0 = W(d)["turn"]; rc, out, _ = T(d, "tick", "--slot", "2026-10-25"); chk(rc == 0 and W(d)["turn"] == t0 + 3 and out.count("空旬）】") == 3, "xun_per_tick=3：一槽推三旬")
+t0 = W(d)["turn"]; rc, out, _ = T(d, "tick", "--slot", "2026-10-25"); chk(rc == 0 and W(d)["turn"] == t0 + 3 and ("空推3旬，R%d→R%d" % (t0, t0 + 3)) in out, "xun_per_tick=3：一槽推三旬（合为一份月报）")
 T(d, "auto", "set", "xun_per_tick", "1", "--by", "复原"); T(d, "auto", "set", "every_days", "2", "--by", "R3 试行")
 import datetime
 odd = next(x for x in ("2026-10-27", "2026-10-28") if datetime.date.fromisoformat(x).toordinal() % 2)

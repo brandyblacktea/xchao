@@ -38,4 +38,10 @@ T(d, "auto", "preset", "tri", "--by", "试"); T(d, "tick", "--slot", "2026-10-24
 T(d, "zh", "inject", "5", "--by", "圣谕 2026-10-24 10:00：再注资")
 rc, out, _ = T(d, "tick", "--slot", "2026-10-24@12:00", now="2026-10-24T12:00:00"); chk(W(d)["turn"] == t1 and "圣谕" in out, "三槽：早后有圣谕 → 12:00 不空推")
 rc, out, _ = T(d, "tick", "--slot", "2026-10-24@19:00", now="2026-10-24T19:00:00"); chk(W(d)["turn"] == t1 + 3, "三槽：其后无新旨 → 19:00 照推一月")
+# 5 期约账条目（qi add/extend --by 圣裁）不算旨
+d = mk("e1-"); L = open(os.path.join(d, "log.md"), encoding="utf-8").read().replace("（据：圣谕", "（据：董事会决议")
+open(os.path.join(d, "log.md"), "w", encoding="utf-8").write(L)
+T(d, "qi", "add", "--who", "苏婉诗", "--what", "试", "--due", "2月", "--by", "圣裁 试"); T(d, "qi", "extend", "C01", "--due", "3月", "--by", "圣裁 试")
+T(d, "qi", "done", "C01", "--who", "苏婉诗", "--text", "交")
+rc, out, _ = T(d, "tick", "--slot", "2026-10-23", now="2026-10-23T19:00:00"); chk(W(d)["turn"] == t0 + 1, "qi add/extend/done（据 圣裁）不算旨，照推")
 print("E1：" + ("通过" if OK[0] else "未通过")); sys.exit(0 if OK[0] else 1)

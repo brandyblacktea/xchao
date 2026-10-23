@@ -15,7 +15,7 @@ CFG_SPEC = {
     "dispatch_slots": (["早", "12:00"], None, None, "只派单不推进（dispatch）的时刻：早=魏芷凝现有早间 routine；其余 HH:MM"),
     "dispatch_per_run": (2, 0, 10, "每次 dispatch 最多叫醒几人（与 tick 共用每天上限 wake_per_day）"),
     "skip_if_edict": (1, 0, 1, "当天已下过旨（回合已被旨意推进）就不空推"),
-    "edict_by_prefixes": (["圣谕", "圣裁", "旨"], None, None, "skip_if_edict 也算：上次推进后起居注里「（据：…）」出处以此开头的条目（如 zh/人事/qi 的 --by 圣谕）；董事会决议等不算；自动推进参数改动不算；空表=只算 act/open"),
+    "edict_by_prefixes": (["圣谕", "圣裁", "旨"], None, None, "skip_if_edict 也算：上次推进后起居注里「（据：…）」出处以此开头的条目（如 zh/人事/qi 的 --by 圣谕）；董事会决议等不算；自动推进参数改动、期约账（qi add/done/extend/set）不算；空表=只算 act/open"),
     "wake_per_xun": (2, 0, 10, "每旬最多叫醒几人（不算魏芷凝）"),
     "wake_per_tick": (0, 0, 10, "每次 tick 最多叫醒几人（0=按 wake_per_xun×旬数，旧法）"),
     "wake_per_day": (3, 0, 48, "每个真实日最多叫醒几人（不算魏芷凝）"),
@@ -737,7 +737,7 @@ def _by_edict(st, w, C):
         if o.get("log_n") is not None and o.get("turn") == w["turn"]: i0 = max(i0, o["log_n"])
     rx = re.compile("（据：(?:%s)" % "|".join(re.escape(x) for x in P))
     for l in L[i0:]:
-        if l.startswith(tag) and "｜自动推进" not in l and rx.search(l): return l.split("｜", 1)[-1][:60], len(L)
+        if l.startswith(tag) and "｜自动推进" not in l and "｜期约 " not in l and rx.search(l): return l.split("｜", 1)[-1][:60], len(L)
     return None, len(L)
 
 def _tick_slots(sim, st, w, a):
