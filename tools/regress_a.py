@@ -7,7 +7,7 @@
 import argparse, json, os, shutil, subprocess, sys, random
 DEV = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.join(DEV, "tools"))
 import regress as RG
-BOX = os.path.join(DEV, "_regress_a"); assert "/xchao-sim-dev-a/" in BOX
+BOX = os.path.join(DEV, "_regress_a"); assert "/xchao-sim-dev-a/" in BOX or "/xchao-sim-dev/" in BOX
 CODE = ("sim.py", "socsim.py", "play.py", "openedict.py", "opennorm.py", "zonghui.py")
 import o1_checks_data as X
 import hashlib, zipfile, glob

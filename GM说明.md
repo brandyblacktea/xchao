@@ -114,6 +114,17 @@
 - **只记录的职掌**：`nobot_posts`（如 言官）所属之事只记录、抄送司礼监、不叫醒；新进名册而无 bot 者同（`bots_extra` 不加）。
 - **参数都在存档里**：`auto show` 看；`auto set 键 值 --by "出处"` 改（节奏 xun_per_tick/every_days、时刻 time、叫醒 wake_per_xun/wake_per_day/piao_wake_per_day、便宜行事各级额度 duty_*、留中 liuzhong_turns、事件升级阈值 zai_up_min/dang_up/rebel_up/abm_*）；路由 `auto route set 类 --lead 衙门 --co 甲,乙 --lvl 0-3 --by …`。每改记 log。**不要改代码**。
 - 收件箱：`sim.py inbox --who 某 [--new]`；旬摘 `inbox/_旬摘.md`（≤8 行，魏芷凝原样并进奏本）。
+- **每日三槽（初值关；开发版，未上线）**：`auto preset tri [早,12:00,19:00] --by …` 一次改成「每天三槽，每槽推一月（3 旬）」，`auto preset daily --by …` 复原日推；逐项记 cfg_log 与日志。参数：`cadence`（day|slots）、`tick_slots`（槽表，早=魏芷凝早间 routine，余 HH:MM）、`xun_per_tick`（3=一月）、`wake_per_tick`（每次 tick 叫醒上限；0=旧法 每旬×旬数）、`wake_per_day`（每真实日）、`wake_person_per_day`（同人每日几次）、`deadline_mode`（xun|ticks）。三槽制下 `every_days`、`time` 不用；`dispatch_slots` 预设为空（dispatch 命令仍可用）。
+  - 槽名 `YYYY-MM-DD@早` / `@12:00` / `@19:00`（`tick --slot 早`，不带日期取今天；不带 `--slot` 取今天时刻已到的最后一槽，早 视为 00:00）；同槽不重推；漏掉的槽只记「缺」不补。
+  - 上一次 tick（推进或已奉旨）之后皇上下过旨，本槽就不空推，只叫顺延的人（输出「本槽已奉旨推进」）。「下过旨」= act/open，**或**起居注里本回合推进行之后有出处以 `edict_by_prefixes`（初值 圣谕、圣裁、旨）开头的 `--by` 条目（zh/人事/期约等）；董事会决议不算，自动推进参数改动不算；一道旨只顶一槽（日推制同此）。
+  - 一次推三旬：逐旬依次结算（便宜行事、事件、期限、留中、月额都按旬），合一份月报（≤8 行）与一行「唤醒谁」；日志仍逐旬一条。
+  - `deadline_mode=ticks`：留中/上奏停滞/会商/去重/ABM 同类间隔都按 tick 数（=参数×xun_per_tick 旬）；案、待圣裁（含上奏、廷议）、灾待赈、扰边待应 的余旬每次 tick 只走一格，逾期罚则也按 tick（不重复）；工程进度、政令、民变、钱粮照旬走。
+
+### 2h. 期约账（游戏时日的承诺；存档无 `qi` 键即不生效，开发版，未上线）
+- **戏中一切期限一律用游戏时日**：「两旬内」「一月内」「嘉靖元年二月上旬前」。不得在戏中援引真实日期（10/25、25号、周五等）；`qi add --due` 收到真实日期会拒。
+- 谁许下有期限的差事（或奉旨/董事会决议定了期限），当场登记：`sim.py qi add --who 主人 --what "事" --due 2旬|1月|嘉靖元年二月上旬 [--refs mu_rent,Q01] --by "出处"`。限=该旬旬末；N旬/N月/N年 从本旬（含）起算。
+- 交差：`qi done C01 --who 主人 --text "交了什么"`（只主人本人）；改期：`qi extend C01 --due … --by "圣裁/董事会决议…"`（必带出处，记起居注与期约日志）；查：`qi list [--all] [--who 人]`。
+- 推进时逐旬结算（三槽制一 tick 三旬也逐旬）：到期前 `qi_notice`（初值 1）个 tick → 「期C01 … 将到期」入主人收件箱（wake，抄送司礼监，照常叫醒上限与去重）；过限未交 → 「… 逾期」入旬报与 _旬摘；逾期再过 `qi_grace`（初值 1）个 tick 仍未交 → 立待圣裁事项「期·…」（皇上定夺：准展期 `qi extend`、或责成交差）。参数改：`qi set qi_grace 2 --by …`。
 
 主办职掌：户部 顾惜珠｜吏部 林婉清｜兵部 秦惊鸿｜工部 陆璇玑｜礼部 柳如烟｜刑部 严霜华｜都察院 温若兰｜言官 谢昭宁｜锦衣卫 萧寒烟｜司礼监 魏芷凝｜御马监 刘飞燕｜内阁 沈清漪｜内帑/总会 苏婉诗。
 

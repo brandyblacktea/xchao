@@ -7,15 +7,20 @@ import json, os, re, sys, time, datetime, shlex, shutil, subprocess, tempfile, c
 # ---------------- 参数（初值即皇上 10:50 所定六条） ----------------
 # 键: (初值, 下限, 上限, 说明)；None 上下限=不限；列表/文本类另有校验
 CFG_SPEC = {
-    "xun_per_tick": (1, 1, 3, "每次 tick 推几旬（1=每天一旬 R1；3=每天一月 R2）"),
+    "cadence": ("day", None, None, "推进节律：day=每天一槽（槽名 YYYY-MM-DD）；slots=每天按 tick_slots 数槽（槽名 YYYY-MM-DD@早 / YYYY-MM-DD@12:00）"),
+    "tick_slots": (["早", "12:00", "19:00"], None, None, "cadence=slots 时每天的推进槽：早=魏芷凝现有早间 routine；其余 HH:MM（cadence=day 时不用）"),
+    "xun_per_tick": (1, 1, 3, "每次 tick 推几旬（1=每天一旬 R1；3=每次一月）"),
     "every_days": (1, 1, 7, "几天推一次（1=每天；2=隔天 R3）"),
     "time": ("19:00", None, None, "推进时刻（魏芷凝晚间 routine 跑 tick 的时刻；tick 本身不看钟）"),
     "dispatch_slots": (["早", "12:00"], None, None, "只派单不推进（dispatch）的时刻：早=魏芷凝现有早间 routine；其余 HH:MM"),
     "dispatch_per_run": (2, 0, 10, "每次 dispatch 最多叫醒几人（与 tick 共用每天上限 wake_per_day）"),
     "skip_if_edict": (1, 0, 1, "当天已下过旨（回合已被旨意推进）就不空推"),
+    "edict_by_prefixes": (["圣谕", "圣裁", "旨"], None, None, "skip_if_edict 也算：上次推进后起居注里「（据：…）」出处以此开头的条目（如 zh/人事/qi 的 --by 圣谕）；董事会决议等不算；自动推进参数改动不算；空表=只算 act/open"),
     "wake_per_xun": (2, 0, 10, "每旬最多叫醒几人（不算魏芷凝）"),
-    "wake_per_day": (3, 0, 20, "每天最多叫醒几人（不算魏芷凝）"),
-    "piao_wake_per_day": (1, 0, 5, "首辅票拟每天最多叫醒几次"),
+    "wake_per_tick": (0, 0, 10, "每次 tick 最多叫醒几人（0=按 wake_per_xun×旬数，旧法）"),
+    "wake_per_day": (3, 0, 48, "每个真实日最多叫醒几人（不算魏芷凝）"),
+    "wake_person_per_day": (1, 1, 24, "同一人每个真实日至多叫醒几次（1=同人同日并成一次，旧法；每次 tick 内总是并成一次）"),
+    "piao_wake_per_day": (1, 0, 24, "首辅票拟每天最多叫醒几次"),
     "dedup_turns": (3, 0, 36, "同一事项同一级别几旬内只通知一次"),
     "duty_item": (10.0, 0, 100, "便宜行事：每条上限（万两）"),
     "duty_xun_org": (10.0, 0, 100, "便宜行事：每旬每衙门上限（万两）"),
@@ -27,6 +32,7 @@ CFG_SPEC = {
     "zou_stall_turns": (3, 1, 36, "上奏几旬未票拟/批红即自动呈御前"),
     "zou_due": (6, 1, 36, "呈到御前后的圣裁期限（旬）"),
     "zou_per_xun": (2, 1, 20, "每旬最多新进几件上奏（超出顺延到下一旬，按先后）"),
+    "deadline_mode": ("xun", None, None, "期限按什么数：xun=按旬（旧法）；ticks=按 tick 次数（每次 tick 推几旬，期限只走一格：留中/上奏停滞/会商/去重 ×xun_per_tick 旬，案·待圣裁·灾·扰边的余旬每次 tick 只减一）"),
     "zou_merge": (1, 0, 1, "同类上奏合并成一件（1=合并：同类且尚在待票拟或顺延中者并入；0=不合并）"),
     "hui_max": (3, 2, 6, "会商最多几人（含主办）"),
     "hui_turns": (3, 1, 36, "会商最长几旬，到期未结即作「会商未决」上奏"),
@@ -77,6 +83,9 @@ ROUTE0 = {
     "月账": {"lead": "户部", "co": ["淑妃"], "lvl": 0},
     "总会": {"lead": "总会", "co": ["都察院"], "lvl": 1},
     "留中逾期": {"lead": "司礼监", "co": [], "lvl": 0},
+    "期到": {"lead": "@qi", "co": [], "lvl": 1},
+    "期逾": {"lead": "@qi", "co": [], "lvl": 1},
+    "期呈": {"lead": "@qi", "co": [], "lvl": 1},
 }
 LVL_CN = {0: "只记录", 1: "通知主办", 2: "会商", 3: "上奏等圣裁"}
 
@@ -84,11 +93,28 @@ class AutoError(Exception):
     pass
 def _fail(msg, code=3):
     print(json.dumps({"错误": msg}, ensure_ascii=False)); sys.exit(code)
+PRESETS = {
+    "tri": {"cadence": "slots", "tick_slots": ["早", "12:00", "19:00"], "xun_per_tick": 3, "wake_per_tick": 2, "wake_per_day": 6, "wake_person_per_day": 2,
+            "piao_wake_per_day": 3, "deadline_mode": "ticks", "dispatch_slots": []},
+    "daily": {"cadence": "day", "tick_slots": ["早", "12:00", "19:00"], "xun_per_tick": 1, "wake_per_tick": 0, "wake_per_day": 3, "wake_person_per_day": 1,
+              "piao_wake_per_day": 1, "deadline_mode": "xun", "dispatch_slots": ["早", "12:00"]},
+}
+DL_KINDS = ("case", "decide")  # deadline_mode=ticks：每次 tick 只减一格余旬的事项类（另有 灾/扰边 旗标）；工程、政令、民变照旬走
 def _need_by(a):
     if not (getattr(a, "by", None) or "").strip(): _fail("须带 --by \"出处\"（圣裁/旨意/董事会决议）")
     return a.by.strip()
-def today(): return datetime.date.today().isoformat()
-def now(): return datetime.datetime.now().isoformat(timespec="seconds")
+def _now():
+    x = os.environ.get("XCHAO_NOW")  # 只供测试模拟时钟（YYYY-MM-DDTHH:MM:SS）；正式运行不设
+    return datetime.datetime.fromisoformat(x) if x else datetime.datetime.now()
+def today(): return _now().date().isoformat()
+def now(): return _now().isoformat(timespec="seconds")
+def _dlx(w):
+    """deadline_mode=ticks 时 旬计时阈值的倍数（=xun_per_tick）；xun 模式为 1。"""
+    C = w["auto"]["cfg"]
+    return int(C.get("xun_per_tick", 1)) if C.get("deadline_mode", "xun") == "ticks" else 1
+def _slots(L):
+    """tick_slots → 一天内的先后次序（早 最先，其余按 HH:MM）。"""
+    return sorted(dict.fromkeys(L), key=lambda x: "" if x == "早" else x)
 
 def new_auto():
     return {"cfg": {k: copy.deepcopy(v[0]) for k, v in CFG_SPEC.items()}, "route": copy.deepcopy(ROUTE0), "cfg_log": [],
@@ -189,6 +215,11 @@ def extract(sim, w, res):
     for e in w["active"]:
         if e.get("src") == "open" and e.get("k") == "decide" and not e.get("sw") and e.get("due") == C["tingyi_warn"]:
             out.append({"kind": "廷议将废", "key": "廷议·" + e["id"], "ref": e["id"], "text": "%s %s 廷议余%d旬，不决渐废" % (e["id"], e["t"], e["due"])})
+    for n in res.get("注") or []:  # 期约账（存档有 qi 才有此类注）
+        m = re.match(r"^期(C\d+) .*?（([^（）]+)）(?: (将到期)|.*(呈御前)|.*(逾期))", n)
+        if m:
+            kd = "期到" if m.group(3) else ("期呈" if m.group(4) else "期逾")
+            out.append({"kind": kd, "key": "期·%s·%s" % (m.group(1), kd), "who": m.group(2), "ref": None, "text": n})
     if res.get("月账"): out.append({"kind": "月账", "key": "月账·%s" % res["月账"].get("月"), "text": "月账：" + json.dumps(res["月账"], ensure_ascii=False)[:120]})
     return out
 
@@ -205,7 +236,7 @@ def route(sim, w, evs, t):
     """事件 → 收件箱记录（含 wake 候选）。去重：同 key 同级 dedup_turns 内只通知一次（升级则再通知）。"""
     A = w["auto"]; C = A["cfg"]; wei = sim.wei_name(w); recs = []
     for ev in evs:
-        rt = A["route"].get(ev["kind"])
+        rt = A["route"].get(ev["kind"]) or (ROUTE0.get(ev["kind"]) if ev["kind"].startswith("期") else None)  # 期约类：旧档路由表无此类，取初值
         if not rt: continue
         lvl, up = _lvl_of(sim, w, ev, rt)
         lead_s = rt.get("up_lead", rt["lead"]) if up else rt["lead"]; co_s = rt.get("up_co", rt["co"]) if up else rt["co"]
@@ -214,7 +245,7 @@ def route(sim, w, evs, t):
                 e = sim.ev_by_id(w, ev["ref"]) if ev.get("ref") else None
                 wh = (e or {}).get("who") or ev.get("who")
                 return wei if wh == "皇上" else resolve(sim, w, wh)  # 待圣裁之事：归司礼监（呈御前）
-            if s == "@被劾": return resolve(sim, w, ev.get("who"))
+            if s in ("@被劾", "@qi"): return resolve(sim, w, ev.get("who"))
             if s.startswith("@E"):
                 e = sim.ev_by_id(w, s[1:]); return resolve(sim, w, (e or {}).get("who"))
             return resolve(sim, w, s)
@@ -223,9 +254,9 @@ def route(sim, w, evs, t):
         co = [x for x in (who_of(s) for s in co_s) if x and x != lead]
         if ev.get("abm"):
             last = A["seen"].get(ev["key"])
-            if last and t - last[0] < C["abm_once_turns"]: continue
+            if last and t - last[0] < C["abm_once_turns"] * _dlx(w): continue
         last = A["seen"].get(ev["key"]); wake = lvl >= 1
-        if last and t - last[0] < C["dedup_turns"] and lvl <= last[1]: wake = False
+        if last and t - last[0] < C["dedup_turns"] * _dlx(w) and lvl <= last[1]: wake = False
         A["seen"][ev["key"]] = [t, max(lvl, last[1]) if (last and not wake) else lvl]
         nobot = lead is not None and not has_bot(sim, w, lead)
         if nobot: wake = False
@@ -236,7 +267,7 @@ def route(sim, w, evs, t):
         if orphan: rec["无主"] = 1
         if nobot: rec["无bot"] = 1; rec["cc"] = [wei] if wei and lead != wei else []
         recs.append(rec)
-    A["seen"] = {k: v for k, v in A["seen"].items() if t - v[0] < 36}
+    A["seen"] = {k: v for k, v in A["seen"].items() if t - v[0] < 36 * _dlx(w)}
     return recs
 
 def unit_head(sim, w, org):
@@ -252,9 +283,10 @@ def pick_wakes(sim, w, cands, day, nxun, per_run=None):
     woke = A["woke"].setdefault(day, {"n": [], "piao": 0})
     A["woke"] = {d: v for d, v in A["woke"].items() if d >= (datetime.date.fromisoformat(day) - datetime.timedelta(days=7)).isoformat()} if re.match(r"\d{4}-\d\d-\d\d$", day) else A["woke"]
     cands = sorted(cands, key=lambda c: -c[1]); out = []; defer = []; per_xun = C["wake_per_xun"] * max(1, nxun) if per_run is None else per_run
+    if per_run is None and int(C.get("wake_per_tick", 0)) > 0: per_xun = int(C["wake_per_tick"])
     for name, lvl, rid, kind in cands:
         if not name or name == wei: continue
-        if name in woke["n"] or name in out: continue  # 同人同日：并成一次
+        if name in out or woke["n"].count(name) >= int(C.get("wake_person_per_day", 1)): continue  # 同人同次并一；同人同日至多 wake_person_per_day 次
         if kind == "piao" and woke["piao"] >= C["piao_wake_per_day"]: defer.append({"to": name, "lvl": lvl, "id": rid, "kind": kind}); continue
         if len(out) >= per_xun or len(woke["n"]) + len(out) >= C["wake_per_day"]:
             defer.append({"to": name, "lvl": lvl, "id": rid, "kind": kind}); continue
@@ -407,7 +439,8 @@ def _trial(sim, st, plan):
 def zou_present(sim, w, e, tag):
     e["who"] = "皇上"; e["stage"] = "待圣裁"; e["due"] = int(w["auto"]["cfg"]["zou_due"]); e["tag"] = tag
 def zou_timers(sim, w, notes):
-    C = w["auto"]["cfg"]; t = w["turn"]
+    C = dict(w["auto"]["cfg"]); t = w["turn"]; m = _dlx(w)
+    for k in ("liuzhong_turns", "zou_stall_turns", "hui_turns"): C[k] = C[k] * m
     zou_release(sim, w, notes)
     for e in w["active"]:
         if e.get("src") != "zou" or e.get("stage") == "待圣裁": continue
@@ -633,10 +666,10 @@ def after_save(st, w, res, recs, wake=None):
     zs = [e for e in w["active"] if e.get("src") == "zou"]
     L = ["【%s 旬摘】第%d回合（%s）" % (res.get("旬", w["date"]), w["turn"], {"tick": "空旬", "act": "旨意", "open": "开放旨意"}.get(w["auto"]["last_kind"], "")),
          "事：" + ("；".join("%s［%d级→%s%s］" % (r["kind"], r["lvl"], r["to"] or "无主", "·无bot" if r.get("无bot") else "") for r in recs) or "无")]
-    if res.get("注"): L.append("注：" + "；".join(x for x in res["注"] if x.startswith(("便宜行事", "会商", "E")) or "留中" in x)[:200] or "—")
+    if res.get("注"): L.append("注：" + "；".join(sorted((x for x in res["注"] if x.startswith(("便宜行事", "会商", "E", "期C")) or "留中" in x), key=lambda x: not x.startswith("期C")))[:200] or "—")
     L.append("待圣裁：" + ("、".join(res.get("待圣裁") or []) or "无"))
     if zs: L.append("奏：" + "；".join("%s %s〔%s%s〕" % (e["id"], e["t"], e.get("stage"), "·" + e["tag"] if e.get("tag") else "") for e in zs)[:200])
-    L.append("唤醒：" + ("、".join(wake) if wake else ("（顺延至 %s tick）" % w["auto"]["cfg"]["time"] if w["auto"]["defer"] else "无")))
+    L.append("唤醒：" + ("、".join(wake) if wake else (("（顺延至下一槽 tick）" if w["auto"]["cfg"].get("cadence", "day") == "slots" else "（顺延至 %s tick）" % w["auto"]["cfg"]["time"]) if w["auto"]["defer"] else "无")))
     if w["auto"]["defer"] and wake is not None: L.append("顺延：" + "、".join(dict.fromkeys(d["to"] for d in w["auto"]["defer"])))
     write_digest(st, w, L)
     unlock()
@@ -659,6 +692,7 @@ def cmd_tick(sim, st, a):
     w = st.load()
     if not w.get("auto"): _fail("自动推进未开（sim.py auto on --by …），不推进、未写档")
     lock(st, w); w = st.load(); A = w["auto"]; C = A["cfg"]
+    if C.get("cadence", "day") == "slots": return _tick_slots(sim, st, w, a)
     slot = a.slot or today()
     if not re.match(r"\d{4}-\d\d-\d\d$", slot): _fail("--slot 须为日期 YYYY-MM-DD")
     prev = _tick_done(st, slot)
@@ -669,7 +703,7 @@ def cmd_tick(sim, st, a):
         for l in open(_ticks(st), encoding="utf-8"):
             try: o = json.loads(l)
             except ValueError: continue
-            if o.get("r") in ("推进", "已由旨意推进", "非推进日") and o["slot"] < slot: last = max(last or o["slot"], o["slot"])
+            if o.get("r") in ("推进", "已由旨意推进", "非推进日") and re.match(r"\d{4}-\d\d-\d\d$", o.get("slot", "")) and o["slot"] < slot: last = max(last or o["slot"], o["slot"])
     if last:  # 漏掉的槽：只记「缺」，不连补
         dd = (datetime.date.fromisoformat(slot) - datetime.date.fromisoformat(last)).days
         for k in range(int(C["every_days"]), dd, int(C["every_days"])):
@@ -679,23 +713,107 @@ def cmd_tick(sim, st, a):
         out = "非推进日（每%d天一推；槽 %s）\n唤醒谁: 无" % (C["every_days"], slot)
         _tick_log(st, {"slot": slot, "r": "非推进日", "at": now(), "out": out}); unlock(); print(out); return
     la = A.get("last_adv") or {}
-    if C["skip_if_edict"] and la.get("date") == slot and la.get("kind") in ("act", "open"):
+    bye, logn = _by_edict(st, w, C) if C["skip_if_edict"] else (None, 0)
+    if C["skip_if_edict"] and (la.get("date") == slot and la.get("kind") in ("act", "open") or bye):
         wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], slot, 1); A["defer"] = defer
         st.save(w, backup=False)
         res = {"旬": w["date"], "待圣裁": sim.pending(w), "注": []}
         A["last_kind_view"] = "tick"
-        out = "本日已奉旨推进（第%d回合），不再空推。\n唤醒谁: %s" % (w["turn"], "、".join(wake) if wake else "无")
-        _tick_log(st, {"slot": slot, "r": "已由旨意推进", "turn": w["turn"], "wake": wake, "at": now(), "out": out})
+        out = "本日已奉旨推进（第%d回合%s），不再空推。\n唤醒谁: %s" % (w["turn"], "；上次推进后有旨：" + bye if bye else "", "、".join(wake) if wake else "无")
+        _tick_log(st, dict({"slot": slot, "r": "已由旨意推进", "turn": w["turn"], "wake": wake, "at": now(), "out": out}, **({"log_n": logn, "by": bye} if bye else {})))
         after_save(st, w, res, [], wake); print(out); return
+    _advance(sim, st, w, a, slot, slot)
+
+def _by_edict(st, w, C):
+    """上次推进（或上次因旨不推）之后，起居注里出处为圣谕/圣裁/旨（edict_by_prefixes）的 --by 条目；返回 (首条摘要, 起居注行数)。
+    起居注无时刻：以本回合（R{turn}）首行=推进行为界；本回合已因旨不推过的，从那次记下的行数起算，免得一道旨把后面各槽都顶掉。"""
+    P = C.get("edict_by_prefixes", CFG_SPEC["edict_by_prefixes"][0])
+    if not P or not os.path.exists(st.log): return None, 0
+    L = open(st.log, encoding="utf-8").read().splitlines(); tag = "- R%d " % w["turn"]
+    i0 = next((i for i, l in enumerate(L) if l.startswith(tag)), len(L))
+    for l in open(_ticks(st), encoding="utf-8") if os.path.exists(_ticks(st)) else []:
+        try: o = json.loads(l)
+        except ValueError: continue
+        if o.get("log_n") is not None and o.get("turn") == w["turn"]: i0 = max(i0, o["log_n"])
+    rx = re.compile("（据：(?:%s)" % "|".join(re.escape(x) for x in P))
+    for l in L[i0:]:
+        if l.startswith(tag) and "｜自动推进" not in l and rx.search(l): return l.split("｜", 1)[-1][:60], len(L)
+    return None, len(L)
+
+def _tick_slots(sim, st, w, a):
+    """cadence=slots：每天按 tick_slots 推（槽名 YYYY-MM-DD@早 / @12:00）；同槽不重推；漏掉的槽只记「缺」不补；
+    上一次 tick（推进或已由旨意推进）之后皇上下过旨，本槽就不空推（只叫顺延的人）。"""
+    A = w["auto"]; C = A["cfg"]; S = _slots(C.get("tick_slots") or CFG_SPEC["tick_slots"][0])
+    x = a.slot
+    if not x:  # 不带 --slot：取今天时刻已到的最后一槽（早 视为 00:00）
+        hm = _now().strftime("%H:%M"); x = [t for t in S if t == "早" or t <= hm][-1] if S[0] == "早" or S[0] <= hm else None
+        if x is None: unlock(); _fail("cadence=slots：今天的首槽 %s 未到；请带 --slot" % S[0])
+    m = re.match(r"(?:(\d{4}-\d\d-\d\d)@)?(早|[01]\d:[0-5]\d|2[0-3]:[0-5]\d)$", x)
+    if not m or m.group(2) not in S: unlock(); _fail("cadence=slots：--slot 须为 %s 之一（可加日期前缀 YYYY-MM-DD@）" % "/".join(S))
+    day = m.group(1) or today(); slot = "%s@%s" % (day, m.group(2))
+    prev = _tick_done(st, slot)
+    if prev:
+        unlock(); print(prev.get("out", "本槽已办：%s" % prev.get("r")).rstrip() + "\n（槽 %s 已办过，未重推、未写档）" % slot); return
+    order = lambda sl: (sl[:10], _slots(S + [sl[11:]]).index(sl[11:]))
+    last = None; last_at = ""
+    for l in open(_ticks(st), encoding="utf-8") if os.path.exists(_ticks(st)) else []:
+        try: o = json.loads(l)
+        except ValueError: continue
+        if o.get("r") in ("推进", "已由旨意推进") and re.match(r"\d{4}-\d\d-\d\d@", o.get("slot", "")):
+            if o["slot"][11:] in S and order(o["slot"]) < order(slot) and (last is None or order(o["slot"]) > order(last)): last = o["slot"]
+            last_at = max(last_at, o.get("at", ""))
+    if last:  # 漏掉的槽：只记「缺」，不连补（至多 30 条）
+        d0, i0 = datetime.date.fromisoformat(last[:10]), S.index(last[11:]); nmiss = 0
+        while nmiss < 30:
+            i0 += 1
+            if i0 >= len(S): i0 = 0; d0 += datetime.timedelta(days=1)
+            sl = "%s@%s" % (d0.isoformat(), S[i0])
+            if order(sl) >= order(slot): break
+            _tick_log(st, {"slot": sl, "r": "缺", "at": now()}); nmiss += 1
+    la = A.get("last_adv") or {}
+    bye, logn = _by_edict(st, w, C) if C["skip_if_edict"] else (None, 0)
+    if C["skip_if_edict"] and (la.get("kind") in ("act", "open") and last_at and (la.get("at") or "") > last_at or bye):
+        wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, 1); A["defer"] = defer
+        st.save(w, backup=False)
+        out = "本槽已奉旨推进（上次 tick 后有旨，第%d回合%s），不再空推。\n唤醒谁: %s" % (w["turn"], "：" + bye if bye else "", "、".join(wake) if wake else "无")
+        _tick_log(st, dict({"slot": slot, "r": "已由旨意推进", "turn": w["turn"], "wake": wake, "at": now(), "out": out}, **({"log_n": logn, "by": bye} if bye else {})))
+        after_save(st, w, {"旬": w["date"], "待圣裁": sim.pending(w), "注": []}, [], wake); print(out); return
+    _advance(sim, st, w, a, slot, day)
+
+_FAR = 10 ** 6
+def _dl_hold(w):
+    """deadline_mode=ticks：本 tick 第 2、3 旬结算时，期限类（案、待圣裁/上奏/廷议、灾待赈、扰边待应）的余旬暂搁不走（结算后原样放回），
+    即期限与逾期罚则都按 tick 计，一次 tick 只走一格、罚则不重复；进度、钱粮、工程、政令、民变照旬走。"""
+    keep = {"e": {}, "zai": {}, "raid": None}
+    for e in w["active"]:
+        if e.get("k") in DL_KINDS and "due" in e: keep["e"][e["id"]] = e["due"]; e["due"] = _FAR
+    fl = w["flags"]
+    for pv in fl.get("zai", {}): keep["zai"][pv] = fl["zai"][pv]; fl["zai"][pv] = _FAR
+    if fl.get("raid"): keep["raid"] = fl["raid"]; fl["raid"] = _FAR
+    return keep
+def _dl_put(w, keep):
+    for e in w["active"]:
+        if e["id"] in keep["e"] and e.get("due", 0) >= _FAR // 2: e["due"] = keep["e"][e["id"]]
+    fl = w["flags"]
+    for pv, v in keep["zai"].items():
+        if pv in fl.get("zai", {}): fl["zai"][pv] = v
+    if keep["raid"] is not None and fl.get("raid"): fl["raid"] = keep["raid"]
+    for e in w["active"]:  # 保险：不论结算如何，不留暂搁值
+        if e.get("due", 0) >= _FAR // 2: e["due"] = keep["e"].get(e["id"], 0)
+
+def _advance(sim, st, w, a, slot, day):
+    A = w["auto"]; C = A["cfg"]
     n = int(C["xun_per_tick"]); allrecs = []; reports = []
-    before0 = sim.flatten(w)
+    before0 = sim.flatten(w); hold = C.get("deadline_mode", "xun") == "ticks"
     if w.get("abm"): sim._ABM["S"] = sim.abm_mod().load(st.npz, w)
     for k in range(n):
         seedbase = w["seed"]
         dice = sim.Dice("%s|%d|tick|%s|%d" % (w["seed"], w["turn"], slot, k)); notes = []; start = w["date"]; before = sim.flatten(w)
         run_duties(sim, w, notes, seedbase)
         sim.close_events(w, notes)
+        keep = _dl_hold(w) if hold and k else None
         led = sim.settle(w, dice, notes)
+        if keep: _dl_put(w, keep)
         ev = sim.random_event(w, dice, notes)
         forced = sim.forced_events(w, dice, notes)
         w["turn"] += 1; w["date"], _ = sim.date_of(w["turn"])
@@ -705,12 +823,12 @@ def cmd_tick(sim, st, a):
                "随机事件": ev, "必发": forced, "注": notes, "待圣裁": sim.pending(w), "骰": dice.log}
         if month: res["月账"] = month
         allrecs += post_advance(sim, st, w, res, "tick"); reports.append(res)
-    wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], slot, n); A["defer"] = defer
+    wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, n); A["defer"] = defer
     st.save(w, abm_state=sim._ABM.get("S") if w.get("abm") else None)
     for res in reports:
         chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
         st.append_log("- R%d %s｜空旬（槽 %s）｜%s｜事件：%s%s" % (res["回合"], res["旬"], slot, chg, res["随机事件"]["事件"], ("；" + "；".join(res["必发"])) if res["必发"] else ""))
-    text = "\n".join(report(sim, w, r, allrecs) for r in reports) + "\n唤醒谁: " + ("、".join(wake) if wake else "无")
+    text = (report(sim, w, reports[0], allrecs) if n == 1 else report_n(sim, w, reports, allrecs, before0)) + "\n唤醒谁: " + ("、".join(wake) if wake else "无")
     _tick_log(st, {"slot": slot, "r": "推进", "turn": w["turn"], "wake": wake, "recs": [r["id"] for r in allrecs], "at": now(), "out": text})
     after_save(st, w, reports[-1], allrecs, wake)
     if a.json: print(json.dumps({"旬": reports, "收件": allrecs, "唤醒": wake, "顺延": defer}, ensure_ascii=False, indent=1))
@@ -745,12 +863,33 @@ def report(sim, w, r, recs):
     if r.get("月账"): L.append("月账：净%.1f万两，太仓%.1f。" % (r["月账"]["净"], r["月账"]["太仓"]))
     return "\n".join(L[:8])
 
+def report_n(sim, w, rs, recs, before0):
+    """一次推多旬：合一份月报（≤8 行；各旬依次结算，数字全取自结算）。"""
+    ch = sim.diff(before0, sim.flatten(w)); r0, r1 = rs[0], rs[-1]
+    yr = re.match(r".*?年", r0["旬"]); yr = yr.group(0) if yr else ""
+    mon = r0["旬"][:-2] if r0["旬"][:-2] == r1["旬"][:-2] else "%s—%s" % (r0["旬"], r1["旬"][len(yr):] if yr and r1["旬"].startswith(yr) else r1["旬"])
+    L = ["【%s·%s（空推%d旬，R%d→R%d）】" % (mon, "月报" if len(rs) == 3 and r0["旬"].endswith("上旬") else "旬报", len(rs), r0["回合"] - 1, r1["回合"]) + "旨：无旨，天时自行。"]
+    L.append("事：" + "；".join("%s %s%s" % (r["旬"][-2:], r["随机事件"]["事件"], ("（" + "、".join(r["必发"]) + "）") if r["必发"] else "") for r in rs) + "。")
+    acct = "账：太仓 %s（税入%.1f，军费%.1f）" % (ch.get("太仓") or "%.1f" % w["tc"], sum(r["账"]["税入"] for r in rs), sum(r["账"]["军费"] for r in rs))
+    if "民心" in ch: acct += "；民心 " + str(ch["民心"])
+    L.append(acct + "。")
+    notes = list(dict.fromkeys(n for r in rs for n in r["注"] if n))
+    if notes: L.append("注：" + "；".join(notes[:3]) + ("（另%d条）" % (len(notes) - 3) if len(notes) > 3 else "") + "。")
+    mine = [x for x in recs if x["lvl"] >= 1]
+    if mine: L.append("报：" + "；".join("%s→%s（%s）" % (x["kind"], x["to"] or "无主", LVL_CN[x["lvl"]]) for x in mine[:4]) + ("（另%d件）" % (len(mine) - 4) if len(mine) > 4 else "") + "。")
+    L.append("待圣裁：" + ("、".join(r1["待圣裁"]) or "无") + "。")
+    ms = [r["月账"] for r in rs if r.get("月账")]
+    if ms: L.append("月账：净%.1f万两，太仓%.1f。" % (ms[-1]["净"], ms[-1]["太仓"]))
+    return "\n".join(L[:8])
+
 # ---------------- auto 开关与参数 ----------------
 def _parse_val(k, v):
     d, lo, hi, _ = CFG_SPEC[k]
     if isinstance(d, list):
         L = [x.strip() for x in v.replace("，", ",").split(",") if x.strip()]
-        if k == "dispatch_slots" and any(x != "早" and not re.match(r"([01]\d|2[0-3]):[0-5]\d$", x) for x in L): _fail("dispatch_slots 须为 早 或 HH:MM，逗号分隔")
+        if k == "tick_slots" and not L: _fail("tick_slots 不能为空")
+        if k == "edict_by_prefixes" and any(x.startswith("董事会") for x in L): _fail("董事会决议不算旨意，不入 edict_by_prefixes")
+        if k in ("dispatch_slots", "tick_slots") and any(x != "早" and not re.match(r"([01]\d|2[0-3]):[0-5]\d$", x) for x in L): _fail("%s 须为 早 或 HH:MM，逗号分隔" % k)
         return L
     if isinstance(d, dict) and k == "unit_heads":
         try: x = json.loads(v)
@@ -766,6 +905,8 @@ def _parse_val(k, v):
         return x
     if isinstance(d, str):
         if k == "time" and not re.match(r"([01]\d|2[0-3]):[0-5]\d$", v): _fail("time 须为 HH:MM")
+        if k == "cadence" and v not in ("day", "slots"): _fail("cadence 须为 day 或 slots")
+        if k == "deadline_mode" and v not in ("xun", "ticks"): _fail("deadline_mode 须为 xun 或 ticks")
         return v
     try: x = float(v)
     except ValueError: _fail("%s 须为数" % k)
@@ -800,6 +941,20 @@ def cmd_auto(sim, st, a):
         lock(st, w); w = st.load(); A = w["auto"]; old = A["cfg"].get(k, CFG_SPEC[k][0]); A["cfg"][k] = x
         A["cfg_log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": by, "at": now()})
         msg = "自动推进参数 %s：%s → %s" % (k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False))
+    elif op == "preset":
+        if not w.get("auto"): _fail("自动推进未开")
+        if not a.args or a.args[0] not in PRESETS or len(a.args) > 2: _fail("用法：auto preset tri [早,12:00,19:00] --by … ｜ auto preset daily --by …")
+        P = copy.deepcopy(PRESETS[a.args[0]])
+        if len(a.args) == 2:
+            if a.args[0] != "tri": _fail("只有 tri 可另带推进槽")
+            P["tick_slots"] = _parse_val("tick_slots", a.args[1])
+        lock(st, w); w = st.load(); A = w["auto"]; ch = []
+        for k, x in P.items():
+            old = A["cfg"].get(k, CFG_SPEC[k][0])
+            if old == x and k in A["cfg"]: continue
+            A["cfg"][k] = x; ch.append("%s %s→%s" % (k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False)))
+            A["cfg_log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": by, "at": now(), "preset": a.args[0]})
+        msg = "自动推进预设 %s：%s" % (a.args[0], "；".join(ch) or "无改动（已是此预设）")
     elif op == "route":
         if not w.get("auto"): _fail("自动推进未开")
         if len(a.args) != 2 or a.args[0] != "set": _fail("用法：auto route set 类 [--lead 衙门] [--co 甲,乙] [--lvl 0-3] [--up 0-3] --by …")
@@ -816,13 +971,13 @@ def cmd_auto(sim, st, a):
             if not s.startswith("@") and resolve(sim, w, s) is None and s not in ("内阁", "总会", "淑妃"): _fail("找不到职掌「%s」对应之人（写衙门/职掌，不写人名之外的字）" % s)
         A["cfg_log"].append({"t": w["turn"], "k": "route:" + kd, "old": old, "new": copy.deepcopy(rt), "by": by, "at": now()})
         msg = "事件路由 %s：%s → %s" % (kd, json.dumps(old, ensure_ascii=False), json.dumps(rt, ensure_ascii=False))
-    else: _fail("auto 子命令：show|on|off|set|route")
+    else: _fail("auto 子命令：show|on|off|set|preset|route")
     st.save(w); st.append_log("- R%d %s｜%s（据：%s）" % (w["turn"], w["date"], msg, by)); unlock()
     print(json.dumps({"回合": w["turn"], "自动推进": msg}, ensure_ascii=False, indent=1))
 
 def add_parsers(sp, argv):
     if "auto" in argv:
-        p = sp.add_parser("auto", help="自动推进开关与参数"); p.add_argument("op", nargs="?", choices=["show", "on", "off", "set", "route"]); p.add_argument("args", nargs="*")
+        p = sp.add_parser("auto", help="自动推进开关与参数"); p.add_argument("op", nargs="?", choices=["show", "on", "off", "set", "preset", "route"]); p.add_argument("args", nargs="*")
         p.add_argument("--by"); p.add_argument("--lead"); p.add_argument("--co"); p.add_argument("--lvl", type=int); p.add_argument("--up", type=int)
     if "tick" in argv:
         p = sp.add_parser("tick", help="空过一旬（自动推进）"); p.add_argument("--slot"); p.add_argument("--json", action="store_true"); p.add_argument("--text", action="store_true")

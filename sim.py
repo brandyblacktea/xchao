@@ -685,6 +685,7 @@ def settle(w, dice, notes):
                     if e.get("fund"): w["acc"]["loss"] = r1(w["acc"]["loss"] + e["fund"])
                     notes.append("%s %s 逾期两月，工程搁置，已拨%.1f万两付诸东流" % (e["id"], e["t"], e.get("fund", 0)))
     if w.get("zh"): zh_mod().tick(sys.modules[__name__], w, dice, notes)  # 总会每旬结算（无 zh 键则不导入）
+    if w.get("qi"): qi_mod().tick(sys.modules[__name__], w, notes)  # 期约账：将到期/逾期/呈御前（无 qi 键则不导入）
     if any(e.get("src") == "open" for e in w["active"]): open_mod().tick(sys.modules[__name__], w, notes)  # 开放事项/政令（无则不导入）
     if ab is not None: abm_writeback(w, ab, notes)  # ABM：人口外流、民变立案/加势
     close_events(w, notes)
@@ -830,6 +831,11 @@ def zh_mod():
     if HERE not in sys.path: sys.path.insert(0, HERE)
     import zonghui  # 惰性导入：只有名册/总会命令或存档有 zh 时才用
     return zonghui
+
+def qi_mod():
+    if HERE not in sys.path: sys.path.insert(0, HERE)
+    import qi  # 惰性导入：只有 qi 命令或存档有 qi 时才用
+    return qi
 
 AUTO_WORDS = ("auto", "tick", "inbox", "reply", "hui", "zou", "piao", "pihong", "duty", "dispatch")
 def auto_mod():
@@ -1182,6 +1188,8 @@ def build_parser(argv=None):
         p.add_argument("--json", action="store_true", help="结构化输出")
     if "roster" in (sys.argv[1:] if argv is None else argv) or "zh" in (sys.argv[1:] if argv is None else argv):  # Z0/Z1：同上，只在用到时登记
         zh_mod().add_parsers(sp)
+    if "qi" in (sys.argv[1:] if argv is None else argv):  # 期约账：同上，只在用到时登记
+        qi_mod().add_parsers(sp)
     if any(x in AUTO_WORDS for x in (sys.argv[1:] if argv is None else argv)):  # A：同上，只在用到时登记
         auto_mod().add_parsers(sp, sys.argv[1:] if argv is None else argv)
     return ap
@@ -1193,6 +1201,7 @@ def main():
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
      "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance, "open": cmd_open,
      "roster": lambda st, a: zh_mod().cmd_roster(sys.modules[__name__], st, a), "zh": lambda st, a: zh_mod().cmd_zh(sys.modules[__name__], st, a),
+     "qi": lambda st, a: qi_mod().cmd_qi(sys.modules[__name__], st, a),
      **{k: (lambda k: lambda st, a: auto_mod().CMDS[k](sys.modules[__name__], st, a))(k) for k in AUTO_WORDS}}[a.cmd](st, a)
 
 if __name__ == "__main__":
