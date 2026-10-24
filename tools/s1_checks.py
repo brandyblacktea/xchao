@@ -20,9 +20,10 @@ def load_sim(d, name):
 # 0 旧命令逐字节不变：git HEAD 旧码 vs 开发版，同底本、同命令序列
 old = tempfile.mkdtemp(prefix="s1-old-"); new = mk("s1-new-")
 for f in ("world.json", "log.md", "abm_state.npz"): shutil.copy2(os.path.join(new, f), old)
-names = subprocess.run(["git", "ls-tree", "--name-only", "HEAD"], cwd=DEV, capture_output=True, text=True).stdout.split()
+REF = os.environ.get("S1_REF", "285c6e0")  # S1 之前的 master
+names = subprocess.run(["git", "ls-tree", "--name-only", REF], cwd=DEV, capture_output=True, text=True).stdout.split()
 for f in CODE:
-    if f in names: open(os.path.join(old, f), "wb").write(subprocess.run(["git", "show", "HEAD:" + f], cwd=DEV, capture_output=True).stdout)
+    if f in names: open(os.path.join(old, f), "wb").write(subprocess.run(["git", "show", REF + ":" + f], cwd=DEV, capture_output=True).stdout)
 SEQ = [["--help"], ["act", "--help"], ["status"], ["month"],
        ["act", "--type", "拨款", "--target", "E04", "--amount", "30", "--actor", "秦惊鸿", "--seed", "5"],
        ["act", "--type", "赈灾", "--target", "北直隶", "--amount", "10", "--actor", "顾惜珠", "--text"],  # --src 缺省（太仓）

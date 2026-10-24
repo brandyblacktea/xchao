@@ -942,6 +942,7 @@ def cmd_act(st, a):
     if getattr(a, "src", "") is None: a.src = "内帑" if a.type == "赏赐" else "太仓"  # 缺省出处（旧类照旧太仓）
     if not a.actor and a.type != "赏赐": raise SystemExit("须给 --actor 主办大臣")
     w = st.load(); before = flatten(w)
+    if a.type == "赏赐" and not shang_mod().cfg(w, "advance"): return shang_mod().book(sys.modules[__name__], st, a)  # 只记账：不推进旬
     if not a.actor: a.actor = shang_mod().default_actor(sys.modules[__name__], w, a.src)  # 赏赐：缺省由管该库者经办
     if w.get("auto"): auto_mod().lock(st, w); w = st.load(); auto_mod().pre_advance(sys.modules[__name__], w); before = flatten(w)  # 自动推进：读档→存档持锁
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)

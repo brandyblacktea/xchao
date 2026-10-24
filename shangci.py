@@ -24,12 +24,15 @@ CFG0 = {
     "win_amt": (30.0, 0, 100000, "窗口内赏银合计超过此数（万两）即算靡费"),
     "win_min": (1, 0, 10, "靡费：全国民心 −（每道超额之赏）"),
     "nt_neiwan": (0, 0, 10, "赏出内帑：内廷势 −（四类旨意动内帑是 −2；赏赐初值 0 不扣）"),
+    "advance": (1, 0, 1, "1=每道赏赐照常推进一旬（结算、随机事件、自动推进旬摘）；0=只记账：扣银、加忠/民心、滥赏副作用、写起居注，不推进旬、无随机事件"),
+    "book_skip": (1, 0, 1, "只记账之赏（advance=0）是否仍算一道旨：1=算（当日/本槽 tick 不再空推，同其他圣裁）；0=不算（tick 照推）"),
     "groups": ({"宣大": "宣大", "宣府": "宣大", "大同": "宣大", "京营": "北直隶", "蓟镇": "北直隶", "京师": "北直隶",
                 "京畿": "北直隶", "北直隶": "北直隶", "新军": "北直隶", "浙江": "浙江", "浙兵": "浙江", "浙闽": "浙江",
                 "其余诸省": "其余诸省"}, None, None, "将士/军镇名 → 所属省（赏将士时加该省民心）；改用 shang set groups '<JSON>'"),
 }
 SUFFIX = ("将士", "官兵", "军士", "士卒", "边军", "守军", "诸将", "将校", "军民", "兵", "军", "镇", "")
 SRCS = ("内帑", "太仓")
+BOOL = ("advance", "book_skip")  # 只许 0/1
 
 def _fail(msg, code=3):
     print(json.dumps({"错误": msg}, ensure_ascii=False)); sys.exit(code)
@@ -137,6 +140,34 @@ def settle(sim, w, a, notes):
     j = {"d20": 0, "修正": {}, "合计": 0, "DC": 0, "DC构成": "赏赐·不掷骰", "结果": "颁赏"}
     return j, {"触发": False, "DC": 0}, {"id": "-", "t": title}
 
+# ---------------- 只记账（advance=0）：不推进旬 ----------------
+def book(sim, st, a):
+    """赏赐只记账：扣银、加忠/民心、滥赏副作用（与推进时同一 settle）；不走 close_events/settle/随机事件/必发/便宜行事，回合与日期不动。
+    写备份（undo 可收回；自动推进开时 last_kind=shang，不受「空旬不可收回」所限）。book_skip=1 时记 last_adv（kind=act），当日/本槽 tick 不再空推。"""
+    w = st.load(); am = sim.auto_mod() if w.get("auto") else None
+    if am: am.lock(st, w); w = st.load()
+    if not a.actor: a.actor = default_actor(sim, w, a.src)
+    before = sim.flatten(w); notes = []
+    j, wei, e = settle(sim, w, a, notes)
+    sim.recompute_minxin(w)
+    res = {"回合": w["turn"], "旬": w["date"], "下旬": w["date"], "推进": False, "只记账": True, "旨": "赏赐·" + e["t"], "主办": a.actor,
+           "判定": dict(j, DC构成="赏赐·只记账"), "魏芷凝": wei, "变化": sim.diff(before, sim.flatten(w)), "注": notes, "唤醒": [], "待圣裁": sim.pending(w)}
+    if a.note: res["原旨"] = a.note
+    if am:
+        A = w["auto"]; A["last_kind"] = "shang"
+        if cfg(w, "book_skip"): A["last_adv"] = {"date": am.today(), "turn": w["turn"], "at": am.now(), "kind": "act", "book": "赏赐"}
+    st.save(w)
+    chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
+    st.append_log("- R%d %s｜赏赐 %s %s万两（%s，%s）｜只记账·不推进｜%s%s" % (
+        w["turn"], w["date"], a.target, a.amount, a.src, a.actor, chg, ("｜旨：" + a.note) if a.note else ""))
+    if am: am.unlock()
+    if a.text:
+        print("R%d %s（不推进）%s 经办%s" % (w["turn"], w["date"], res["旨"], a.actor))
+        print("判定 赏赐·只记账 → 颁赏（不掷骰、不推进旬、无随机事件）")
+        print("变化 " + "；".join("%s %s" % kv for kv in res["变化"].items()))
+        for x in notes: print("· " + x)
+    else: print(json.dumps(res, ensure_ascii=False, indent=1))
+
 # ---------------- shang 命令：show / set ----------------
 def cmd_shang(sim, st, a):
     w = st.load()
@@ -161,15 +192,17 @@ def cmd_shang(sim, st, a):
         try: x = float(v)
         except ValueError: _fail("%s 须为数字" % k)
         if not spec[1] <= x <= spec[2]: _fail("%s 须在 %s–%s" % (k, spec[1], spec[2]))
+        if k in BOOL and x not in (0, 1): _fail("%s 只许 0 或 1" % k)
         if isinstance(spec[0], int) and x == int(x): x = int(x)
     am = sim.auto_mod() if w.get("auto") else None
     if am: am.lock(st, w)
     w = st.load(); S = w.setdefault("shang", new_shang()); old = cfg(w, k); S["cfg"][k] = x
     S["log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": a.by.strip()})
+    if am: w["auto"]["last_kind"] = "shang_set"  # 不推进；undo 可收回（不当作空旬）
     st.save(w)
     st.append_log("- R%d %s｜赏赐参数 %s：%s → %s｜据 %s" % (w["turn"], w["date"], k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False), a.by.strip()))
     if am: am.unlock()
-    print("赏赐参数 %s：%s → %s（不推进回合；改回：shang set %s 旧值 --by 出处）" % (k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False), k))
+    print("赏赐参数 %s：%s → %s（不推进回合；undo 可收回，或 shang set %s 旧值 --by 出处）" % (k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False), k))
 
 def add_parsers(sp):
     p = sp.add_parser("shang", help="赏赐参数：show｜set 键 值 --by 出处（不推进回合）")

@@ -557,6 +557,14 @@ def run(sim, st, a):
 def _report(sim, st, a, out, finish, edict, raw, usage):
     res = json.loads(raw); out["结算"] = res; out["ok"] = True
     wake = list(dict.fromkeys(res.get("唤醒", [])))
+    if res.get("只记账"):  # 赏赐只记账：不推进旬，不写旬报（不调模型）
+        dg = digest(res); out["要点"] = dg
+        ch = res.get("变化") or {}
+        zh = ["%s %s" % (k, ch[k]) for k in ("内帑", "太仓", "党争", "民心") if k in ch]
+        yi = [n for n in res.get("注", []) if re.search(r"厚赏|频赏|靡费|内廷", n)]
+        text = "【%s·赏赐（只记账，不推进旬）】\n旨：%s（%s经办）\n果：%s。\n账：%s。" % (res.get("旬"), edict or dg["旨"], dg["主办"], "；".join(dg["果"]) or "无", "；".join(zh) or "—")
+        if yi: text += "\n议：" + "；".join(yi) + "。"
+        out["旬报"] = text; out["旬报来源"] = "本地·只记账"; finish(text, wake, 0)
     # 3. 旬报：先按规矩挑要点（果/账只留主要变化、进度写成数）；数字须见于要点/结算且不得挂错对象；不合格重写一次，再不行用模板旬报
     text, src = None, None
     dg = digest(res); out["要点"] = dg
