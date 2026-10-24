@@ -71,6 +71,7 @@ def gen_cmds(n, seed):
         if i == n // 2: C += [["init", "--force"], ["status"], ["undo"], ["status"], ["undo"]]
     return C
 
+SHANG_NEW, SHANG_OLD = "/查案/赏赐\"}".encode(), "/查案\"}".encode(); NINT = [0]  # S1：只此一处有意差异，单列不计
 def snapshot(d):
     wd = os.path.join(d, "w")
     files = sorted(os.path.relpath(p, wd) for p in glob.glob(os.path.join(wd, "**"), recursive=True) if os.path.isfile(p))
@@ -111,6 +112,8 @@ def main():
             p = subprocess.run(argv, cwd=d, capture_output=True, env=env)
             outs[side] = (p.returncode, p.stdout, p.stderr, snapshot(d))
         o, n = outs["old"], outs["new"]
+        if n[0] == 2 and SHANG_NEW in n[1] and n[1].replace(SHANG_NEW, SHANG_OLD) == o[1]:  # 有意差异（S1 赏赐）：非法类别报错列出的类别多一个「赏赐」
+            n = (n[0], n[1].replace(SHANG_NEW, SHANG_OLD)) + n[2:]; NINT[0] += 1
         if c and c[0] == "act": nact += 1
         if o[0] != 0: nerr += 1
         bad = [k for k, x, y in (("rc", o[0], n[0]), ("stdout", o[1], n[1]), ("stderr", o[2], n[2]),
@@ -127,7 +130,7 @@ def main():
     import json; turn = json.loads(w)["turn"] if w else None
     print("commands=%d act=%d nonzero_exit=%d final_turn=%s backups=%d log_lines=%d -> %s" % (
         len(cmds), nact, nerr, turn, len(outs["old"][3]["backups"]), (outs["old"][3]["log"] or b"").count(b"\n"),
-        "IDENTICAL" if nfail == 0 else "FAIL(%d)" % nfail))
+        "IDENTICAL" if nfail == 0 else "FAIL(%d)" % nfail) + ("（有意差异 S1·非法类别报错多列赏赐 %d 条）" % NINT[0] if NINT[0] else ""))
     if a.mode == "default": print("default 模式（有意差异）：首个差异在第 %s 条；各项差异条数 %s" % (first, dict(tally)))
     if not a.keep: shutil.rmtree(BOX, ignore_errors=True)
     sys.exit(1 if nfail else 0)

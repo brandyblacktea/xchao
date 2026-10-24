@@ -7,4 +7,4 @@ for m in legacy bal; do for s in 1 2 3; do r tools/regress_a.py --mode $m --seed
 r tools/regress.py --mode legacy; r tools/regress.py --mode bal
 for t in a1_checks a2_checks a3_checks a4_checks a6_checks a7_checks z0_checks z1_checks z3_checks zfix_checks o1_checks o2_checks p2_checks p3_checks p4_checks; do r tools/$t.py; done
 r tools/a5_dryrun.py --days 30
-for t in h1_checks e1_checks q1_checks; do XCHAO_TEST_BASE=/workspace/xchao-sim-testbase/20261023-live-R1 r tools/$t.py; done
+for t in h1_checks e1_checks q1_checks s1_checks; do XCHAO_TEST_BASE=/workspace/xchao-sim-testbase/20261023-live-R1 r tools/$t.py; done

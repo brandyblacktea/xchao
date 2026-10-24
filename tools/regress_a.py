@@ -73,6 +73,8 @@ def main():
                 if os.path.exists(os.path.join(d, f)): os.remove(os.path.join(d, f))
             outs[side] = (p.returncode, p.stdout, p.stderr, snapshot(d))
         o, n = outs["old"], outs["new"]
+        if n[0] == 2 and RG.SHANG_NEW in n[1] and n[1].replace(RG.SHANG_NEW, RG.SHANG_OLD) == o[1]:  # 有意差异（S1 赏赐）：非法类别报错多列「赏赐」
+            n = (n[0], n[1].replace(RG.SHANG_NEW, RG.SHANG_OLD)) + n[2:]; nint += 1
         if a.auto_on:
             import re as _re
             wo = json.loads(o[3]["world"] or b"null"); wn = json.loads(n[3]["world"] or b"null")

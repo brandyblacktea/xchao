@@ -543,10 +543,10 @@ def do_chaan(w, a, dice, notes):
 ACT_ARGS = [
     (("--type",), {"required": True}, None),
     (("--target",), {}, None),
-    (("--amount",), {}, {"拨款", "赈灾", "出兵", "查案"}),
+    (("--amount",), {}, {"拨款", "赈灾", "出兵", "查案", "赏赐"}),
     (("--actor",), {}, None),
     (("--note",), {}, None),  # 原旨，各类通用；任免另据此推断 任/免
-    (("--src",), {"default": "太仓", "help": "太仓|内帑"}, {"拨款", "赈灾", "出兵", "查案"}),
+    (("--src",), {"help": "太仓|内帑"}, {"拨款", "赈灾", "出兵", "查案", "赏赐"}),  # 缺省：赏赐→内帑，余→太仓（cmd_act 内补）
     (("--need",), {"help": "拨款：工程所需（万两），缺省取事项 cost 或拨数"}, {"拨款"}),
     (("--level",), {"choices": list(LEVEL_DC), "help": "手动指定 常/难/大"},
      {"拨款", "任免", "赈灾", "出兵", "查案"}),
@@ -576,6 +576,9 @@ def _rebuild():
     TYPES = [e["name"] for e in EDICTS if e["cat"] == "旨意"]
     HANDLERS = {e["name"]: e["fn"] for e in EDICTS if e["cat"] == "旨意"}
 
+def do_shangci(w, a, dice, notes):
+    return shang_mod().settle(sys.modules[__name__], w, a, notes)  # 赏赐：不掷骰，见 shangci.py
+
 def register_edict(name, fn, cat="旨意", doc="", args=(), **extra):
     """登记一类旨意/政令，并重建 TYPES/HANDLERS（供 socsim/政令登记用）。
     args 为该类新增的 act 参数（同 ACT_ARGS 项格式），追加到 ACT_ARGS 末尾；extra 为政令的键/省/取值范围等。"""
@@ -588,6 +591,7 @@ def add_act_args(p):
         p.add_argument(*flags, **kw)
 
 _rebuild()
+register_edict("赏赐", do_shangci, doc="赏银给名册中人（忠稍升）或某地将士（该省民心稍升），不掷骰；钱缺省出内帑")
 
 # 「政令」：只登记参数（存 world["abm"]["pol"]）、不推进回合、不掷骰；下一次 act 结算时由社会模拟层生效。须先 abm on。
 ABM_PROVS = ("北直隶", "浙江", "宣大")
@@ -832,6 +836,11 @@ def zh_mod():
     import zonghui  # 惰性导入：只有名册/总会命令或存档有 zh 时才用
     return zonghui
 
+def shang_mod():
+    if HERE not in sys.path: sys.path.insert(0, HERE)
+    import shangci  # 惰性导入：只有 act --type 赏赐 或 shang 命令时才用
+    return shangci
+
 def qi_mod():
     if HERE not in sys.path: sys.path.insert(0, HERE)
     import qi  # 惰性导入：只有 qi 命令或存档有 qi 时才用
@@ -930,8 +939,10 @@ def cmd_status(st, a):
 def cmd_act(st, a):
     if a.type not in TYPES:
         print(json.dumps({"错误": "MVP 仅支持 " + "/".join(TYPES)}, ensure_ascii=False)); sys.exit(2)
-    if not a.actor: raise SystemExit("须给 --actor 主办大臣")
+    if getattr(a, "src", "") is None: a.src = "内帑" if a.type == "赏赐" else "太仓"  # 缺省出处（旧类照旧太仓）
+    if not a.actor and a.type != "赏赐": raise SystemExit("须给 --actor 主办大臣")
     w = st.load(); before = flatten(w)
+    if not a.actor: a.actor = shang_mod().default_actor(sys.modules[__name__], w, a.src)  # 赏赐：缺省由管该库者经办
     if w.get("auto"): auto_mod().lock(st, w); w = st.load(); auto_mod().pre_advance(sys.modules[__name__], w); before = flatten(w)  # 自动推进：读档→存档持锁
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
     if w.get("zh") and getattr(a, "src", None) == "总会": zh_mod().gate(w, a)
@@ -961,9 +972,9 @@ def cmd_act(st, a):
     recs = auto_mod().post_advance(sys.modules[__name__], st, w, res, "act") if w.get("auto") else None
     st.save(w, abm_state=_ABM.get("S") if w.get("abm") else None)
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
-    st.append_log("- R%d %s｜%s %s %s（%s）｜d20=%d 合%d vs DC%d %s%s｜%s｜事件：%s%s" % (
+    st.append_log("- R%d %s｜%s %s %s（%s）｜%s%s｜%s｜事件：%s%s" % (
         w["turn"], start_date, a.type, a.target or "", ("%s万两" % a.amount) if a.amount else "", a.actor,
-        j["d20"], j["合计"], j["DC"], j["结果"], ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "",
+        ("%s %s" % (j["DC构成"], j["结果"])) if a.type == "赏赐" else "d20=%d 合%d vs DC%d %s" % (j["d20"], j["合计"], j["DC"], j["结果"]), ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "",
         chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
     if w.get("auto"): auto_mod().after_save(st, w, res, recs)
     if a.text: print_text(res)
@@ -972,7 +983,8 @@ def cmd_act(st, a):
 def print_text(r):
     j = r["判定"]
     print("R%d %s→%s %s 主办%s" % (r["回合"], r["旬"], r["下旬"], r["旨"], r["主办"]))
-    print("判定 d20=%d 修正%s 合%d vs DC%d(%s) → %s" % (j["d20"], j["修正"], j["合计"], j["DC"], j["DC构成"], j["结果"]))
+    if j.get("DC构成") == "赏赐·不掷骰": print("判定 赏赐·不掷骰 → 颁赏")
+    else: print("判定 d20=%d 修正%s 合%d vs DC%d(%s) → %s" % (j["d20"], j["修正"], j["合计"], j["DC"], j["DC构成"], j["结果"]))
     if r["魏芷凝"].get("触发"): print("魏芷凝 d6=%d %s（%s）" % (r["魏芷凝"]["d6"], r["魏芷凝"]["效果"], r["魏芷凝"]["因"]))
     print("账 税入%.1f 军费%.1f" % (r["账"]["税入"], r["账"]["军费"]))
     print("变化 " + "；".join("%s %s" % kv for kv in r["变化"].items()))
@@ -1190,6 +1202,8 @@ def build_parser(argv=None):
         zh_mod().add_parsers(sp)
     if "qi" in (sys.argv[1:] if argv is None else argv):  # 期约账：同上，只在用到时登记
         qi_mod().add_parsers(sp)
+    if "shang" in (sys.argv[1:] if argv is None else argv):  # 赏赐参数：同上，只在用到时登记
+        shang_mod().add_parsers(sp)
     if any(x in AUTO_WORDS for x in (sys.argv[1:] if argv is None else argv)):  # A：同上，只在用到时登记
         auto_mod().add_parsers(sp, sys.argv[1:] if argv is None else argv)
     return ap
@@ -1201,7 +1215,7 @@ def main():
     {"status": cmd_status, "act": cmd_act, "event": cmd_event, "month": cmd_month,
      "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance, "open": cmd_open,
      "roster": lambda st, a: zh_mod().cmd_roster(sys.modules[__name__], st, a), "zh": lambda st, a: zh_mod().cmd_zh(sys.modules[__name__], st, a),
-     "qi": lambda st, a: qi_mod().cmd_qi(sys.modules[__name__], st, a),
+     "qi": lambda st, a: qi_mod().cmd_qi(sys.modules[__name__], st, a), "shang": lambda st, a: shang_mod().cmd_shang(sys.modules[__name__], st, a),
      **{k: (lambda k: lambda st, a: auto_mod().CMDS[k](sys.modules[__name__], st, a))(k) for k in AUTO_WORDS}}[a.cmd](st, a)
 
 if __name__ == "__main__":

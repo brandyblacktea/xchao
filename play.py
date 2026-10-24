@@ -66,7 +66,7 @@ def parse_prompt(sim, w, edict):
     for flags, kw, used in sim.ACT_ARGS:
         name = flags[0][2:]
         if name in ("type", "seed", "text"): continue
-        acts.append("%s%s%s" % (name, ("（仅 " + "/".join(sorted(used)) + "）") if used and len(used) < 5 else "", ("：" + kw["help"]) if kw.get("help") else ""))
+        acts.append("%s%s%s" % (name, ("（仅 " + "/".join(sorted(used)) + "）") if used and len(used) < len(sim.TYPES) else "", ("：" + kw["help"]) if kw.get("help") else ""))
     ev = "；".join("%s %s（%s%s）" % (e["id"], e["t"], {"case": "案件", "decide": "待圣裁", "project": "工程", "policy": "新政", "rebel": "叛乱"}.get(e.get("k"), e.get("k")),
                                      "，所需%s万两" % e["cost"] if e.get("cost") else "") for e in w["active"])
     roster = "、".join("%s(%s)" % (n, v[0]) for n, v in sim.roster_map(w).items())
@@ -79,9 +79,11 @@ def parse_prompt(sim, w, edict):
             "act 的参数（键名照写，值一律用字符串）：%s。\n" % "，".join(acts) +
             "在办事项：%s。\n省名只有：%s。\n主办人选（按职掌）：%s。\n" % (ev or "无", "、".join(sim.PROVS), roster) +
             "规则：target 优先用在办事项 id；拨款/查案对新事项写名称；出兵 target 只能是 北虏、倭寇 或叛乱事项 id；赈灾 target 是省名。"
+            "赏赐（赏银）：target 写名册中人的原名，或某地将士（宣大将士、京营将士、浙兵…）；amount 万两，可小数（五十两→\"0.005\"，一千两→\"0.1\"）；"
+            "src 只填 内帑 或 太仓，皇上没说就不填（缺省内帑）；actor 可不填（缺省由管该库者经办）；赏官职/升迁是任免，不是赏赐。"
             "旨意没说钱数就不填 amount（不替皇上加钱）；皇上说「酌拨」才按事项所需拨。数额单位万两/万石/万人，写阿拉伯数字（三十万两→\"30\"）。"
             "actor 必填，按职掌选一位（%s）。" % sim.duty_text(w, PLAY_DUTY) +
-            "一旨含多事只取最主要一件。以下一律 cmd=reject（宁可 reject，不得硬套到五类）：开海、通商、选秀、%s、科举、立法、改制、赏赐财物、营建以外的杂事；" % reject_words +
+            "一旨含多事只取最主要一件。以下一律 cmd=reject（宁可 reject，不得硬套到以上各类）：开海、通商、选秀、%s、科举、立法、改制、营建以外的杂事；" % reject_words +
             "没有明确对象或含糊到无法定对象（如「那件事」）。reject 时在 why 里用一句话说明。\n"
             "note 填皇上原话。\n输出格式：{\"cmd\":\"act|status|undo|reject\",\"args\":{\"type\":\"…\",\"target\":\"…\",…},\"why\":\"一句话\"}")
     if abm:
@@ -99,7 +101,7 @@ PLAY_DUTY = [("户部", "户部"), ("兵部", "兵部"), ("工部", "工部"), (
 
 # 原话须含与所定类别相符的字眼（防模型把无关旨意硬套成某类）
 TYPE_WORDS = {"拨款": "拨银两款修建造筑办工饷帑", "任免": "任免罢擢升命兼授革黜调留宥赏", "赈灾": "赈济灾荒饥粮",
-              "出兵": "兵征讨剿击平伐战出", "查案": "查案审究劾办治鞫察"}
+              "出兵": "兵征讨剿击平伐战出", "查案": "查案审究劾办治鞫察", "赏赐": "赏赐犒劳恩赉"}
 POLICY_WORDS = {"加派": "加派征赋饷", "蠲免": "蠲免减", "清丈": "清丈量田", "开中": "开中盐引纳粮",
                 "清勾": "清勾逃军伍", "一条鞭": "一条鞭役银"}
 
@@ -129,7 +131,8 @@ def validate(sim, j, edict="", w=None):
     allowed = {f[0][2:].replace("-", "_"): f[0] for f, kw, u in sim.ACT_ARGS if f[0] not in ("--seed", "--text")}
     typ = a.get("type")
     if typ not in sim.TYPES: raise PlayError("旨意类别「%s」不在 %s 之内" % (typ, "/".join(sim.TYPES)))
-    if not a.get("actor") or not isinstance(a.get("actor"), str): raise PlayError("未能定出主办大臣")
+    if typ == "赏赐" and not a.get("actor"): pass  # 赏赐：主办缺省由管该库者经办（sim 内补）
+    elif not a.get("actor") or not isinstance(a.get("actor"), str): raise PlayError("未能定出主办大臣")
     if edict and not any(ch in edict for ch in TYPE_WORDS.get(typ, "")):
         raise PlayError("原旨未见%s之意，模型所拟「%s」恐非圣意，请皇上明示" % (typ, typ))
     argv = ["act"]
@@ -209,6 +212,7 @@ def digest(res):
         if m: return m.group(1) in ids or m.group(2) in tgt
         if k.startswith("势·"): return typ in ("查案", "任免", "拨款", "赈灾", "出兵")
         if typ == "赈灾" and (k == "太仓粮" or (k.endswith("民心") and len(k) > 2 and k[:-2] in tgt)): return True
+        if typ == "赏赐" and k.endswith("忠") and k[:-1] in tgt: return True
         if typ == "出兵" and k in ("京营", "宣大兵", "蓟镇兵", "新军"):
             ab = _ab(ch[k]); return bool(ab and ab[1] < ab[0])  # 只记折损；告成增兵等算旁项
         return False
@@ -216,8 +220,8 @@ def digest(res):
     for k, v in ch.items():
         if not is_main(k) or str(v) in ("销", "新:0"): continue  # 新颁政令/廷议无进度可言
         guo.append("%s %s" % (re.sub(r"^E\d+", "", k).replace("势·", ""), _show(k, v)))
-    big_notes = [n for n in res.get("注", []) if re.search(r"告成|平定|自散|散去|攻陷|了结|不了了之|经费|败|溃|折：|立项|颁行|廷议|未得颁行|未及动工|礼仪|非议|实付|停罢|期满|世外", n)]
-    guo_notes = [n for n in big_notes if (set(re.findall(r"E\d+", n)) & ids) or re.search(r"经费|折：|未得颁行|未及动工|礼仪|非议|实付|世外", n)]
+    big_notes = [n for n in res.get("注", []) if re.search(r"告成|平定|自散|散去|攻陷|了结|不了了之|经费|败|溃|折：|立项|颁行|廷议|未得颁行|未及动工|礼仪|非议|实付|停罢|期满|世外|^赏|厚赏|频赏|靡费", n)]
+    guo_notes = [n for n in big_notes if (set(re.findall(r"E\d+", n)) & ids) or re.search(r"经费|折：|未得颁行|未及动工|礼仪|非议|实付|世外|^赏", n)]
     zhang = []
     a = res.get("账", {}); tc = ch.get("太仓")
     zhang.append("太仓 %s（税入%s，军费%s）" % (str(tc).split("(")[0] if tc else "未动", a.get("税入"), a.get("军费")))
@@ -237,6 +241,7 @@ def digest(res):
     j = res.get("判定") or {}; mod = sum((j.get("修正") or {}).values())
     gu = "d20=%s，修正%+d，合%s，DC%s——%s" % (j.get("d20"), mod, j.get("合计"), j.get("DC"), RES_WORD.get(j.get("结果"), j.get("结果")))
     if j.get("结果") == "待票拟": gu = "世外之事，不掷骰——待内阁票拟、司礼监批红，呈皇上裁定"
+    if j.get("DC构成") == "赏赐·不掷骰": gu = "赏赐不掷骰——照数颁赏"
     wz = res.get("魏芷凝") or {}
     if wz.get("触发"): gu = "魏芷凝d6=%s%s（DC%+d）；" % (wz.get("d6"), wz.get("效果", ""), wz.get("DC", 0)) + gu
     dg = {"旬": res.get("旬"), "旨": re.sub(r"^开放·", "", ttl), "主办": res.get("主办"), "骰": gu, "果": guo + guo_notes, "账": zhang, "事": shi,
@@ -430,6 +435,22 @@ def renshi_argv(sim, w, edict):
         if old: return ["roster", "replace", old, new, "--by", "圣旨：" + edict]
         return None
     return None
+# 赏赐（本地解析，不调模型）：「赏秦惊鸿五十两」「从内帑赏顾惜珠银三十两」「赏赐宣大将士一万两，出太仓」
+SHANG_RE = re.compile(r"^(?:着|命|令)?(?:(?:以|从|自|动|由)?(?P<s1>内帑|太仓)(?:银)?)?[，,]?赏(?:赐|赉|给)?(?P<tgt>[\u4e00-\u9fff]{2,8}?)(?:白银|纹银|银)?"
+                      r"(?P<num>\d+(?:\.\d+)?|[零〇一二三四五六七八九十百千万两]+?)(?P<unit>万两|两)(?:银|白银)?"
+                      r"(?:[，,]?(?:以|从|自|由|出|动)?(?P<s2>内帑|太仓)(?:出|支|拨|银)?)?[。！!]?$")
+def shang_argv(sim, w, edict):
+    """赏赐旨意 → act 参数；对象不在名册/不识将士、或句式不合，返回 None（交回原流程）。"""
+    m = SHANG_RE.match(re.sub(r"\s", "", edict))
+    if not m: return None
+    n = m.group("num"); x = float(n) if re.match(r"[\d.]+$", n) else float(cn2num(n))
+    if m.group("unit") == "两": x = x / 10000.0
+    if x <= 0: return None
+    try: sim.shang_mod().resolve(sim, w, m.group("tgt"))
+    except SystemExit: return None
+    argv = ["act", "--type", "赏赐", "--target", m.group("tgt"), "--amount", ("%.6f" % x).rstrip("0").rstrip("."), "--note", edict]
+    if m.group("s1") or m.group("s2"): argv += ["--src", m.group("s1") or m.group("s2")]
+    return argv
 ZH_PAY_RE = re.compile(r"(由|着|命|从|自|以|令)总会.{0,3}(出银|出|拨|支|垫|筹)|总会.{0,2}(出银|出资|拨银|支银|拨款)")
 ZHUZI_RE = re.compile(r"内帑.{0,6}(注资|拨|出|入).{0,4}总会.{0,4}?(?P<amt>[\d.]+|[一二三四五六七八九十百千两零]+)万两|(?:以|从|自)内帑.{0,4}?(?P<amt2>[\d.]+|[一二三四五六七八九十百千两零]+)万两.{0,4}(注资|注入|拨入|入)总会")
 
@@ -461,6 +482,8 @@ def run(sim, st, a):
         m = ZHUZI_RE.search(edict); amt = m.group("amt") or m.group("amt2")
         amt = amt if re.match(r"[\d.]+$", amt) else str(cn2num(amt))
         cmd, argv, how = "zh", ["zh", "inject", amt, "--by", "圣旨：" + edict], "本地·注资"
+    elif "赏" in edict and shang_argv(sim, w, edict):
+        cmd, argv, how = "act", shang_argv(sim, w, edict), "本地·赏赐"
     elif w.get("auto") and len(edict) <= 24 and (CONFIRM_RE.search(edict) or VETO_RE.search(edict)) and _zou_hit(w, edict):
         e = _zou_hit(w, edict)  # 自动推进：皇上准驳上奏（本地办，不调模型）；准则原奏人主办、照常掷骰推进
         if VETO_RE.search(edict): cmd, argv, how = "zou", ["zou", "--veto", e["id"]], "本地·驳奏"
