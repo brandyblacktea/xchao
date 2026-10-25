@@ -71,7 +71,7 @@ def gen_cmds(n, seed):
         if i == n // 2: C += [["init", "--force"], ["status"], ["undo"], ["status"], ["undo"]]
     return C
 
-SHANG_NEW, SHANG_OLD = "/查案/赏赐\"}".encode(), "/查案\"}".encode(); NINT = [0]  # S1：只此一处有意差异，单列不计
+SHANG_NEW, SHANG_OLD = "/查案/赏赐/募乡兵\"}".encode(), "/查案\"}".encode(); NINT = [0]  # S1/X1：只此一处有意差异（非法类别报错多列 赏赐/募乡兵），单列不计
 def snapshot(d):
     wd = os.path.join(d, "w")
     files = sorted(os.path.relpath(p, wd) for p in glob.glob(os.path.join(wd, "**"), recursive=True) if os.path.isfile(p))

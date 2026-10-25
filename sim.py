@@ -221,6 +221,7 @@ def flatten(w):
     for e in w["active"]:
         o["%s%s进度" % (e["id"], e["t"])] = e.get("p", 0)
         if e.get("k") == "rebel": o["%s%s势" % (e["id"], e["t"])] = e.get("s", 0)
+    if w.get("xiang"): xiang_mod().flat(w, o)
     return o
 
 def diff(a, b):
@@ -468,21 +469,26 @@ def do_chubing(w, a, dice, notes):
     troops = num(a.troops, "--troops") if a.troops else {"北虏": 3, "倭寇": 1}.get(t, 2)
     if troops <= 0: raise SystemExit("出兵 --troops 须大于 0")
     arm = "xuanda" if t == "北虏" else "jingying"
-    if troops > w["army"][arm]:
+    xpv = xiang_mod().from_prov(w, a.frm) if getattr(a, "frm", None) else None  # 出兵 --from 乡兵:省：改用该省已练成乡兵
+    if xpv: xiang_mod().check(w, xpv, troops)
+    elif troops > w["army"][arm]:
         raise SystemExit("出兵 %g 万超出%s现有 %g 万" % (troops, "宣大兵" if arm == "xuanda" else "京营", w["army"][arm]))
     need = troops * 2
     amt = num(a.amount, "--amount")
     paid, src = pay(w, a.src, amt, notes) if amt else (0.0, "太仓")
     s = rebel["s"] if rebel else w["beilu" if t == "北虏" else "wokou"]
     dc = level_dc(a.level, 18 if s >= 70 else 14 if s >= 40 else 10)
+    if xpv: need = troops * xiang_mod().cfg(w, "chu_per_wan")  # 乡兵已按旬发饷：出征只需行粮
     mods = actor_mods(w, a.actor, a.faction, paid >= need)
-    mods["空额"] = -round(w["army"]["kongE"] * 10)
+    if not xpv: mods["空额"] = -round(w["army"]["kongE"] * 10)  # 空额是经制兵/卫所之弊；新募乡兵按实有造册
     if troops >= 5: mods["兵多"] = 1
+    if xpv and t == "倭寇" and xiang_mod().cfg(w, "wo_mod"): mods["乡兵"] = xiang_mod().cfg(w, "wo_mod")
     wei = wei_check(w, dice, False)
     j = roll(w, dice, dc, mods, wei)
     o = j["结果"]
     lossr = {"大成": 0.02, "成": 0.03, "败": 0.10, "大败": 0.25}[o]
-    eff(w, "army:" + arm, -r1(troops * lossr))
+    if xpv: xiang_mod().lose(w, xpv, r1(troops * lossr))
+    else: eff(w, "army:" + arm, -r1(troops * lossr))
     key = None if rebel else ("beilu" if t == "北虏" else "wokou")
     if t == "北虏": w["flags"].pop("raid", None)  # 已应援，无论胜负不再追罚
     pv = "宣大" if t == "北虏" else "浙江"
@@ -498,7 +504,7 @@ def do_chubing(w, a, dice, notes):
         else: eff(w, key, 10 if o == "大败" else 5)
         if o == "大败":
             eff(w, "minxin", -3); eff(w, "loy:" + a.actor.split("/")[0], -5); notes.append("丧师")
-    return j, wei, {"id": rebel["id"] if rebel else "-", "t": "征%s 兵%g万 饷%.1f(需%.1f)" % (t, troops, paid, need)}
+    return j, wei, {"id": rebel["id"] if rebel else "-", "t": "征%s 兵%g万%s 饷%.1f(需%.1f)" % (t, troops, ("(%s乡兵)" % xpv) if xpv else "", paid, need)}
 
 def do_chaan(w, a, dice, notes):
     if not a.target: raise SystemExit("查案须给 --target 案件 id 或新案名")
@@ -546,7 +552,7 @@ ACT_ARGS = [
     (("--amount",), {}, {"拨款", "赈灾", "出兵", "查案", "赏赐"}),
     (("--actor",), {}, None),
     (("--note",), {}, None),  # 原旨，各类通用；任免另据此推断 任/免
-    (("--src",), {"help": "太仓|内帑"}, {"拨款", "赈灾", "出兵", "查案", "赏赐"}),  # 缺省：赏赐→内帑，余→太仓（cmd_act 内补）
+    (("--src",), {"help": "太仓|内帑"}, {"拨款", "赈灾", "出兵", "查案", "赏赐", "募乡兵"}),  # 缺省：赏赐→内帑，余→太仓（cmd_act 内补）
     (("--need",), {"help": "拨款：工程所需（万两），缺省取事项 cost 或拨数"}, {"拨款"}),
     (("--level",), {"choices": list(LEVEL_DC), "help": "手动指定 常/难/大"},
      {"拨款", "任免", "赈灾", "出兵", "查案"}),
@@ -555,12 +561,14 @@ ACT_ARGS = [
     (("--faction",), {"help": "任免对象或新案所涉派系：内阁/司礼监/都察院/锦衣卫/内廷"},
      {"拨款", "任免", "赈灾", "出兵", "查案"}),
     (("--grain",), {"help": "赈灾：拨粮（万石）"}, {"赈灾"}),
-    (("--troops",), {"help": "出兵：兵数（万）"}, {"出兵"}),
+    (("--troops",), {"help": "出兵：兵数（万）"}, {"出兵", "募乡兵"}),
     (("--on-done",), {"dest": "on_done", "help": "新工程告成效果，如 beilu=-5,min:宣大=3（有上限）"},
      {"拨款"}),
     (("--seed",), {"type": int}, None),
     (("--text",), {"action": "store_true", "help": "简明文本输出"}, None),
+    (("--from",), {"dest": "frm", "help": "出兵：改用某省已练成之乡兵（不动京营），写 乡兵:省名，如 乡兵:浙江"}, {"出兵"}),
 ]
+ACT_HIDDEN = ("--from",)  # 不印入 act --help（旧 --help 输出逐字节不变）；用法见 rules.md
 # EDICTS：cat「旨意」= 掷骰并推进一旬；「政令」= P3 预留（只登记政策参数、不推进回合，
 #   如 加派/蠲免/清丈/开中/清勾），现在一项也不加。
 EDICTS = [
@@ -588,10 +596,15 @@ def register_edict(name, fn, cat="旨意", doc="", args=(), **extra):
 
 def add_act_args(p):
     for flags, kw, _used in ACT_ARGS:
-        p.add_argument(*flags, **kw)
+        p.add_argument(*flags, **(dict(kw, help=argparse.SUPPRESS) if flags[0] in ACT_HIDDEN else kw))
 
 _rebuild()
 register_edict("赏赐", do_shangci, doc="赏银给名册中人（忠稍升）或某地将士（该省民心稍升），不掷骰；钱缺省出内帑")
+
+def do_muxiang(w, a, dice, notes):
+    return xiang_mod().recruit(sys.modules[__name__], w, a, notes)  # 募乡兵：不掷骰，见 xiangbing.py
+
+register_edict("募乡兵", do_muxiang, doc="在某省招募乡兵（按省成军、不入京营），先付募兵银、练数旬方可出兵，每旬另发饷；不掷骰")
 
 # 「政令」：只登记参数（存 world["abm"]["pol"]）、不推进回合、不掷骰；下一次 act 结算时由社会模拟层生效。须先 abm on。
 ABM_PROVS = ("北直隶", "浙江", "宣大")
@@ -635,6 +648,7 @@ def settle(w, dice, notes):
     mil = troops * 10 / 36.0
     eff(w, "tc", r1(inc - mil))
     w["acc"]["inc"] = r1(w["acc"]["inc"] + inc); w["acc"]["mil"] = r1(w["acc"]["mil"] + mil)
+    if w.get("xiang"): mil += xiang_mod().tick(sys.modules[__name__], w, notes)  # 乡兵饷/逃散/练兵/慑倭（存档有乡兵才走）
     for n, p in w["prov"].items():
         if ab is not None and n in ab["dmin"]:  # ABM 省：民心由 ABM 给增量（已封顶），停用向 55 回归
             p["min"] = clamp(p["min"] + ab["dmin"][n]); continue
@@ -841,6 +855,11 @@ def shang_mod():
     import shangci  # 惰性导入：只有 act --type 赏赐 或 shang 命令时才用
     return shangci
 
+def xiang_mod():
+    if HERE not in sys.path: sys.path.insert(0, HERE)
+    import xiangbing  # 惰性导入：只有 募乡兵/出兵 --from/xiang 命令或存档有 xiang 时才用
+    return xiangbing
+
 def qi_mod():
     if HERE not in sys.path: sys.path.insert(0, HERE)
     import qi  # 惰性导入：只有 qi 命令或存档有 qi 时才用
@@ -922,6 +941,7 @@ def cmd_status(st, a):
     if fl: L.append("警：" + "；".join(fl))
     print("\n".join(L[:15]))
     X = []  # 试验层（ABM/政令/平衡规则）只在开启时多印，关闭时输出不变
+    if w.get("xiang"): X.append(xiang_mod().status_line(w))
     if w.get("abm"):
         so = w.get("soc") or {}
         if so: X.append("社会（北直/浙/宣大）：饥%s%% 价%s 流%s%% 乱%s万口 欠%s万两" % (so.get("饥"), so.get("价"), so.get("流"), so.get("乱"), so.get("欠")))
@@ -940,10 +960,10 @@ def cmd_act(st, a):
     if a.type not in TYPES:
         print(json.dumps({"错误": "MVP 仅支持 " + "/".join(TYPES)}, ensure_ascii=False)); sys.exit(2)
     if getattr(a, "src", "") is None: a.src = "内帑" if a.type == "赏赐" else "太仓"  # 缺省出处（旧类照旧太仓）
-    if not a.actor and a.type != "赏赐": raise SystemExit("须给 --actor 主办大臣")
+    if not a.actor and a.type not in ("赏赐", "募乡兵"): raise SystemExit("须给 --actor 主办大臣")
     w = st.load(); before = flatten(w)
     if a.type == "赏赐" and not shang_mod().cfg(w, "advance"): return shang_mod().book(sys.modules[__name__], st, a)  # 只记账：不推进旬
-    if not a.actor: a.actor = shang_mod().default_actor(sys.modules[__name__], w, a.src)  # 赏赐：缺省由管该库者经办
+    if not a.actor: a.actor = shang_mod().default_actor(sys.modules[__name__], w, a.src) if a.type == "赏赐" else xiang_mod().default_actor(sys.modules[__name__], w)  # 赏赐：缺省由管该库者经办；募乡兵：兵部
     if w.get("auto"): auto_mod().lock(st, w); w = st.load(); auto_mod().pre_advance(sys.modules[__name__], w); before = flatten(w)  # 自动推进：读档→存档持锁
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
     if w.get("zh") and getattr(a, "src", None) == "总会": zh_mod().gate(w, a)
@@ -975,7 +995,7 @@ def cmd_act(st, a):
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
     st.append_log("- R%d %s｜%s %s %s（%s）｜%s%s｜%s｜事件：%s%s" % (
         w["turn"], start_date, a.type, a.target or "", ("%s万两" % a.amount) if a.amount else "", a.actor,
-        ("%s %s" % (j["DC构成"], j["结果"])) if a.type == "赏赐" else "d20=%d 合%d vs DC%d %s" % (j["d20"], j["合计"], j["DC"], j["结果"]), ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "",
+        ("%s %s" % (j["DC构成"], j["结果"])) if j.get("DC构成", "").endswith("不掷骰") else "d20=%d 合%d vs DC%d %s" % (j["d20"], j["合计"], j["DC"], j["结果"]), ("｜魏d6=%d%s" % (wei["d6"], wei["效果"])) if wei.get("触发") else "",
         chg, ev["事件"], ("；" + "；".join(forced)) if forced else ""))
     if w.get("auto"): auto_mod().after_save(st, w, res, recs)
     if a.text: print_text(res)
@@ -984,7 +1004,7 @@ def cmd_act(st, a):
 def print_text(r):
     j = r["判定"]
     print("R%d %s→%s %s 主办%s" % (r["回合"], r["旬"], r["下旬"], r["旨"], r["主办"]))
-    if j.get("DC构成") == "赏赐·不掷骰": print("判定 赏赐·不掷骰 → 颁赏")
+    if j.get("DC构成", "").endswith("不掷骰"): print("判定 %s → %s" % (j["DC构成"], j["结果"]))
     else: print("判定 d20=%d 修正%s 合%d vs DC%d(%s) → %s" % (j["d20"], j["修正"], j["合计"], j["DC"], j["DC构成"], j["结果"]))
     if r["魏芷凝"].get("触发"): print("魏芷凝 d6=%d %s（%s）" % (r["魏芷凝"]["d6"], r["魏芷凝"]["效果"], r["魏芷凝"]["因"]))
     print("账 税入%.1f 军费%.1f" % (r["账"]["税入"], r["账"]["军费"]))
@@ -1205,6 +1225,8 @@ def build_parser(argv=None):
         qi_mod().add_parsers(sp)
     if "shang" in (sys.argv[1:] if argv is None else argv):  # 赏赐参数：同上，只在用到时登记
         shang_mod().add_parsers(sp)
+    if "xiang" in (sys.argv[1:] if argv is None else argv):  # 乡兵参数/遣散：同上，只在用到时登记
+        xiang_mod().add_parsers(sp)
     if any(x in AUTO_WORDS for x in (sys.argv[1:] if argv is None else argv)):  # A：同上，只在用到时登记
         auto_mod().add_parsers(sp, sys.argv[1:] if argv is None else argv)
     return ap
@@ -1217,6 +1239,7 @@ def main():
      "undo": cmd_undo, "init": cmd_init, "abm": cmd_abm, "play": cmd_play, "policy": cmd_policy, "balance": cmd_balance, "open": cmd_open,
      "roster": lambda st, a: zh_mod().cmd_roster(sys.modules[__name__], st, a), "zh": lambda st, a: zh_mod().cmd_zh(sys.modules[__name__], st, a),
      "qi": lambda st, a: qi_mod().cmd_qi(sys.modules[__name__], st, a), "shang": lambda st, a: shang_mod().cmd_shang(sys.modules[__name__], st, a),
+     "xiang": lambda st, a: xiang_mod().cmd_xiang(sys.modules[__name__], st, a),
      **{k: (lambda k: lambda st, a: auto_mod().CMDS[k](sys.modules[__name__], st, a))(k) for k in AUTO_WORDS}}[a.cmd](st, a)
 
 if __name__ == "__main__":

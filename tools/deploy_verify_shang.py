@@ -23,7 +23,7 @@ def mk(code_from):
     return d
 def run(d, a):
     p = subprocess.run([sys.executable, "sim.py"] + a, cwd=d, capture_output=True, text=True, timeout=120)
-    return p.returncode, p.stdout.replace("/查案/赏赐\"}", "/查案\"}"), p.stderr  # S1 有意差异：非法类别报错多列赏赐
+    return p.returncode, p.stdout.replace("/赏赐/募乡兵\"}", "/赏赐\"}").replace("/查案/赏赐\"}", "/查案\"}"), p.stderr  # S1 有意差异：非法类别报错多列赏赐
 def noat(x):
     if isinstance(x, dict): return {k: noat(v) for k, v in x.items() if k != "at"}
     if isinstance(x, list): return [noat(v) for v in x]

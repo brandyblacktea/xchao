@@ -39,7 +39,7 @@ for c in SEQ:
     same &= eq
 chk(same, "旧命令 %d 条（help/act help/status/四类/缺省 src/内帑/缺 actor/undo/qi/auto）对 HEAD 旧码 rc/stdout/stderr/world/log 逐字节同" % len(SEQ))
 rc, o1, _ = T(old, "act", "--type", "营建", "--target", "x", "--actor", "顾惜珠"); rc2, o2, _ = T(new, "act", "--type", "营建", "--target", "x", "--actor", "顾惜珠")
-chk(rc == rc2 == 2 and o2.replace("/查案/赏赐", "/查案") == o1 and "赏赐" in o2, "唯一有意差异：非法类别报错多列「赏赐」（退出码仍 2）")
+chk(rc == rc2 == 2 and o2.replace("/募乡兵", "").replace("/查案/赏赐", "/查案") == o1 and "赏赐" in o2, "唯一有意差异：非法类别报错多列「赏赐」（退出码仍 2）")
 chk("shang" not in W(new) and not glob.glob(os.path.join(new, "__pycache__", "shangci*")), "惰性：不用赏赐，不导入 shangci、存档无 shang 键")
 
 # 1 命令：缺省内帑、缺省经办；不掷骰；推进一旬；起居注
