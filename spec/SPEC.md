@@ -968,7 +968,7 @@ flowchart TB
 | 规则引擎 | **现有 Python 引擎原样保留**，作为 Vercel Python 函数对外服务 | 结果与线上一致由构造保证；见 §5.3 |
 | 数据库 | **Neon Postgres**（经 Vercel Marketplace 接入），免费版起步 | 存档 JSONB + 事件日志都适合关系库；分支便于测试 |
 | ORM | Drizzle ORM（schema 即附件 `schema.sql` 的 TS 版） | 轻、对 JSONB 友好 |
-| 本地开发库 | **PGlite**（编译成 WASM 的 Postgres，`npm run db:local` 起在 5433） | 不装 Docker、不用联网 |
+| 本地开发库 | **PGlite**（编译成 WASM 的 Postgres，`npm run db:local` 建库并迁移） | 不装 Docker、不用联网。应用**进程内直连**，不监听 TCP 端口——省掉端口冲突，代价是外部 GUI 连不进来；若需要，另加 socket 适配层 |
 | 鉴权 | **单站访问口令 + 签名 cookie**（§5.8），不用 Auth.js | 单人游戏，够且简单 |
 | 定时 | **传输无关的推进入口**，三槽由外部免费调度器触发（§5.6） | 不绑 Vercel Cron，Hobby 即可 |
 | 异步任务 | Vercel Queues（`@vercel/queue`，`experimentalTriggers` 声明 topic） | 群臣回奏、记忆摘要 |
