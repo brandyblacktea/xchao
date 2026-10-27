@@ -1,0 +1,16 @@
+{
+  "crons": [
+    {
+      "path": "/api/cron/tick?slot=%E6%97%A9",
+      "schedule": "0 23 * * *"
+    },
+    {
+      "path": "/api/cron/tick?slot=12:00",
+      "schedule": "0 4 * * *"
+    },
+    {
+      "path": "/api/cron/tick?slot=19:00",
+      "schedule": "0 11 * * *"
+    }
+  ]
+}

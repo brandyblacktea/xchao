@@ -1,0 +1,278 @@
+openapi: 3.1.0
+info:
+  title: X朝 网页版 API
+  version: 1.0.0
+  description: |
+    所有接口在 /api 下。除 /cron/* 外均需登录（Auth.js 会话 Cookie）。
+    写接口须带 Idempotency-Key 头；重复提交返回首次结果。
+    统一返回 Envelope；code 沿用原引擎退出码：0 成功、2 类型不支持、3 拒办（未推进未写档）、4 模型不可用（未推进）、5 世外待票拟（已推进）。
+servers:
+  - url: /api
+components:
+  securitySchemes:
+    session: { type: apiKey, in: cookie, name: authjs.session-token }
+    cron: { type: http, scheme: bearer, description: "Bearer ${CRON_SECRET}（环境变量）" }
+  parameters:
+    SaveId: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    IdemKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, maxLength: 64 } }
+  schemas:
+    Envelope:
+      type: object
+      required: [ok, code]
+      properties:
+        ok: { type: boolean }
+        code: { type: integer, enum: [0, 2, 3, 4, 5] }
+        data: {}
+        error: { type: string, description: "拒办/错误原因（中文，直接展示）" }
+    Action:
+      type: object
+      description: 结构化旨意（对应 sim.py act 参数）
+      required: [type]
+      properties:
+        type: { type: string, enum: [拨款, 任免, 赈灾, 出兵, 查案, 赏赐, 募乡兵] }
+        target: { type: string }
+        amount: { type: string, description: "原样字符串，可带 万/万两（参与种子计算，勿改写）" }
+        actor: { type: string }
+        note: { type: string, description: 原旨 }
+        src: { type: string, enum: [太仓, 内帑, 总会] }
+        need: { type: string }
+        level: { type: string, enum: [常, 难, 大] }
+        mode: { type: string, enum: [任, 免] }
+        post: { type: string }
+        faction: { type: string }
+        grain: { type: string }
+        troops: { type: string }
+        on_done: { type: string }
+        from: { type: string, description: "乡兵:省名" }
+    OpenPlan:
+      type: object
+      properties:
+        title: { type: string, maxLength: 8 }
+        actor: { type: string }
+        ops: { type: array, maxItems: 4, items: { type: object } }
+    Estimate:
+      type: object
+      properties:
+        dc: { type: integer }
+        dcParts: { type: string }
+        funded: { type: [boolean, "null"] }
+        need: { type: number }
+        weiTrigger: { type: boolean }
+        cost: { type: number, description: 开放旨意代价 }
+    SettleResult:
+      type: object
+      description: 与 sim.py cmd_act 输出 JSON 同构（键名为中文）
+      properties:
+        回合: { type: integer }
+        旬: { type: string }
+        下旬: { type: string }
+        旨: { type: string }
+        主办: { type: string }
+        判定: { type: object }
+        魏芷凝: { type: object }
+        账: { type: object }
+        变化: { type: object, additionalProperties: { type: string } }
+        随机事件: { type: object }
+        必发: { type: array, items: { type: string } }
+        注: { type: array, items: { type: string } }
+        唤醒: { type: array, items: { type: string } }
+        待圣裁: { type: array, items: { type: string } }
+        骰: { type: array, items: { type: string } }
+        月账: { type: object }
+        原旨: { type: string }
+    Memorial:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string }
+        title: { type: string }
+        author: { type: string }
+        status: { type: string, enum: [queued, piao, pihong, liuzhong, throne, approved, rejected, expired, merged] }
+        body: { type: string }
+        cmd: { type: [object, "null"] }
+        piao: { type: [string, "null"] }
+        pihong: { type: [string, "null"] }
+        due: { type: [integer, "null"] }
+security: [ { session: [] } ]
+paths:
+  /saves:
+    get:
+      summary: 列存档
+      responses: { "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Envelope" } } } } }
+    post:
+      summary: 新开一朝
+      parameters: [ { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string }, diff: { type: string, enum: [宽仁, 常例, 乱世], default: 常例 }, bal: { type: boolean, default: true }, preset: { type: string, enum: [none, daily, tri], default: none } } } } }
+      responses: { "200": { description: "data: {id}" } }
+  /saves/import:
+    post:
+      summary: 导入 xchao-save-v1.zip（world.json、backups、log.md、inbox、ticks、open_cache…）
+      requestBody: { content: { multipart/form-data: { schema: { type: object, properties: { file: { type: string, format: binary } } } } } }
+      responses: { "200": { description: "data: {id, roundtripOk: boolean, warnings: string[]}" } }
+  /saves/{id}/export:
+    get:
+      summary: 导出
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: format, in: query, schema: { type: string, enum: [json, zip] } } ]
+      responses: { "200": { description: 文件 } }
+  /saves/{id}/copy:
+    post:
+      summary: 复制为试玩档
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { name: { type: string } } } } } }
+      responses: { "200": { description: "data: {id}" } }
+  /saves/{id}/state:
+    get:
+      summary: 国势（status 等价，不推进）
+      parameters: [ { $ref: "#/components/parameters/SaveId" } ]
+      responses: { "200": { description: "data: {turn, date, tc, nt, grain, minxin, beilu, wokou, dang, prov, army, fac, loy, active, flags, pending, lines[]}" } }
+  /saves/{id}/month:
+    get:
+      summary: 月账
+      parameters: [ { $ref: "#/components/parameters/SaveId" } ]
+      responses: { "200": { description: "data: {本月累计(未结), 上月月账, 太仓, 内帑, 总会?}" } }
+  /saves/{id}/edicts/preview:
+    post:
+      summary: 解析预览（不推进、不写档）
+      parameters: [ { $ref: "#/components/parameters/SaveId" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [text], properties: { text: { type: string, maxLength: 500 } } } } } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          source: { type: string, enum: [local, model, cache] }
+                          route: { type: string, enum: [act, open, policy, status, undo, roster, zh, decide, reject] }
+                          action: { $ref: "#/components/schemas/Action" }
+                          plan: { $ref: "#/components/schemas/OpenPlan" }
+                          estimate: { $ref: "#/components/schemas/Estimate" }
+                          rejectReason: { type: string }
+  /saves/{id}/edicts:
+    post:
+      summary: 下旨（推进一旬；赏赐只记账模式不推进）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [text], properties: { text: { type: string }, action: { $ref: "#/components/schemas/Action" }, plan: { $ref: "#/components/schemas/OpenPlan" } } } } }
+      responses:
+        "200":
+          description: "code=0/5 已推进；3/4 未推进。旬报与回奏也经 /stream 推送"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: { data: { type: object, properties: { res: { $ref: "#/components/schemas/SettleResult" }, report: { type: string }, reportSrc: { type: string }, logLine: { type: string }, version: { type: integer } } } }
+  /saves/{id}/stream:
+    get:
+      summary: SSE（report / npc_reply / tick / memorial 事件）
+      parameters: [ { $ref: "#/components/parameters/SaveId" } ]
+      responses: { "200": { description: text/event-stream } }
+  /saves/{id}/undo:
+    post:
+      summary: 收回成命（自动推进开且最近一步为空旬时 code=3「天时已过」）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { force: { type: boolean, description: 仅管理员 } } } } } }
+      responses: { "200": { description: "data: {turn, date, remaining}" } }
+  /saves/{id}/event:
+    post:
+      summary: 加掷随机事件（管理员；不推进）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { $ref: "#/components/parameters/IdemKey" } ]
+      responses: { "200": { description: "data: {res}" } }
+  /saves/{id}/memorials:
+    get:
+      summary: 奏章列表
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: status, in: query, schema: { type: string } } ]
+      responses: { "200": { description: "data: Memorial[]" } }
+    post:
+      summary: 着某人上奏（召见转奏）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [author, kind, body], properties: { author: { type: string }, kind: { type: string }, body: { type: string } } } } } }
+      responses: { "200": { description: "data: {id}" } }
+  /saves/{id}/memorials/{mid}/decide:
+    post:
+      summary: 御批：准/驳（上奏）、准行/罢议（廷议）、准/驳（世外票拟）、展期/责成（期约）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: mid, in: path, required: true, schema: { type: string } }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [decision], properties: { decision: { type: string, enum: [approve, reject, confirm, veto, extend, enforce] }, due: { type: string, description: "展期：游戏时日，如 2旬" }, note: { type: string } } } } } }
+      responses: { "200": { description: "data: {res?}（准奏且有拟办命令时推进一旬）" } }
+  /saves/{id}/inbox:
+    get:
+      summary: 收件箱
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: who, in: query, schema: { type: string } }, { name: new, in: query, schema: { type: boolean } } ]
+      responses: { "200": { description: "data: item[]" } }
+  /saves/{id}/annals:
+    get:
+      summary: 起居注
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: from, in: query, schema: { type: integer } }, { name: to, in: query, schema: { type: integer } }, { name: kind, in: query, schema: { type: string } }, { name: q, in: query, schema: { type: string } } ]
+      responses: { "200": { description: "data: {seq, turn, line, res?, report?}[]" } }
+  /saves/{id}/dashboard:
+    get:
+      summary: 仪表盘数据
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: turns, in: query, schema: { type: integer, default: 36 } } ]
+      responses: { "200": { description: "data: {tiles, series, provs, soc?, active, pending, policies, fac, loy, months}" } }
+  /saves/{id}/fund:
+    get:
+      summary: 总会面板
+      parameters: [ { $ref: "#/components/parameters/SaveId" } ]
+      responses: { "200": { description: "data: {cash, reserve, assets, leases, holders, pipe, rules, ruleLog, ledger, quarter, year}" } }
+  /saves/{id}/fund/{op}:
+    post:
+      summary: 总会操作（须出处 by）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: op, in: path, required: true, schema: { type: string, enum: [inject, bid, post, lease, sell, rule, load] } }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [by], properties: { by: { type: string } }, additionalProperties: true } } } }
+      responses: { "200": { description: "code=3 时为账本铁律拒办" } }
+  /saves/{id}/roster/{op}:
+    post:
+      summary: 人事（add/replace/remove；须出处 by；不推进）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: op, in: path, required: true, schema: { type: string, enum: [add, replace, remove] } }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [by], properties: { name: { type: string }, newName: { type: string }, post: { type: string }, fac: { type: string }, org: { type: string }, fen: { type: string }, by: { type: string } } } } } }
+      responses: { "200": { description: OK } }
+  /saves/{id}/policy:
+    post:
+      summary: 政令（须 ABM 开；不推进）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { set: { type: string, example: "加派:北直隶=0.1" }, clear: { type: string }, turns: { type: integer } } } } } }
+      responses: { "200": { description: OK } }
+  /saves/{id}/params/{mod}:
+    get:
+      summary: 参数查看
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: mod, in: path, required: true, schema: { type: string, enum: [auto, route, shang, xiang, qi, zh] } } ]
+      responses: { "200": { description: "data: {cfg, spec(上下限与说明)}" } }
+    post:
+      summary: 参数修改（有上下限；须出处 by；记日志；可撤销）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { name: mod, in: path, required: true, schema: { type: string } }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [key, value, by], properties: { key: { type: string }, value: {}, by: { type: string } } } } } }
+      responses: { "200": { description: OK } }
+  /saves/{id}/qi:
+    post:
+      summary: 期约 add/done/extend（期限只收游戏时日）
+      parameters: [ { $ref: "#/components/parameters/SaveId" }, { $ref: "#/components/parameters/IdemKey" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [op], properties: { op: { type: string, enum: [add, done, extend] }, id: { type: string }, who: { type: string }, what: { type: string }, due: { type: string }, text: { type: string }, by: { type: string } } } } } }
+      responses: { "200": { description: OK } }
+  /saves/{id}/audience:
+    post:
+      summary: 召见对话（不改数）
+      parameters: [ { $ref: "#/components/parameters/SaveId" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [name, message], properties: { name: { type: string }, message: { type: string, maxLength: 500 }, sessionId: { type: string } } } } } }
+      responses: { "200": { description: "data: {reply, sessionId, turnsLeft}" } }
+  /saves/{id}/snapshots:
+    get:
+      summary: 快照列表
+      parameters: [ { $ref: "#/components/parameters/SaveId" } ]
+      responses: { "200": { description: "data: {id, turn, kind, createdAt, undoable}[]" } }
+  /cron/tick:
+    get:
+      summary: Vercel Cron 触发；遍历自动推进开启的存档，同槽幂等
+      security: [ { cron: [] } ]
+      parameters: [ { name: slot, in: query, required: true, schema: { type: string, enum: [早, "12:00", "19:00"] } } ]
+      responses: { "200": { description: "data: {processed: [{saveId, status, turnFrom, turnTo}]}" } }
+  /admin/usage:
+    get:
+      summary: LLM 用量（管理员）
+      responses: { "200": { description: "data: {byDay, bySave, byStage}" } }
