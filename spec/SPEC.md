@@ -1195,6 +1195,18 @@ erDiagram
 - 推进入口 `/api/cron/tick` 不走 cookie，只认 `CRON_SECRET`（§5.6）。
 - 管理员能力（强制撤空旬、加掷事件、改路由与角色卡、看用量）现阶段等同于「登录即管理员」，日后随账号隔离再分权。
 
+> **上线坑（2026-10-27 实遇）：Vercel 的部署保护会打断登录。**
+> 项目若开着 Vercel Authentication（SSO 保护），它转发请求时会丢掉 `Origin` 头，
+> 而 Next 的 Server Actions 有 CSRF 检查——「把请求的 `Origin` 与 `Host`（或
+> `X-Forwarded-Host`）比对，不符即拒」。于是登录表单 POST 会报
+> `Missing origin header from a forwarded Server Actions request` → `Invalid Server
+> Actions request`，表现为「输了口令进不去」，而日志里看不到任何口令错误。
+> 解法是关掉该保护（本站已关，口令门禁本就是 SPEC 规定的唯一门禁），或挂自定义域名
+> （保护设定为「除自定义域名外全部保护」）。注意：**配 `serverActions.allowedOrigins`
+> 治不了这一种**——那是给 `Origin` 不匹配用的，而这里是 `Origin` 缺失。若日后在别的
+> 代理或 webview 下重现，正解是把登录从 Server Action 改成普通 Route Handler、
+> 自备 CSRF 防护。
+
 **验收边界**：口令只有站主有，线上环境变量清单里读不出它的值。所以「登录进去点一遍」这类验收只能由站主本人做；审阅方不得写成自己跑过了。
 
 ### 5.9 限流
