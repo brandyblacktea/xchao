@@ -89,6 +89,16 @@ jobs:
       - name: 单元测试（会话四函数）
         run: npm test
 
+      # 落盘层验收：本地传输，跑幂等 / 行锁 / 导入导出往返 / 报错不写档四条。
+      # 「直接跑 Python vs 经函数跑」那条必须连线上函数，CI 里没有 ENGINE_TOKEN，脚本会显式 SKIP。
+      - name: 建本地库（PGlite）并跑 W1 落盘层验收
+        env:
+          PGLITE_DIR: .pglite
+        run: |
+          set -e
+          npm run db:local
+          npx tsx scripts/acceptance-w1.ts | tee /tmp/w1.txt
+
       - name: 构建
         env:
           # 只给构建期占位值；真实值只配在 Vercel 环境变量里

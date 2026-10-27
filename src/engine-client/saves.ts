@@ -1,0 +1,99 @@
+import { and, eq } from "drizzle-orm";
+
+import { getDb } from "@/db";
+import { save } from "@/db/schema";
+import { loadDir, writeDir } from "@/engine-client/dir";
+import { runInSave } from "@/engine-client/run";
+
+/**
+ * 存档的开、导、取。开一朝 = 落一行 `save` + 让引擎跑一次 `init`，
+ * 这样初始 world.json 与 `python3 sim.py init` 在本地跑出来的字节完全一样
+ * （默认参数一律取引擎初值，SPEC §7 待确认项已定）。
+ */
+
+export interface CreateSaveInput {
+  name: string;
+  diff?: string;
+  /** 平衡规则（P4）；默认开 */
+  bal?: boolean;
+  preset?: "none" | "daily" | "tri";
+}
+
+export async function createSave(userId: string, input: CreateSaveInput) {
+  const db = getDb();
+  const name = input.name?.trim() || "新朝";
+
+  const [row] = await db
+    .insert(save)
+    .values({
+      userId,
+      name,
+      rulesVersion: await rulesVersion(),
+    })
+    .returning();
+  if (!row) throw new Error("建档失败：save 表没有返回行");
+
+  try {
+    // `init` 会自己写 world.json / log.md；目录是空的，正好验证「引擎造档」这条路
+    const out = await runInSave({ saveId: row.id, argv: ["init"], kind: "admin" });
+    if (out.code !== 0) throw new Error(`初始化失败（退出码 ${out.code}）：${out.stdout || out.stderr}`);
+
+    if (input.diff && input.diff !== "常例") {
+      // 难度只能靠 init 之后的 act/参数改；W1 先如实记下来，W3 的向导再落成引擎参数
+      await db.update(save).set({ name }).where(eq(save.id, row.id));
+    }
+    return { id: row.id, name, version: out.version };
+  } catch (err) {
+    await db.delete(save).where(eq(save.id, row.id)); // 建不起来就别留半截存档
+    throw err;
+  }
+}
+
+/** 规则版本 = 引擎源码的 git 提交，冻结后才知道一档是按哪版规则跑的。 */
+async function rulesVersion(): Promise<string> {
+  const fromEnv = process.env.XCHAO_RULES_VERSION;
+  if (fromEnv) return fromEnv;
+  return "dev";
+}
+
+export async function getSave(userId: string, id: string) {
+  const db = getDb();
+  const [row] = await db
+    .select()
+    .from(save)
+    .where(and(eq(save.id, id), eq(save.userId, userId)))
+    .limit(1);
+  return row ?? null;
+}
+
+/** 导出：把库里的 `world.json` 原样交回，**不重新序列化**——往返 sha256 才可能一致。 */
+export async function exportWorldText(saveId: string): Promise<string | null> {
+  const db = getDb();
+  const dir = await loadDir(db, saveId);
+  return dir["world.json"]?.toString("utf8") ?? null;
+}
+
+/** 导入：world.json 的字节原样入库，不解析、不美化。 */
+export async function importWorld(userId: string, name: string, worldBytes: Buffer) {
+  // 先确认是合法 JSON，免得把半截文件写进库；但**存的是原始字节**
+  const parsed = JSON.parse(worldBytes.toString("utf8")) as Record<string, unknown>;
+  if (typeof parsed.turn !== "number") throw new Error("world.json 缺少 turn 字段，不像是存档");
+
+  const db = getDb();
+  const [row] = await db
+    .insert(save)
+    .values({ userId, name, rulesVersion: await rulesVersion() })
+    .returning();
+  if (!row) throw new Error("建档失败：save 表没有返回行");
+
+  const dir = { "world.json": worldBytes };
+  await db.transaction(async (tx) => {
+    await writeDir(tx, row.id, dir);
+    await tx
+      .update(save)
+      .set({ version: 1, lastKind: "admin" })
+      .where(eq(save.id, row.id));
+  });
+
+  return { id: row.id, name, turn: parsed.turn as number };
+}

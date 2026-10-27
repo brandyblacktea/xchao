@@ -5,6 +5,7 @@ import {
   boolean,
   char,
   check,
+  customType,
   index,
   integer,
   jsonb,
@@ -17,6 +18,13 @@ import {
   unique,
   uuid,
 } from "drizzle-orm/pg-core";
+
+/** Postgres `bytea`：Drizzle 没有内置类型，按官方 customType 写法补一个。 */
+const bytea = customType<{ data: Buffer; notNull: false; default: false }>({
+  dataType() {
+    return "bytea";
+  },
+});
 
 /**
  * 表结构以 `spec/schema.sql` 为准，本文件是它的 Drizzle TS 版；
@@ -84,8 +92,32 @@ export const worldState = pgTable("world_state", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const snapshot = pgTable(
-  "snapshot",
+/**
+ * 存档工作目录的整目录快照（W1 落盘层）。
+ *
+ * 引擎会自己决定要写哪些文件：`world.json`、`log.md`、`backups/`（留 10 份）、
+ * `abm_state.npz`、`open_cache.json`、`ticks.jsonl`、`inbox/`（含 `_旬摘.md`）、`.auto.lock`。
+ * 这份表按**目录**存，不按文件名白名单存——引擎将来多写一个文件，这里也不会漏。
+ * 主键是 (save_id, path)，path 为相对存档根的路径（`/` 分隔），所以 `backups/xxx.json` 也在里面。
+ */
+export const saveFile = pgTable(
+  "save_file",
+  {
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** 相对路径，如 `world.json`、`backups/world-20261027….json`、`inbox/魏芷凝.jsonl` */
+    path: text("path").notNull(),
+    content: bytea("content").notNull(),
+    size: integer("size").notNull(),
+    /** 逐字节校验用（导入导出往返、对拍） */
+    sha256: text("sha256").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.saveId, t.path] })],
+);
+
+export const snapshot = pgTable("snapshot",
   {
     id: bigserial("id", { mode: "number" }).primaryKey(),
     saveId: uuid("save_id")
