@@ -11,9 +11,16 @@
 export const DEV_SESSION_SECRET = "xchao-local-dev-only-secret";
 
 export function isProduction(): boolean {
-  // Vercel 上 NODE_ENV 一定是 production；本地 `next build` 也是 production，
-  // 所以同时看 VERCEL，避免本地 build 被口令拦住。
-  return process.env.NODE_ENV === "production" && process.env.VERCEL === "1";
+  // 审阅修正（2026-10-27）：原为 `NODE_ENV === "production" && VERCEL === "1"`。
+  // 用 && 会在「非 Vercel 的生产部署」（自托管、Docker、别家 PaaS：NODE_ENV=production
+  // 但没有 VERCEL）下取 false，于是未设 APP_PASSWORD 时 isAuthDisabled() 为 true，
+  // **整站无口令放行**，getCurrentUser() 还会返回 admin 身份。实测确认过。
+  // 鉴权必须 fail closed，所以改成 ||：两者任一成立即视为线上。
+  //
+  // 原注释担心「本地 next build 也是 production，会被口令拦住」——这一点不成立：
+  // 构建期不走 proxy，而首页是 force-dynamic、不参与预渲染。本地若要跑
+  // `npm start`（生产服务器），本就该设口令，这与 .env.example 的口径一致。
+  return process.env.NODE_ENV === "production" || process.env.VERCEL === "1";
 }
 
 export function getAppPassword(): string {
