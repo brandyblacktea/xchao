@@ -116,7 +116,7 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
  */
 const BACKUP_PREFIX = "backups/";
 
-function trimForTransport(dir: Record<string, Buffer>): Record<string, Buffer> {
+export function trimForTransport(dir: Record<string, Buffer>): Record<string, Buffer> {
   const out: Record<string, Buffer> = {};
   for (const [path, buf] of Object.entries(dir)) {
     if (!path.startsWith(BACKUP_PREFIX)) out[path] = buf;
@@ -133,7 +133,7 @@ function trimForTransport(dir: Record<string, Buffer>): Record<string, Buffer> {
  * 送出去的那份若被 `undo` 删了，就是真删（不能补回来，否则撤销无效）。
  * 最后按 `sim.py:268` 的规矩只留 10 份最新的。
  */
-function mergeBackups(before: Record<string, Buffer>, after: Record<string, Buffer>): Record<string, Buffer> {
+export function mergeBackups(before: Record<string, Buffer>, after: Record<string, Buffer>): Record<string, Buffer> {
   const merged: Record<string, Buffer> = { ...after };
   const sent = sentBackupPaths(before);
 
@@ -155,7 +155,7 @@ function mergeBackups(before: Record<string, Buffer>, after: Record<string, Buff
 }
 
 /** 送出去的那一对（json + 同名 npz）。裁剪与合并必须用同一套规则。 */
-function sentBackupPaths(dir: Record<string, Buffer>): Set<string> {
+export function sentBackupPaths(dir: Record<string, Buffer>): Set<string> {
   const out = new Set<string>();
   const newestJson = Object.keys(dir)
     .filter((p) => p.startsWith(BACKUP_PREFIX) && p.endsWith(".json"))

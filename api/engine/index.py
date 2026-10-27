@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import gzip
+import hmac
 import json
 import os
 import shutil
@@ -69,8 +70,9 @@ def _engine_env() -> dict:
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # 函数目录只读，别试图写 __pycache__
     env["PYTHONPATH"] = _python_path()
-    for key in ("DATABASE_URL", "DATABASE_URL_UNPOOLED", "APP_SECRET", "APP_PASSWORD"):
-        env.pop(key, None)  # 引擎不需要、也不该看见任何凭据
+    for key in ("DATABASE_URL", "DATABASE_URL_UNPOOLED", "APP_SECRET", "APP_PASSWORD",
+                "ENGINE_TOKEN", "CRON_SECRET"):
+        env.pop(key, None)  # 引擎不需要、也不该看见任何凭据（含本函数自己的 token）
     return env
 
 
@@ -173,7 +175,10 @@ class handler(BaseHTTPRequestHandler):
             # 没配 token：线上直接拒绝服务，本地（非 Vercel）放行
             return not os.environ.get("VERCEL")
         got = self.headers.get("authorization", "")
-        return got == "Bearer " + expected
+        # 恒定时间比较：与 src/auth/session.ts、password.ts 的口径一致。
+        # 用 `==` 比 token 会按首个不同字节短路，理论上可被计时探测，而且与本项目
+        # 别处的做法不一致。compare_digest 两边都要是 ASCII 字节串。
+        return hmac.compare_digest(got.encode("utf-8"), ("Bearer " + expected).encode("utf-8"))
 
     def _send(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
