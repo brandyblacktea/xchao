@@ -1,0 +1,371 @@
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  bigserial,
+  boolean,
+  char,
+  check,
+  index,
+  integer,
+  jsonb,
+  numeric,
+  pgTable,
+  primaryKey,
+  smallint,
+  text,
+  timestamp,
+  unique,
+  uuid,
+} from "drizzle-orm/pg-core";
+
+/**
+ * 表结构以 `spec/schema.sql` 为准，本文件是它的 Drizzle TS 版；
+ * 另外按 SPEC §5.7 补了 `provider` / `model` / `task_route` 三张 LLM 网关表。
+ *
+ * 两条原则（SPEC §5.4）：
+ * - `world_text` 是权威（Python `dumps_world` 原样文本，保留 int/float 区别）；
+ *   `world_json` 只是派生，供查询与仪表盘用，**不能反序列化回存档**。
+ * - 时间一律 `timestamptz`，存 UTC，界面按 Asia/Shanghai 显示。
+ */
+
+export const appUser = pgTable(
+  "app_user",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    email: text("email").notNull().unique(),
+    displayName: text("display_name"),
+    role: text("role").notNull().default("player"),
+    /** 白名单：现阶段登录即管理员，保留字段给日后账号隔离 */
+    allowed: boolean("allowed").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [check("app_user_role_check", sql`${t.role} in ('player','admin')`)],
+);
+
+export const save = pgTable(
+  "save",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    /** 冻结的规则版本（对应 Python 基线的 git 提交），迁移与对拍靠它认口径 */
+    rulesVersion: text("rules_version").notNull(),
+    /** 乐观锁，每次写 +1 */
+    version: bigint("version", { mode: "number" }).notNull().default(0),
+    /** 冗余自 world.auto，便于 Cron 只查需要推进的档 */
+    autoOn: boolean("auto_on").notNull().default(false),
+    /** act/open/tick/book/admin —— 空旬不可撤靠它判断 */
+    lastKind: text("last_kind"),
+    llmBudgetUsd: numeric("llm_budget_usd", { precision: 8, scale: 4 }).notNull().default("0.20"),
+    archived: boolean("archived").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("save_user_idx").on(t.userId).where(sql`${t.archived} = false`),
+    index("save_auto_idx").on(t.autoOn).where(sql`${t.autoOn} = true and ${t.archived} = false`),
+  ],
+);
+
+export const worldState = pgTable("world_state", {
+  saveId: uuid("save_id")
+    .primaryKey()
+    .references(() => save.id, { onDelete: "cascade" }),
+  turn: integer("turn").notNull(),
+  dateLabel: text("date_label").notNull(),
+  /** 权威存档文本 */
+  worldText: text("world_text").notNull(),
+  /** 派生视图，只读用途 */
+  worldJson: jsonb("world_json").notNull(),
+  /** ABM 户级状态在对象存储里的键（W1/P2） */
+  abmRef: text("abm_ref"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const snapshot = pgTable(
+  "snapshot",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    turn: integer("turn").notNull(),
+    kind: text("kind").notNull(),
+    worldText: text("world_text").notNull(),
+    abmRef: text("abm_ref"),
+    /** 该快照之后第一条 event_log.seq（撤销时作废其后） */
+    eventSeq: bigint("event_seq", { mode: "number" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("snapshot_save_idx").on(t.saveId, t.id),
+    check("snapshot_kind_check", sql`${t.kind} in ('act','open','tick','book','admin','import')`),
+  ],
+);
+
+export const eventLog = pgTable(
+  "event_log",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** 存档内序号，起居注顺序靠它 */
+    seq: bigint("seq", { mode: "number" }).notNull(),
+    turn: integer("turn").notNull(),
+    kind: text("kind").notNull(),
+    /** 起居注行原文，与 Python 逐字节一致 */
+    line: text("line").notNull(),
+    /** 完整结算 JSON */
+    res: jsonb("res"),
+    edictText: text("edict_text"),
+    actor: text("actor"),
+    report: text("report"),
+    reportSrc: text("report_src"),
+    /** 被撤销 */
+    voided: boolean("voided").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("event_log_save_seq_key").on(t.saveId, t.seq),
+    index("event_log_turn_idx").on(t.saveId, t.turn),
+    check(
+      "event_log_report_src_check",
+      sql`${t.reportSrc} is null or ${t.reportSrc} in ('model','template','none')`,
+    ),
+  ],
+);
+
+export const memorial = pgTable(
+  "memorial",
+  {
+    /** E 编号或 R 回合·类·省 */
+    id: text("id").notNull(),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    title: text("title").notNull(),
+    author: text("author").notNull(),
+    status: text("status").notNull(),
+    body: text("body"),
+    /** 拟办命令：准奏时交引擎执行 */
+    cmd: jsonb("cmd"),
+    piao: text("piao"),
+    pihong: text("pihong"),
+    /** 余旬 / 余 tick */
+    due: integer("due"),
+    mergedInto: text("merged_into"),
+    turnIn: integer("turn_in").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.saveId, t.id] }),
+    index("memorial_status_idx").on(t.saveId, t.status),
+    check(
+      "memorial_status_check",
+      sql`${t.status} in ('queued','piao','pihong','liuzhong','throne','approved','rejected','expired','merged')`,
+    ),
+  ],
+);
+
+export const inboxItem = pgTable(
+  "inbox_item",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    toName: text("to_name").notNull(),
+    /** 0 只记录 1 通知 2 会商 3 上奏 */
+    lvl: smallint("lvl").notNull(),
+    kind: text("kind").notNull(),
+    refId: text("ref_id"),
+    text: text("text").notNull(),
+    ccSilijian: boolean("cc_silijian").notNull().default(false),
+    turn: integer("turn").notNull(),
+    wokeAt: timestamp("woke_at", { withTimezone: true }),
+    readAt: timestamp("read_at", { withTimezone: true }),
+    voided: boolean("voided").notNull().default(false),
+  },
+  (t) => [
+    index("inbox_to_idx").on(t.saveId, t.toName, t.readAt),
+    check("inbox_lvl_check", sql`${t.lvl} between 0 and 3`),
+  ],
+);
+
+export const npcCard = pgTable(
+  "npc_card",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    /** 为空 = 全局默认角色卡 */
+    saveId: uuid("save_id").references(() => save.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    persona: text("persona"),
+    voice: text("voice"),
+    selfRef: text("self_ref"),
+    examples: jsonb("examples").notNull().default(sql`'[]'::jsonb`),
+    tts: boolean("tts").notNull().default(false),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [unique("npc_card_save_name_key").on(t.saveId, t.name)],
+);
+
+export const npcMemory = pgTable(
+  "npc_memory",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    turnFrom: integer("turn_from").notNull(),
+    turnTo: integer("turn_to").notNull(),
+    /** ≤300 字 */
+    summary: text("summary").notNull(),
+    voided: boolean("voided").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("npc_memory_idx").on(t.saveId, t.name, t.turnTo)],
+);
+
+export const tickRun = pgTable(
+  "tick_run",
+  {
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** `YYYY-MM-DD@早` / `@12:00` / `@19:00`（上海日期） */
+    slot: text("slot").notNull(),
+    status: text("status").notNull(),
+    turnFrom: integer("turn_from"),
+    turnTo: integer("turn_to"),
+    woke: jsonb("woke"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.saveId, t.slot] }),
+    check(
+      "tick_run_status_check",
+      sql`${t.status} in ('running','done','skip_edict','missed','error')`,
+    ),
+  ],
+);
+
+export const llmUsage = pgTable(
+  "llm_usage",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    saveId: uuid("save_id").references(() => save.id, { onDelete: "set null" }),
+    userId: uuid("user_id").references(() => appUser.id, { onDelete: "set null" }),
+    stage: text("stage").notNull(),
+    model: text("model").notNull(),
+    tokensIn: integer("tokens_in").notNull().default(0),
+    tokensOut: integer("tokens_out").notNull().default(0),
+    costUsd: numeric("cost_usd", { precision: 10, scale: 6 }).notNull().default("0"),
+    ms: integer("ms"),
+    ok: boolean("ok").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("llm_usage_day_idx").on(t.saveId, t.createdAt)],
+);
+
+export const openCache = pgTable(
+  "open_cache",
+  {
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** sha256("o1|" + 规范化旨意)[:16] */
+    key: char("key", { length: 16 }).notNull(),
+    plan: jsonb("plan").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.saveId, t.key] })],
+);
+
+export const turnSnapshot = pgTable(
+  "turn_snapshot",
+  {
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    turn: integer("turn").notNull(),
+    tc: numeric("tc", { precision: 10, scale: 1 }),
+    nt: numeric("nt", { precision: 10, scale: 1 }),
+    grain: numeric("grain", { precision: 10, scale: 1 }),
+    minxin: smallint("minxin"),
+    beilu: smallint("beilu"),
+    wokou: smallint("wokou"),
+    dang: smallint("dang"),
+    prov: jsonb("prov"),
+    fac: jsonb("fac"),
+    loy: jsonb("loy"),
+    soc: jsonb("soc"),
+    voided: boolean("voided").notNull().default(false),
+  },
+  (t) => [primaryKey({ columns: [t.saveId, t.turn] })],
+);
+
+export const idempotency = pgTable("idempotency", {
+  key: text("key").primaryKey(),
+  userId: uuid("user_id").notNull(),
+  response: jsonb("response").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ── LLM 网关（SPEC §5.7）─────────────────────────────────────────
+// 玩家自带 key：key 只以密文入库（§5.12），模型 ID 一律来自数据库，不在代码里写死。
+
+export const provider = pgTable(
+  "provider",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull().unique(),
+    /** 现只支持 openai-compatible（/v1/chat/completions 形状） */
+    kind: text("kind").notNull().default("openai-compatible"),
+    baseUrl: text("base_url").notNull(),
+    /** AES-256-GCM 密文，形如 `v1:iv:tag:密文`；永不回传浏览器、永不写日志 */
+    apiKeyEncrypted: text("api_key_encrypted"),
+    enabled: boolean("enabled").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [check("provider_kind_check", sql`${t.kind} = 'openai-compatible'`)],
+);
+
+export const model = pgTable(
+  "model",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    providerId: uuid("provider_id")
+      .notNull()
+      .references(() => provider.id, { onDelete: "cascade" }),
+    /** 服务商侧的模型 ID，如 deepseek-chat */
+    modelId: text("model_id").notNull(),
+    label: text("label"),
+    /** 能力标签：text / json_schema 等 */
+    caps: jsonb("caps").notNull().default(sql`'{}'::jsonb`),
+    contextLen: integer("context_len"),
+    priceIn: numeric("price_in", { precision: 10, scale: 6 }),
+    priceOut: numeric("price_out", { precision: 10, scale: 6 }),
+    enabled: boolean("enabled").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [unique("model_provider_model_key").on(t.providerId, t.modelId)],
+);
+
+export const taskRoute = pgTable("task_route", {
+  /** parse / open_parse / report / npc_reply / npc_zou / piao / pihong / memory_summarize / roster_compile */
+  taskKey: text("task_key").primaryKey(),
+  primaryModelId: uuid("primary_model_id").references(() => model.id, { onDelete: "set null" }),
+  fallbackModelId: uuid("fallback_model_id").references(() => model.id, { onDelete: "set null" }),
+  params: jsonb("params").notNull().default(sql`'{}'::jsonb`),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export type AppUserRow = typeof appUser.$inferSelect;
+export type SaveRow = typeof save.$inferSelect;
+export type WorldStateRow = typeof worldState.$inferSelect;
+export type EventLogRow = typeof eventLog.$inferSelect;

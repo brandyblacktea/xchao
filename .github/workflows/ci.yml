@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - "feat/**"
+      - "claude/**"
+      - "master"
+
+# 引擎对拍是合并的硬门槛：没有 IDENTICAL 就不许合（工单 §6）
+
+jobs:
+  engine:
+    name: 引擎对拍（Python）
+    runs-on: ubuntu-latest
+    steps:
+      # 目录名必须含 xchao-sim-dev：tools/regress.py:13 有硬断言，
+      # 而且 Python 3.11+ 会解析 symlink 的真实路径，软链骗不过去。
+      - uses: actions/checkout@v4
+        with:
+          path: xchao-sim-dev
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: 安装 numpy（p4_checks 与 ABM 需要）
+        working-directory: xchao-sim-dev
+        run: python3 -m pip install --upgrade pip numpy
+
+      - name: 引擎自检
+        working-directory: xchao-sim-dev
+        run: |
+          set -e
+          python3 sim.py --world /tmp/w.json init --force
+          python3 sim.py --world /tmp/w.json status
+          python3 sim.py --world /tmp/w.json act --type 拨款 --target E04 --amount 30 --actor 秦惊鸿 --note "试"
+
+      - name: 对拍 · legacy
+        working-directory: xchao-sim-dev
+        run: |
+          set -e
+          python3 tools/regress.py --turns 120 --mode legacy | tee /tmp/legacy.txt
+          grep -q "IDENTICAL" /tmp/legacy.txt
+
+      - name: 对拍 · bal
+        working-directory: xchao-sim-dev
+        run: |
+          set -e
+          python3 tools/regress.py --turns 120 --mode bal | tee /tmp/bal.txt
+          grep -q "IDENTICAL" /tmp/bal.txt
+
+      - name: 自洽检查 o1 / p4
+        working-directory: xchao-sim-dev
+        run: |
+          set -e
+          python3 tools/o1_checks.py
+          python3 tools/p4_checks.py
+
+      - name: 把对拍结果贴进 Job Summary
+        if: always()
+        run: |
+          {
+            echo "## 引擎对拍"
+            echo '```'
+            cat /tmp/legacy.txt 2>/dev/null || echo "legacy 未产出"
+            cat /tmp/bal.txt 2>/dev/null || echo "bal 未产出"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  web:
+    name: 应用（类型 / 单测 / 构建）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查
+        run: npm run typecheck
+
+      - name: 单元测试（会话四函数）
+        run: npm test
+
+      - name: 构建
+        env:
+          # 只给构建期占位值；真实值只配在 Vercel 环境变量里
+          APP_SECRET: build-time-placeholder
+        run: npm run build
