@@ -1,0 +1,18 @@
+# 部署时排除的东西：日志、临时沙盒、本地库、以及只给本地对拍用的冻结副本。
+# 引擎源码（sim.py 等）必须留在部署根，W1 的 Python 函数要 import 它们。
+pi_logs/
+pi_tasks/
+pi_usage.jsonl
+_regress/
+_smoke/
+_golden/
+.pglite/
+backup/
+ref/
+_play/
+.workbuddy-ai/
+.git/
+node_modules/
+.next/
+coverage/
+*.canvas.tsx
