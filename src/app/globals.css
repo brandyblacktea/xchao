@@ -1,0 +1,29 @@
+@import "tailwindcss";
+
+/*
+ * 配色取明代宫廷的纸、墨、金三色，避免默认蓝紫，后面接仪表盘时沿用这套变量。
+ */
+@theme {
+  --color-paper: #f4ede0;
+  --color-paper-deep: #e8dcc6;
+  --color-ink: #211a16;
+  --color-ink-soft: #5b4f45;
+  --color-gold: #a8843f;
+  --color-cinnabar: #9c2b1f;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif;
+  -webkit-font-smoothing: antialiased;
+}
