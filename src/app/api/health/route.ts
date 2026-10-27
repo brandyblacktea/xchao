@@ -11,6 +11,9 @@ export async function GET() {
     database: (process.env.DATABASE_URL ?? "").length > 0,
     databaseUnpooled: (process.env.DATABASE_URL_UNPOOLED ?? "").length > 0,
     cronSecret: (process.env.CRON_SECRET ?? "").length > 0,
+    // 引擎函数在另一个 Vercel 项目里；没配就等于下不了旨
+    engine: (process.env.ENGINE_BASE_URL ?? "").length > 0,
+    engineToken: (process.env.ENGINE_TOKEN ?? "").length > 0,
   };
 
   const ready =
@@ -19,9 +22,10 @@ export async function GET() {
   return Response.json(
     {
       ok: ready,
-      stage: "W0",
+      stage: "W1",
       environment: isProduction() ? "production" : "development",
       authDisabled: isAuthDisabled(),
+      engineTransport: (process.env.ENGINE_BASE_URL ?? "").length > 0 ? "http" : "local",
       sessionSecretSource: (process.env.APP_SECRET ?? "").length > 0 ? "env" : "dev-fallback",
       checks,
     },

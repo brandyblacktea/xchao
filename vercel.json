@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/engine/index.py": {
+      "maxDuration": 60,
+      "includeFiles": "{sim,auto,shangci,xiangbing,qi,zonghui,openedict,opennorm,socsim}.py"
+    }
+  }
+}
