@@ -1,5 +1,6 @@
 /**
  * 线上迁移：`npm run db:migrate`，并由 `vercel-build` 在每次部署时自动跑一遍。
+ * 迁移之后还会种上默认用户——那一行是库的一部分，不是本地便利，缺了「开一朝」就炸。
  *
  * 必须用直连串（`DATABASE_URL_UNPOOLED`）——Neon 的 pooler 是 transaction 模式，
  * 建表语句走不通。迁移是幂等的：drizzle 自己在库里记 `__drizzle_migrations`。
@@ -12,6 +13,8 @@
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
+
+import { seedDefaultUser } from "../src/db/bootstrap";
 
 const url = process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL;
 
@@ -26,8 +29,12 @@ if (!url) {
 
 const client = postgres(url, { max: 1 });
 try {
-  await migrate(drizzle(client), { migrationsFolder: "drizzle" });
-  console.log("迁移完成。");
+  const db = drizzle(client);
+  await migrate(db, { migrationsFolder: "drizzle" });
+  // 建表之后必须补这一行，否则「开一朝」会以 23503 外键违反失败。
+  // 这里和 scripts/db-local.ts 走同一个函数，别再各写一份（见 src/db/bootstrap.ts）。
+  await seedDefaultUser(db);
+  console.log("迁移完成，默认用户已就位。");
 } finally {
   await client.end();
 }

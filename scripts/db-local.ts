@@ -12,7 +12,7 @@ import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 
-import { DEFAULT_USER_EMAIL, DEFAULT_USER_ID, DEFAULT_USER_NAME } from "../src/auth/user";
+import { seedDefaultUser } from "../src/db/bootstrap";
 
 const dir = process.env.PGLITE_DIR ?? ".pglite";
 
@@ -21,12 +21,9 @@ const db = drizzle(client);
 
 await migrate(db, { migrationsFolder: "drizzle" });
 
-// 单用户模式：库里永远有这一行，业务外键都指向它
-await db.execute(sql`
-  insert into app_user (id, email, display_name, role, allowed)
-  values (${DEFAULT_USER_ID}::uuid, ${DEFAULT_USER_EMAIL}, ${DEFAULT_USER_NAME}, 'admin', true)
-  on conflict (id) do nothing
-`);
+// 单用户模式：库里永远有这一行，业务外键都指向它。
+// 与线上 scripts/db-migrate.ts 共用同一个函数——两边曾经只有本地种，线上没种。
+await seedDefaultUser(db);
 
 const tables = await db.execute<{ table_name: string }>(sql`
   select table_name from information_schema.tables
