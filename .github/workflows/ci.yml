@@ -195,6 +195,23 @@ jobs:
           # SKIP 必须与 PASS 分开统计（跳过不等于通过）
           grep -E "^SKIP " /tmp/w3.txt | wc -l | xargs -I{} echo "SKIP {} 条（这些没有跑过）"
 
+      # 真 Postgres 并发检查：行锁/并发递增/seq 并发。
+      # PGlite 是单连接，"并发"本来就串行，验不出行锁——所以这里起一个真的 PostgreSQL。
+      # 这也说明「行锁必须上 Neon 才能验」是个误会：Postgres 语义在本地就能验。
+      - name: 真 Postgres 并发检查（行锁 / 并发递增 / seq）
+        run: |
+          set -eo pipefail
+          sudo systemctl start postgresql || sudo pg_ctlcluster 16 main start
+          sudo -u postgres psql -c "create database xchao_ci"
+          sudo -u postgres psql -c "create user xchao with password 'xchao' superuser"
+          export DATABASE_URL="postgres://xchao:xchao@127.0.0.1:5432/xchao_ci"
+          export DATABASE_URL_UNPOOLED="$DATABASE_URL"
+          npm run db:migrate
+          npx tsx scripts/check-postgres-concurrency.ts | tee /tmp/pgconc.txt
+          grep -qE "^PASS " /tmp/pgconc.txt
+          ! grep -qE "^FAIL " /tmp/pgconc.txt
+          grep -qE "^[0-9]+/[0-9]+ 通过$" /tmp/pgconc.txt
+
       - name: 构建
         env:
           # 只给构建期占位值；真实值只配在 Vercel 环境变量里
