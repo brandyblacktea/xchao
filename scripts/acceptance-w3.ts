@@ -163,6 +163,9 @@ async function main(): Promise<void> {
   }
   check("换 APP_SECRET 后抛专门错误、提示去重填", isRightError);
 
+  // ── 五之二、W3 审阅指出的五处缺陷，逐条回归 ──
+  await reviewFixes(saveId);
+
   // ── 六、库里只有密文（明文 key 不入库）──
   {
     const db = getDb();
@@ -197,6 +200,81 @@ async function main(): Promise<void> {
 
 function eqName(name: string) {
   return eq(providerTable.name, name);
+}
+
+/**
+ * W3 审阅指出的五处缺陷，逐条回归。
+ *
+ * 这些都不是「看着不对」，是真的走一遍就坏：
+ * 1. 国势/撤销被当成空 argv 下旨 → 一律「缺少可执行的命令」；
+ * 2. 人事的位置参数被转成 act → 拼出 `act --type 户部 …`；
+ * 3. 在办进度读 `prog`/`进度`，而引擎字段是 `p` → 所有事项显示 0%；
+ * 4. 下旨后不刷新 → 界面停在旧回合；
+ * 5. `loadCourt` 不按 userId 过滤 → 归属检查缺失；
+ * 6. 起居注按行号配索引 → 一撤销就整体错位。
+ */
+async function reviewFixes(saveId: string): Promise<void> {
+  const { loadCourt } = await import("../src/app/court/[saveId]/data");
+  const { pairByText } = await import("../src/app/api/saves/[id]/annals/route");
+
+  // 1. 国势 / 撤销走对应路由，不进下旨
+  const st = await previewEdict(DEFAULT_USER_ID, saveId, "国势如何");
+  check("国势走 status 路由（不是空 argv 的 act）", st.route === "status" && st.argv?.length === 0, `route=${st.route}`);
+  const un = await previewEdict(DEFAULT_USER_ID, saveId, "收回成命");
+  check("撤销走 undo 路由", un.route === "undo", `route=${un.route}`);
+
+  // 2. 人事保留位置参数
+  const ren = await previewEdict(DEFAULT_USER_ID, saveId, "着林知夏接任户部");
+  check(
+    "人事仍走 roster 且是位置参数（不转成 act）",
+    ren.route === "roster" && ren.argv?.[0] === "roster" && ren.argv?.[1] === "replace" && !ren.argv.includes("act"),
+    `${JSON.stringify(ren.argv)}`,
+  );
+  const { fieldsToArgv } = await import("../src/ai/edict");
+  check(
+    "人事字段编辑后仍还原成位置参数",
+    JSON.stringify(fieldsToArgv({ ...(ren.fields ?? {}), new: "沈清漪" }, "roster")) ===
+      JSON.stringify(["roster", "replace", ren.fields?.["_old"], "沈清漪", "--by", ren.fields?.["by"]]),
+    `fields=${JSON.stringify(ren.fields)}`,
+  );
+
+  // 3. 在办进度读的是 p
+  const court = await loadCourt(saveId, DEFAULT_USER_ID);
+  const withProgress = (court?.active ?? []).filter((a) => a.progress > 0);
+  check(
+    "在办进度读引擎字段 p（E04 起步 20%，不应全为 0）",
+    withProgress.length > 0,
+    `${(court?.active ?? []).map((a) => `${a.id}=${a.progress}%`).join(" ")}`,
+  );
+
+  // 4. 归属检查：别人的 userId 取不到这一档
+  const other = await loadCourt(saveId, "00000000-0000-0000-0000-0000000000ff");
+  check("存档归属检查：他人 userId 取不到该档", other === null);
+
+  // 6. 起居注关联：两次下旨 → 撤销 → 再下旨
+  const L1 = "- R1 嘉靖元年正月上旬｜A";
+  const L2 = "- R2 嘉靖元年正月中旬｜B";
+  const LR = "- ↩ 撤销：第2回合 → 回到第1回合（嘉靖元年正月中旬）";
+  const L3 = "- R2 嘉靖元年正月中旬｜C";
+  const mk = (seq: number, turn: number, line: string, tag: string) => ({
+    seq,
+    turn,
+    kind: "旨意",
+    line,
+    res: { tag } as unknown,
+    edictText: null,
+    report: `报-${tag}`,
+    reportSrc: "model",
+    voided: false,
+  });
+  const items = pairByText([L1, L2, LR, L3], [mk(1, 1, L1, "A"), mk(2, 2, L2, "B"), mk(3, 2, L3, "C")]);
+  check(
+    "起居注：撤销行不串账，第四行仍是 C 而不是 B",
+    (items[2]?.res as { tag?: string } | null) === null &&
+      (items[3]?.res as { tag?: string } | undefined)?.tag === "C" &&
+      items[3]?.report === "报-C",
+    items.map((x) => (x.res as { tag?: string } | null)?.tag ?? "∅").join(","),
+  );
 }
 
 async function llmChecks(saveId: string): Promise<void> {

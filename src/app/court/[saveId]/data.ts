@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { eventLog, save, worldState } from "@/db/schema";
@@ -107,10 +107,16 @@ export async function latestSave(userId: string): Promise<SaveBrief | null> {
   return { id: r.id, name: r.name, turn: r.turn ?? 0, date: r.date ?? "", version: r.version };
 }
 
-/** 朝堂主界面需要的一切。 */
-export async function loadCourt(saveId: string): Promise<CourtData | null> {
+/** 朝堂主界面需要的一切。`userId` 用来守住存档归属（CLAUDE.md 硬性规则 4）。 */
+export async function loadCourt(saveId: string, userId: string): Promise<CourtData | null> {
   const db = getDb();
-  const [row] = await db.select().from(save).where(eq(save.id, saveId)).limit(1);
+  // 归属检查必须带上 userId：只按 id 查会让任何登录者用别处的 saveId 看别人的档
+  // （单用户模式眼下只有一个人，但这行迟早要顶住账号隔离，别留成后门）。
+  const [row] = await db
+    .select()
+    .from(save)
+    .where(and(eq(save.id, saveId), eq(save.userId, userId)))
+    .limit(1);
   if (!row) return null;
 
   const dir = await loadDir(db, saveId);
@@ -138,9 +144,11 @@ export async function loadCourt(saveId: string): Promise<CourtData | null> {
   const active: ActiveItem[] = activeRaw.map((e) => ({
     id: String(e["id"] ?? ""),
     title: String(e["t"] ?? ""),
-    progress: Number(e["prog"] ?? e["进度"] ?? 0),
-    left: typeof e["left"] === "number" ? e["left"] : undefined,
-    owner: e["who"] ?? e["主办"] ?? undefined,
+    // 引擎里进度的字段名是 `p`（见 ref/live_world.json 的 active 项），
+    // 不是 `prog` 也不是中文「进度」——读错会让所有在办事项一律显示 0%。
+    progress: Number(e["p"] ?? 0),
+    left: typeof e["due"] === "number" ? e["due"] : undefined,
+    owner: e["who"] ?? undefined,
     kind: e["k"] ?? e["src"],
   }));
 

@@ -31,6 +31,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     text?: string;
     argv?: string[];
     fields?: Record<string, string>;
+    route?: string;
     action?: Record<string, unknown>;
   };
   try {
@@ -64,7 +65,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 async function resolveArgv(
   userId: string,
   saveId: string,
-  body: { text?: string; argv?: string[]; fields?: Record<string, string>; action?: Record<string, unknown> },
+  body: {
+    text?: string;
+    argv?: string[];
+    fields?: Record<string, string>;
+    route?: string;
+    action?: Record<string, unknown>;
+  },
 ): Promise<string[]> {
   if (Array.isArray(body.argv) && body.argv.length > 0) {
     if (!body.argv.every((x) => typeof x === "string")) throw new Error("argv 必须是字符串数组");
@@ -73,8 +80,9 @@ async function resolveArgv(
     }
     return body.argv;
   }
+  // 结构化字段：必须知道 route，否则人事的位置参数会被当成 act 的旗标
   if (body.fields && typeof body.fields === "object") {
-    return fieldsToArgv(body.fields);
+    return fieldsToArgv(body.fields, body.route ?? "act");
   }
   if (body.action && typeof body.action === "object") {
     // 兼容 W1 的 `action` 形状（camelCase 字段）
@@ -84,7 +92,7 @@ async function resolveArgv(
       if (v === undefined || v === null || v === "") continue;
       fields[k] = String(v);
     }
-    return fieldsToArgv(fields);
+    return fieldsToArgv(fields, body.route ?? "act");
   }
   const text = (body.text ?? "").trim();
   if (!text) return [];

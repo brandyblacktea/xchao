@@ -28,7 +28,7 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
   const user = await requireUser("/");
   const { saveId } = await params;
 
-  const court = await loadCourt(saveId);
+  const court = await loadCourt(saveId, user.id);
   if (!court) redirect("/saves");
 
   const { tiles, pending, active, latestReport, auto } = court;

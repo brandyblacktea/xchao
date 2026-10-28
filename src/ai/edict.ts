@@ -24,6 +24,12 @@ import { badNumbers, misplaced } from "@/text/numbers";
 import { PlayError, validate } from "@/text/validate";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { hasRoute, runTask } from "@/ai/runTask";
+import {
+  OpenError,
+  parseOpen,
+  type OpenEstimate,
+  type OpenPlan,
+} from "@/ai/open-parse";
 
 import { fetchEngineMeta } from "./meta";
 
@@ -41,7 +47,7 @@ import { fetchEngineMeta } from "./meta";
  */
 
 export interface PreviewResult {
-  /** local=本地正则；model=模型解析；cache=缓存；manual=只能手填 */
+  /** local=本地正则；model=模型解析；cache=开放旨意缓存；manual=只能手填 */
   source: "local" | "model" | "cache" | "manual";
   route: string;
   argv: string[] | null;
@@ -51,6 +57,13 @@ export interface PreviewResult {
   rejectReason?: string;
   /** 模型不可用时给界面的话术 */
   degraded?: string;
+  /** 开放旨意的拆解结果与预估价（route === "open" 时） */
+  open?: {
+    plan: OpenPlan;
+    estimate: OpenEstimate;
+    retries: number;
+    cached: boolean;
+  };
   ms: number;
 }
 
@@ -77,6 +90,37 @@ export const BLANK_FIELDS: Record<string, string> = {
   src: "",
   note: "",
 };
+
+/**
+ * 开放旨意的 plan → 可编辑字段。
+ *
+ * `plan` 本身是嵌套 JSON（ops 数组），不适合摊成 `--flag` 表；这里只把**顶层的
+ * 三个可编辑项**（题名、主办、原语条数）摊出来，原语明细仍以 `_plan` 原文保存，
+ * 提交时整份 `--plan` 送回去——否则面板一编辑就会把 ops 弄丢。
+ */
+export function planToFields(plan: OpenPlan): Record<string, string> {
+  return {
+    title: plan.title ?? "",
+    actor: plan.actor ?? "",
+    ops: String(plan.ops?.length ?? 0),
+    _plan: JSON.stringify(plan),
+  };
+}
+
+/** 字段改回 plan：把编辑过的 title/actor 盖回去，ops 一律用原文（不让编辑毁掉原语）。 */
+export function fieldsToPlan(fields: Record<string, string>): OpenPlan | null {
+  const raw = fields["_plan"];
+  if (!raw) return null;
+  let plan: OpenPlan;
+  try {
+    plan = JSON.parse(raw) as OpenPlan;
+  } catch {
+    return null;
+  }
+  if (fields["title"]) plan.title = fields["title"];
+  if (fields["actor"]) plan.actor = fields["actor"];
+  return plan;
+}
 
 /** 存档 → 快路径要用的摘要。只取这条路径真正需要的键。 */
 export function worldView(w: Record<string, any>, meta: EngineMeta, groups: Record<string, string> = {}): WorldView {
@@ -133,9 +177,38 @@ const DEFAULT_GROUPS: Record<string, string> = {
   京师: "北直隶",
 };
 
-/** argv → 可编辑的结构化字段（`--flag value` 对）。 */
+/**
+ * argv → 可编辑的结构化字段。
+ *
+ * `act` 是 `--flag value` 对，直接展开；但 `roster replace 旧 新 --by …` 里的
+ * **旧/新是位置参数**，没有 flag 可挂。原先只收 `--` 开头的词，于是人事的
+ * 两个位置参数被整段丢掉——一编辑就拼不回原命令。这里按 argv[0] 分派：
+ * 位置参数一律存进 `_` 前缀的键，`fieldsToArgv` 认这几个键。
+ */
 export function argvToFields(argv: string[]): Record<string, string> {
   const out: Record<string, string> = {};
+  const head = argv[0] ?? "";
+
+  if (head === "roster") {
+    // ["roster", "replace", 旧, 新, "--by", 出处]
+    if (argv[1]) out["op"] = argv[1];
+    if (argv[2] !== undefined) out["_old"] = argv[2];
+    if (argv[3] !== undefined) out["new"] = argv[3];
+    for (let i = 4; i < argv.length; i += 1) {
+      const tok = argv[i]!;
+      if (!tok.startsWith("--")) continue;
+      const key = tok.slice(2).replace(/-/g, "_");
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        out[key] = next;
+        i += 1;
+      } else {
+        out[key] = "true";
+      }
+    }
+    return out;
+  }
+
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i]!;
     if (!tok.startsWith("--")) continue;
@@ -151,8 +224,44 @@ export function argvToFields(argv: string[]): Record<string, string> {
   return out;
 }
 
-/** 结构化字段 → argv（与 `src/engine-client/act.ts` 同序，保证种子计算口径一致）。 */
-export function fieldsToArgv(fields: Record<string, string>): string[] {
+/**
+ * 结构化字段 → argv。
+ *
+ * **不是只有 act。** 人事（`roster replace 旧 新 --by`）是位置参数，不是 `--flag value`，
+ * 把它塞进 `act` 的键顺序里就全错了（会拼出 `act --type 户部 …` 这种废命令）。
+ * 所以按 `route` 分派：
+ *   - `act`（默认）→ 走 `--flag value`，与 `src/engine-client/act.ts` 同序；
+ *   - `roster`      → 保留位置参数 `["roster", "replace", 旧, 新, "--by", 出处]`；
+ *   - `status` / `undo` → 无参数命令；
+ *   - `policy`      → `set` / `clear` / `turns`。
+ */
+export function fieldsToArgv(fields: Record<string, string>, route = "act"): string[] {
+  if (route === "roster") {
+    // 人事：位置参数不能被 `--flag` 化。`_post0` / `_post1` 存的是引擎认的原参数，
+    // 面板编辑的是 `new`（接任者）与 `post`（职掌），旧任者原样送回去。
+    const argv = ["roster", "replace", fields["_old"] ?? "", fields["new"] ?? ""];
+    if (fields["by"]) argv.push("--by", fields["by"]);
+    return argv;
+  }
+  if (route === "status" || route === "undo") return [route];
+  if (route === "open") {
+    // 开放旨意：原语明细不能从摊平的字段重建，必须用 `_plan` 原文
+    const plan = fieldsToPlan(fields);
+    if (!plan) return ["open"];
+    const argv = ["open", "--plan", JSON.stringify(plan)];
+    if (fields["note"]) argv.push("--note", fields["note"]);
+    return argv;
+  }
+  if (route === "policy") {
+    const argv = ["policy"];
+    for (const key of ["set", "clear", "turns"]) {
+      const v = fields[key];
+      if (v === undefined || v === null || v === "") continue;
+      argv.push(`--${key}`, String(v));
+    }
+    return argv;
+  }
+
   const ORDER = [
     "type",
     "target",
@@ -208,6 +317,7 @@ export async function previewEdict(
   const view = worldView(w, meta, (w["shang"]?.groups as Record<string, string>) ?? DEFAULT_GROUPS);
 
   const done = (r: Partial<PreviewResult> & Pick<PreviewResult, "source" | "route" | "argv">): PreviewResult => ({
+    // 字段要按 route 还原：人事是位置参数，不能套 act 的键序
     fields: r.argv ? argvToFields(r.argv) : null,
     ms: Date.now() - started,
     ...r,
@@ -265,7 +375,10 @@ export async function previewEdict(
     cost: e.cost,
   }));
 
-  if (!(await hasRoute("parse"))) {
+  const canParse = await hasRoute("parse").catch(() => false);
+  const canOpen = Boolean(w["open_off"] !== true) && (await hasRoute("open_parse").catch(() => false));
+
+  if (!canParse && !canOpen) {
     return {
       ...done({
         source: "manual",
@@ -279,46 +392,101 @@ export async function previewEdict(
     };
   }
 
-  try {
-    const out = await runTask({
-      taskKey: "parse",
-      system: PARSE_SYS,
-      user: parsePrompt(meta, active, edict),
-      json: true,
-      saveId,
-      userId,
-    });
-    let cmd: string;
-    let argv: string[];
+  // 4a. 五类解析
+  let fastErr: string | null = null;
+  if (canParse) {
     try {
-      const j = parseJsonWithRaw(out.text).value;
-      const v = validate(j, meta, edict, Boolean(w["abm"]));
-      cmd = v.cmd;
-      argv = v.argv;
-      if (cmd === "reject") {
-        const why = (j as Record<string, any>)["why"] ?? "旨意含糊";
-        return done({ source: "model", route: "reject", argv: null, rejectReason: String(why) });
+      const out = await runTask({
+        taskKey: "parse",
+        system: PARSE_SYS,
+        user: parsePrompt(meta, active, edict),
+        json: true,
+        saveId,
+        userId,
+      });
+      try {
+        const j = parseJsonWithRaw(out.text).value;
+        const v = validate(j, meta, edict, Boolean(w["abm"]));
+        if (v.cmd === "reject") {
+          fastErr = String((j as Record<string, any>)["why"] ?? "旨意含糊");
+        } else {
+          return done({
+            source: "model",
+            route: v.cmd,
+            argv: v.argv,
+            estimate: { dc: null, note: "预估以提交后的结算为准（同旨同种子结果不变）" },
+          });
+        }
+      } catch (err) {
+        fastErr = err instanceof PlayError ? err.message : err instanceof Error ? err.message : String(err);
       }
     } catch (err) {
-      const msg = err instanceof PlayError ? err.message : err instanceof Error ? err.message : String(err);
-      return done({ source: "model", route: "reject", argv: null, rejectReason: msg });
+      if (!canOpen) {
+        return {
+          ...done({
+            source: "manual",
+            route: "act",
+            argv: null,
+            degraded:
+              err instanceof ModelUnavailableError
+                ? "钦天监推演未成：可手填下面的结构化字段"
+                : "解析出错：可手填下面的结构化字段",
+          }),
+          fields: { ...BLANK_FIELDS, note: edict },
+        };
+      }
     }
-    return done({
-      source: "model",
-      route: cmd,
-      argv,
-      estimate: { dc: null, note: "预估以提交后的结算为准（同旨同种子结果不变）" },
-    });
-  } catch (err) {
-    const degraded =
-      err instanceof ModelUnavailableError
-        ? "钦天监推演未成：可手填下面的结构化字段"
-        : "解析出错：可手填下面的结构化字段";
-    return {
-      ...done({ source: "manual", route: "act", argv: null, degraded }),
-      fields: { ...BLANK_FIELDS, note: edict },
-    };
   }
+
+  // 4b. 五类不行 → 开放旨意（SPEC §4.3 第 1 步、§2.12）
+  if (canOpen) {
+    try {
+      const r = await parseOpen({ saveId, userId, edict, world: w });
+      return done({
+        source: r.cached ? "cache" : "model",
+        route: "open",
+        // 提交时以结构化 plan 走 open，不再调模型
+        argv: ["open", "--plan", JSON.stringify(r.plan), "--note", edict],
+        fields: planToFields(r.plan),
+        open: {
+          plan: r.plan,
+          estimate: r.estimate,
+          retries: r.retries,
+          cached: r.cached,
+        },
+        estimate: {
+          dc: r.estimate.dc,
+          note: `预估 DC${r.estimate.dc}（${Object.entries(r.estimate.dc_parts)
+            .map(([k, v]) => `${k}+${v}`)
+            .join("、")}）；代价 ${r.estimate.cost}、收益 ${r.estimate.benefit}${
+            r.estimate.factor !== 1 ? `，折 ${r.estimate.factor}` : ""
+          }${r.estimate.pays.length ? `；首付 ${r.estimate.pays.map(([s, a]) => `${s}${a}`).join("、")}` : ""}。同旨同种子，结果不会因重下而变。`,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof ModelUnavailableError) {
+        return {
+          ...done({ source: "manual", route: "act", argv: null, degraded: `钦天监推演未成：可手填。` }),
+          fields: { ...BLANK_FIELDS, note: edict },
+        };
+      }
+      return done({
+        source: "model",
+        route: "open",
+        argv: null,
+        rejectReason: msg,
+        estimate: { dc: null, note: fastErr ? `五类未成：${fastErr}` : "" },
+      });
+    }
+  }
+
+  return done({
+    source: "model",
+    route: "reject",
+    argv: null,
+    rejectReason: fastErr ?? "旨意未能解析（开放旨意也关着）",
+  });
 }
 
 /**

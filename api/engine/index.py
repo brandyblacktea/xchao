@@ -174,12 +174,104 @@ def meta_op(payload: dict) -> dict:
     }
 
 
+def open_op(payload: dict) -> dict:
+    """开放旨意的纯计算：提示词、校验/定价、缓存键（W3）。
+
+    为什么这些不搬去 TS：`openedict.py` 的 `validate` / `cards` / `price` 是**价目表与
+    规矩**本身（档位→数值、守恒折减、6 旬递减、事项上限），搬一份就等于给同一套平衡
+    留了两个源。TS 只负责「调模型、按 hint 重试、把缓存放进存档目录」。
+
+    三条子操作：
+
+        {"open_op": "prompt",    "edict": "…", "hint": "", "world": {...}}
+          → {"sys": OPEN_SYS, "prompt": "…"}
+
+        {"open_op": "check",     "edict": "…", "plan": {...}, "world": {...}}
+          → {"ok": true,  "estimate": {cost, benefit, factor, verdict, dc, dc_parts, pays, …}}
+          → {"ok": false, "error": "此旨只有好处而无任何代价…", "fatal": bool}
+
+        {"open_op": "cache_key", "edict": "…"}
+          → {"key": "a1b2…", "norm": "开海许浙闽通商"}
+
+    **缓存键必须在这里算。** 它用的是 `opennorm.normalize_edict`（不是 `play.normalize`）；
+    TS 若自己规范化，同一句话会算出两个键、落进两个缓存槽，重下就重复扣钱。
+
+    `world` 由调用方直接传（只读）。这些子操作不写档、不起子进程、不调模型。
+    """
+    started = time.time()
+    op = payload.get("open_op")
+    if op not in ("prompt", "check", "cache_key"):
+        return {"code": 2, "stderr": "未知的 open_op：%r（只认 prompt / check / cache_key）" % (op,),
+                "ms": 0}
+
+    sys.path.insert(0, APP_DIR)
+    try:
+        import openedict as om  # noqa: PLC0415
+        import sim  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "导入 openedict/sim 失败：%r" % (exc,), "ms": 0}
+
+    edict = payload.get("edict") or ""
+
+    if op == "cache_key":
+        try:
+            return {"code": 0, "stderr": "", "key": om.cache_key(edict), "norm": om.norm(edict),
+                    "ms": int((time.time() - started) * 1000)}
+        except Exception as exc:  # noqa: BLE001
+            return {"code": 1, "stderr": "算缓存键失败：%r" % (exc,), "ms": 0}
+
+    w = payload.get("world") or {}
+    if not isinstance(w, dict) or "active" not in w:
+        return {"code": 2, "stderr": "world 不合法（至少要含 active）", "ms": 0}
+
+    if op == "prompt":
+        try:
+            return {
+                "code": 0, "stderr": "",
+                "sys": om.OPEN_SYS,
+                "prompt": om.open_prompt(sim, w, edict, payload.get("hint") or ""),
+                "ms": int((time.time() - started) * 1000),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"code": 1, "stderr": "生成开放提示词失败：%r" % (exc,), "ms": 0}
+
+    # check：validate → cards → price，与 play.open_parse 同序
+    plan = payload.get("plan")
+    if not isinstance(plan, dict):
+        return {"code": 2, "stderr": "plan 必须是对象", "ms": 0}
+    try:
+        P = om.validate(sim, w, plan, edict)
+        om.cards(w, P)
+        pr = om.price(sim, w, P)
+    except om.OpenError as exc:
+        msg = str(exc)
+        # 与 play.open_parse 同一条判别：规矩性拒办不再重拆
+        fatal = any(x in msg for x in ("白得之利", "至多", "已在办", "总会账本铁律"))
+        return {"code": 3, "stderr": "", "ok": False, "error": msg, "fatal": fatal,
+                "ms": int((time.time() - started) * 1000)}
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "校验异常：%r" % (exc,), "ms": 0}
+
+    return {
+        "code": 0, "stderr": "", "ok": True,
+        "estimate": {
+            "cost": pr["cost"], "benefit": pr["benefit"], "factor": pr["factor"],
+            "verdict": pr["verdict"], "dc": pr["dc"], "dc_parts": pr["dc_parts"],
+            "pays": pr["pays"], "hurt": pr["hurt"], "repeat": pr.get("repeat", 0),
+        },
+        "projectCount": len(P["projects"]), "decreeCount": len(P["decrees"]),
+        "ms": int((time.time() - started) * 1000),
+    }
+
+
 def run(payload: dict) -> dict:
     """跑一次引擎：目录进 → CLI → 目录出。纯函数，不碰网络与数据库。"""
     if payload.get("text_op"):
         return text_op(payload)
     if payload.get("meta_op"):
         return meta_op(payload)
+    if payload.get("open_op"):
+        return open_op(payload)
 
     argv = payload.get("argv") or []
     if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):

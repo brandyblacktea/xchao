@@ -10,9 +10,9 @@ import { loadCourt } from "../data";
 export const dynamic = "force-dynamic";
 
 export default async function AnnalsPage({ params }: { params: Promise<{ saveId: string }> }) {
-  await requireUser("/");
+  const user = await requireUser("/");
   const { saveId } = await params;
-  const court = await loadCourt(saveId);
+  const court = await loadCourt(saveId, user.id);
   if (!court) redirect("/saves");
 
   return (
