@@ -49,7 +49,7 @@ export interface EngineMeta {
   /** 引擎默认名册的完整只读归属；不包含虚构的任职起回合。 */
   rosterDefaults?: { name: string; post: string; fac: string; org: string; fen: string; since?: number; by?: string }[];
   /** 流程参数表（`auto.CFG_SPEC`）：默认值/上下限/说明。F04 越界校验的唯一来源。 */
-  cfgSpec?: { name: string; default: unknown; min: number | null; max: number | null; doc: string }[];
+  cfgSpec?: { name: string; default: unknown; min: number | null; max: number | null; doc: string; type?: "int" | "float" | "list" | "dict" | "str" | "bool" }[];
   /** 事件路由初值（`auto.ROUTE0`）：判断某个路由类目是否已存在。 */
   route0?: Record<string, Record<string, unknown>>;
   /** 存档是否有 xiang 键 */

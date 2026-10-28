@@ -124,6 +124,7 @@ interface CfgSpecEntry {
   min: number | null;
   max: number | null;
   doc: string;
+  type?: "int" | "float" | "list" | "dict" | "str" | "bool";
 }
 
 function cfgSpecOf(ctx: ValidationContext): Map<string, CfgSpecEntry> {
@@ -255,7 +256,10 @@ function checkNumeric(field: AuthorityField, value: unknown, spec: CfgSpecEntry 
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new ChangeValidationError(`${field} 必须是数值`);
   }
-  if (typeof spec.default === "number" && Number.isInteger(spec.default) && !Number.isInteger(value)) {
+  const wantsInteger = spec.type
+    ? spec.type === "int"
+    : typeof spec.default === "number" && Number.isInteger(spec.default);
+  if (wantsInteger && !Number.isInteger(value)) {
     throw new ChangeValidationError(`${field} 必须是整数`);
   }
   if (spec.min !== null && spec.min !== undefined && value < spec.min) {

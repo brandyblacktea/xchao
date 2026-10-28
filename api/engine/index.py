@@ -175,8 +175,23 @@ def meta_op(payload: dict) -> dict:
         for n, (p, f) in ((n, sim.ROSTER_FIX.get(n, pf)) for n, pf in sim.ROSTER.items())
     ]
     # 流程参数的默认值/上下限也由引擎吐，TS 不抄一份——F04 的越界校验要用。
+    def _cfg_type(value):
+        # JSON 会把 10.0 与 10 都写成数字；显式带类型，TS 才知道该不该要求整数。
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, int):
+            return "int"
+        if isinstance(value, float):
+            return "float"
+        if isinstance(value, list):
+            return "list"
+        if isinstance(value, dict):
+            return "dict"
+        return "str"
+
     cfg_spec = [
-        {"name": k, "default": v[0], "min": v[1], "max": v[2], "doc": v[3]}
+        {"name": k, "default": v[0], "min": v[1], "max": v[2], "doc": v[3],
+         "type": _cfg_type(v[0])}
         for k, v in auto_engine.CFG_SPEC.items()
     ]
     return {

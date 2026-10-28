@@ -33,7 +33,7 @@ const meta = {
   cfgSpec: [
     { name: "liuzhong_turns", default: 2, min: 1, max: 36, doc: "留中几旬" },
     { name: "hui_max", default: 3, min: 2, max: 6, doc: "会商人数" },
-    { name: "duty_item", default: 10, min: 0, max: 100, doc: "每条上限" },
+    { name: "duty_item", default: 10.0, min: 0, max: 100, doc: "每条上限", type: "float" as const },
     { name: "piao_posts", default: ["首辅·内阁"], min: null, max: null, doc: "可票拟职务" },
     { name: "unit_heads", default: {}, min: null, max: null, doc: "首长" },
     { name: "nobot_posts", default: [], min: null, max: null, doc: "不叫醒" },
@@ -61,6 +61,10 @@ describe("数值范围来自 CFG_SPEC", () => {
     expect(() => validate([setAuthority("hui_max", 99)])).toThrow(/不能大于 6/);
     expect(() => validate([setAuthority("liuzhong_turns", "2")])).toThrow(ChangeValidationError);
     expect(() => validate([setAuthority("liuzhong_turns", 2.5)])).toThrow(/整数/);
+  });
+
+  it("引擎标为 float 的额度允许小数（duty_item 10.5）", () => {
+    expect(() => validate([setAuthority("duty_item", 10.5)])).not.toThrow();
   });
 
   it("边界值本身允许（1 与 36）", () => {
