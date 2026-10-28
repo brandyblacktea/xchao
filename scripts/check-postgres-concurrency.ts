@@ -136,7 +136,13 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  console.log(`库：${process.env.DATABASE_URL.replace(/:[^:@/]+@/, ":***@")}\n`);
+  // 本脚本会写入测试存档，只允许本机测试库，避免误用部署环境的连接串。
+  const host = new URL(process.env.DATABASE_URL).hostname;
+  if (!["localhost", "127.0.0.1", "[::1]", "::1"].includes(host)) {
+    console.error("拒绝对非本机数据库写入并发测试数据，请配置独立本地 PostgreSQL。");
+    process.exit(1);
+  }
+  console.log("库：独立本机 PostgreSQL（不输出连接凭证）\n");
   await checkRowLock();
   await checkConcurrentIncrement();
   await checkSeqConcurrency();
