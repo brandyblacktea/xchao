@@ -158,7 +158,16 @@ def meta_op(payload: dict) -> dict:
          "turns": e.get("turns", 0), "doc": e.get("doc", "")}
         for e in sim.EDICTS if e["cat"] == "政令"
     ]
-    roster = {n: v[0] for n, v in sim.roster_map(None).items()}
+    # 旧提示词契约保持不变；组织页单独读取引擎预设的归属/分管，浏览不物化存档。
+    roster_pairs = sim.roster_map(None)
+    roster = {n: v[0] for n, v in roster_pairs.items()}
+    roster_facs = {n: v[1] for n, v in roster_pairs.items()}
+    roster_defaults = [
+        {"name": n, "post": p, "fac": f,
+         "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
+         "fen": sim.ROSTER_META.get(n, ("朝廷", p))[1]}
+        for n, (p, f) in roster_pairs.items()
+    ]
     return {
         "code": 0,
         "stderr": "",
@@ -168,6 +177,9 @@ def meta_op(payload: dict) -> dict:
             "types": list(sim.TYPES),
             "provs": list(sim.PROVS),
             "roster": roster,
+            # 新增：派系。旧档没有存档名册时，网页端靠它兜底组织视图的派系显示。
+            "rosterFacs": roster_facs,
+            "rosterDefaults": roster_defaults,
             "policies": policies,
         },
         "ms": int((time.time() - started) * 1000),

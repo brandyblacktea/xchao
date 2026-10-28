@@ -23,7 +23,12 @@ interface RawMeta {
   edicts: { name: string; doc: string }[];
   types: string[];
   provs: string[];
+  /** 名册：姓名 → 职务（`meta.roster` 的契约，`text_diff.py` 有断言盯着） */
   roster: Record<string, string>;
+  /** 默认名册派系，独立字段保持旧提示词名册契约。 */
+  rosterFacs?: Record<string, string>;
+  /** 引擎默认名册的完整只读归属；不包含虚构的任职起回合。 */
+  rosterDefaults?: { name: string; post: string; fac: string; org: string; fen: string }[];
   policies: { name: string; provs: string[]; rng: [number, number]; turns: number; doc: string }[];
 }
 
@@ -88,6 +93,8 @@ export async function fetchEngineMeta(force = false): Promise<EngineMeta> {
     types: raw.types,
     provs: raw.provs,
     roster: raw.roster,
+    rosterFacs: raw.rosterFacs,
+    rosterDefaults: raw.rosterDefaults,
     hasXiang: false, // 存档相关，由调用方按档覆盖
     abm: false,
     policies: raw.policies,
