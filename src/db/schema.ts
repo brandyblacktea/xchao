@@ -356,8 +356,17 @@ export const provider = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     name: text("name").notNull().unique(),
-    /** 现只支持 openai-compatible（/v1/chat/completions 形状） */
+    /** 通信协议。目前只有 openai-compatible（/v1/chat/completions 形状） */
     kind: text("kind").notNull().default("openai-compatible"),
+    /**
+     * 供应商品牌标识（SPEC §5.7「供应商品牌与通信协议分别记录」）：
+     * `openai` / `deepseek` / `google` / `xai` / … ；自定义或老数据为空。
+     * 见 `src/ai/presets.ts`。
+     *
+     * 为什么单独一列：`kind` 是协议（全是 openai-compatible），品牌是另一回事。
+     * 把 Grok 写进 kind 是错的，而 `name` 是玩家可改的显示名且唯一，不能当品牌用。
+     */
+    preset: text("preset"),
     baseUrl: text("base_url").notNull(),
     /** AES-256-GCM 密文，形如 `v1:iv:tag:密文`；永不回传浏览器、永不写日志 */
     apiKeyEncrypted: text("api_key_encrypted"),

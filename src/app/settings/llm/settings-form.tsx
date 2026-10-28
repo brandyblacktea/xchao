@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 
+import { PRESETS, listSummary, presetByKey, switchPreset } from "@/ai/presets";
+
 /**
  * 模型设置（SPEC §5.7 引导流程）。
  *
@@ -50,10 +52,17 @@ interface Config {
   appSecretSet: boolean;
 }
 
+/**
+ * 任务显示名。**聊天与回奏必须分开标注**（SPEC §5.7、需求对照 R04）：
+ * `npc_chat` 是玩家主动找某人说话，`npc_reply` 是剧情事件里的应答，
+ * 两者的选型诉求不同（聊天要像那个人，回奏要在事件里接得上）。
+ */
 const TASK_LABEL: Record<string, string> = {
   parse: "解析旨意",
   report: "写旬报",
   open_parse: "开放旨意拆解",
+  npc_chat: "角色对话（玩家找角色聊天）",
+  npc_reply: "角色回奏（剧情中的应答）",
 };
 
 export function LlmSettings() {
@@ -67,6 +76,43 @@ export function LlmSettings() {
   const [probedFor, setProbedFor] = useState<string | null>(null);
   const [probed, setProbed] = useState<string[] | null>(null);
   const [pickedModel, setPickedModel] = useState("");
+
+  /** 当前选中的供应商预设（R02）。'' 表示还没选 */
+  const [presetKey, setPresetKey] = useState("");
+
+  /** 已登记模型列表的折叠（R03）。默认展开 */
+  const [showRegistered, setShowRegistered] = useState(true);
+  /** 探测结果列表的折叠（R03）。默认收起——可能上百条 */
+  const [showProbed, setShowProbed] = useState(false);
+
+  /**
+   * 换供应商：地址跟着换，**key 与上次探测结果必须清掉**
+   * （R02 验收：「切换不能带入上一个供应商的 key 或过期探测结果」）。
+   *
+   * 逻辑走 `switchPreset` 纯函数（已单测），这里只负责把 state 铺开。
+   */
+  function applyPreset(nextKey: string): void {
+    const next = switchPreset(
+      {
+        preset: presetKey,
+        name,
+        baseUrl,
+        apiKey,
+        probed,
+        probedFor,
+        pickedModel,
+      },
+      nextKey,
+    );
+    setPresetKey(next.preset);
+    setName(next.name);
+    setBaseUrl(next.baseUrl);
+    setApiKey(next.apiKey);
+    setProbed(next.probed);
+    setProbedFor(next.probedFor);
+    setPickedModel(next.pickedModel);
+    setShowProbed(false);
+  }
 
   const reload = useCallback(async (): Promise<void> => {
     const res = await fetch("/api/llm");
@@ -113,7 +159,7 @@ export function LlmSettings() {
   }
 
   async function saveProvider(): Promise<void> {
-    const data = await post({ op: "provider", name, baseUrl, apiKey }, "provider");
+    const data = await post({ op: "provider", name, baseUrl, apiKey, preset: presetKey }, "provider");
     if (data) {
       setMsg({ kind: "ok", text: "服务商已保存（key 只以密文入库，此后只显示末四位）" });
       setApiKey("");
@@ -182,8 +228,30 @@ export function LlmSettings() {
       <section>
         <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">一、添加服务商</h2>
         <p className="mt-1 text-xs text-[var(--color-ink-soft)]">
-          现只支持 openai-compatible（/v1/chat/completions 形状）：DeepSeek、月之暗面、智谱、硅基流动、OpenRouter、OpenAI 本家通用。
+          先选供应商（品牌），再填 key。现只支持 openai-compatible 协议
+          （/v1/chat/completions 形状）；Google（Gemini）走它的官方兼容入口。
         </p>
+
+        {/* R02：供应商下拉。选中即回填地址，并清掉上一家的 key 与探测结果 */}
+        <label className="mt-3 block">
+          <span className="text-xs text-[var(--color-ink-soft)]">供应商</span>
+          <select
+            value={presetKey}
+            onChange={(e) => applyPreset(e.target.value)}
+            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm outline-none focus:border-[var(--color-gold)]"
+          >
+            <option value="">（选择供应商）</option>
+            {PRESETS.map((p) => (
+              <option key={p.key} value={p.key}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        {presetByKey(presetKey)?.note && (
+          <p className="mt-1 text-xs text-[var(--color-ink-soft)]">{presetByKey(presetKey)!.note}</p>
+        )}
+
         <div className="mt-3 grid gap-2 sm:grid-cols-3">
           <label className="block">
             <span className="text-xs text-[var(--color-ink-soft)]">名字</span>
@@ -195,7 +263,7 @@ export function LlmSettings() {
             />
           </label>
           <label className="block">
-            <span className="text-xs text-[var(--color-ink-soft)]">base_url</span>
+            <span className="text-xs text-[var(--color-ink-soft)]">base_url（可改）</span>
             <input
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
@@ -215,6 +283,13 @@ export function LlmSettings() {
             />
           </label>
         </div>
+        {baseUrl && (
+          <p className="mt-1 text-xs text-[var(--color-ink-soft)]">
+            实际请求：{baseUrl.replace(/\/+$/, "")}
+            {/\/(?:v\d+(?:beta|alpha)?|openai)$/i.test(baseUrl.replace(/\/+$/, "")) ? "" : "/v1"}
+            /chat/completions
+          </p>
+        )}
         <div className="mt-2 flex flex-wrap gap-2">
           <button
             type="button"
@@ -236,23 +311,38 @@ export function LlmSettings() {
 
         {probed && probedFor === null && (
           <div className="mt-3 border border-[var(--color-gold)]/30 p-3">
-            <p className="text-xs text-[var(--color-ink-soft)]">该商报告的模型（先保存服务商，再登记模型）：</p>
-            <div className="mt-1 flex flex-wrap gap-1">
-              {probed.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setPickedModel(m)}
-                  className={`border px-2 py-0.5 text-xs ${
-                    pickedModel === m
-                      ? "border-[var(--color-gold)] text-[var(--color-gold)]"
-                      : "border-[var(--color-ink-soft)]/30"
-                  }`}
-                >
-                  {m}
-                </button>
-              ))}
-            </div>
+            {/* R03：探测结果默认收起（可能上百条），收起不丢已选模型 */}
+            <button
+              type="button"
+              onClick={() => setShowProbed((v) => !v)}
+              className="flex w-full items-baseline justify-between gap-2 text-left text-xs text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"
+            >
+              <span>该商报告的模型（先保存服务商，再登记模型）</span>
+              <span>
+                {listSummary(probed.length, pickedModel)} {showProbed ? "▾ 收起" : "▸ 展开"}
+              </span>
+            </button>
+            {showProbed && (
+              <div className="mt-2 flex flex-wrap gap-1">
+                {probed.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setPickedModel(m)}
+                    className={`border px-2 py-0.5 text-xs ${
+                      pickedModel === m
+                        ? "border-[var(--color-gold)] text-[var(--color-gold)]"
+                        : "border-[var(--color-ink-soft)]/30"
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            )}
+            {!showProbed && pickedModel && (
+              <p className="mt-1 text-xs text-[var(--color-gold)]">已选：{pickedModel}</p>
+            )}
           </div>
         )}
       </section>
@@ -290,23 +380,38 @@ export function LlmSettings() {
 
                 {probed && probedFor === p.id && (
                   <div className="mt-3">
-                    <p className="text-xs text-[var(--color-ink-soft)]">该商报告的模型（选一个）：</p>
-                    <div className="mt-1 flex flex-wrap gap-1">
-                      {probed.map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => setPickedModel(m)}
-                          className={`border px-2 py-0.5 text-xs ${
-                            pickedModel === m
-                              ? "border-[var(--color-gold)] text-[var(--color-gold)]"
-                              : "border-[var(--color-ink-soft)]/30"
-                          }`}
-                        >
-                          {m}
-                        </button>
-                      ))}
-                    </div>
+                    {/* R03：同样默认收起，收起后「登记/测回话」仍可用（选中的模型还在） */}
+                    <button
+                      type="button"
+                      onClick={() => setShowProbed((v) => !v)}
+                      className="flex w-full items-baseline justify-between gap-2 text-left text-xs text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"
+                    >
+                      <span>该商报告的模型（选一个）</span>
+                      <span>
+                        {listSummary(probed.length, pickedModel)} {showProbed ? "▾ 收起" : "▸ 展开"}
+                      </span>
+                    </button>
+                    {showProbed && (
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {probed.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setPickedModel(m)}
+                            className={`border px-2 py-0.5 text-xs ${
+                              pickedModel === m
+                                ? "border-[var(--color-gold)] text-[var(--color-gold)]"
+                                : "border-[var(--color-ink-soft)]/30"
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {!showProbed && pickedModel && (
+                      <p className="mt-1 text-xs text-[var(--color-gold)]">已选：{pickedModel}</p>
+                    )}
                     <div className="mt-2 flex flex-wrap gap-2">
                       <button
                         type="button"
@@ -365,19 +470,34 @@ export function LlmSettings() {
           </tbody>
         </table>
 
+        {/* R03：已登记模型列表可收起（默认展开）。收起只隐藏按钮，不动 task_route */}
         {cfg.models.length > 0 && (
-          <div className="mt-3 flex flex-wrap gap-2">
-            {cfg.models.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => void routeAll(m.id)}
-                disabled={busy !== null}
-                className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs hover:border-[var(--color-gold)] disabled:opacity-40"
-              >
-                一键把文本类任务全指向 {m.label ?? m.modelId}
-              </button>
-            ))}
+          <div className="mt-3">
+            <button
+              type="button"
+              onClick={() => setShowRegistered((v) => !v)}
+              className="flex w-full items-baseline justify-between gap-2 text-left text-xs text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"
+            >
+              <span>已登记模型（可一键把任务指向它）</span>
+              <span>
+                共 {cfg.models.length} 个 {showRegistered ? "▾ 收起" : "▸ 展开"}
+              </span>
+            </button>
+            {showRegistered && (
+              <div className="mt-2 flex flex-wrap gap-2">
+                {cfg.models.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => void routeAll(m.id)}
+                    disabled={busy !== null}
+                    className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs hover:border-[var(--color-gold)] disabled:opacity-40"
+                  >
+                    一键把文本类任务全指向 {m.label ?? m.modelId}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </section>

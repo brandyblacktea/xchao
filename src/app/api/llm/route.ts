@@ -6,6 +6,7 @@ import { KeyConfigError, KeyDecryptError, decryptKey, encryptKey, maskedFromStor
 import { listModels, chat, ModelUnavailableError } from "@/ai/openai-compatible";
 import { apiUser, fail, ok } from "@/lib/api";
 import { TASK_KEYS } from "@/ai/runTask";
+import { presetByKey } from "@/ai/presets";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -43,6 +44,8 @@ export async function GET() {
       id: p.id,
       name: p.name,
       kind: p.kind,
+      /** 供应商品牌标识（google / xai / …），自定义为空 */
+      preset: p.preset,
       baseUrl: p.baseUrl,
       enabled: p.enabled,
       hasKey: Boolean(p.apiKeyEncrypted),
@@ -91,8 +94,12 @@ export async function POST(request: Request) {
         if (!name) return fail(2, "服务商要有个名字", 400);
         if (!/^https?:\/\//.test(baseUrl)) return fail(2, "base_url 要以 http(s):// 开头", 400);
 
+        // 品牌标识（SPEC §5.7：品牌与协议分开记）。空串视为自定义，存 null。
+        const preset = typeof body.preset === "string" && body.preset.trim() ? body.preset.trim() : null;
+        if (preset && !presetByKey(preset)) return fail(2, `不认识的供应商预设：${preset}`, 400);
+
         const key = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-        const patch: Record<string, unknown> = { name, baseUrl, kind: "openai-compatible" };
+        const patch: Record<string, unknown> = { name, baseUrl, kind: "openai-compatible", preset };
         if (key) {
           // 只有真正填了新 key 才覆盖；留空表示"不改"
           patch.apiKeyEncrypted = encryptKey(key, secret());
