@@ -64,8 +64,12 @@ jobs:
       - name: 金标 · 生成并对拍（种子 1–20 × 120 旬 × legacy/bal）
         working-directory: xchao-sim-dev
         run: |
-          set -e
+          # pipefail 必须显式开：Actions 默认 shell 是 `bash -e`（不带 pipefail），
+          # `cmd | tee` 的退出码取 tee，对拍失败会被吃掉、CI 报绿。
+          # 再跟一条 grep 兜底，与上面两条老对拍步骤同一口径。
+          set -eo pipefail
           python3 tools/golden/gen.py --gen --check --seeds 1-20 --turns 120 | tee /tmp/golden.txt
+          grep -q "全部 IDENTICAL" /tmp/golden.txt
 
       - name: 把对拍结果贴进 Job Summary
         if: always()
@@ -104,7 +108,8 @@ jobs:
       - name: 模块套件接线
         working-directory: xchao-sim-dev
         run: |
-          set -e
+          # 同上：不开 pipefail 的话，底本到位后套件真 FAIL 了也会报绿。
+          set -eo pipefail
           python3 tools/golden/suite_runner.py | tee /tmp/suites.txt
 
       - name: 把套件结果贴进 Job Summary
