@@ -146,7 +146,6 @@ export function EdictPanel({ saveId, onDone }: { saveId: string; onDone?: () => 
   }
 
   const canSubmit = Boolean(preview?.argv || fields);
-
   return (
     <section className="border border-[var(--color-gold)]/40 bg-[var(--color-paper-deep)]/30 p-4">
       <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">下旨</h2>

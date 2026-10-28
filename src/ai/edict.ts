@@ -68,6 +68,16 @@ export interface SubmitResult {
   dirtyOnError?: boolean;
 }
 
+/** 手动表单的空白模板：降级时总得给出可填的字段，否则提示「在下面手填」而下面什么都没有。 */
+export const BLANK_FIELDS: Record<string, string> = {
+  type: "拨款",
+  target: "",
+  amount: "",
+  actor: "",
+  src: "",
+  note: "",
+};
+
 /** 存档 → 快路径要用的摘要。只取这条路径真正需要的键。 */
 export function worldView(w: Record<string, any>, meta: EngineMeta, groups: Record<string, string> = {}): WorldView {
   const roster = (w["roster"] as { name: string; post: string }[] | undefined) ?? null;
@@ -256,12 +266,17 @@ export async function previewEdict(
   }));
 
   if (!(await hasRoute("parse"))) {
-    return done({
-      source: "manual",
-      route: "act",
-      argv: null,
-      degraded: "还没配模型，只能在下面手填结构化字段（本地快路径仍可用）",
-    });
+    return {
+      ...done({
+        source: "manual",
+        route: "act",
+        argv: null,
+        degraded: "还没配模型：可手填下面的结构化字段（本地快路径仍然可用）",
+      }),
+      // 手填必须有东西可填：给一张空白表，类型先填最常见的「拨款」。
+      // 否则提示写着「在下面手填」、下面却什么都没有，玩家直接堵死。
+      fields: { ...BLANK_FIELDS, note: edict },
+    };
   }
 
   try {
@@ -297,9 +312,12 @@ export async function previewEdict(
   } catch (err) {
     const degraded =
       err instanceof ModelUnavailableError
-        ? "钦天监推演未成，可在下面手填结构化字段再下旨"
-        : "解析出错，可手填";
-    return done({ source: "manual", route: "act", argv: null, degraded });
+        ? "钦天监推演未成：可手填下面的结构化字段"
+        : "解析出错：可手填下面的结构化字段";
+    return {
+      ...done({ source: "manual", route: "act", argv: null, degraded }),
+      fields: { ...BLANK_FIELDS, note: edict },
+    };
   }
 }
 

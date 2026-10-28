@@ -85,6 +85,13 @@ async function main(): Promise<void> {
     degraded.source === "manual" && Boolean(degraded.degraded),
     `source=${degraded.source} degraded=${degraded.degraded?.slice(0, 40) ?? ""}`,
   );
+  // 回归：降级时必须真的给出可填的字段。曾经提示写「在下面手填」而 fields 是 null，
+  // 界面既不显示表单也不报错，玩家直接堵死（目视核对时发现的）。
+  check(
+    "降级时给出可填的结构化字段（不能只说「在下面手填」却不给表单）",
+    Boolean(degraded.fields) && Object.keys(degraded.fields ?? {}).length > 0,
+    `fields=${JSON.stringify(degraded.fields ?? null)}`,
+  );
 
   // ── 二、手动表单可完整下旨（无 key 也能推进）──
   const manualArgv = fieldsToArgv({
