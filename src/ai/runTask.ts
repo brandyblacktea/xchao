@@ -55,11 +55,54 @@ function appSecret(): string {
   return process.env.APP_SECRET ?? "";
 }
 
+/**
+ * 一条路由的解析结果。
+ *
+ * `keyBroken` 记录「这条路上的 provider 存在、但 key 解不开」——**不能直接抛**：
+ * 主 provider 换过 APP_SECRET 就把整条任务打断，备用模型明明可以用却永远轮不上，
+ * 「主失败了自动切备用」这条降级链等于没有。所以降级为 null 继续往下走，
+ * 但把这个原因带出去，让调用方在**全都不可用**时给对人话（「去重填 API key」
+ * 而不是「模型出错」）。
+ */
+interface ResolveResult {
+  primary: Resolved | null;
+  fallback: Resolved | null;
+  /** 有 provider 但 key 解不开时的原始错误（优先报这个原因） */
+  keyBroken: KeyDecryptError | KeyConfigError | null;
+}
+
+/**
+ * 从解析结果决定试哪几条路，以及全都不行时该报什么。
+ *
+ * 抽成纯函数是为了能单测——这段判断正是「主备降级」的核心契约：
+ * 一条路解析失败**不能**把另一条也带下水。
+ */
+export function planAttempts(r: ResolveResult): {
+  attempts: { resolved: Resolved; isFallback: boolean }[];
+  /** 全都不行时要抛的错（null 表示有路可试） */
+  error: Error | null;
+} {
+  const attempts: { resolved: Resolved; isFallback: boolean }[] = [];
+  if (r.primary) attempts.push({ resolved: r.primary, isFallback: false });
+  if (r.fallback) attempts.push({ resolved: r.fallback, isFallback: true });
+
+  if (attempts.length > 0) return { attempts, error: null };
+  // 全都不可用时，优先报「key 解不开」——那才是能修的原因；
+  // 只说「还没配模型」会把人引去重填一个其实填过的 provider。
+  if (r.keyBroken) return { attempts, error: r.keyBroken };
+  return {
+    attempts,
+    error: new ModelUnavailableError("该任务还没配模型（去设置页添加 provider 与模型，并把该任务指向它）"),
+  };
+}
+
 /** 查该 taskKey 的主/备模型，并解出 provider 的 key。 */
-async function resolveRoute(taskKey: TaskKey): Promise<{ primary: Resolved | null; fallback: Resolved | null }> {
+async function resolveRoute(taskKey: TaskKey): Promise<ResolveResult> {
   const db = getDb();
   const [route] = await db.select().from(taskRoute).where(eq(taskRoute.taskKey, taskKey)).limit(1);
-  if (!route) return { primary: null, fallback: null };
+  if (!route) return { primary: null, fallback: null, keyBroken: null };
+
+  let keyBroken: KeyDecryptError | KeyConfigError | null = null;
 
   const load = async (modelRowId: string | null): Promise<Resolved | null> => {
     if (!modelRowId) return null;
@@ -74,9 +117,9 @@ async function resolveRoute(taskKey: TaskKey): Promise<{ primary: Resolved | nul
       apiKey = decryptKey(p.apiKeyEncrypted, appSecret());
     } catch (err) {
       if (err instanceof KeyDecryptError || err instanceof KeyConfigError) {
-        // 解不开就当这条路不通，让调用方降级；错误类型别在这里吞掉语义，
-        // 但要把它带上去，界面才知道该提示「去重填 API key」而不是「模型出错」
-        throw err;
+        // 记下原因，但**不让它打断整条路由**——另一条路可能好好的。
+        keyBroken ??= err;
+        return null;
       }
       throw err;
     }
@@ -87,26 +130,21 @@ async function resolveRoute(taskKey: TaskKey): Promise<{ primary: Resolved | nul
     };
   };
 
-  return { primary: await load(route.primaryModelId), fallback: await load(route.fallbackModelId) };
+  const primary = await load(route.primaryModelId);
+  const fallback = await load(route.fallbackModelId);
+  return { primary, fallback, keyBroken };
 }
 
 /** 跑一个任务。主模型失败自动切备用；都失败抛 `ModelUnavailableError`。 */
 export async function runTask(input: TaskInput): Promise<TaskOutput> {
-  const { primary, fallback } = await resolveRoute(input.taskKey);
-  if (!primary && !fallback) {
-    throw new ModelUnavailableError(
-      `任务 ${input.taskKey} 还没配模型（去设置页添加 provider 与模型，并把该任务指向它）`,
-    );
-  }
+  const resolved = await resolveRoute(input.taskKey);
+  const { attempts, error } = planAttempts(resolved);
+  if (error) throw error;
 
   const messages: ChatMessage[] = [
     { role: "system", content: input.system },
     { role: "user", content: input.user },
   ];
-
-  const attempts: { resolved: Resolved; isFallback: boolean }[] = [];
-  if (primary) attempts.push({ resolved: primary, isFallback: false });
-  if (fallback) attempts.push({ resolved: fallback, isFallback: true });
 
   let lastErr: unknown = null;
   for (const { resolved, isFallback } of attempts) {

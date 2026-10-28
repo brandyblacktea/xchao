@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { eventLog } from "@/db/schema";
@@ -502,7 +502,11 @@ export async function submitEdict(
   // 原旨仍记入 note（编辑过也要记，否则起居注看不出皇上原话）
   if (input.note && !argv.includes("--note")) argv.push("--note", input.note);
 
-  const kind = argv[0] === "open" ? "open" : "act";
+  // kind 要按真实命令记：`roster`（人事）与 `zh`（总会议资）都不是旨意，
+  // 一律记成 `act` 会让 save.last_kind 偏掉——`sim.py:cmd_undo` 用它判
+  // 「最近一步是不是空旬」。RunOptions 的 kind 只有那六个值，故归入 admin。
+  const head = argv[0] ?? "";
+  const kind = head === "open" ? "open" : head === "tick" ? "tick" : head === "act" ? "act" : "admin";
   const out = await runInSave({ saveId, argv, kind });
   const dir = await loadDir(getDb(), saveId);
   const logLine = lastLogLine(dir["log.md"]);
@@ -588,25 +592,40 @@ export async function appendEventLog(input: {
   if (!input.line) return;
   try {
     const db = getDb();
-    const [last] = await db
-      .select({ seq: eventLog.seq })
-      .from(eventLog)
-      .where(eq(eventLog.saveId, input.saveId))
-      .orderBy(desc(eventLog.seq))
-      .limit(1);
-    const seq = (last?.seq ?? 0) + 1;
-    await db.insert(eventLog).values({
-      saveId: input.saveId,
-      seq,
-      turn: Number(input.res?.["回合"] ?? 0),
-      kind: input.kind,
-      line: input.line,
-      res: input.res ?? null,
-      edictText: input.edictText ?? null,
-      actor: input.actor ?? (input.res?.["主办"] as string | undefined) ?? null,
-      report: input.report ?? null,
-      reportSrc: input.reportSrc ?? null,
-    });
+    // seq 用「取最大再 +1」是读-改-写，并发下会撞 `(save_id, seq)` 唯一约束，
+    // 第二个写入直接失败、旬报就丢了（实测：并发三次，两次报 Failed query）。
+    // W3 时同档结算靠行锁串行，所以没露；W4 有 tick、队列回奏、圣裁多路并发，
+    // 这里必须先自己扛住。
+    //
+    // 改成在**一条语句**里算 seq：子查询取当前最大值 +1。Postgres 在同一语句内
+    // 看到的是同一快照，两个真并发仍可能取到同一个值——所以再叠一层重试：
+    // 冲突就重算。冲突窗口只有语句执行那一瞬，重试一次基本必成。
+    const turn = Number(input.res?.["回合"] ?? 0);
+    const actor = input.actor ?? (input.res?.["主办"] as string | undefined) ?? null;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await db.insert(eventLog).values({
+          saveId: input.saveId,
+          seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${input.saveId}), 0) + 1`,
+          turn,
+          kind: input.kind,
+          line: input.line,
+          res: input.res ?? null,
+          edictText: input.edictText ?? null,
+          actor,
+          report: input.report ?? null,
+          reportSrc: input.reportSrc ?? null,
+        });
+        return;
+      } catch (err) {
+        // 23505 = unique_violation：另一个写入抢先占了同一个 seq，重算即可
+        const code = (err as { code?: string }).code ?? "";
+        const msg = err instanceof Error ? err.message : String(err);
+        if (code !== "23505" && !/duplicate key|unique/i.test(msg)) throw err;
+        if (attempt === 4) throw err;
+      }
+    }
   } catch (err) {
     console.error("[event_log] 写入失败：", err instanceof Error ? err.message : String(err));
   }
