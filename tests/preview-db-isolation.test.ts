@@ -19,8 +19,10 @@ import { decide } from "../scripts/check-preview-db.mjs";
 type DbProbe = {
   probed: boolean;
   reachable: boolean;
-  fingerprint?: string;
+  fingerprint?: string | null;
   hasSysid?: boolean;
+  /** 连接域名的哈希；不参与 fingerprint */
+  endpoint?: string | null;
   users?: number;
   saves?: number;
   events?: number;
@@ -80,3 +82,34 @@ describe("decide", () => {
     expect(decide(ok("", { fingerprint: "" }), ok("", { fingerprint: "" })).verdict).not.toBe("isolated");
   });
 });
+
+describe("Neon 分支：指纹相同但端点不同", () => {
+  it("是同实例的不同分支 → 判 isolated", () => {
+    // 背景：system_identifier 是**实例**属性，Neon 分支是同一实例上的克隆，
+    // 很可能共享它；库名也通常都叫 neondb。此时指纹一样，分不出隔离。
+    // 但每个分支有自己的 compute endpoint，连接域名不同。
+    const prod = ok("samefingerprint", { endpoint: "ep-prod-111" });
+    const preview = ok("samefingerprint", { endpoint: "ep-preview-222" });
+    const v = decide(prod, preview);
+    expect(v.verdict).toBe("isolated");
+    expect(v.message).toContain("同一实例的不同分支");
+  });
+
+  it("指纹相同、端点也相同 → 仍是 shared，不许写入", () => {
+    const prod = ok("samefp", { endpoint: "ep-same" });
+    const preview = ok("samefp", { endpoint: "ep-same" });
+    const v = decide(prod, preview);
+    expect(v.verdict).toBe("shared");
+    expect(v.message).toContain("禁止在预览上做任何写入测试");
+  });
+
+  it("指纹相同、但端点数拿不到 → shared（不给没证据的放行）", () => {
+    const v = decide(ok("samefp", { endpoint: null }), ok("samefp", { endpoint: "ep-x" }));
+    expect(v.verdict).toBe("shared");
+  });
+
+  it("指纹不同 → isolated，与端点无关", () => {
+    expect(decide(ok("a", { endpoint: "e1" }), ok("b", { endpoint: "e1" })).verdict).toBe("isolated");
+  });
+});
+

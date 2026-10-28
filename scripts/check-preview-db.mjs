@@ -47,11 +47,32 @@ export function decide(prod, preview) {
     return unknown("至少一侧缺少稳定数据库身份，不能用行数或内容差异证明隔离；禁止预览写入测试");
   }
   if (prod.fingerprint === preview.fingerprint) {
+    // 指纹相同 = 稳定身份相同。但这**不足以**断言「同一个库」：
+    // Neon 的分支是同一实例上的克隆，很可能共享 system_identifier、库名也同为
+    // neondb。此时要看连接端点——每个分支有自己的 compute，域名不同。
+    const sameEndpoint = Boolean(prod.endpoint) && prod.endpoint === preview.endpoint;
+
+    if (prod.endpoint && preview.endpoint && !sameEndpoint) {
+      return {
+        verdict: "isolated",
+        message:
+          `稳定身份相同（${prod.fingerprint}），但**连接端点不同**` +
+          `（${prod.endpoint} ≠ ${preview.endpoint}）——这是同一实例的不同分支，已隔离。` +
+          "可以做预览写入与调度测试。\n" +
+          "注意：这种情形下 fingerprint 分不出隔离，判据靠 endpoint；" +
+          "若日后预览换了 endpoint（重建分支/换 region），会短暂回落为 shared，属正常。",
+        prod,
+        preview,
+      };
+    }
+
     return {
       verdict: "shared",
       message:
-        `两侧指纹相同（${prod.fingerprint}）——可能共享数据库或来自同一实例分支，尚未证实隔离。` +
-        "禁止在预览上做任何写入测试（尚不能排除建档/下旨/存 key 落进生产数据）。",
+        `两侧指纹相同（${prod.fingerprint}）` +
+        (sameEndpoint ? `且连接端点也相同（${prod.endpoint}）` : "，端点无法区分") +
+        `——**很可能就是同一个库**。禁止在预览上做任何写入测试` +
+        "（尚不能排除建档/下旨/存 key 落进生产数据）。",
       prod,
       preview,
     };
@@ -97,9 +118,9 @@ async function main() {
 
   const line = (label, p) =>
     !p
-      ? `${label}  （无 dbProbe → 该部署还没有 ?db=1 探针，先合并 PR #5）`
-      : `${label}  fingerprint=${p.fingerprint ?? "—"} hasSysid=${p.hasSysid ?? "—"} ` +
-        `users=${p.users ?? "—"} saves=${p.saves ?? "—"} events=${p.events ?? "—"}`;
+      ? `${label}  （无 dbProbe → 该部署还没有 ?db=1 探针）`
+      : `${label}  fingerprint=${p.fingerprint ?? "—"} endpoint=${p.endpoint ?? "—"} ` +
+        `hasSysid=${p.hasSysid ?? "—"} users=${p.users ?? "—"} saves=${p.saves ?? "—"} events=${p.events ?? "—"}`;
   console.log("\n" + line("生产", prod));
   console.log(line("预览", preview));
   console.log(`\n结论：${v.verdict}\n${v.message}`);
