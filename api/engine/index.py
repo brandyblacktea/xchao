@@ -76,8 +76,111 @@ def _engine_env() -> dict:
     return env
 
 
+def text_op(payload: dict) -> dict:
+    """不调模型的纯文本 op：`normalize` 与 `numbers_in`（W3）。
+
+    为什么留在这里、不在 TS 里另写一份（工单 §1.1）：`openedict.py:205,221` 的
+    `_amt()` / `_amt_in_edict()` 直接 `import play` 用 `play.normalize` 与
+    `play.numbers_in` 来判「模型给的数额见不见于原旨」。若 TS 另写一份，两边对同一句
+    原旨的规范化结果可能不同，**开放旨意的缓存键就对不上了**——同一句话在
+    「TS 算出的键」与「Python 算出的键」下落进两个缓存槽，重下会重复扣钱。
+
+    所以 TS 侧一律调这个 op。它只读文本、不读档、不起子进程、不碰模型。
+
+        {"text_op": "normalize", "args": ["朕欲开海禁，许浙闽通商。"]}
+        → {"code": 0, "result": ["开海许浙闽通商"], "ms": 3}
+
+        {"text_op": "numbers_in", "args": ["拨银三十万两"]}
+        → {"code": 0, "result": [[30.0]], "ms": 1}
+
+    `play.py` 是**惰性导入**的（模块头注明「旧命令永不触及本模块与模型」），
+    这里显式导入它只用到两个纯函数，不触发任何模型调用。
+    """
+    started = time.time()
+    name = payload.get("text_op")
+    args = payload.get("args") or []
+    if name not in ("normalize", "numbers_in"):
+        return {"code": 2, "stderr": "未知的 text_op：%r（只认 normalize / numbers_in）" % (name,),
+                "result": None, "ms": 0}
+    if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+        return {"code": 2, "stderr": "args 必须是字符串数组", "result": None, "ms": 0}
+
+    sys.path.insert(0, APP_DIR)
+    try:
+        import play  # noqa: PLC0415  只用纯文本函数，不调模型
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "导入 play.py 失败：%r" % (exc,), "result": None,
+                "ms": int((time.time() - started) * 1000)}
+
+    try:
+        if name == "normalize":
+            result = [play.normalize(x) for x in args]
+        else:
+            # set 不是 JSON 类型，排好序交出去，便于逐字节对拍
+            result = [sorted(play.numbers_in(x)) for x in args]
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "text_op 失败：%r" % (exc,), "result": None,
+                "ms": int((time.time() - started) * 1000)}
+    return {"code": 0, "stderr": "", "result": result, "ms": int((time.time() - started) * 1000)}
+
+
+def meta_op(payload: dict) -> dict:
+    """规则元数据（W3 提示词与校验要用）。
+
+    为什么要由引擎吐、而不在 TS 里抄一份：`ACT_ARGS` / `EDICTS` / `PROVS` / 名册
+    都是**规则数据**，会随引擎迭代。抄进 TS 就等于给同一份规则留了两个源，
+    迟早对不上（W3 的提示词里连「哪些类别可用哪些参数」都是从这里推出来的）。
+
+        {"meta_op": true}
+        → {"code": 0, "meta": {actArgs, edicts, types, provs, roster, duty, policies}, "ms": 2}
+
+    这是纯读操作：不读档、不写档、不起子进程、不调模型。
+    """
+    started = time.time()
+    sys.path.insert(0, APP_DIR)
+    try:
+        import sim  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "导入 sim.py 失败：%r" % (exc,), "meta": None, "ms": 0}
+
+    act_args = []
+    for flags, kw, used in sim.ACT_ARGS:
+        flag = flags[0][2:]                       # 提示词里用旗标名（如 on-done）
+        name = flag.replace("-", "_")             # 校验时按 dest 名匹配（如 on_done）
+        item = {"name": name, "flag": flag, "used": sorted(used) if used else []}
+        if kw.get("help"):
+            item["help"] = kw["help"]
+        act_args.append(item)
+
+    edicts = [{"name": e["name"], "doc": e.get("doc", "")} for e in sim.EDICTS if e["cat"] == "旨意"]
+    policies = [
+        {"name": e["name"], "provs": list(e.get("provs") or []), "rng": list(e.get("rng") or [0, 0]),
+         "turns": e.get("turns", 0), "doc": e.get("doc", "")}
+        for e in sim.EDICTS if e["cat"] == "政令"
+    ]
+    roster = {n: v[0] for n, v in sim.roster_map(None).items()}
+    return {
+        "code": 0,
+        "stderr": "",
+        "meta": {
+            "actArgs": act_args,
+            "edicts": edicts,
+            "types": list(sim.TYPES),
+            "provs": list(sim.PROVS),
+            "roster": roster,
+            "policies": policies,
+        },
+        "ms": int((time.time() - started) * 1000),
+    }
+
+
 def run(payload: dict) -> dict:
     """跑一次引擎：目录进 → CLI → 目录出。纯函数，不碰网络与数据库。"""
+    if payload.get("text_op"):
+        return text_op(payload)
+    if payload.get("meta_op"):
+        return meta_op(payload)
+
     argv = payload.get("argv") or []
     if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
         return {"code": 2, "stdout": "", "stderr": "argv 必须是字符串数组", "files": None, "ms": 0}
