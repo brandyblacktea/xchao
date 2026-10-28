@@ -1,0 +1,73 @@
+import { getSave } from "@/engine-client/saves";
+import { IdempotencyPending, withIdempotency } from "@/engine-client/run";
+import { dispatchInSave } from "@/engine-client/dispatch";
+import { readOrg } from "@/lib/org/load";
+import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+/**
+ * POST /api/saves/:id/organization/dispatch —— 真事件派单（P1b-2 工单 §7）。
+ *
+ * 两件事合成一次请求，因为它们在同一个事务里：
+ * 1. 让引擎真产生一个事件（`event` 掷一次；`tick` 推一旬）；
+ * 2. 把事件按**当前组织状态**解析到人，写进 `inbox/<姓名>.jsonl`。
+ *
+ * 与引擎自己投递的区别，正是本期要补的缺口：
+ * - 引擎 `auto.route` 的 `_holder` 按**职务名**在全表找人（同名岗位取第一个）；
+ * - 这里按 **组织 ID → 岗位 ID → 当前有效任职者**，同名岗位跨组织绝不串人，
+ *   同一人兼任多职只收一次。
+ *
+ * 只接受 `event` / `tick` 两种模式，不接受任意 argv（工单 §4）。
+ */
+export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const auth = await apiUser();
+  if ("response" in auth) return auth.response;
+
+  const { id } = await params;
+  const row = await getSave(auth.user.id, id);
+  if (!row) return fail(1, "存档不存在", 404);
+
+  const key = idempotencyKey(request);
+  if (!key) return fail(2, "写接口必须带 Idempotency-Key", 400);
+
+  let body: { mode?: unknown; slot?: unknown; seed?: unknown };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return fail(2, "请求体不是合法 JSON", 400);
+  }
+  const mode = body.mode === "tick" ? "tick" : body.mode === "event" ? "event" : null;
+  if (!mode) return fail(2, "mode 只能是 event 或 tick", 400);
+  const slot = typeof body.slot === "string" ? body.slot : undefined;
+  if (mode === "tick" && !slot) return fail(2, "tick 须给 slot（YYYY-MM-DD，或 slots 节律的 YYYY-MM-DD@早）", 400);
+  const seed = typeof body.seed === "number" && Number.isInteger(body.seed) ? body.seed : undefined;
+
+  // 派单的组织状态必须先存在
+  const org = await readOrg(id, auth.user.id);
+  if (!org?.ext) return fail(3, "该存档尚未启用组织扩展，派单需要组织权威", 200);
+
+  try {
+    const { replayed, value } = await withIdempotency(key, auth.user.id, async () => {
+      const out = await dispatchInSave({
+        saveId: id,
+        mode,
+        slot,
+        seed,
+        expectedVersion: row.version,
+      });
+      return out;
+    });
+
+    const payload = { ...value, replayed };
+    if (value.code !== 0) {
+      return fail(value.code, (value.stdout || value.stderr).trim().split("\n")[0] ?? "引擎拒绝", 200);
+    }
+    return ok(payload);
+  } catch (err) {
+    if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
+    if (err instanceof Error && err.name === "VersionConflict") return fail(409, err.message, 409);
+    return fail(1, err instanceof Error ? err.message : String(err));
+  }
+}

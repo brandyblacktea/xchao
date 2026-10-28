@@ -84,7 +84,6 @@ describe("健康检查的文件清单", () => {
  */
 describe("api/org/authority_change.py 的打包", () => {
   const ENTRY = "api/org/authority_change.py";
-
   it("vercel.json 里给这个函数单独配了条目", () => {
     const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
       functions?: Record<string, unknown>;
@@ -110,5 +109,42 @@ describe("api/org/authority_change.py 的打包", () => {
     for (const f of imported) {
       expect(listed.has(f), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
     }
+  });
+});
+
+/**
+ * P1b-2 的第二个新 Python 模块 `api/org/dispatch.py`（事件抽取接缝）。
+ *
+ * 与上面同一个坑：它 `import sim` 与 `import auto`，两者都必须在函数包里。
+ * 另外它 import 的是 `sim as engine` / `auto as auto_engine`，正则要一并认。
+ */
+describe("api/org/dispatch.py 的打包", () => {
+  const ENTRY = "api/org/dispatch.py";
+
+  it("vercel.json 里给这个函数单独配了条目", () => {
+    const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
+      functions?: Record<string, unknown>;
+    };
+    expect(Object.keys(cfg.functions ?? {})).toContain(ENTRY);
+  });
+
+  it("它的 includeFiles 也含引擎要 import 的全部模块", () => {
+    const listed = vercelIncludeFiles(ENTRY);
+    const missing = REQUIRED.filter((m) => !listed.includes(m));
+    expect(missing, `${ENTRY} 的 includeFiles 缺：${missing.join(", ")}`).toEqual([]);
+  });
+
+  it("它 import 的引擎模块都在清单里", () => {
+    const src = readFileSync(path.join(ROOT, ENTRY), "utf8");
+    const listed = new Set(vercelIncludeFiles(ENTRY).map((s) => `${s}.py`));
+    const imported = [...src.matchAll(/^import (\w+) as \w+/gm)].map((m) => `${m[1]}.py`);
+    expect(imported.length, "没找到 import 行，正则可能失效").toBeGreaterThan(0);
+    for (const f of imported) {
+      expect(listed.has(f), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
+    }
+  });
+
+  it("该文件确实存在", () => {
+    expect(() => readFileSync(path.join(ROOT, ENTRY), "utf8")).not.toThrow();
   });
 });

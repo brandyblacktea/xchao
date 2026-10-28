@@ -43,6 +43,9 @@ export interface PendingTask {
  * **不做包含匹配**——姓名里含另一个姓名的情形不该串人（同名岗位跨组织的同一课）。
  */
 export function tasksOf(active: ActiveItemRow[], engineName: string): PendingTask[] {
+  // 「皇上」不是名册人物：`who: 皇上` 表示待圣裁，不是某位臣子的在办。
+  // 把它算给谁都会得出「御案要交接给臣子」这种明显不对的结论。
+  if (!engineName || engineName === "皇上") return [];
   return active
     .filter((e) => (e.who ?? "").split("/").map((s) => s.trim()).includes(engineName))
     .map((e) => ({ id: e.id, title: e.t, who: e.who ?? "", kind: e.k }));
