@@ -409,6 +409,18 @@ export function writeAuthorityField(
   field: string,
   value: unknown,
 ): void {
+  if (field === "roster.fen") {
+    if (!value || typeof value !== "object" || Array.isArray(value)
+      || typeof (value as { name?: unknown }).name !== "string"
+      || typeof (value as { value?: unknown }).value !== "string") {
+      throw new ChangeError("roster.fen 的改动须给 {name, value}");
+    }
+    const { name } = value as { name: string };
+    const row = ((world["roster"] as { name: string; fen?: string }[] | undefined) ?? []).find((r) => r.name === name);
+    if (!row) throw new ChangeError(`名册里没有「${name}」`);
+    row.fen = (value as { value: string }).value;
+    return;
+  }
   const auto = (world["auto"] ??= {});
   if (field.startsWith("route.")) {
     const key = field.slice("route.".length);

@@ -24,7 +24,12 @@ export type ChangeOp =
        * `route.*` 字段用 `{kind, value}` 指明改哪一类事；
        * 其余字段直接给值。**不接受任意 JSON 路径**（工单 §4）。
        */
-      value: string | string[] | number | { kind: string; value: string | string[] | number };
+      value:
+        | string
+        | string[]
+        | number
+        | { kind: string; value: string | string[] | number }
+        | { name: string; value: string };
     }
   | { op: "change-primary"; characterId: string; appointmentId: string }
   | { op: "assign"; characterId: string; positionId: string; startTurn?: number }

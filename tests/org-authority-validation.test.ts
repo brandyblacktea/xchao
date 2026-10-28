@@ -164,3 +164,32 @@ describe("严格请求 schema：未知字段与伪造结果一律拒绝", () => 
     expect(() => parseOrThrow(changeOpSchema, { op: "rm -rf" })).toThrow();
   });
 });
+
+describe("路由与名册分管的请求形状", () => {
+  it("route.* 的 {kind,value} 能通过严格 schema", () => {
+    expect(() =>
+      parseOrThrow(changeOpSchema, { op: "set-authority", field: "route.lead", value: { kind: "新事", value: "兵部" } }),
+    ).not.toThrow();
+    expect(() =>
+      parseOrThrow(changeOpSchema, { op: "set-authority", field: "route.co", value: { kind: "灾", value: ["兵部"] } }),
+    ).not.toThrow();
+  });
+
+  it("roster.fen 要求 {name,value} 且人物必须在名册里", () => {
+    const withRoster = { ...ctx, world: { turn: 0, roster: [{ name: "顾惜珠", fen: "户部" }] } };
+    expect(() =>
+      validateChangeOps([setAuthority("roster.fen", { name: "顾惜珠", value: "首辅" })], withRoster),
+    ).not.toThrow();
+    expect(() =>
+      validateChangeOps([setAuthority("roster.fen", { name: "查无此人", value: "首辅" })], withRoster),
+    ).toThrow(/没有/);
+    expect(() => validateChangeOps([setAuthority("roster.fen", "首辅")], withRoster)).toThrow(/name/);
+  });
+
+  it("writeAuthorityField 只改该人物的分管，不污染 cfg", () => {
+    const world: Record<string, any> = { roster: [{ name: "顾惜珠", fen: "户部" }], auto: { cfg: {} } };
+    writeAuthorityField(world, "roster.fen", { name: "顾惜珠", value: "首辅" });
+    expect(world.roster[0].fen).toBe("首辅");
+    expect(world.auto.cfg["roster.fen"]).toBeUndefined();
+  });
+});

@@ -158,6 +158,14 @@ def write_substantive_field(w: dict, field: str, value) -> None:
     注意：**本函数不做判定**——判定在 `judge_substantive`，
     调用方必须在判定为「成/大成」时才调它。
     """
+    if field == "roster.fen":
+        if not isinstance(value, dict) or not isinstance(value.get("name"), str) or not isinstance(value.get("value"), str):
+            raise AuthorityChangeError("roster.fen 的改动须给 {name, value}")
+        row = next((r for r in (w.get("roster") or []) if r.get("name") == value["name"]), None)
+        if row is None:
+            raise AuthorityChangeError("名册里没有「%s」" % value["name"])
+        row["fen"] = value["value"]
+        return
     cfg = w.setdefault("auto", {}).setdefault("cfg", {})
     if field.startswith("route."):
         key = field.split(".", 1)[1]

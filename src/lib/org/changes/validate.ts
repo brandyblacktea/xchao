@@ -30,6 +30,10 @@ export class ChangeValidationError extends Error {
 
 const nonEmpty = z.string().min(1);
 const scalar = z.union([z.string(), z.array(z.string()), z.number().finite()]);
+const routeValue = z.strictObject({ kind: nonEmpty, value: scalar });
+const rosterFenValue = z.strictObject({ name: nonEmpty, value: nonEmpty });
+/** set-authority 的值：路由是 `{kind,value}`，名册分管是 `{name,value}`，其余是标量/列表。 */
+const setAuthorityValue = z.union([scalar, routeValue, rosterFenValue]);
 
 /**
  * 一条变更操作的严格形状。
@@ -42,7 +46,7 @@ export const changeOpSchema = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("set-authority"),
     field: z.enum(AUTHORITY_FIELDS),
-    value: scalar,
+    value: setAuthorityValue,
   }),
   z.strictObject({ op: z.literal("change-primary"), characterId: nonEmpty, appointmentId: nonEmpty }),
   z.strictObject({
@@ -205,7 +209,12 @@ function checkUnitHeads(value: unknown, ctx: ValidationContext): void {
     if (units.length === 0) throw new ChangeValidationError(`unit_heads 的组织「${org}」不存在或已撤编`);
     if (units.length > 1) throw new ChangeValidationError(`unit_heads 的组织「${org}」重名，无法确定指哪一个`);
     const unit = units[0]!;
-    const positions = ext.positions.filter((p) => p.unitId === unit.id && p.name === postRaw);
+    // 先按全等找；引擎 `_holder` 对职务名还有「包含」兜底（如「首辅」匹配
+    // 「首辅·内阁」），这里只在该兜底唯一时接受，多个仍报歧义、不猜。
+    let positions = ext.positions.filter((p) => p.unitId === unit.id && p.name === postRaw);
+    if (positions.length === 0) {
+      positions = ext.positions.filter((p) => p.unitId === unit.id && p.name.includes(postRaw));
+    }
     if (positions.length === 0) {
       throw new ChangeValidationError(`unit_heads 里「${org}」没有岗位「${postRaw}」`);
     }
@@ -295,6 +304,20 @@ export function validateChangeOps(ops: ChangeOp[], ctx: ValidationContext): void
     }
     if (field === "duty_allow") {
       checkDutyAllow(value);
+      continue;
+    }
+    if (field === "roster.fen") {
+      if (!value || typeof value !== "object" || Array.isArray(value)
+        || typeof (value as { name?: unknown }).name !== "string"
+        || typeof (value as { value?: unknown }).value !== "string"
+        || !(value as { name: string }).name
+        || !(value as { value: string }).value) {
+        throw new ChangeValidationError("roster.fen 的改动须给 {name, value}（人物名与新分管文字）");
+      }
+      const roster = Array.isArray(ctx.world?.["roster"]) ? ctx.world["roster"] as { name?: unknown }[] : [];
+      const hits = roster.filter((r) => r.name === (value as { name: string }).name);
+      if (hits.length === 0) throw new ChangeValidationError(`名册里没有「${(value as { name: string }).name}」`);
+      if (hits.length > 1) throw new ChangeValidationError(`名册里「${(value as { name: string }).name}」重名，无法确定改谁`);
       continue;
     }
     if (field.startsWith("route.")) {
