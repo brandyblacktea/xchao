@@ -187,7 +187,13 @@ jobs:
           set -eo pipefail
           npm run db:local --silent >/dev/null
           npx tsx scripts/acceptance-w3.ts | tee /tmp/w3.txt
-          grep -q "通过" /tmp/w3.txt
+          # 正向断言：必须真有 PASS 行、且不能有 FAIL。
+          # 光 grep "通过" 不够——"0/N 通过" 也含"通过"。
+          grep -qE "^PASS " /tmp/w3.txt
+          ! grep -qE "^FAIL " /tmp/w3.txt
+          grep -qE "^[0-9]+/[0-9]+ 通过$" /tmp/w3.txt
+          # SKIP 必须与 PASS 分开统计（跳过不等于通过）
+          grep -E "^SKIP " /tmp/w3.txt | wc -l | xargs -I{} echo "SKIP {} 条（这些没有跑过）"
 
       - name: 构建
         env:
