@@ -9,15 +9,28 @@
 | [api.yaml](api.yaml) | OpenAPI 3.1 接口定义（27 个端点） |
 | [pycompat.ts](pycompat.ts) | 让 TypeScript 的随机数、取整、格式化、JSON 输出与 Python 一致的工具库 |
 | [vercel.json.example](vercel.json.example) | Vercel Cron 样例（每天 3 次推进） |
+| [工单_W0-W2.md](工单_W0-W2.md) | 交实现方：W0 骨架 / W1 引擎服务化 / W2 对照测试底座（**三期均已上线**） |
+| [工单_W3-W6.md](工单_W3-W6.md) | 交实现方：W3 之后各期。**W3 已就绪、未动工** |
+| [运维现状.md](运维现状.md) | 仓库之外的那一半：Vercel 两个项目、环境变量布局、预览怎么接的、欠着的账、谁能做什么 |
+| [实施计划.md](实施计划.md) | 一页纸的决策摘要 |
+
+工作规矩（分工、引擎一行不许改、不碰线上、中文注释、验收谁签）在仓库根的
+[CLAUDE.md](../CLAUDE.md)。**接手时按 CLAUDE.md → SPEC.md → 运维现状.md →
+当期工单 的顺序读。**
 
 ## 路径对照
 
 SPEC.md 里写的 `/workspace/xchao-sim-dev/` 就是本仓库根目录；`/workspace/xchao-sim/` 是线上运行目录，代码与 `master` 一致，存档 `world.json` 以线上为准，不在本仓库的最新状态里。
 
-## 开工前需产品方拍板
+## 引擎方案：已定为 A（2026-10-27）
 
-见 SPEC.md 第 8 章「待确认事项」，共 18 项。其中引擎方案尚未定：
-- **方案 A**：保留 Python 引擎，放在 Vercel Python 函数里，前端通过接口调用。改动最少，结果与现有引擎完全一致。
-- **方案 B**：按 SPEC.md 第 5 章移植成 TypeScript，用 Python 版做逐字节对照测试。
+**保留 Python 引擎，包成一个 Vercel Python 函数对外服务**，网页端只做界面、存档、
+调度和文本层。方案 B（移植成 TypeScript）已作废，`pycompat.ts` 只作历史参考保留。
+
+方案 A 的全部价值在于**线上与网页共用同一份规则源**——所以引擎那十个 Python
+文件一行都不许改，这是本项目最硬的一条规矩（见 [CLAUDE.md](../CLAUDE.md)）。
+
+SPEC.md 第 8 章原列的 18 项待确认，多数已在 W0–W2 期间拍板并写回对应章节；
+仍然欠着的见 [运维现状.md](运维现状.md) §6。
 
 本仓库不含任何密钥；部署时一律用环境变量。
