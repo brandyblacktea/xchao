@@ -29,6 +29,13 @@
       "when": 1793197040178,
       "tag": "0003_concerned_ezekiel_stane",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1793202608694,
+      "tag": "0004_character_chat",
+      "breakpoints": true
     }
   ]
 }

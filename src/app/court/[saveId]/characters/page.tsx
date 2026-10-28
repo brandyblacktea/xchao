@@ -10,8 +10,8 @@ import { OrgPanel } from "./org-panel";
 /**
  * 角色页（SPEC §4.12，P1a 骨架）。
  *
- * 只读浏览：左栏按部门列成员，主区看任职与在职状态。
- * 立绘/单聊/会议在 P2，拟旨流转在 P3。
+ * 左栏按部门列成员，主区看任职、在职状态并进入单聊（P2-1）。
+ * 立绘/会议在后续阶段，拟旨流转在 P3。
  *
  * 访问控制：`loadOrgView` 按 `userId` 过滤，跨用户拿不到别人的档。
  */
@@ -47,7 +47,7 @@ export default async function CharactersPage({ params, searchParams }: {
       </header>
 
       <div className="mt-6">
-        <CharactersView key={typeof group === "string" ? group : ""} view={data.view} initialGroup={typeof group === "string" ? group : ""} />
+        <CharactersView key={typeof group === "string" ? group : ""} view={data.view} initialGroup={typeof group === "string" ? group : ""} saveId={saveId} />
       </div>
 
       <OrgPanel

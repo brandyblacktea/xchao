@@ -16,6 +16,7 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
 
@@ -354,6 +355,109 @@ export const idempotency = pgTable("idempotency", {
   response: jsonb("response").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+// ── 角色对话（P2-1，SPEC §4.9／§4.12）──────────────────────────────
+//
+// 本期只做「单聊」。`kind` 预留 `meeting`，但会议表关系、参会关系、纪要与决议
+// 不在本期内，不能因为这里有个枚举值就声称会议已实现。
+//
+// 会话按 **存档 + 稳定人物 ID** 唯一：同一人物兼任多个部门仍然只有一个单聊会话。
+// 旧档没有 org_ext、没有稳定 ID 时，服务层用 `legacy:<姓名>` 作兼容键；这只是一个
+// 兼容投影，不是新的权威人物 ID。
+//
+// 所有读取都必须同时带 `user_id` 与 `save_id`（CLAUDE.md 硬性规则 4）。
+
+export const conversation = pgTable(
+  "conversation",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** direct=单聊；meeting=会议（预留，本期不创建） */
+    kind: text("kind").notNull().default("direct"),
+    /** 稳定人物 ID；旧档兼容键为 `legacy:<姓名>` */
+    characterId: text("character_id").notNull(),
+    /** 会话建立时的姓名快照；人物改名不影响会话 ID */
+    characterName: text("character_name").notNull(),
+    status: text("status").notNull().default("active"),
+    /**
+     * 当前召见段（从 1 开始）。同一会话内连续 6 轮后，玩家显式「再次召见」才 +1。
+     *
+     * SPEC §4.9 的「每日 20 轮」仍是待确认草案：本期**不实现每日上限**，
+     * 也不在这里写死任何每日数值。
+     */
+    summonNo: integer("summon_no").notNull().default(1),
+    /** 乐观锁：新消息、再次召见时 +1 */
+    version: bigint("version", { mode: "number" }).notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("conversation_direct_key")
+      .on(t.saveId, t.characterId)
+      .where(sql`${t.kind} = 'direct'`),
+    index("conversation_user_idx").on(t.userId, t.saveId, t.kind),
+    check("conversation_kind_check", sql`${t.kind} in ('direct','meeting')`),
+    check("conversation_status_check", sql`${t.status} in ('active','closed')`),
+    check("conversation_summon_check", sql`${t.summonNo} >= 1`),
+  ],
+);
+
+export const message = pgTable(
+  "message",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversation.id, { onDelete: "cascade" }),
+    /** 冗余用户/存档：查询不必先 join，同时把跨用户过滤写在最外层 */
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** player=皇上；character=角色 */
+    role: text("role").notNull(),
+    /** 角色回复的人物稳定 ID；玩家消息为 null */
+    characterId: text("character_id"),
+    body: text("body").notNull().default(""),
+    /** 会话内单调序号，玩家与回复各占一条 */
+    seq: integer("seq").notNull(),
+    /** 召见段：与 conversation.summonNo 对应 */
+    summonNo: integer("summon_no").notNull(),
+    /** 段内轮次：一条玩家消息与其角色回复共用同一轮号 */
+    roundNo: integer("round_no").notNull(),
+    /** 玩家的请求幂等键；角色回复存 `reply:<玩家键>`（只有玩家键参与局部唯一约束） */
+    idempotencyKey: text("idempotency_key").notNull(),
+    /** 同键载荷指纹：同键异载荷拒绝 */
+    requestFingerprint: text("request_fingerprint"),
+    /** pending=生成中；done=完成；failed=失败（可单独重试角色回复） */
+    status: text("status").notNull().default("pending"),
+    /** 失败原因（只给人看的短句，不含密钥） */
+    error: text("error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("message_conversation_seq_key").on(t.conversationId, t.seq),
+    // 只约束玩家消息的幂等键；角色回复的 `reply:<键>` 不参与，避免与玩家
+    // 恰好同名的键互相撞车。
+    uniqueIndex("message_player_idem_key")
+      .on(t.conversationId, t.idempotencyKey)
+      .where(sql`${t.role} = 'player'`),
+    index("message_conversation_idx").on(t.conversationId, t.seq),
+    index("message_user_save_idx").on(t.userId, t.saveId),
+    check("message_role_check", sql`${t.role} in ('player','character')`),
+    check("message_status_check", sql`${t.status} in ('pending','done','failed')`),
+    check("message_seq_check", sql`${t.seq} >= 1`),
+    check("message_summon_check", sql`${t.summonNo} >= 1 and ${t.roundNo} >= 1`),
+  ],
+);
 
 // ── LLM 网关（SPEC §5.7）─────────────────────────────────────────
 // 玩家自带 key：key 只以密文入库（§5.12），模型 ID 一律来自数据库，不在代码里写死。
