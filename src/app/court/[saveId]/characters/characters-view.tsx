@@ -6,17 +6,31 @@ import {
   type MemberView, type OrgUnit, type OrgView,
 } from "@/lib/org/view";
 
+import { ROLE_GROUPS, isRoleGroup, roleGroup, type RoleGroup } from "@/lib/org/groups";
+
 /** P1a 只读浏览；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
 export function CharactersView({ view, initialGroup = "" }: { view: OrgView; initialGroup?: string }) {
-  const [query, setQuery] = useState(initialGroup);
+  const [category, setCategory] = useState<RoleGroup>(isRoleGroup(initialGroup) ? initialGroup : "全部");
+  const [query, setQuery] = useState(isRoleGroup(initialGroup) ? "" : initialGroup);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [selected, setSelected] = useState<{ name: string; group: string } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const departments = useMemo(() => departmentUnits(view), [view]);
-  const units = useMemo(() => filterUnits({ ...view, units: departments }, query), [view, departments, query]);
+  const units = useMemo(() => filterUnits({ ...view,
+    units: departments.filter((unit) => category === "全部" || roleGroup(unit) === category),
+  }, query), [view, departments, category, query]);
   const allPosts = selected ? view.members.get(selected.name) ?? [] : [];
   const context = departments.find((u) => unitKey(u) === selected?.group);
   const member = context ? membersOf(context, view.members).find((m) => m.name === selected?.name) : allPosts[0];
+
+  function chooseCategory(next: RoleGroup): void {
+    setCategory(next);
+    setQuery("");
+    const current = selected && departments.find((unit) =>
+      (next === "全部" || roleGroup(unit) === next) && memberNames(unit).includes(selected.name));
+    setSelected(current && selected ? { name: selected.name, group: unitKey(current) } : null);
+    setSidebarOpen(true);
+  }
 
   function toggle(key: string): void {
     setCollapsed((prev) => {
@@ -27,6 +41,14 @@ export function CharactersView({ view, initialGroup = "" }: { view: OrgView; ini
   }
 
   return (
+    <div className="min-w-0">
+      <nav aria-label="角色分组" className="mb-5 flex flex-wrap gap-2 text-sm">
+        {ROLE_GROUPS.map((group) => <button key={group} type="button"
+          aria-pressed={category === group} onClick={() => chooseCategory(group)}
+          className={`border px-3 py-1.5 ${category === group ? "border-[var(--color-gold)] bg-[var(--color-gold)]/10 text-[var(--color-gold)]" : "border-[var(--color-gold)]/25 text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"}`}>
+          {group}
+        </button>)}
+      </nav>
     <div className="grid min-w-0 gap-6 [overflow-wrap:anywhere] lg:grid-cols-[minmax(0,17rem)_minmax(0,1fr)]">
       <button type="button" aria-controls="character-sidebar" aria-expanded={sidebarOpen}
         onClick={() => setSidebarOpen((open) => !open)}
@@ -59,6 +81,7 @@ export function CharactersView({ view, initialGroup = "" }: { view: OrgView; ini
         )}
       </section>
     </div>
+    </div>
   );
 }
 
@@ -73,7 +96,7 @@ function DepartmentGroup({ unit, collapsed, onToggle, selected, onSelect, view }
       <button type="button" onClick={onToggle} aria-expanded={!collapsed}
         className="flex w-full items-baseline justify-between gap-2 px-2 py-1.5 text-left text-sm hover:text-[var(--color-gold)]">
         <span>{collapsed ? "▸" : "▾"} {unit.name}</span>
-        <span className="text-xs text-[var(--color-ink-soft)]">{unit.parent !== unit.name ? `${unit.parent} · ` : ""}{unit.headcount} 人在任</span>
+        <span className="text-xs text-[var(--color-ink-soft)]">{roleGroup(unit) !== "其他" && roleGroup(unit) !== unit.name ? `${roleGroup(unit)} · ` : ""}{unit.headcount} 人在任</span>
       </button>
       {!collapsed && <ul className="border-t border-[var(--color-gold)]/20 pb-1">
         {names.map((name) => {
@@ -98,7 +121,7 @@ function MemberCard({ member, allPosts }: { member: MemberView; allPosts: Member
   return <div>
     <h2 className="text-xl font-semibold tracking-[0.1em]">{member.name}</h2>
     <p className="mt-1 text-sm text-[var(--color-ink-soft)]">
-      {member.fac ? `${FAC_CN[member.fac] ?? member.fac} · ` : ""}{member.org} · {member.post}
+      {member.fac ? `${FAC_CN[member.fac] ?? member.fac} · ` : ""}{roleGroup({ name: member.department, parent: member.org }) === "其他" ? member.org : roleGroup({ name: member.department, parent: member.org })} · {member.post}
       {member.gone && <span className="ml-2 text-[var(--color-cinnabar)]">已去职</span>}
     </p>
     <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">任职与身份</h3>
