@@ -3,7 +3,9 @@ import { getDb } from "@/db";
 import { loadDir } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import { previewPlan } from "@/lib/org/changes/enable";
-import { classifyOp, type ChangeOp } from "@/lib/org/changes/classify";
+import type { ChangeOp } from "@/lib/org/changes/classify";
+import { ChangeValidationError, parseOrThrow, previewRequestSchema, validateChangeOps } from "@/lib/org/changes/validate";
+import { readOrgExt } from "@/lib/org/schema";
 import { apiUser, fail, ok } from "@/lib/api";
 
 export const runtime = "nodejs";
@@ -26,27 +28,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const row = await getSave(auth.user.id, id);
   if (!row) return fail(1, "存档不存在", 404);
 
-  let body: { ops?: unknown };
+  let parsed: unknown;
   try {
-    body = (await request.json()) as { ops?: unknown };
+    parsed = await request.json();
   } catch {
     return fail(2, "请求体不是合法 JSON", 400);
   }
-  if (!Array.isArray(body.ops)) return fail(2, "ops 必须是数组", 400);
-
-  // 逐条校验形状。**不接受任意 argv/shell/整份 world/任意 JSON 路径**（工单 §4）。
-  const ops: ChangeOp[] = [];
-  for (const raw of body.ops) {
-    if (!raw || typeof raw !== "object" || typeof (raw as { op?: unknown }).op !== "string") {
-      return fail(2, "每条操作必须是带 op 字符串的对象", 400);
-    }
-    const op = raw as ChangeOp;
-    try {
-      classifyOp(op); // 未知 op 在这里抛
-    } catch (err) {
-      return fail(2, err instanceof Error ? err.message : String(err), 400);
-    }
-    ops.push(op);
+  let ops: ChangeOp[];
+  try {
+    // 严格形状：未知 op/字段/夹带的判定结果一律 400，不进入核对。
+    ops = parseOrThrow(previewRequestSchema, parsed).ops;
+  } catch (err) {
+    if (err instanceof ChangeValidationError) return fail(2, err.message, 400);
+    throw err;
   }
 
   const dir = await loadDir(getDb(), id);
@@ -62,9 +56,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   }
 
   try {
+    // 值/范围/引用校验与 apply 同源；核对阶段就拦住越界参数与不存在的引用。
+    validateChangeOps(ops, { ext: readOrgExt(world), world, meta, turn: Number(world["turn"] ?? 0) });
     const result = previewPlan(world, id, ops, row.version, (name) => facets.get(name), meta.rosterDefaults);
     return ok(result);
   } catch (err) {
+    if (err instanceof ChangeValidationError) return fail(2, err.message, 400);
     return fail(1, err instanceof Error ? err.message : String(err));
   }
 }

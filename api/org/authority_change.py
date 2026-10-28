@@ -167,7 +167,13 @@ def write_substantive_field(w: dict, field: str, value) -> None:
         if not isinstance(value, dict) or "kind" not in value:
             raise AuthorityChangeError("route 改动须给 {kind, value}")
         route = w["auto"].setdefault("route", {})
-        rt = route.setdefault(value["kind"], {"lead": "司礼监", "co": [], "lvl": 0})
+        rt = route.get(value["kind"])
+        if rt is None:
+            # 新类目只能由显式 route.lead 建立；不得暗造「司礼监」主办。
+            if key != "lead":
+                raise AuthorityChangeError("路由类目「%s」不存在，须先显式设置 lead" % value["kind"])
+            rt = {}
+            route[value["kind"]] = rt
         rt[key] = value["value"]
         return
     if field not in SUBSTANTIVE_FIELDS and field not in TWEAK_FIELDS:

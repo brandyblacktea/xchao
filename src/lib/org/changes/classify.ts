@@ -44,32 +44,33 @@ export type ChangeOp =
   | { op: "revoke-grant"; grantId: string };
 
 /** SPEC §2.21.3 列的职权字段（`route.*` 与 `roster[].fen` 另处理）。 */
-export type AuthorityField =
-  // 实质性
-  | "piao_posts"
-  | "unit_heads"
-  | "nobot_posts"
-  | "route.lead"
-  | "duty_allow"
-  | "duty_item"
-  | "duty_xun_org"
-  | "duty_month"
-  | "duty_tc_floor"
-  | "duty_per_xun"
-  // 微调
-  | "route.co"
-  | "route.lvl"
-  | "route.up"
-  | "roster.fen"
-  | "liuzhong_turns"
-  | "zou_stall_turns"
-  | "zou_due"
-  | "zou_per_xun"
-  | "zou_merge"
-  | "hui_max"
-  | "hui_turns"
-  | "dedup_turns"
-  | "skip_if_edict";
+export const AUTHORITY_FIELDS = [
+  "piao_posts",
+  "unit_heads",
+  "nobot_posts",
+  "route.lead",
+  "duty_allow",
+  "duty_item",
+  "duty_xun_org",
+  "duty_month",
+  "duty_tc_floor",
+  "duty_per_xun",
+  "route.co",
+  "route.lvl",
+  "route.up",
+  "roster.fen",
+  "liuzhong_turns",
+  "zou_stall_turns",
+  "zou_due",
+  "zou_per_xun",
+  "zou_merge",
+  "hui_max",
+  "hui_turns",
+  "dedup_turns",
+  "skip_if_edict",
+] as const;
+
+export type AuthorityField = (typeof AUTHORITY_FIELDS)[number];
 
 export type ChangeClass =
   | "tech-mapping"

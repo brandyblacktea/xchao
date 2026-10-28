@@ -332,3 +332,43 @@ describe("应用（apply）：缺名册旧档", () => {
     expect(w.posts).toEqual({ 谢昭宁: "旧职" });
   });
 });
+
+/**
+ * F04：越界/错误类型在正式入口被拒，零副作用（不写 world、不加版本）。
+ */
+describe("应用（apply）：参数校验", () => {
+  const cfgSpec = [
+    { name: "liuzhong_turns", default: 2, min: 1, max: 36, doc: "留中几旬" },
+    { name: "piao_posts", default: ["首辅·内阁"], min: null, max: null, doc: "票拟" },
+  ];
+
+  it("liuzhong_turns=-999 → 400，world 与 version 都不动", async () => {
+    await world();
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec });
+    const enabled = await applyPost(
+      req("http://t/api", { ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null }, `k-f04-enable-${Date.now()}`),
+      params(),
+    );
+    expect(((await enabled.json()) as { ok: boolean }).ok).toBe(true);
+    const [row] = await db.select().from(save).where(eq(save.id, id));
+
+    const before = await loadDir(db, id);
+    const res = await applyPost(
+      req("http://t/api", {
+        ops: [{ op: "set-authority", field: "liuzhong_turns", value: -999 }],
+        expectedSaveVersion: row!.version,
+        expectedOrgRevision: 1,
+      }, `k-f04-bad-${Date.now()}`),
+      params(),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toContain("不能小于 1");
+
+    const after = await loadDir(db, id);
+    expect(after["world.json"]!.equals(before["world.json"]!)).toBe(true);
+    const [afterSave] = await db.select().from(save).where(eq(save.id, id));
+    expect(afterSave!.version).toBe(row!.version);
+  });
+});

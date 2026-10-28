@@ -140,8 +140,9 @@ def meta_op(payload: dict) -> dict:
     sys.path.insert(0, APP_DIR)
     try:
         import sim  # noqa: PLC0415
+        import auto as auto_engine  # noqa: PLC0415  只读规则表
     except Exception as exc:  # noqa: BLE001
-        return {"code": 1, "stderr": "导入 sim.py 失败：%r" % (exc,), "meta": None, "ms": 0}
+        return {"code": 1, "stderr": "导入 sim.py/auto.py 失败：%r" % (exc,), "meta": None, "ms": 0}
 
     act_args = []
     for flags, kw, used in sim.ACT_ARGS:
@@ -173,6 +174,11 @@ def meta_op(payload: dict) -> dict:
          "by": "ROSTER 常量" + ("（更正 10:50）" if n in sim.ROSTER_FIX else "")}
         for n, (p, f) in ((n, sim.ROSTER_FIX.get(n, pf)) for n, pf in sim.ROSTER.items())
     ]
+    # 流程参数的默认值/上下限也由引擎吐，TS 不抄一份——F04 的越界校验要用。
+    cfg_spec = [
+        {"name": k, "default": v[0], "min": v[1], "max": v[2], "doc": v[3]}
+        for k, v in auto_engine.CFG_SPEC.items()
+    ]
     return {
         "code": 0,
         "stderr": "",
@@ -185,6 +191,10 @@ def meta_op(payload: dict) -> dict:
             # 新增：派系。旧档没有存档名册时，网页端靠它兜底组织视图的派系显示。
             "rosterFacs": roster_facs,
             "rosterDefaults": roster_defaults,
+            # 事件路由初值：TS 校验新类目是否已存在时用（不在 TS 抄 ROUTE0）。
+            "route0": auto_engine.ROUTE0,
+            # 流程参数表：键、默认值、上下限、说明（F04 越界校验的唯一来源）。
+            "cfgSpec": cfg_spec,
             "policies": policies,
         },
         "ms": int((time.time() - started) * 1000),

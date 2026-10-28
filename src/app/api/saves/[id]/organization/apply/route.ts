@@ -4,14 +4,21 @@ import { loadDir } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import { IdempotencyConflict, IdempotencyPending, withIdempotency } from "@/engine-client/run";
 import { ChangeRejected, VersionConflict, applyEnable } from "@/lib/org/changes/enable";
-import { classifyBatch, classifyOp, CONTEXT_DEPENDENT_OPS, type ChangeOp } from "@/lib/org/changes/classify";
+import { classifyBatch, CONTEXT_DEPENDENT_OPS, type ChangeOp } from "@/lib/org/changes/classify";
 import {
   ChangeError,
   applyChanges,
+  orderAuthorityOps,
   snapshotAuthority,
   writeAuthorityField,
   type Verdict,
 } from "@/lib/org/changes/apply";
+import {
+  applyRequestSchema,
+  ChangeValidationError,
+  parseOrThrow,
+  validateChangeOps,
+} from "@/lib/org/changes/validate";
 import { judgeAndApply, judgeAndApplyRenmian } from "@/lib/org/changes/judge";
 import { planHandover } from "@/lib/org/changes/plan";
 import { transferTasks, vacateTasks, type ActiveItemRow } from "@/lib/org/changes/handover";
@@ -50,43 +57,22 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const key = idempotencyKey(request);
   if (!key) return fail(2, "写接口必须带 Idempotency-Key", 400);
 
-  let body: {
-    ops?: unknown;
-    expectedSaveVersion?: unknown;
-    expectedOrgRevision?: unknown;
-    /** 实质变更/任免的主办（Python 判定要用） */
-    actor?: unknown;
-    /** 判定种子（可复现用；不给则由 Python 按回合推导） */
-    seed?: unknown;
-  };
+  let parsed: unknown;
   try {
-    body = (await request.json()) as typeof body;
+    parsed = await request.json();
   } catch {
     return fail(2, "请求体不是合法 JSON", 400);
   }
-  if (!Array.isArray(body.ops)) return fail(2, "ops 必须是数组", 400);
-  if (typeof body.expectedSaveVersion !== "number") {
-    return fail(2, "须给 expectedSaveVersion（防止基于过期方案执行）", 400);
+  let body: { ops: ChangeOp[]; expectedSaveVersion: number; expectedOrgRevision: number | null; actor?: string };
+  try {
+    // 顶层也 strict：`seed`、`verdict`、`dice`、`approved` 等结果控制字段一律拒绝。
+    body = parseOrThrow(applyRequestSchema, parsed);
+  } catch (err) {
+    if (err instanceof ChangeValidationError) return fail(2, err.message, 400);
+    throw err;
   }
-  const expectedOrgRevision =
-    body.expectedOrgRevision === null || body.expectedOrgRevision === undefined
-      ? null
-      : Number(body.expectedOrgRevision);
-
-  const ops: ChangeOp[] = [];
-  for (const raw of body.ops) {
-    if (!raw || typeof raw !== "object" || typeof (raw as { op?: unknown }).op !== "string") {
-      return fail(2, "每条操作必须是带 op 字符串的对象", 400);
-    }
-    try {
-      // 先只查「op 名字认不认识」。带现状的分类要等读到 ext 才做——
-      // 在这里用无上下文分类，`assign`/`unassign` 会一律落到「未定」，反而误拒合法方案。
-      classifyOp(raw as ChangeOp);
-    } catch (err) {
-      return fail(2, err instanceof Error ? err.message : String(err), 400);
-    }
-    ops.push(raw as ChangeOp);
-  }
+  const expectedOrgRevision = body.expectedOrgRevision;
+  const ops: ChangeOp[] = body.ops;
 
   // 两条互斥路径：
   // ① 首次技术启用（只保全旧语义）
@@ -119,7 +105,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       expectedSaveVersion: body.expectedSaveVersion,
       expectedOrgRevision,
       actor: body.actor ?? null,
-      seed: body.seed ?? null,
     });
     const { replayed, value } = await withIdempotency(
       key,
@@ -149,6 +134,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
         // ── 路径 ①：首次技术启用 ──
         if (enableOps.length > 0) {
+          validateChangeOps(ops, { ext: null, world, meta, turn: Number(world["turn"] ?? 0) });
           const applied = applyEnable(
             world,
             id,
@@ -201,6 +187,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (!ext) throw new ChangeRejected("该存档尚未启用组织扩展，请先执行首次技术启用");
         const turn = Number(world["turn"] ?? 0);
         const active = (world["active"] as ActiveItemRow[] | undefined) ?? [];
+        // 核对与正式应用同一套校验：值/范围/引用/在任，任何一项不成立都零副作用拒绝。
+        validateChangeOps(ops, { ext, world, meta, turn });
         // 双版本校验（工单 §8）：save 版本 + org revision
         if ((ext.revision ?? null) !== expectedOrgRevision) {
           throw new VersionConflict(
@@ -230,9 +218,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         const plan = planHandover(ext, ops, active, turn);
         if (plan.blockers.length > 0) throw new ChangeRejected(plan.blockers.join("；"));
 
-        const actor = typeof body.actor === "string" && body.actor ? body.actor : "沈清漪";
-        /** 判定种子：只接受字符串（客户端不许提交骰点结果，只可指定可复现种子） */
-        const seed = typeof body.seed === "string" && body.seed ? body.seed : null;
+        const actor = body.actor ?? "沈清漪";
+        /** 判定种子：只由服务端派生（F08），客户端不能覆盖。 */
+        const seed: string | null = null;
 
         // ── 判定（有则一次，且只有一次） ──
         let verdict: Verdict | null = null;
@@ -250,7 +238,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             verdictEffects = applied.outcome.效果 ?? [];
             // 成行才写职权字段；封驳时职权不动，后果已由 Python 落进 world
             if (verdict.结果 === "成" || verdict.结果 === "大成") {
-              for (const op of ops) {
+              for (const op of orderAuthorityOps(ops)) {
                 if (op.op !== "set-authority") continue;
                 writeAuthorityField(applied.world, op.field, op.value);
               }
@@ -270,7 +258,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           // 微调：不掷骰，但仍要记快照以便撤销
           const tweaks = ops.filter((o) => o.op === "set-authority");
           if (tweaks.length > 0) authorityBefore = snapshotAuthority(world);
-          for (const op of tweaks) {
+          for (const op of orderAuthorityOps(tweaks)) {
             if (op.op !== "set-authority") continue;
             writeAuthorityField(world, op.field, op.value);
           }
@@ -350,6 +338,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
     return ok({ ...value, replayed });
   } catch (err) {
+    if (err instanceof ChangeValidationError) return fail(2, err.message, 400);
     if (err instanceof VersionConflict) return fail(409, err.message, 409);
     if (err instanceof BlockedPlan) return fail(3, err.message, 400);
     if (err instanceof ChangeRejected) return fail(3, err.message, 200);

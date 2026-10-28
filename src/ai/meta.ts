@@ -29,6 +29,10 @@ interface RawMeta {
   rosterFacs?: Record<string, string>;
   /** 引擎默认名册的完整只读归属；不包含虚构的任职起回合。 */
   rosterDefaults?: { name: string; post: string; fac: string; org: string; fen: string; since?: number; by?: string }[];
+  /** 流程参数表（`auto.CFG_SPEC`）。 */
+  cfgSpec?: { name: string; default: unknown; min: number | null; max: number | null; doc: string }[];
+  /** 事件路由初值（`auto.ROUTE0`）。 */
+  route0?: Record<string, Record<string, unknown>>;
   policies: { name: string; provs: string[]; rng: [number, number]; turns: number; doc: string }[];
 }
 
@@ -95,6 +99,8 @@ export async function fetchEngineMeta(force = false): Promise<EngineMeta> {
     roster: raw.roster,
     rosterFacs: raw.rosterFacs,
     rosterDefaults: raw.rosterDefaults,
+    cfgSpec: raw.cfgSpec,
+    route0: raw.route0,
     hasXiang: false, // 存档相关，由调用方按档覆盖
     abm: false,
     policies: raw.policies,
