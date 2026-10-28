@@ -47,23 +47,11 @@ export function decide(prod, preview) {
     return unknown("至少一侧缺少稳定数据库身份，不能用行数或内容差异证明隔离；禁止预览写入测试");
   }
   if (prod.fingerprint === preview.fingerprint) {
-    // 指纹相同 = 稳定身份相同。但这**不足以**断言「同一个库」：
-    // Neon 的分支是同一实例上的克隆，很可能共享 system_identifier、库名也同为
-    // neondb。此时要看连接端点——每个分支有自己的 compute，域名不同。
+    // 域名不同可能只是同一端点的 pooled/direct 地址，或同一分支的读副本。
+    // 只有控制面核对 endpoint -> branch 的绑定关系，才能区分这些情况。
     const sameEndpoint = Boolean(prod.endpoint) && prod.endpoint === preview.endpoint;
-
     if (prod.endpoint && preview.endpoint && !sameEndpoint) {
-      return {
-        verdict: "isolated",
-        message:
-          `稳定身份相同（${prod.fingerprint}），但**连接端点不同**` +
-          `（${prod.endpoint} ≠ ${preview.endpoint}）——这是同一实例的不同分支，已隔离。` +
-          "可以做预览写入与调度测试。\n" +
-          "注意：这种情形下 fingerprint 分不出隔离，判据靠 endpoint；" +
-          "若日后预览换了 endpoint（重建分支/换 region），会短暂回落为 shared，属正常。",
-        prod,
-        preview,
-      };
+      return unknown("稳定指纹相同但连接端点不同，仍可能属于同一个分支；须核对 Neon 的端点与分支绑定，禁止预览写入测试");
     }
 
     return {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { PRESETS, listSummary, presetByKey, switchPreset } from "@/ai/presets";
 
@@ -76,6 +76,7 @@ export function LlmSettings() {
   const [probedFor, setProbedFor] = useState<string | null>(null);
   const [probed, setProbed] = useState<string[] | null>(null);
   const [pickedModel, setPickedModel] = useState("");
+  const probeRevision = useRef(0);
 
   /** 当前选中的供应商预设（R02）。'' 表示还没选 */
   const [presetKey, setPresetKey] = useState("");
@@ -92,6 +93,7 @@ export function LlmSettings() {
    * 逻辑走 `switchPreset` 纯函数（已单测），这里只负责把 state 铺开。
    */
   function applyPreset(nextKey: string): void {
+    probeRevision.current += 1;
     const next = switchPreset(
       {
         preset: presetKey,
@@ -150,9 +152,12 @@ export function LlmSettings() {
   }
 
   async function probe(): Promise<void> {
+    const revision = ++probeRevision.current;
     const data = await post({ op: "probe", baseUrl, apiKey }, "probe");
-    if (data) {
+    if (data && revision === probeRevision.current) {
+      setPickedModel("");
       setProbed(data.models as string[]);
+      setShowProbed(false);
       setProbedFor(null); // 新探测的结果先挂在这张表单下面
       setMsg({ kind: "ok", text: `连通成功，该商报告 ${data.count} 个模型` });
     }
@@ -167,9 +172,11 @@ export function LlmSettings() {
   }
 
   async function probeProvider(p: ProviderRow): Promise<void> {
+    const revision = ++probeRevision.current;
     const data = await post({ op: "probe", providerId: p.id }, "probe");
-    if (data) {
+    if (data && revision === probeRevision.current) {
       setProbed(data.models as string[]);
+      setShowProbed(false);
       setProbedFor(p.id);
       setPickedModel("");
       setMsg({ kind: "ok", text: `${p.name}：报告 ${data.count} 个模型` });
@@ -197,13 +204,18 @@ export function LlmSettings() {
     }
   }
 
-  async function setRoute(taskKey: string, modelId: string): Promise<void> {
-    await post({ op: "route", taskKeys: [taskKey], primaryModelId: modelId || null }, "route");
+  async function setRoute(taskKey: string, modelId: string, side: "primaryModelId" | "fallbackModelId"): Promise<void> {
+    await post({ op: "route", taskKeys: [taskKey], [side]: modelId || null }, "route");
   }
 
   if (!cfg) {
     return <p className="text-sm text-[var(--color-ink-soft)]">{msg?.text ?? "读取中…"}</p>;
   }
+
+  const availableModels = cfg.models.filter((m) => m.enabled && m.caps.text !== false &&
+    cfg.providers.some((p) => p.id === m.providerId && p.enabled));
+  const modelLabel = (m: ModelRow): string =>
+    `${cfg.providers.find((p) => p.id === m.providerId)?.name ?? "未知供应商"} / ${m.label ?? m.modelId}`;
 
   return (
     <div className="space-y-8">
@@ -236,6 +248,7 @@ export function LlmSettings() {
         <label className="mt-3 block">
           <span className="text-xs text-[var(--color-ink-soft)]">供应商</span>
           <select
+            aria-label="供应商"
             value={presetKey}
             onChange={(e) => applyPreset(e.target.value)}
             className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm outline-none focus:border-[var(--color-gold)]"
@@ -266,7 +279,7 @@ export function LlmSettings() {
             <span className="text-xs text-[var(--color-ink-soft)]">base_url（可改）</span>
             <input
               value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
+              onChange={(e) => { probeRevision.current += 1; setBaseUrl(e.target.value); setProbed(null); setPickedModel(""); }}
               placeholder="https://api.deepseek.com"
               className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm outline-none focus:border-[var(--color-gold)]"
             />
@@ -284,7 +297,7 @@ export function LlmSettings() {
           </label>
         </div>
         {baseUrl && (
-          <p className="mt-1 text-xs text-[var(--color-ink-soft)]">
+          <p className="mt-1 break-all text-xs text-[var(--color-ink-soft)]">
             实际请求：{baseUrl.replace(/\/+$/, "")}
             {/\/(?:v\d+(?:beta|alpha)?|openai)$/i.test(baseUrl.replace(/\/+$/, "")) ? "" : "/v1"}
             /chat/completions
@@ -314,6 +327,7 @@ export function LlmSettings() {
             {/* R03：探测结果默认收起（可能上百条），收起不丢已选模型 */}
             <button
               type="button"
+              aria-expanded={showProbed}
               onClick={() => setShowProbed((v) => !v)}
               className="flex w-full items-baseline justify-between gap-2 text-left text-xs text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"
             >
@@ -357,7 +371,7 @@ export function LlmSettings() {
               <li key={p.id} className="border border-[var(--color-gold)]/30 p-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <span className="text-sm font-medium">{p.name}</span>
-                  <span className="text-xs text-[var(--color-ink-soft)]">
+                  <span className="min-w-0 break-all text-xs text-[var(--color-ink-soft)]">
                     {p.baseUrl} · key {p.hasKey ? (p.keyMasked ?? "（解不开）") : "未填"}
                   </span>
                 </div>
@@ -383,7 +397,8 @@ export function LlmSettings() {
                     {/* R03：同样默认收起，收起后「登记/测回话」仍可用（选中的模型还在） */}
                     <button
                       type="button"
-                      onClick={() => setShowProbed((v) => !v)}
+                      aria-expanded={showProbed}
+              onClick={() => setShowProbed((v) => !v)}
                       className="flex w-full items-baseline justify-between gap-2 text-left text-xs text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"
                     >
                       <span>该商报告的模型（选一个）</span>
@@ -441,28 +456,38 @@ export function LlmSettings() {
       <section>
         <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">任务路由</h2>
         <p className="mt-1 text-xs text-[var(--color-ink-soft)]">
-          本期只接这三个（其余 taskKey 留表）。业务代码只认任务，不认具体模型。
+          解析、旬报、开放旨意、角色对话和角色回奏分别选模。对话与回奏的实际使用随对应功能接通。
         </p>
-        <table className="mt-3 w-full text-sm">
+        <table className="mt-3 w-full table-fixed text-sm">
           <tbody className="divide-y divide-[var(--color-gold)]/20">
             {cfg.taskKeys.map((k) => {
               const route = cfg.routes.find((r) => r.taskKey === k);
               return (
                 <tr key={k}>
-                  <td className="py-2 pr-3 text-[var(--color-ink-soft)]">{TASK_LABEL[k] ?? k}</td>
+                  <td className="w-1/3 break-words py-2 pr-3 text-[var(--color-ink-soft)]">{TASK_LABEL[k] ?? k}</td>
                   <td className="py-2">
-                    <select
-                      value={route?.primaryModelId ?? ""}
-                      onChange={(e) => void setRoute(k, e.target.value)}
-                      className="border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm"
-                    >
-                      <option value="">（未配 → 降级：本地正则 + 手填 + 模板旬报）</option>
-                      {cfg.models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label ?? m.modelId}
-                        </option>
+                    <div className="flex flex-wrap gap-2">
+                      {(["primaryModelId", "fallbackModelId"] as const).map((side) => (
+                        <label key={side} className="w-full min-w-0 sm:w-auto">
+                          <span className="mr-2 text-xs">{side === "primaryModelId" ? "主模型" : "备用模型"}</span>
+                          <select
+                            aria-label={`${TASK_LABEL[k] ?? k} ${side === "primaryModelId" ? "主模型" : "备用模型"}`}
+                            value={route?.[side] ?? ""}
+                            onChange={(e) => void setRoute(k, e.target.value, side)}
+                            disabled={busy !== null}
+                            className="max-w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm"
+                          >
+                            <option value="">{side === "primaryModelId" ? "（未配主模型）" : "（无备用模型）"}</option>
+                            {route?.[side] && !availableModels.some((m) => m.id === route[side]) && (
+                              <option value={route[side]!} disabled>（当前模型不可用，请重选）</option>
+                            )}
+                            {availableModels.map((m) => (
+                              <option key={m.id} value={m.id}>{modelLabel(m)}</option>
+                            ))}
+                          </select>
+                        </label>
                       ))}
-                    </select>
+                    </div>
                   </td>
                 </tr>
               );
@@ -475,6 +500,7 @@ export function LlmSettings() {
           <div className="mt-3">
             <button
               type="button"
+              aria-expanded={showRegistered}
               onClick={() => setShowRegistered((v) => !v)}
               className="flex w-full items-baseline justify-between gap-2 text-left text-xs text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"
             >
@@ -490,10 +516,10 @@ export function LlmSettings() {
                     key={m.id}
                     type="button"
                     onClick={() => void routeAll(m.id)}
-                    disabled={busy !== null}
+                    disabled={busy !== null || !availableModels.some((available) => available.id === m.id)}
                     className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs hover:border-[var(--color-gold)] disabled:opacity-40"
                   >
-                    一键把文本类任务全指向 {m.label ?? m.modelId}
+                    一键把文本类任务全指向 {modelLabel(m)}
                   </button>
                 ))}
               </div>

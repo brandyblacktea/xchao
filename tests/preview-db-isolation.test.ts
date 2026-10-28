@@ -83,16 +83,24 @@ describe("decide", () => {
   });
 });
 
-describe("Neon 分支：指纹相同但端点不同", () => {
-  it("是同实例的不同分支 → 判 isolated", () => {
-    // 背景：system_identifier 是**实例**属性，Neon 分支是同一实例上的克隆，
-    // 很可能共享它；库名也通常都叫 neondb。此时指纹一样，分不出隔离。
-    // 但每个分支有自己的 compute endpoint，连接域名不同。
+describe("端点不是分支身份证明", () => {
+  it("同指纹不同端点仍需控制面核对，不能直接放行", () => {
+    // 一个分支可以有多个端点，pooled/direct 也有不同域名；哈希不同不是隔离证据。
     const prod = ok("samefingerprint", { endpoint: "ep-prod-111" });
     const preview = ok("samefingerprint", { endpoint: "ep-preview-222" });
     const v = decide(prod, preview);
-    expect(v.verdict).toBe("isolated");
-    expect(v.message).toContain("同一实例的不同分支");
+    expect(v.verdict).toBe("unknown");
+    expect(v.message).toContain("禁止预览写入");
+  });
+
+  it("同一端点的直连与池化域名不同，也不能判为隔离", () => {
+    const v = decide(ok("same", { endpoint: "direct-host-hash" }), ok("same", { endpoint: "pooler-host-hash" }));
+    expect(v.verdict).not.toBe("isolated");
+  });
+
+  it("同一分支的主计算与读副本端点不同，也不能判为隔离", () => {
+    const v = decide(ok("same", { endpoint: "rw-host-hash" }), ok("same", { endpoint: "ro-host-hash" }));
+    expect(v.verdict).not.toBe("isolated");
   });
 
   it("指纹相同、端点也相同 → 仍是 shared，不许写入", () => {

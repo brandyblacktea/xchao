@@ -63,7 +63,7 @@ export class ModelUnavailableError extends Error {
  * 3. 否则补 `/v1` 再拼（裸域名：OpenAI、DeepSeek、硅基流动这类）。
  *
  * 判据是「路径末段是不是版本段或 openai」，不是「URL 里出现过版本号」——
- * 智谱的 `v4` 在中间段，Google 的 `v1beta` 也在中间段，都靠末段判断才稳。
+ * 智谱的末段是 `v4`，Google 的末段是 `openai`；只检查中间的版本片段并不可靠。
  */
 export function apiUrl(baseUrl: string, path: string): string {
   const base = baseUrl.trim().replace(/\/+$/, "");

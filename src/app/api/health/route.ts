@@ -60,28 +60,8 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
 
     if (!ident["db_name"]) throw new Error("库探针缺少数据库名");
 
-    /**
-     * 附加维度：连接端点（**不进 fingerprint**）。
-     *
-     * 为什么单独一格、不并进指纹：`fingerprint` 的口径由审阅方定死为
-     * `[system_identifier, current_database()]`，并有一条测试要求
-     * 「同库写入和连接地址变化不改变指纹」。那个约束是对的——
-     * `inet_server_addr()` 这类**运行时连接属性**会随负载均衡/pooler 重连漂移，
-     * 拿它当身份就会把同一个库判成两个。
-     *
-     * 但这里取的是 `DATABASE_URL` 里的**配置域名**，不是运行时地址：
-     * 它只在改部署配置时才变，性质与 `inet_server_addr()` 不同。
-     *
-     * 需要它的原因：`system_identifier` 是 **Postgres 实例**属性，而 Neon 的分支是
-     * 同一实例上的 copy-on-write 克隆——很可能共享该值，库名也通常都叫 `neondb`。
-     * 两者一叠加，「建了独立分支库」与「根本没建」在 fingerprint 上一样，
-     * 站主会以为没配好。Neon 每个分支有自己的 compute endpoint，域名不同。
-     *
-     * 所以：`fingerprint` 保持原口径（稳定身份），`endpoint` 另给一格供人比对。
-     * 判定逻辑会**同时看两者**，但不会因为 endpoint 变了就说「库变了」。
-     *
-     * 安全：只回哈希，不回域名原文、不回连接串。
-     */
+    // 配置域名哈希仅供人工核对。不同域名可能是同一库的 pooled/direct 地址
+    // 或同一分支的不同计算端点，不能单凭此值不同放行预览写入。
     const endpoint = ((): string | null => {
       try {
         const url = process.env.DATABASE_URL ?? process.env.DATABASE_URL_UNPOOLED ?? "";
@@ -109,7 +89,7 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
       /**
        * 连接域名的哈希（不含原文）。**不参与 fingerprint**——
        * 用途是：当两侧 fingerprint 相同时，看 endpoint 是否也不同，
-       * 以判断「是同一个库」还是「同实例的不同 Neon 分支」。
+       * 辅助核对控制面绑定；它本身不能证明是不同分支。
        */
       endpoint,
       users: Number(ident["users"] ?? 0),

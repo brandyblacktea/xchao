@@ -164,17 +164,23 @@ export async function POST(request: Request) {
         const keys: string[] = Array.isArray(body.taskKeys) ? body.taskKeys : [body.taskKey];
         const primary = body.primaryModelId ? String(body.primaryModelId) : null;
         const fallback = body.fallbackModelId ? String(body.fallbackModelId) : null;
+        // 未提交某一侧表示保留；显式 null 才清除，避免换主模型时丢失备用配置。
+        const patch = {
+          ...(Object.hasOwn(body, "primaryModelId") ? { primaryModelId: primary } : {}),
+          ...(Object.hasOwn(body, "fallbackModelId") ? { fallbackModelId: fallback } : {}),
+        };
+        if (Object.keys(patch).length === 0) return fail(2, "请指定要修改的主模型或备用模型", 400);
         for (const k of keys) {
           if (!k) continue;
           if (!(TASK_KEYS as readonly string[]).includes(k)) {
-            return fail(2, `本期只接 ${TASK_KEYS.join("/")} 这三个任务（${k} 留到 W3 之后）`, 400);
+            return fail(2, `本期只接 ${TASK_KEYS.join("/")} 任务（${k} 尚未接入）`, 400);
           }
           await db
             .insert(taskRoute)
             .values({ taskKey: k, primaryModelId: primary, fallbackModelId: fallback })
             .onConflictDoUpdate({
               target: taskRoute.taskKey,
-              set: { primaryModelId: primary, fallbackModelId: fallback },
+              set: patch,
             });
         }
         return ok({ taskKeys: keys });

@@ -14,8 +14,8 @@ export interface DbProbe {
   hasSysid?: boolean;
   /**
    * 连接域名的哈希（不含原文）。**不参与 fingerprint**。
-   * 用途：两侧 fingerprint 相同时，用它区分「同一个库」与
-   * 「同实例的不同 Neon 分支」（分支各有自己的 compute endpoint）。
+   * 仅用于辅助核对；域名不同可能是同一分支的 pooled/direct 或读副本，
+   * 不能单独证明隔离，须核对 Neon 控制面的端点到分支映射。
    */
   endpoint?: string | null;
   users?: number;
