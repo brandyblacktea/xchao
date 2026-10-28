@@ -20,6 +20,7 @@ import {
   validateChangeOps,
 } from "@/lib/org/changes/validate";
 import { judgeAndApply, judgeAndApplyRenmian } from "@/lib/org/changes/judge";
+import { deriveAuthoritySeed } from "@/lib/org/changes/authority-seed";
 import { planHandover } from "@/lib/org/changes/plan";
 import { transferTasks, vacateTasks, type ActiveItemRow } from "@/lib/org/changes/handover";
 import { projectToLegacyRoster } from "@/lib/org/projection";
@@ -221,8 +222,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (plan.blockers.length > 0) throw new ChangeRejected(plan.blockers.join("；"));
 
         const actor = body.actor ?? "沈清漪";
-        /** 判定种子：只由服务端派生（F08），客户端不能覆盖。 */
-        const seed: string | null = null;
+        /** 判定种子：只由服务端按存档/回合/规范化动作派生（F08），客户端不能覆盖。 */
+        const seed = deriveAuthoritySeed({ saveId: id, worldSeed: world["seed"], turn, ops });
 
         // ── 判定（有则一次，且只有一次） ──
         let verdict: Verdict | null = null;

@@ -496,3 +496,73 @@ describe("应用（apply）：幂等作用域与事务", () => {
     expect(claims).toEqual([]);
   });
 });
+
+/**
+ * F08：判定种子由服务端派生，客户端不能选结果。
+ */
+describe("应用（apply）：服务端种子", () => {
+  const cfgSpec = [
+    { name: "piao_posts", default: ["首辅·内阁"], min: null, max: null, doc: "票拟" },
+  ];
+
+  async function enabledForSeed(): Promise<{ version: number; revision: number }> {
+    // 实质判定要真跑 Python 的 roll/actor_mods；这里用 sim.py init 的完整世界，
+    // 不用最小 fixture（它没有 loy/fac/dang/diff）。
+    const { execFileSync } = await import("node:child_process");
+    const { mkdtempSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-f08-"));
+    const file = path.join(dir, "world.json");
+    execFileSync(process.env.PYTHON_BIN ?? "python3", ["sim.py", "--world", file, "init", "--force"], { cwd: process.cwd() });
+    const full = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    await world(full);
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec });
+    const res = await applyPost(
+      req("http://t/api", { ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null }, `k-f08-enable-${Date.now()}-${Math.random()}`),
+      params(),
+    );
+    expect(((await res.json()) as { ok: boolean }).ok).toBe(true);
+    const [row] = await db.select().from(save).where(eq(save.id, id));
+    return { version: row!.version, revision: 1 };
+  }
+
+  it("同一动作换幂等键，判定结果不变（不重掷）", async () => {
+    const start = await enabledForSeed();
+    const op = { op: "set-authority", field: "piao_posts", value: ["贵妃·总会"] };
+
+    const a = await applyPost(
+      req("http://t/api", { ops: [op], expectedSaveVersion: start.version, expectedOrgRevision: start.revision }, `k-f08-a-${Date.now()}`),
+      params(),
+    );
+    const aj = (await a.json()) as { ok: boolean; data: { verdict: any; orgRevision: number; version: number }; error?: string };
+    expect(aj.ok).toBe(true);
+
+    const b = await applyPost(
+      req("http://t/api", { ops: [op], expectedSaveVersion: aj.data.version, expectedOrgRevision: aj.data.orgRevision }, `k-f08-b-${Date.now()}`),
+      params(),
+    );
+    const bj = (await b.json()) as { ok: boolean; data: { verdict: any } };
+    expect(bj.ok).toBe(true);
+    expect(bj.data.verdict).toEqual(aj.data.verdict);
+  });
+
+  it("客户端传 seed → 400，零副作用", async () => {
+    const start = await enabledForSeed();
+    const before = await loadDir(db, id);
+    const res = await applyPost(
+      req("http://t/api", {
+        ops: [{ op: "set-authority", field: "piao_posts", value: ["贵妃·总会"] }],
+        expectedSaveVersion: start.version,
+        expectedOrgRevision: start.revision,
+        seed: "client-picked",
+      }, `k-f08-seed-${Date.now()}`),
+      params(),
+    );
+    expect(res.status).toBe(400);
+    const after = await loadDir(db, id);
+    expect(after["world.json"]!.equals(before["world.json"]!)).toBe(true);
+    const [row] = await db.select().from(save).where(eq(save.id, id));
+    expect(row!.version).toBe(start.version);
+  });
+});
