@@ -28,7 +28,7 @@ interface RawMeta {
   /** 默认名册派系，独立字段保持旧提示词名册契约。 */
   rosterFacs?: Record<string, string>;
   /** 引擎默认名册的完整只读归属；不包含虚构的任职起回合。 */
-  rosterDefaults?: { name: string; post: string; fac: string; org: string; fen: string }[];
+  rosterDefaults?: { name: string; post: string; fac: string; org: string; fen: string; since?: number; by?: string }[];
   policies: { name: string; provs: string[]; rng: [number, number]; turns: number; doc: string }[];
 }
 

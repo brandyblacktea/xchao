@@ -294,3 +294,41 @@ describe("启用后：派单与兼任（验收主线）", () => {
     expect(wrong.ok).toBe(false);
   });
 });
+
+/**
+ * F02：缺名册旧档启用必须保全引擎默认人物，且不动旧档的去职/忠好/派系/旧任职。
+ */
+describe("应用（apply）：缺名册旧档", () => {
+  it("缺 roster 时用 meta.rosterDefaults 启用，旧 world 字段原样保留", async () => {
+    await world({
+      roster: undefined,
+      roster_gone: ["旧去职"],
+      loy: { 谢昭宁: [66, 51] },
+      fac: { 谢昭宁: 3 },
+      posts: { 谢昭宁: "旧职" },
+    });
+    state.meta.mockResolvedValue({
+      roster: { 谢昭宁: "次辅·内阁", 沈知微: "德妃·总会 COO" },
+      rosterFacs: { 谢昭宁: "neige", 沈知微: "neiwan" },
+      rosterDefaults: [
+        { name: "谢昭宁", post: "次辅·内阁", fac: "neige", org: "朝廷", fen: "次辅·内阁", since: 0, by: "ROSTER 常量" },
+        { name: "沈知微", post: "德妃·总会 COO", fac: "neiwan", org: "总会", fen: "COO", since: 0, by: "ROSTER 常量" },
+      ],
+    });
+    const res = await applyPost(
+      req("http://t/api", { ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null }, `k-old-${Date.now()}`),
+      params(),
+    );
+    const body = (await res.json()) as { ok: boolean; data: { characters: number } };
+    expect(body.ok).toBe(true);
+    expect(body.data.characters).toBe(2);
+
+    const dir = await loadDir(db, id);
+    const w = JSON.parse(dir["world.json"]!.toString("utf8"));
+    expect(w.org_ext.characters.map((c: { engineName: string }) => c.engineName).sort()).toEqual(["沈知微", "谢昭宁"]);
+    expect(w.roster_gone).toEqual(["旧去职"]);
+    expect(w.loy).toEqual({ 谢昭宁: [66, 51] });
+    expect(w.fac).toEqual({ 谢昭宁: 3 });
+    expect(w.posts).toEqual({ 谢昭宁: "旧职" });
+  });
+});

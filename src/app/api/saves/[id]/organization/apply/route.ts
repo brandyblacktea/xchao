@@ -156,6 +156,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             body.expectedSaveVersion as number,
             expectedOrgRevision,
             (n) => facets.get(n),
+            meta.rosterDefaults,
           );
 
           const nextWorld = {

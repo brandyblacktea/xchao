@@ -162,11 +162,16 @@ def meta_op(payload: dict) -> dict:
     roster_pairs = sim.roster_map(None)
     roster = {n: v[0] for n, v in roster_pairs.items()}
     roster_facs = {n: v[1] for n, v in roster_pairs.items()}
+    # 与 `zonghui.materialize`（旧档首次物化名册）同源：
+    # ROSTER_FIX 覆盖职务/派系，ROSTER_META 给所属与分管，since=0，by 记出处。
+    # 缺名册的旧档启用组织扩展时必须用这份完整默认名册，不能退成空朝廷。
     roster_defaults = [
         {"name": n, "post": p, "fac": f,
          "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
-         "fen": sim.ROSTER_META.get(n, ("朝廷", p))[1]}
-        for n, (p, f) in roster_pairs.items()
+         "fen": sim.ROSTER_META.get(n, (None, p))[1],
+         "since": 0,
+         "by": "ROSTER 常量" + ("（更正 10:50）" if n in sim.ROSTER_FIX else "")}
+        for n, (p, f) in ((n, sim.ROSTER_FIX.get(n, pf)) for n, pf in sim.ROSTER.items())
     ]
     return {
         "code": 0,

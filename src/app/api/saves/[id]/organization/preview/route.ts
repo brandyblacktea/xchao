@@ -62,7 +62,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   }
 
   try {
-    const result = previewPlan(world, id, ops, row.version, (name) => facets.get(name));
+    const result = previewPlan(world, id, ops, row.version, (name) => facets.get(name), meta.rosterDefaults);
     return ok(result);
   } catch (err) {
     return fail(1, err instanceof Error ? err.message : String(err));
