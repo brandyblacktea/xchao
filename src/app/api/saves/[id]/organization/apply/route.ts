@@ -2,7 +2,7 @@ import { fetchEngineMeta } from "@/ai/meta";
 import { getDb } from "@/db";
 import { loadDir } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
-import { IdempotencyConflict, IdempotencyPending, withIdempotency } from "@/engine-client/run";
+import { IdempotencyConflict, IdempotencyPending, scopedIdempotencyKey, withIdempotencyTx } from "@/engine-client/run";
 import { ChangeRejected, VersionConflict, applyEnable } from "@/lib/org/changes/enable";
 import { classifyBatch, CONTEXT_DEPENDENT_OPS, type ChangeOp } from "@/lib/org/changes/classify";
 import {
@@ -101,17 +101,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   try {
     // 同键同载荷返回原结果；同键**异载荷**拒绝（工单 §8），不拿旧结果冒充新方案。
     const fingerprint = payloadFingerprint({
+      saveId: id,
+      domain: "apply",
       ops,
       expectedSaveVersion: body.expectedSaveVersion,
       expectedOrgRevision,
       actor: body.actor ?? null,
     });
-    const { replayed, value } = await withIdempotency(
-      key,
+    // 幂等记录与业务写入同一个事务：崩溃则一起回滚，不留下 pending/半次执行。
+    const { replayed, value } = await getDb().transaction(async (tx) => withIdempotencyTx(
+      tx,
+      scopedIdempotencyKey("apply", auth.user.id, id, key),
       auth.user.id,
       async () => {
-      const d = getDb();
-      return d.transaction(async (tx) => {
         // 行锁 + 版本校验（与 runInSave 同口径）
         const [current] = await tx
           .select()
@@ -166,7 +168,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           await tx
             .update(saveTable)
             .set({ version: sql`${saveTable.version} + 1`, lastKind: "admin", updatedAt: sql`now()` })
-            .where(eq(saveTable.id, id));
+            .where(and(eq(saveTable.id, id), eq(saveTable.userId, auth.user.id)));
 
           return {
             code: 0,
@@ -330,11 +332,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           },
           projectionPending: projection.pending,
         };
-      });
       },
-      getDb(),
       fingerprint,
-    );
+    ));
 
     return ok({ ...value, replayed });
   } catch (err) {

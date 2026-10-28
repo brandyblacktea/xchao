@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { and, eq, sql } from "drizzle-orm";
 
 import { getDb, type Db } from "@/db";
@@ -6,7 +8,7 @@ import { idempotency, save } from "@/db/schema";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 
 import { callEngine, type EngineResult } from "./client";
-import { dirToPayload, loadDir, payloadToDir, sha256, writeDir } from "./dir";
+import { dirToPayload, loadDir, payloadToDir, sha256, writeDir, type Tx } from "./dir";
 
 /**
  * 结算编排：**行锁 → 取档 → 跑引擎 → 落库**，全程一个事务。
@@ -229,7 +231,11 @@ export async function withIdempotency<T>(
     .returning();
 
   if (claimed.length === 0) {
-    const [existing] = await db.select().from(idempotency).where(eq(idempotency.key, key)).limit(1);
+    const [existing] = await db
+      .select()
+      .from(idempotency)
+      .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)))
+      .limit(1);
     if (!existing) return { replayed: false, value: await fn() };
 
     const body = existing.response as { pending?: boolean; fp?: string } | null;
@@ -253,7 +259,86 @@ export async function withIdempotency<T>(
     .update(idempotency)
     // 指纹要跟着结果一起存：否则重放时就无从判断「载荷是不是同一份」
     .set({ response: { ...(value as object), ...(fingerprint ? { fp: fingerprint } : {}) } as never })
-    .where(eq(idempotency.key, key));
+    .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
+  return { replayed: false, value };
+}
+
+/**
+ * 按「操作域 + 用户 + 存档 + 原始 key」派生幂等键（审阅 F05）。
+ *
+ * 底层表仍按 key 主键查；如果拿原始 key 直接写，两个存档用同一个 key 就会
+ * 互相回放。作用域化之后，同档同键才是同一个动作，跨档/跨用户自然隔离。
+ */
+export function scopedIdempotencyKey(
+  domain: "apply" | "dispatch",
+  userId: string,
+  saveId: string,
+  rawKey: string,
+): string {
+  const digest = createHash("sha256")
+    .update(JSON.stringify(["xchao-org-idem-v1", domain, userId, saveId, rawKey]))
+    .digest("hex");
+  return `org:${domain}:${digest}`;
+}
+
+/**
+ * 同事务幂等：领取记录、执行、写回结果都在调用方给的 `tx` 里。
+ *
+ * 为什么必须同事务：进程在「动作已写、幂等结果未写」之间崩溃时，整段回滚，
+ * 不会留下 pending，也不能出现「已执行一半」。并发同键请求在
+ * `INSERT … ON CONFLICT DO NOTHING` 上排队，等前者提交后读到完成结果。
+ */
+export async function withIdempotencyTx<T>(
+  tx: Tx,
+  key: string,
+  userId: string,
+  fn: () => Promise<T>,
+  fingerprint?: string,
+): Promise<{ replayed: boolean; value: T }> {
+  const record = { pending: true, ...(fingerprint ? { fp: fingerprint } : {}) };
+  const claimed = await tx
+    .insert(idempotency)
+    .values({ key, userId, response: record as never })
+    .onConflictDoNothing()
+    .returning();
+
+  if (claimed.length === 0) {
+    const [existing] = await tx
+      .select()
+      .from(idempotency)
+      .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)))
+      .for("update")
+      .limit(1);
+    if (!existing) {
+      throw new IdempotencyConflict("同一幂等键的归属校验失败；未执行本次动作");
+    }
+    const body = existing.response as { pending?: boolean; fp?: string } | null;
+    if (fingerprint && body?.fp && body.fp !== fingerprint) {
+      throw new IdempotencyConflict(
+        "同一 Idempotency-Key 提交了不同载荷；请换一个键（旧结果不会被新载荷覆盖）",
+      );
+    }
+    if (body?.pending) {
+      const age = Date.now() - new Date(existing.createdAt).getTime();
+      if (age < PENDING_TTL_MS) throw new IdempotencyPending();
+      // 旧版本/异常残留的 pending：同一事务里接管。新代码正常不会再留下它。
+      await tx.delete(idempotency).where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
+      const again = await tx
+        .insert(idempotency)
+        .values({ key, userId, response: record as never })
+        .onConflictDoNothing()
+        .returning();
+      if (again.length === 0) throw new IdempotencyConflict("同一幂等键正被另一请求接管，请稍后重试");
+    } else {
+      return { replayed: true, value: existing.response as T };
+    }
+  }
+
+  const value = await fn();
+  await tx
+    .update(idempotency)
+    .set({ response: { ...(value as object), ...(fingerprint ? { fp: fingerprint } : {}) } as never })
+    .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
   return { replayed: false, value };
 }
 

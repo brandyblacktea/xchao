@@ -42,6 +42,8 @@ export interface DispatchOptions {
   /** 抄送（司礼监）；已解析成引擎人名 */
   cc?: string[];
   expectedVersion?: number;
+  /** 所属用户；给了就与 saveId 一起过滤（写接口必须带）。 */
+  userId?: string;
   timeout?: number;
 }
 
@@ -68,11 +70,18 @@ const PERSIST_CODES = new Set([0, 5]);
 
 export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchResult> {
   const db = getDb();
-  return db.transaction(async (tx) => {
+  return db.transaction((tx) => dispatchInSaveTx(tx, opts));
+}
+
+/** 同事务版本：调用方已开事务（幂等记录与派单结果必须一起提交）。 */
+export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<DispatchResult> {
+    const owner = opts.userId
+      ? and(eq(save.id, opts.saveId), eq(save.userId, opts.userId))
+      : eq(save.id, opts.saveId);
     const [row] = await tx
       .select()
       .from(save)
-      .where(and(eq(save.id, opts.saveId)))
+      .where(owner)
       .for("update")
       .limit(1);
     if (!row) throw new Error("存档不存在：" + opts.saveId);
@@ -142,7 +151,7 @@ export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchRes
     await tx
       .update(save)
       .set({ version: sql`${save.version} + 1`, lastKind: opts.mode === "tick" ? "tick" : "admin", updatedAt: sql`now()` })
-      .where(eq(save.id, opts.saveId));
+      .where(owner);
 
     return {
       code: result.code,
@@ -158,7 +167,6 @@ export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchRes
       turn,
       orgRevision: ext?.revision ?? null,
     };
-  });
 }
 
 /**

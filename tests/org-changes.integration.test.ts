@@ -20,9 +20,10 @@ vi.mock("@/ai/meta", () => ({ fetchEngineMeta: state.meta }));
 import { POST as previewPost } from "@/app/api/saves/[id]/organization/preview/route";
 import { POST as applyPost } from "@/app/api/saves/[id]/organization/apply/route";
 import { GET as draftsGet, POST as draftsPost } from "@/app/api/saves/[id]/organization/drafts/route";
-import { appUser, save, saveFile } from "@/db/schema";
+import { appUser, idempotency, save, saveFile } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { writeDir, loadDir } from "@/engine-client/dir";
+import { scopedIdempotencyKey } from "@/engine-client/run";
 import { readOrg } from "@/lib/org/load";
 import { resolveHolder } from "@/lib/org/dispatch";
 import { readOrgExt } from "@/lib/org/schema";
@@ -370,5 +371,128 @@ describe("应用（apply）：参数校验", () => {
     expect(after["world.json"]!.equals(before["world.json"]!)).toBe(true);
     const [afterSave] = await db.select().from(save).where(eq(save.id, id));
     expect(afterSave!.version).toBe(row!.version);
+  });
+});
+
+/**
+ * F05：幂等结果按用户/存档/操作域隔离，且与业务写入同事务。
+ */
+describe("应用（apply）：幂等作用域与事务", () => {
+  const fixture = {
+    turn: 7,
+    date: "测试旬",
+    roster: [
+      { name: "顾惜珠", post: "户部", fac: "neige", org: "朝廷", fen: "户部", since: 0 },
+      { name: "苏婉诗", post: "贵妃·总会", fac: "neiwan", org: "总会", fen: "总裁", since: 0 },
+    ],
+  };
+
+  async function newSave(userId: string, name: string): Promise<string> {
+    const [row] = await db.insert(save).values({ userId, name, rulesVersion: "test", version: 1 }).returning();
+    await db.transaction((tx) =>
+      writeDir(tx, row!.id, {
+        "world.json": Buffer.from(JSON.stringify(fixture)),
+        "log.md": Buffer.from("原始日志\n"),
+      }),
+    );
+    return row!.id;
+  }
+
+  function paramsOf(saveId: string): { params: Promise<{ id: string }> } {
+    return { params: Promise.resolve({ id: saveId }) };
+  }
+
+  it("两个存档同 key 各自执行，第二档不会被第一档回放", async () => {
+    await world();
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {} });
+    const second = await newSave(owner, "F05 第二档");
+    const key = `k-scope-${Date.now()}`;
+    const body = { ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null };
+
+    const a = await applyPost(req("http://t/api", body, key), params());
+    const b = await applyPost(req("http://t/api", body, key), paramsOf(second));
+    const aj = (await a.json()) as { ok: boolean; data: { replayed: boolean } };
+    const bj = (await b.json()) as { ok: boolean; data: { replayed: boolean } };
+    expect(aj.ok).toBe(true);
+    expect(bj.ok).toBe(true);
+    expect(bj.data.replayed).toBe(false);
+
+    const dirB = await loadDir(db, second);
+    expect(readOrgExt(JSON.parse(dirB["world.json"]!.toString("utf8")))).not.toBeNull();
+  });
+
+  it("跨用户同 key 不泄露结果，也不误阻断", async () => {
+    await world();
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {} });
+    const [u2] = await db.insert(appUser).values({ email: "f05-other@test.invalid" }).returning();
+    const otherSave = await newSave(u2!.id, "F05 他人档");
+    const key = `k-user-${Date.now()}`;
+    const body = { ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null };
+
+    const a = await applyPost(req("http://t/api", body, key), params());
+    expect(((await a.json()) as { ok: boolean }).ok).toBe(true);
+
+    state.user = { id: u2!.id };
+    const b = await applyPost(req("http://t/api", body, key), paramsOf(otherSave));
+    const bj = (await b.json()) as { ok: boolean; data: { replayed: boolean } };
+    expect(bj.ok).toBe(true);
+    expect(bj.data.replayed).toBe(false);
+    const dirB = await loadDir(db, otherSave);
+    expect(readOrgExt(JSON.parse(dirB["world.json"]!.toString("utf8")))).not.toBeNull();
+  });
+
+  it("同档同键同载荷 replay；同键异载荷 409", async () => {
+    await world();
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {} });
+    const key = `k-replay-${Date.now()}`;
+    const body = { ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null };
+    const a = await applyPost(req("http://t/api", body, key), params());
+    expect(((await a.json()) as { ok: boolean }).ok).toBe(true);
+    const b = await applyPost(req("http://t/api", body, key), params());
+    expect(((await (b.json()) as { data: { replayed: boolean } }).data.replayed)).toBe(true);
+
+    const conflict = await applyPost(
+      req("http://t/api", { ops: [], expectedSaveVersion: 1, expectedOrgRevision: null }, key),
+      params(),
+    );
+    expect(conflict.status).toBe(409);
+  });
+
+  it("动作校验失败时整事务回滚：world/version/幂等记录都不留", async () => {
+    await world();
+    state.meta.mockResolvedValue({
+      roster: {}, rosterFacs: {},
+      cfgSpec: [{ name: "piao_posts", default: [], min: null, max: null, doc: "票拟" }],
+    });
+    const enableKey = `k-rollback-enable-${Date.now()}`;
+    const enabled = await applyPost(
+      req("http://t/api", { ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null }, enableKey),
+      params(),
+    );
+    expect(((await enabled.json()) as { ok: boolean }).ok).toBe(true);
+    const [row] = await db.select().from(save).where(eq(save.id, id));
+    const before = await loadDir(db, id);
+
+    const rawKey = `k-rollback-${Date.now()}`;
+    const bad = await applyPost(
+      req("http://t/api", {
+        // 票拟为空会被校验拒绝；此时幂等记录已在本事务里领取，必须随事务回滚。
+        ops: [{ op: "set-authority", field: "piao_posts", value: [] }],
+        expectedSaveVersion: row!.version,
+        expectedOrgRevision: 1,
+      }, rawKey),
+      params(),
+    );
+    expect(bad.status).toBe(400);
+
+    const after = await loadDir(db, id);
+    expect(after["world.json"]!.equals(before["world.json"]!)).toBe(true);
+    const [afterSave] = await db.select().from(save).where(eq(save.id, id));
+    expect(afterSave!.version).toBe(row!.version);
+    const claims = await db
+      .select()
+      .from(idempotency)
+      .where(eq(idempotency.key, scopedIdempotencyKey("apply", owner, id, rawKey)));
+    expect(claims).toEqual([]);
   });
 });
