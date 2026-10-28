@@ -74,7 +74,8 @@ describe("投影出旧名册形状", () => {
 
   it("派系来自既有角色数据，不从 org_ext 读", () => {
     const { roster } = projectToLegacyRoster(makeExt(), 0, () => undefined);
-    expect(roster.every((r) => r.fac === "")).toBe(true);
+    expect(roster).toHaveLength(0);
+    expect(projectToLegacyRoster(makeExt(), 0, () => undefined).pending.some((p) => p.reason.includes("派系来源未知"))).toBe(true);
   });
 });
 

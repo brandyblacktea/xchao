@@ -1,5 +1,5 @@
-import { getSave } from "@/engine-client/saves";
-import { readCharacter, readOrg } from "@/lib/org/load";
+import { OrgDataError } from "@/lib/org/schema";
+import { readOrg } from "@/lib/org/load";
 import { apiUser, fail, ok } from "@/lib/api";
 
 export const runtime = "nodejs";
@@ -21,8 +21,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   if ("response" in auth) return auth.response;
 
   const { id } = await params;
-  const row = await getSave(auth.user.id, id);
-  if (!row) return fail(1, "存档不存在", 404);
+  try {
 
   const org = await readOrg(id, auth.user.id);
   if (!org) return fail(1, "该存档还没有 world.json", 404);
@@ -30,18 +29,25 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   return ok({
     saveId: org.saveId,
     turn: org.turn,
+    saveVersion: org.save.version,
+    characters: org.ext?.characters ?? null,
+    appointments: org.ext?.appointments ?? null,
     enabled: org.ext !== null,
     /** 扩展版本；旧档为 null */
     orgRevision: org.ext?.revision ?? null,
     schemaVersion: org.ext?.schemaVersion ?? null,
     /** 组织视图（两种形态都走这一份，界面不必分叉） */
     units: org.view.units.map((u) => ({
+      id: u.id ?? null,
       name: u.name,
+      kind: u.kind ?? null,
+      parentId: u.parentId ?? null,
       parent: u.parent ?? null,
       headcount: u.headcount,
       vacant: u.vacant,
       factions: u.factions,
       offices: u.offices.map((o) => ({
+        id: o.id ?? null,
         name: o.name,
         department: o.department,
         holders: o.holders,
@@ -55,4 +61,8 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
     /** 启用后：无法无损映射的人物，等人处理（工单 §7「不任取首职」） */
     pending: org.projection?.pending ?? [],
   });
+  } catch (error) {
+    if (error instanceof OrgDataError) return fail(3, error.message, 409);
+    throw error;
+  }
 }

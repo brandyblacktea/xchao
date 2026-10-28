@@ -6,6 +6,7 @@ import {
   type MemberView, type OrgUnit, type OrgView,
 } from "@/lib/org/view";
 
+import type { CharacterAuthority } from "@/lib/org/authority";
 import { ROLE_GROUPS, isRoleGroup, roleGroup, type RoleGroup } from "@/lib/org/groups";
 
 /** P1a 只读浏览；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
@@ -76,7 +77,7 @@ export function CharactersView({ view, initialGroup = "" }: { view: OrgView; ini
         </ul>
       </aside>
       <section aria-label="角色详情" className="min-w-0">
-        {member ? <MemberCard member={member} allPosts={allPosts} /> : (
+        {member ? <MemberCard member={member} allPosts={allPosts} authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} /> : (
           <p className="text-sm text-[var(--color-ink-soft)]">请选择一位角色查看任职。当前仅提供浏览，对话与会议尚未开放。</p>
         )}
       </section>
@@ -103,7 +104,7 @@ function DepartmentGroup({ unit, collapsed, onToggle, selected, onSelect, view }
           const currentPosts = posts.filter((m) => m.name === name);
           const gone = currentPosts.every((m) => m.gone);
           return <li key={name}>
-            <button type="button" onClick={() => onSelect(name)}
+            <button type="button" onClick={() => onSelect(name)} data-character-id={currentPosts[0]?.characterId}
               aria-pressed={selected?.name === name && selected.group === unitKey(unit)}
               className={`flex w-full items-baseline justify-between gap-2 px-3 py-1 text-left text-sm ${selected?.name === name && selected.group === unitKey(unit) ? "bg-[var(--color-gold)]/10 text-[var(--color-gold)]" : "hover:text-[var(--color-gold)]"}`}>
               <span className={gone ? "line-through opacity-60" : ""}>{name}{gone && "（已去职）"}</span>
@@ -117,11 +118,11 @@ function DepartmentGroup({ unit, collapsed, onToggle, selected, onSelect, view }
   );
 }
 
-function MemberCard({ member, allPosts }: { member: MemberView; allPosts: MemberView[] }) {
+function MemberCard({ member, allPosts, authority, unitNames }: { member: MemberView; allPosts: MemberView[]; authority?: CharacterAuthority; unitNames: Map<string, string> }) {
   return <div>
     <h2 className="text-xl font-semibold tracking-[0.1em]">{member.name}</h2>
     <p className="mt-1 text-sm text-[var(--color-ink-soft)]">
-      {member.fac ? `${FAC_CN[member.fac] ?? member.fac} · ` : ""}{roleGroup({ name: member.department, parent: member.org }) === "其他" ? member.org : roleGroup({ name: member.department, parent: member.org })} · {member.post}
+      {member.fac ? `派系：${Object.hasOwn(FAC_CN, member.fac) ? FAC_CN[member.fac] : member.fac} · ` : ""}{roleGroup({ name: member.department, parent: member.org }) === "其他" ? member.org : roleGroup({ name: member.department, parent: member.org })} · {member.post}
       {member.gone && <span className="ml-2 text-[var(--color-cinnabar)]">已去职</span>}
     </p>
     <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">任职与身份</h3>
@@ -134,9 +135,17 @@ function MemberCard({ member, allPosts }: { member: MemberView; allPosts: Member
       </li>)}
     </ul>
     <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">可办事项</h3>
-    <p className="mt-2 border-l-2 border-[var(--color-gold)]/50 pl-3 text-sm text-[var(--color-ink-soft)]">
+    {authority ? <div className="mt-2 text-sm text-[var(--color-ink-soft)]">
+      <p>组织版本 {authority.orgRevision} · 第 {authority.turn} 回合；事项执行前仍需核验范围、额度和审批。</p>
+      <ul className="mt-2 space-y-2">{authority.powers.map((p, i) => <li key={`${p.sourceId}-${p.powerId}-${i}`}>
+        {p.actions.join("／")} · 来源 {p.basis || (p.source === "position" ? allPosts.find((post) => post.positionId === p.sourceId)?.post || "岗位常设权力" : "专项授权")} · 组织范围 {p.unitScope.map((id) => id === "*" ? "全部组织" : unitNames.get(id) ?? "待核验组织").join("／")}
+        {p.limitAmount !== undefined && ` · 上限 ${p.limitAmount}${p.limitUnit ?? "（单位待核对）"}`}
+      </li>)}</ul>
+      {[...authority.unconfigured, ...authority.conflicts].map((reason) => <p key={reason}>{reason}</p>)}
+      {!authority.powers.length && !authority.unconfigured.length && <p>当前没有已确认可用的授权。</p>}
+    </div> : <p className="mt-2 border-l-2 border-[var(--color-gold)]/50 pl-3 text-sm text-[var(--color-ink-soft)]">
       职权与授权清单尚未接入，此页只读展示身份，不授予新的办事权限。
-    </p>
+    </p>}
     <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">形象与对话</h3>
     <p className="mt-2 text-sm text-[var(--color-ink-soft)]">立绘、角色对话与会议将在后续开放。</p>
   </div>;

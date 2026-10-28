@@ -1,179 +1,104 @@
-/**
- * 组织数据的服务端读取（P1b-1）。
- *
- * 两种形态，按存档里有没有 `org_ext` 决定：
- *
- * - **没有 `org_ext`（旧档）**：走 P1a 的只读投影（`view.ts`）。
- *   工单 §8 要求「旧档浏览零写入」，所以这里**绝不**写入或触发迁移。
- * - **有 `org_ext`（已启用）**：走稳定 ID 的组织/岗位/任职，
- *   同时给出兼容投影（`projection.ts`）与权限派生（`authority.ts`）。
- *
- * 所有读取都按 `(saveId, userId)` 约束——工单 §9 B11「用户/存档隔离，
- * 不能用其他存档对象 ID 越权读取」。
- */
-
+/** 统一组织读取：按用户/存档过滤，全任职用于界面，单主职投影仅供旧引擎兼容。 */
 import { and, eq } from "drizzle-orm";
-
 import { fetchEngineMeta } from "@/ai/meta";
 import { getDb } from "@/db";
 import { save } from "@/db/schema";
 import { loadDir } from "@/engine-client/dir";
-
-import { resolveCharacterAuthority, type CharacterAuthority } from "./authority";
-import type { OrgView, RosterRow } from "./view";
-import { buildOrgView } from "./view";
+import { activeAppointments, resolveCharacterAuthority, resolveActionAuthority, type CharacterAuthority, type ActionAuthority } from "./authority";
+import { buildOrgView, legacyDepartment, type OrgView, type RosterRow, type MemberView } from "./view";
 import { projectToLegacyRoster, type ProjectionResult } from "./projection";
 import { readOrgExt, type OrgExt } from "./schema";
 
 export interface OrgReadResult {
-  /** 存档标识，供需要它的调用方用 */
   saveId: string;
+  save: { id: string; name: string; turn: number; date: string; version: number };
   turn: number;
-  /** 扩展数据；旧档为 null */
   ext: OrgExt | null;
-  /** 组织视图（旧档走 P1a 投影；启用后由 ext 构建） */
   view: OrgView;
-  /** 兼容投影（仅启用后有；旧档为 null）。带 pending 列表 */
   projection: ProjectionResult | null;
 }
-
-/**
- * 读一次组织数据。
- *
- * 返回值**不含**权限派生 —— 权限按人物算，见 `readCharacterAuthority`。
- * 这样列表页不必为每个人都算一遍权限。
- */
 export async function readOrg(saveId: string, userId: string): Promise<OrgReadResult | null> {
   const db = getDb();
-  const [row] = await db
-    .select()
-    .from(save)
-    .where(and(eq(save.id, saveId), eq(save.userId, userId)))
-    .limit(1);
+  const [row] = await db.select().from(save).where(and(eq(save.id, saveId), eq(save.userId, userId))).limit(1);
   if (!row) return null;
-
   const dir = await loadDir(db, saveId);
-  const raw = dir["world.json"];
-  if (!raw) return null;
-  const w = JSON.parse(raw.toString("utf8")) as Record<string, any>;
-  const turn = Number(w["turn"] ?? 0);
+  if (!dir["world.json"]) return null;
+  const world = JSON.parse(dir["world.json"].toString("utf8")) as Record<string, any>;
+  const turn = Number(world.turn ?? 0);
+  const ext = readOrgExt(world);
+  const roster = (world.roster as RosterRow[] | undefined) ?? null;
+  const meta = roster === null ? await fetchEngineMeta() : null;
+  const fallback: Record<string, [string, string]> = Object.fromEntries(Object.entries(meta?.roster ?? {}).map(([name, post]) => [name, [post, meta?.rosterFacs?.[name] ?? ""]]));
+  const brief = { id: row.id, name: row.name, turn, date: String(world.date ?? ""), version: row.version };
+  if (!ext) return { saveId, save: brief, turn, ext: null,
+    view: buildOrgView(roster, fallback, world.roster_gone ?? [], meta?.rosterDefaults), projection: null };
 
-  const ext = readOrgExt(w);
-  const gone = (w["roster_gone"] as string[]) ?? [];
-
-  if (!ext) {
-    // 旧档：P1a 的只读投影。**不写档**。
-    const meta = await fetchEngineMeta();
-    const roster = (w["roster"] as RosterRow[] | undefined) ?? null;
-    const fallback: Record<string, [string, string]> = Object.fromEntries(
-      Object.entries(meta.roster).map(([name, post]) => [name, [post, meta.rosterFacs?.[name] ?? ""]]),
-    );
-    return {
-      saveId,
-      turn,
-      ext: null,
-      view: buildOrgView(roster, fallback, gone),
-      projection: null,
-    };
-  }
-
-  // 已启用：由 ext 构建视图。
-  //
-  // 复用 P1a 的 `buildOrgView`，但喂的是**兼容投影**出来的行 —— 这样两态
-  // 走同一条渲染路径，界面不会出现「启用后长得不一样」。
-  const facets = new Map<string, string>();
-  const meta = await fetchEngineMeta();
-  for (const [name, fac] of Object.entries(meta.rosterFacs ?? {})) facets.set(name, fac);
-  // 存档名册里的派系优先（它才是权威）
-  for (const r of (w["roster"] as RosterRow[] | undefined) ?? []) {
-    if (r.fac) facets.set(r.name, r.fac);
-  }
-
+  const legacy = roster ?? meta?.rosterDefaults ?? Object.entries(fallback).map(([name, [post, fac]]) => ({ name, post, fac }));
+  const facets = new Map(legacy.map((r) => [r.name, r.fac]));
   const projection = projectToLegacyRoster(ext, turn, (name) => facets.get(name));
-  const rows: RosterRow[] = projection.roster.map((r) => ({
-    name: r.name,
-    post: r.post,
-    fac: r.fac,
-    org: r.org,
-    fen: r.fen,
-    since: r.since,
-    duty: r.duty,
-    boss: r.boss,
-  }));
-
-  return {
-    saveId,
-    turn,
-    ext,
-    view: buildOrgView(rows, {}, gone),
-    projection,
-  };
+  const members = new Map<string, MemberView[]>();
+  const authorities = new Map<string, CharacterAuthority>();
+  for (const ch of ext.characters) {
+    const authority = resolveCharacterAuthority({ ext, characterId: ch.id, turn });
+    authorities.set(ch.engineName, authority);
+    const rows: MemberView[] = authority.appointments.flatMap((appt) => {
+      const pos = ext.positions.find((p) => p.id === appt.positionId);
+      const unit = ext.units.find((u) => u.id === pos?.unitId);
+      if (!pos || !unit) return [];
+      return [{ name: ch.engineName, characterId: ch.id, positionId: pos.id, appointmentId: appt.id,
+        unitId: unit.id, post: pos.name, org: unit.name, department: ext.source?.startsWith("seed-v") ? legacyDepartment(unit.name, pos.name) : unit.name, fac: facets.get(ch.engineName),
+        fen: appt.fen || pos.name, since: appt.startTurnKnown === false ? undefined : appt.startTurn,
+        duty: pos.duties, boss: ext.positions.find((p) => p.id === pos.parentPositionId)?.name, gone: false }];
+    });
+    // 没有任职的稳定人物仍可按 ID 查看，不能因无主职就从人物列表消失。
+    members.set(ch.engineName, rows.length ? rows : [{ name: ch.engineName, characterId: ch.id,
+      post: "暂无在任岗位", org: "历史人物", department: "历史人物", fen: "未记载", gone: true, fac: facets.get(ch.engineName) }]);
+  }
+  const model = ext;
+  function groupKind(unit: OrgExt["units"][number]): string {
+    if (model.source?.startsWith("seed-v") && unit.name === "朝廷") return "legacy-court";
+    const seen = new Set<string>();
+    let current: typeof unit | undefined = unit;
+    while (current && !seen.has(current.id)) {
+      seen.add(current.id);
+      if (["inner", "harem", "court", "fund"].includes(current.kind)) return current.name === "后宫" ? "harem" : current.kind;
+      current = model.units.find((u) => u.id === current?.parentId);
+    }
+    return "custom";
+  }
+  const units: OrgView["units"] = ext.units.map((unit) => {
+    const offices = ext.positions.filter((p) => p.unitId === unit.id).map((p) => ({ id: p.id, name: p.name, department: ext.source?.startsWith("seed-v") ? legacyDepartment(unit.name, p.name) : unit.name,
+      holders: [...new Set([...members.values()].flat().filter((m) => m.positionId === p.id && !m.gone).map((m) => m.name))],
+      duty: p.duties, boss: ext.positions.find((x) => x.id === p.parentPositionId)?.name }));
+    const rows = [...members.values()].flat().filter((m) => m.unitId === unit.id && !m.gone);
+    const headcount = new Set(rows.map((m) => m.characterId)).size;
+    return { id: unit.id, name: unit.name, parentId: unit.parentId, kind: groupKind(unit), offices,
+      headcount, vacant: headcount === 0, factions: [...new Set(rows.flatMap((m) => m.fac ? [m.fac] : []))] };
+  });
+  const history = [...members.values()].flat().filter((m) => m.gone);
+  if (history.length) units.push({ name: "历史人物", parentId: null, kind: "custom",
+    offices: [{ name: "暂无在任岗位", department: "历史人物", holders: history.map((m) => m.name), duty: undefined, boss: undefined }],
+    headcount: 0, vacant: true, factions: [] });
+  return { saveId, save: brief, turn, ext, projection, view: { units, members, authorities, source: "roster", sparse: false } };
 }
 
 export interface CharacterReadResult {
-  saveId: string;
-  turn: number;
-  /** 该人物的稳定 ID；旧档为 null（尚未启用，只有姓名） */
-  characterId: string | null;
-  /** 兼容投影里这个人的行（旧档取自名册） */
-  rows: RosterRow[];
-  /** 权限派生（仅启用后有） */
-  authority: CharacterAuthority | null;
+  saveId: string; turn: number; characterId: string | null; name: string;
+  rows: RosterRow[]; authority: CharacterAuthority | null; actionChecks: ActionAuthority[];
 }
-
-/**
- * 读一个人的任职与权限。
- *
- * @param key 稳定人物 ID（`c_...`）或旧姓名。两者都接受 —— 工单要求
- *            「旧姓名链接经绑定解析」，所以旧链接不能断。
- */
 export async function readCharacter(saveId: string, userId: string, key: string): Promise<CharacterReadResult | null> {
   const org = await readOrg(saveId, userId);
   if (!org) return null;
-
   if (!org.ext) {
-    // 旧档：只按姓名找，没有稳定 ID、没有权限数据
-    const rows = [...org.view.members.entries()]
-      .filter(([name]) => name === key)
-      .flatMap(([, list]) => list);
-    if (rows.length === 0) return null;
-    return {
-      saveId,
-      turn: org.turn,
-      characterId: null,
-      rows: rows.map((m) => ({
-        name: m.name,
-        post: m.post,
-        fac: m.fac,
-        org: m.org,
-        fen: m.fen,
-        since: m.since,
-        duty: m.duty,
-        boss: m.boss,
-      })),
-      authority: null,
-    };
+    const rows = org.view.members.get(key);
+    return rows ? { saveId, turn: org.turn, name: key, characterId: null, rows, authority: null, actionChecks: [] } : null;
   }
-
-  // 启用后：key 可以是稳定 ID，也可以是旧姓名
-  const byId = org.ext.characters.find((c) => c.id === key);
-  const byName = org.ext.characters.filter((c) => c.engineName === key);
-  const target = byId ?? (byName.length === 1 ? byName[0] : undefined);
-  if (!target) return null; // 找不到或重名歧义：调用方给 404 / 提示
-
-  const authority = resolveCharacterAuthority({ ext: org.ext, characterId: target.id, turn: org.turn });
-  const rows = org.projection!.roster
-    .filter((r) => r.name === target.engineName)
-    .map((r) => ({
-      name: r.name,
-      post: r.post,
-      fac: r.fac,
-      org: r.org,
-      fen: r.fen,
-      since: r.since,
-      duty: r.duty,
-      boss: r.boss,
-    }));
-
-  return { saveId, turn: org.turn, characterId: target.id, rows, authority };
+  const hits = org.ext.characters.filter((c) => c.id === key || c.engineName === key);
+  if (hits.length !== 1) return null;
+  const target = hits[0]!;
+  const authority = org.view.authorities!.get(target.engineName)!;
+  const rows = (org.view.members.get(target.engineName) ?? []).filter((r) => !!r.appointmentId);
+  const actionChecks = org.ext.requirements.map((requirement) => resolveActionAuthority({ ext: org.ext!,
+    characterId: target.id, turn: org.turn, action: requirement.action, requirement }));
+  return { saveId, turn: org.turn, name: target.engineName, characterId: target.id, rows, authority, actionChecks };
 }

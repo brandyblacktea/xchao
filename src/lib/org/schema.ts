@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 /**
  * `world.org_ext` 的数据契约（P1b-1）。
  *
@@ -77,6 +79,9 @@ export interface AppointmentRow {
   endTurn?: number | null;
   /** 兼容单岗位投影用的主职。同一人同一时刻至多一条 */
   primary: boolean;
+  /** 旧档任职起未知时，不把计算用的起点展示成史实。 */
+  startTurnKnown?: boolean;
+  fen?: string;
   /** 来源：seed=技术映射；manual=人工配置；grant=授权附带 */
   source: "seed" | "manual" | "grant";
   status: "active" | "ended";
@@ -104,6 +109,8 @@ export interface PowerRow {
   limitUnit?: "万两" | "万石" | "万人" | "两" | "石";
   /** 依据（谁定的、哪条规则） */
   basis?: string;
+  /** 是否允许从此常设权力继续转授；缺省不可转授。 */
+  transferable?: boolean;
 }
 
 /**
@@ -242,14 +249,71 @@ export function emptyOrgExt(): OrgExt {
 /**
  * 从存档里取 `org_ext`。
  *
- * **只读**：不做校验、不补默认、不写回。缺字段就当没有（旧档）。
- * 结构校验在 `validate.ts`，启用与变更在 P1b-2。
+ * 只读校验，版本或结构无效明确报错；只有扩展缺失才走旧档。启用/变更在 P1b-2。
  */
+const id = z.string().min(1);
+const turn = z.number().int().nonnegative();
+const scopes = z.array(id).optional();
+const endTurn = turn.nullable().optional();
+const powerSchema = z.strictObject({
+  id, positionId: id.optional(), actions: z.array(id), unitScope: scopes, objectScope: scopes,
+  ledger: id.optional(), limitAmount: z.number().finite().nonnegative().optional(),
+  limitUnit: z.enum(["万两", "万石", "万人", "两", "石"]).optional(), basis: z.string().optional(), transferable: z.boolean().optional(),
+});
+const roleRequirement = z.strictObject({ task: z.string().optional(), needPowerIds: scopes,
+  needResources: scopes, needApproval: z.boolean().optional() });
+const orgSchema = z.strictObject({
+  schemaVersion: z.literal(ORG_SCHEMA_VERSION), revision: turn,
+  enabledAtTurn: turn.optional(), source: z.string().optional(),
+  units: z.array(z.strictObject({ id, name: id, parentId: id.nullable(), kind: id,
+    status: z.enum(["active", "archived"]) })).default([]),
+  positions: z.array(z.strictObject({ id, unitId: id, name: id, duties: z.string().optional(),
+    parentPositionId: id.nullable().optional(), head: z.boolean().optional(),
+    maxHolders: z.number().int().positive().optional(), powerIds: scopes })).default([]),
+  characters: z.array(z.strictObject({ id, engineName: id, status: z.enum(["active", "departed"]) })).default([]),
+  appointments: z.array(z.strictObject({ id, characterId: id, positionId: id, startTurn: turn,
+    endTurn, primary: z.boolean(), startTurnKnown: z.boolean().optional(), fen: z.string().optional(),
+    source: z.enum(["seed", "manual", "grant"]), status: z.enum(["active", "ended"]) })).default([]),
+  powers: z.array(powerSchema).default([]),
+  grants: z.array(z.strictObject({ id, grantedBy: id, basis: z.string().optional(),
+    subjectType: z.enum(["character", "position"]), subjectId: id, powerId: id,
+    objectScope: scopes, unitScope: scopes, limitAmount: z.number().finite().nonnegative().optional(),
+    limitUnit: powerSchema.shape.limitUnit, startTurn: turn, endTurn, terminateOn: z.string().optional(),
+    transferable: z.boolean().optional(), status: z.enum(["active", "revoked", "expired"]) })).default([]),
+  restrictions: z.array(z.strictObject({ id, grantId: id.optional(), positionId: id.optional(), powerId: id.optional(),
+    objectScope: scopes, unitScope: scopes, effectiveTurn: turn, basis: z.string().optional(),
+    status: z.enum(["active", "lifted"]) })).default([]),
+  requirements: z.array(z.strictObject({ action: id, roles: z.strictObject({ host: roleRequirement.optional(),
+    assist: roleRequirement.optional(), supervise: roleRequirement.optional() }) })).default([]),
+  flowRoles: z.array(z.strictObject({ node: z.enum(["draft", "review", "seal", "dispatch", "handle"]),
+    positionIds: z.array(id), needPowerIds: scopes })).default([]),
+  legacyBindings: z.array(z.strictObject({ engineName: id, characterId: id,
+    primaryAppointmentId: id.optional(), seedVersion: turn.optional() })).default([]),
+});
+
 export function readOrgExt(world: Record<string, unknown>): OrgExt | null {
   const raw = world["org_ext"];
-  if (!raw || typeof raw !== "object") return null;
-  const ext = raw as Partial<OrgExt>;
-  // 版本不认识就当读不懂——宁可退回旧档投影，也不要按错的 schema 解释数据
-  if (ext.schemaVersion !== ORG_SCHEMA_VERSION) return null;
-  return { ...emptyOrgExt(), ...ext } as OrgExt;
+  if (raw === undefined || raw === null) return null;
+  const result = orgSchema.safeParse(raw);
+  if (!result.success) throw new OrgDataError("组织扩展版本或结构无效，请检查存档，未回退旧名册");
+  const ext = result.data;
+  for (const rows of [ext.units, ext.positions, ext.characters, ext.appointments, ext.powers, ext.grants, ext.restrictions]) {
+    if (new Set(rows.map((r) => r.id)).size !== rows.length) throw new OrgDataError("组织扩展存在重复 ID");
+  }
+  if (new Set(ext.characters.map((c) => c.engineName)).size !== ext.characters.length) throw new OrgDataError("人物姓名绑定冲突");
+  for (const unit of ext.units) {
+    const seen = new Set<string>([unit.id]);
+    let parent = unit.parentId;
+    while (parent) {
+      if (seen.has(parent)) throw new OrgDataError("组织层级成环");
+      seen.add(parent);
+      const next = ext.units.find((u) => u.id === parent);
+      if (!next) throw new OrgDataError("组织上级不存在");
+      parent = next.parentId;
+    }
+  }
+  return ext;
 }
+
+/** 已存在的扩展损坏或版本不支持时停止读取，不能静默退回旧权威。 */
+export class OrgDataError extends Error {}

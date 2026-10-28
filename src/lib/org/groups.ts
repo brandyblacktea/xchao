@@ -7,8 +7,13 @@ export type RoleGroup = (typeof ROLE_GROUPS)[number];
 /** 旧朝廷预设中明确属于宫廷行政的部门；不按派系或名称包含关系推断。 */
 const INNER_DEPARTMENTS = new Set(["司礼监", "御马监"]);
 
-export function roleGroup(unit: Pick<OrgUnit, "name" | "parent">): Exclude<RoleGroup, "全部"> {
+export function roleGroup(unit: Pick<OrgUnit, "name" | "parent" | "kind">): Exclude<RoleGroup, "全部"> {
   const org = unit.parent ?? unit.name;
+  if (org === "后宫" || unit.kind === "harem") return "后宫";
+  if (unit.kind === "inner") return "内廷";
+  if (unit.kind === "fund") return "总会";
+  if (unit.kind === "court") return "朝廷";
+  if (unit.kind === "custom") return "其他";
   if (org === "内廷" || (org === "朝廷" && INNER_DEPARTMENTS.has(unit.name))) return "内廷";
   if (org === "后宫") return "后宫";
   if (org === "总会") return "总会";

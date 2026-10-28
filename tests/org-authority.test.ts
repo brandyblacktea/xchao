@@ -199,7 +199,7 @@ describe("授权只能收窄，不能扩大", () => {
     expect(p.unitScope).not.toContain("u_other");
   });
 
-  it("额度取更小者，不放大", () => {
+  it("单条授权收窄，但不隐式撤销另一条岗位常设权力", () => {
     const withLimit = makeExt({
       powers: [{ id: "pw_tax", actions: ["拨款"], limitAmount: 100, limitUnit: "万两" }],
       grants: [
@@ -218,8 +218,9 @@ describe("授权只能收窄，不能扩大", () => {
     });
     const r = resolveCharacterAuthority({ ext: withLimit, characterId: "c_gu", turn: 0 });
     const p = r.powers.find((x) => x.powerId === "pw_tax")!;
-    // 原始权力上限 100、授权给 10 → 取小 = 10，不能被放大回 100
-    expect(p.limitAmount).toBe(10);
+    // 岗位常设上限 100 保留；新专项授权单独收窄为 10，不是对岗位权力的撤限。
+    expect(p.limitAmount).toBe(100);
+    expect(r.powers.find((x) => x.source === "grant-character")?.limitAmount).toBe(10);
   });
 });
 
@@ -228,14 +229,14 @@ describe("重复授权不累加额度", () => {
     const ext = makeExt({
       powers: [{ id: "pw_tax", actions: ["拨款"], limitAmount: 5, limitUnit: "万两" }],
       grants: [
-        { id: "g1", grantedBy: "a", subjectType: "character", subjectId: "c_gu", powerId: "pw_tax", limitAmount: 10, startTurn: 0, status: "active" },
-        { id: "g2", grantedBy: "a", subjectType: "character", subjectId: "c_gu", powerId: "pw_tax", limitAmount: 10, startTurn: 0, status: "active" },
+        { id: "g1", grantedBy: "c_emperor", subjectType: "character", subjectId: "c_gu", powerId: "pw_tax", limitAmount: 10, startTurn: 0, status: "active" },
+        { id: "g2", grantedBy: "c_emperor", subjectType: "character", subjectId: "c_gu", powerId: "pw_tax", limitAmount: 10, startTurn: 0, status: "active" },
       ],
     });
     const r = resolveCharacterAuthority({ ext, characterId: "c_gu", turn: 0 });
     const p = r.powers.filter((x) => x.powerId === "pw_tax");
-    // 只有一条（按 powerId 合并），且**不叠加**：两条 10 不会变成 20
-    expect(p).toHaveLength(1);
+    // 来源分别保留，但任一来源都不把重复授权的金额相加。
+    expect(p).toHaveLength(3);
     expect(p[0]!.limitAmount).not.toBe(20);
     // 原始权力硬顶 5，所以最多 5
     expect(p[0]!.limitAmount).toBe(5);
@@ -246,18 +247,18 @@ describe("过期/撤回的授权不参与", () => {
   const base = makeExt();
 
   it("status=revoked 不算", () => {
-    const ext = { ...base, grants: [{ id: "g", grantedBy: "a", subjectType: "character" as const, subjectId: "c_gu", powerId: "pw_army", startTurn: 0, status: "revoked" as const }] };
+    const ext = { ...base, grants: [{ id: "g", grantedBy: "c_emperor", subjectType: "character" as const, subjectId: "c_gu", powerId: "pw_army", startTurn: 0, status: "revoked" as const }] };
     expect(resolveCharacterAuthority({ ext, characterId: "c_gu", turn: 0 }).powers.some((p) => p.source === "grant-character")).toBe(false);
   });
 
   it("过了 endTurn 不算（不含终点）", () => {
-    const ext = { ...base, grants: [{ id: "g", grantedBy: "a", subjectType: "character" as const, subjectId: "c_gu", powerId: "pw_army", startTurn: 0, endTurn: 3, status: "active" as const }] };
+    const ext = { ...base, grants: [{ id: "g", grantedBy: "c_emperor", subjectType: "character" as const, subjectId: "c_gu", powerId: "pw_army", startTurn: 0, endTurn: 3, status: "active" as const }] };
     expect(resolveCharacterAuthority({ ext, characterId: "c_gu", turn: 2 }).powers.some((p) => p.source === "grant-character")).toBe(true);
     expect(resolveCharacterAuthority({ ext, characterId: "c_gu", turn: 3 }).powers.some((p) => p.source === "grant-character")).toBe(false);
   });
 
   it("还没到 startTurn 不算", () => {
-    const ext = { ...base, grants: [{ id: "g", grantedBy: "a", subjectType: "character" as const, subjectId: "c_gu", powerId: "pw_army", startTurn: 5, status: "active" as const }] };
+    const ext = { ...base, grants: [{ id: "g", grantedBy: "c_emperor", subjectType: "character" as const, subjectId: "c_gu", powerId: "pw_army", startTurn: 5, status: "active" as const }] };
     expect(resolveCharacterAuthority({ ext, characterId: "c_gu", turn: 4 }).powers.some((p) => p.source === "grant-character")).toBe(false);
   });
 });
@@ -301,7 +302,7 @@ describe("三种角色分别判，不共用一个结果", () => {
 
   it("主办可办、协办缺权力、督办待配置——三者结论不同", () => {
     const requirement = ext.requirements.find((x) => x.action === "赈灾");
-    const r = resolveActionAuthority({ ext, characterId: "c_gu", turn: 0, action: "赈灾", requirement });
+    const r = resolveActionAuthority({ ext, characterId: "c_gu", turn: 0, action: "赈灾", requirement, unitId: "u_court", ledger: "太仓" });
     const byRole = Object.fromEntries(r.roles.map((x) => [x.role, x]));
     expect(byRole.host!.readiness).toBe("ready");
     // 顾惜珠没有 pw_army（那是兵部的），所以协办不满足

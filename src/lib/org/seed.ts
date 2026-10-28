@@ -1,24 +1,4 @@
-/**
- * 首次播种：从现有名册生成稳定 ID（P1b-1）。
- *
- * 工单 §3 的硬要求：
- * > 首次映射 ID 必须**可重复生成**；同一存档/同一源数据反复预览或启用**不产生新人物**。
- * > 实现方固定算法及跨 Python/TS 样例，新增对象的 ID 由服务端分配，幂等重试复用原 ID。
- *
- * 所以播种**不能用随机 UUID** —— 那样每次预览都会生成一批新 ID，
- * 反复预览就会「凭空多出人物」，正是工单禁止的。
- *
- * 做法：用**内容哈希**当 ID。同样的输入（存档标识 + 类型 + 业务键）永远得到同一个 ID。
- * 这样：
- * - 反复预览 → 同一批 ID（幂等）；
- * - 不需要把「预览结果」存下来才能保持一致；
- * - 日后真启用时，写进 `org_ext` 的就是这批 ID，与预览所见一致。
- *
- * **重要**：这只用于「首次播种」。一旦启用，ID 就固定在 `org_ext` 里了，
- * 后续改名/调职**不会**改变它（工单：ID 不随改名/调职改变）。
- * 所以这里的哈希只吃「业务键」（姓名、岗位名），不吃「会变的东西」
- * （职务名可以改，但岗位 ID 由 unitId+岗位名定，改名后另议——见 §3 备注）。
- */
+/** 首次技术映射：确定性 ID，保留原分管与未知任职起，多任职不猜主职。 */
 
 import { createHash } from "node:crypto";
 
@@ -46,7 +26,7 @@ export const SEED_VERSION = 1;
  */
 export function stableId(namespace: string, kind: "u" | "p" | "c" | "a", key: string): string {
   const digest = createHash("sha256")
-    .update(`${SEED_VERSION}|${namespace}|${kind}|${key}`)
+    .update(JSON.stringify([SEED_VERSION, namespace, kind, key]))
     .digest("hex")
     .slice(0, 16);
   return `${kind}_${digest}`;
@@ -60,6 +40,8 @@ export interface SeedRosterRow {
   fac?: string;
   fen?: string;
   since?: number;
+  primary?: boolean;
+  duty?: string;
 }
 
 /** 播种结果：一份完整的 `org_ext`，以及给人看的映射清单。 */
@@ -85,9 +67,7 @@ export interface SeedResult {
  * `powers` / `grants` / `requirements` / `flowRoles` 全部留空，
  * 因为「新增职权要单列差异，不能夹进技术迁移」。
  *
- * 主职选择规则（工单：不能按数组第一条默认为主职）：
- * 按 `(since 升序, org 排名, post)` 排，取第一条。这是**确定的**，
- * 且写进 `legacyBindings.primaryAppointmentId`，不是运行时猜。
+ * 唯一任职可无损映射；兼任只认输入显式指定的 primary，否则保留待处理。
  */
 export function seedOrgExt(namespace: string, roster: SeedRosterRow[]): SeedResult {
   const units = new Map<string, OrgUnitRow>();
@@ -105,20 +85,20 @@ export function seedOrgExt(namespace: string, roster: SeedRosterRow[]): SeedResu
         id: unitId,
         name: r.org,
         parentId: null,
-        kind: r.org === "后宫" ? "inner" : r.org === "总会" ? "fund" : "court",
+        kind: r.org === "后宫" ? "harem" : r.org === "内廷" ? "inner" : r.org === "总会" ? "fund" : r.org === "朝廷" ? "court" : "custom",
         status: "active",
       });
     }
 
     // 岗位：同一组织内同名岗位归一处。业务键 = org + post
     // （岗位名不是永久外键，引用一律用 id；改名另走变更接口）
-    const posId = stableId(namespace, "p", `${r.org}\u0000${r.post}`);
+    const posId = stableId(namespace, "p", JSON.stringify([r.org, r.post]));
     if (!positions.has(posId)) {
       positions.set(posId, {
         id: posId,
         unitId,
         name: r.post,
-        duties: undefined,
+        duties: r.duty,
         parentPositionId: null,
         head: false,
         maxHolders: 1,
@@ -137,7 +117,7 @@ export function seedOrgExt(namespace: string, roster: SeedRosterRow[]): SeedResu
     }
 
     // 任职：业务键 = 人物 + 岗位（同一人同一岗位只一条）
-    const apptId = stableId(namespace, "a", `${r.name}\u0000${r.org}\u0000${r.post}`);
+    const apptId = stableId(namespace, "a", JSON.stringify([r.name, r.org, r.post]));
     if (!appointments.some((a) => a.id === apptId)) {
       appointments.push({
         id: apptId,
@@ -145,7 +125,9 @@ export function seedOrgExt(namespace: string, roster: SeedRosterRow[]): SeedResu
         positionId: posId,
         startTurn: typeof r.since === "number" ? r.since : 0,
         endTurn: null,
-        primary: false, // 下面统一选
+        primary: r.primary === true,
+        startTurnKnown: typeof r.since === "number",
+        fen: r.fen || r.post,
         source: "seed",
         status: "active",
       });
@@ -163,41 +145,18 @@ export function seedOrgExt(namespace: string, roster: SeedRosterRow[]): SeedResu
     mapping.push({ unit: r.org, position: r.post, character: r.name, appointment: apptId, primary: false });
   }
 
-  // 选主职：按 (since 升序, org 排名, 岗位名) 定序，取第一条。
-  //
-  // 为什么要定序而不是取数组第一条：工单明写「不能按数组首条默认为主职」。
-  // 这里的序是**确定的**（同样的名册永远选出同一个），并且结果写进
-  // `legacyBindings.primaryAppointmentId`，运行时不再猜。
-  const meta = new Map<string, { since: number; org: string; post: string }>();
-  for (const m of mapping) {
-    const a = appointments.find((x) => x.id === m.appointment);
-    if (a) meta.set(a.id, { since: a.startTurn, org: m.unit, post: m.position });
-  }
-
-  const byCharacter = new Map<string, AppointmentRow[]>();
-  for (const a of appointments) {
-    const list = byCharacter.get(a.characterId) ?? [];
-    list.push(a);
-    byCharacter.set(a.characterId, list);
-  }
-  for (const [charId, list] of byCharacter) {
-    const sorted = [...list].sort((x, y) => {
-      const ax = meta.get(x.id) ?? { since: 0, org: "", post: "" };
-      const ay = meta.get(y.id) ?? { since: 0, org: "", post: "" };
-      return (
-        ax.since - ay.since ||
-        orgRank(ax.org) - orgRank(ay.org) ||
-        ax.post.localeCompare(ay.post, "zh")
-      );
-    });
-    const top = sorted[0];
-    if (top) {
-      top.primary = true;
-      const b = bindings.get(charId);
-      if (b) b.primaryAppointmentId = top.id;
-      const m = mapping.find((x) => x.appointment === top.id);
-      if (m) m.primary = true;
+  // 唯一任职可无损映射；多任职只认明确指定，排序不能替玩家决定主职。
+  for (const ch of characters.values()) {
+    const list = appointments.filter((a) => a.characterId === ch.id);
+    if (list.length === 1) list[0]!.primary = true;
+    const primary = list.filter((a) => a.primary);
+    if (primary.length === 1) {
+      bindings.get(ch.id)!.primaryAppointmentId = primary[0]!.id;
+      for (const m of mapping) if (m.appointment === primary[0]!.id) m.primary = true;
     }
+  }
+  for (const pos of positions.values()) {
+    pos.maxHolders = new Set(appointments.filter((a) => a.positionId === pos.id).map((a) => a.characterId)).size;
   }
 
   return {
@@ -218,10 +177,4 @@ export function seedOrgExt(namespace: string, roster: SeedRosterRow[]): SeedResu
     },
     mapping: mapping.sort((a, b) => a.character.localeCompare(b.character, "zh")),
   };
-}
-
-/** 组织优先级：朝廷 < 后宫 < 总会 < 其余。只用于选出确定的主职，不表示地位。 */
-function orgRank(org: string): number {
-  const i = ["朝廷", "后宫", "总会"].indexOf(org);
-  return i >= 0 ? i : 3;
 }

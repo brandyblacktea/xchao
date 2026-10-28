@@ -1,8 +1,14 @@
+import type { CharacterAuthority } from "./authority";
+
 /**
  * P1a 的只读组织投影。旧档取引擎默认归属，自定义档取实际名册；派系不作部门。
  * 本模块不写存档、不授予权限。稳定 ID、可编辑组织和正式任职扩展仍在 P1b。
  */
 export interface RosterRow {
+  characterId?: string;
+  positionId?: string;
+  appointmentId?: string;
+  unitId?: string;
   name: string;
   post: string;
   fac?: string;
@@ -15,6 +21,7 @@ export interface RosterRow {
 }
 
 export interface Office {
+  id?: string;
   name: string;
   department: string;
   duty?: string;
@@ -23,6 +30,9 @@ export interface Office {
 }
 
 export interface OrgUnit {
+  id?: string;
+  parentId?: string | null;
+  kind?: string;
   name: string;
   /** 展开部门视图时保留实际所属，不用部门名冒充原 org。 */
   parent?: string;
@@ -34,6 +44,10 @@ export interface OrgUnit {
 }
 
 export interface MemberView {
+  characterId?: string;
+  positionId?: string;
+  appointmentId?: string;
+  unitId?: string;
   name: string;
   post: string;
   org: string;
@@ -49,6 +63,7 @@ export interface MemberView {
 }
 
 export interface OrgView {
+  authorities?: Map<string, CharacterAuthority>;
   units: OrgUnit[];
   /** P1a 暂用姓名关联；不冒充已实现稳定人物 ID。 */
   members: Map<string, MemberView[]>;
@@ -74,6 +89,10 @@ const INNER_BINDINGS: Record<string, { posts: string[]; title: string }> = {
   陆清晏: { posts: ["淑妃"], title: "淑妃" },
   沈知微: { posts: ["内廷", "德妃·总会 COO"], title: "德妃" },
 };
+
+export function legacyDepartment(org: string, post: string): string {
+  return org === "朝廷" ? Object.hasOwn(COURT_DEPARTMENTS, post) ? COURT_DEPARTMENTS[post]! : post : org;
+}
 
 export function buildOrgView(
   roster: RosterRow[] | null,
@@ -133,11 +152,11 @@ function orgRank(name: string): number {
   return i >= 0 ? i : 3;
 }
 
-function makeUnit(name: string, offices: Office[], members: OrgView["members"], parent?: string): OrgUnit {
-  const inGroup = [...members.values()].flat().filter((m) => m.org === (parent ?? name)
-    && offices.some((o) => o.name === m.post && o.holders.includes(m.name)));
+function makeUnit(name: string, offices: Office[], members: OrgView["members"], parent?: string, unitId?: string, kind?: string): OrgUnit {
+  const inGroup = [...members.values()].flat().filter((m) => (unitId ? m.unitId === unitId : m.org === (parent ?? name))
+    && offices.some((o) => (o.id ? o.id === m.positionId : o.name === m.post) && o.holders.includes(m.name)));
   const headcount = new Set(inGroup.filter((m) => !m.gone).map((m) => m.name)).size;
-  return { name, ...(parent ? { parent } : {}),
+  return { name, ...(unitId ? { id: unitId } : {}), ...(kind ? { kind } : {}), ...(parent ? { parent } : {}),
     offices: offices.map((o) => ({ ...o, holders: [...o.holders].sort() }))
       .sort((a, b) => a.name.localeCompare(b.name, "zh")),
     headcount, vacant: headcount === 0,
@@ -147,19 +166,20 @@ function makeUnit(name: string, offices: Office[], members: OrgView["members"], 
 /** 展开实际部门供左栏折叠；保留 org 上下文，同名部门不合并。 */
 export function departmentUnits(view: OrgView): OrgUnit[] {
   return view.units.flatMap((u) => {
+    if (u.offices.length === 0) return [{ ...u, parent: u.name }];
     const byDepartment = new Map<string, Office[]>();
     for (const office of u.offices) {
       const list = byDepartment.get(office.department) ?? [];
       list.push(office);
       byDepartment.set(office.department, list);
     }
-    return [...byDepartment].map(([name, offices]) => makeUnit(name, offices, view.members, u.name));
+    return [...byDepartment].map(([name, offices]) => makeUnit(name, offices, view.members, u.name, u.id, u.kind));
   });
 }
 
 /** 仅用于界面展开/选择键，不是持久化组织 ID。 */
 export function unitKey(unit: OrgUnit): string {
-  return JSON.stringify([unit.parent ?? unit.name, unit.name]);
+  return JSON.stringify([unit.id ?? unit.parent ?? unit.name, unit.name]);
 }
 
 export function memberNames(org: OrgUnit): string[] {
@@ -168,8 +188,8 @@ export function memberNames(org: OrgUnit): string[] {
 
 export function membersOf(org: OrgUnit, members: Map<string, MemberView[]>): MemberView[] {
   return org.offices.flatMap((office) => office.holders.flatMap((name) =>
-    (members.get(name) ?? []).filter((m) => m.org === (org.parent ?? org.name)
-      && m.post === office.name && (!org.parent || m.department === org.name))));
+    (members.get(name) ?? []).filter((m) => (org.id ? m.unitId === org.id : m.org === (org.parent ?? org.name))
+      && (office.id ? m.positionId === office.id : m.post === office.name) && (!org.parent || m.department === org.name))));
 }
 
 export function orgsOfMember(view: OrgView, name: string): string[] {
@@ -183,10 +203,11 @@ export function filterUnits(view: OrgView, query: string): OrgUnit[] {
   const q = query.trim();
   if (!q) return view.units;
   return view.units.flatMap((u) => {
+    if (u.offices.length === 0) return [{ ...u, parent: u.name }];
     if (u.name.includes(q) || u.parent?.includes(q)) return [u];
     const offices = u.offices.map((o) => ({ ...o,
       holders: o.holders.filter((n) => n.includes(q) || o.name.includes(q) || o.department.includes(q)) }))
       .filter((o) => o.holders.length > 0);
-    return offices.length ? [makeUnit(u.name, offices, view.members, u.parent)] : [];
+    return offices.length ? [makeUnit(u.name, offices, view.members, u.parent, u.id, u.kind)] : [];
   });
 }

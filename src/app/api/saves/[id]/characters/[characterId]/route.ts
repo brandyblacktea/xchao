@@ -1,4 +1,4 @@
-import { getSave } from "@/engine-client/saves";
+import { OrgDataError } from "@/lib/org/schema";
 import { readCharacter } from "@/lib/org/load";
 import { READINESS_CN } from "@/lib/org/authority";
 import { apiUser, fail, ok } from "@/lib/api";
@@ -25,10 +25,10 @@ export async function GET(
   if ("response" in auth) return auth.response;
 
   const { id, characterId } = await params;
-  const row = await getSave(auth.user.id, id);
-  if (!row) return fail(1, "存档不存在", 404);
+  try {
 
-  const key = decodeURIComponent(characterId);
+  // Next 已解码路径参数，不能再次解码含百分号的人名。
+  const key = characterId;
   const c = await readCharacter(id, auth.user.id, key);
   if (!c) return fail(1, `找不到人物：${key}（或重名冲突，需指定稳定 ID）`, 404);
 
@@ -38,9 +38,13 @@ export async function GET(
     /** 稳定人物 ID；旧档尚未启用扩展时为 null */
     characterId: c.characterId,
     /** 姓名（旧档只有这个） */
-    name: c.rows[0]?.name ?? key,
+    name: c.name,
+    actionChecks: c.actionChecks,
     /** 兼容投影里的任职行 */
     posts: c.rows.map((r) => ({
+      characterId: r.characterId ?? null,
+      appointmentId: r.appointmentId ?? null,
+      positionId: r.positionId ?? null,
       org: r.org,
       post: r.post,
       fen: r.fen,
@@ -66,6 +70,8 @@ export async function GET(
             sourceId: p.sourceId,
             unitScope: p.unitScope,
             objectScope: p.objectScope,
+            excludedUnitScope: p.excludedUnitScope ?? [],
+            excludedObjectScope: p.excludedObjectScope ?? [],
             ledger: p.ledger ?? null,
             limitAmount: p.limitAmount ?? null,
             limitUnit: p.limitUnit ?? null,
@@ -81,4 +87,8 @@ export async function GET(
     /** 可读标签，前端不用自己映射 */
     readinessLabels: READINESS_CN,
   });
+  } catch (error) {
+    if (error instanceof OrgDataError) return fail(3, error.message, 409);
+    throw error;
+  }
 }

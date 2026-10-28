@@ -90,7 +90,7 @@ describe("播种：主职是显式选的，不是数组第一条", () => {
     }
   });
 
-  it("兼任者（两条任职）也只选一条主职", () => {
+  it("兼任者未显式指定主职时保留待处理，不用排序替玩家选择", () => {
     const dual = [
       { name: "甲", post: "户部", org: "朝廷", since: 0 },
       { name: "甲", post: "总裁", org: "总会", since: 3 },
@@ -98,11 +98,8 @@ describe("播种：主职是显式选的，不是数组第一条", () => {
     const { ext } = seedOrgExt("save-z", dual);
     const appts = ext.appointments.filter((a) => a.characterId === ext.characters[0]!.id);
     expect(appts).toHaveLength(2);
-    expect(appts.filter((a) => a.primary)).toHaveLength(1);
-    // since 小的（户部，0）应被选为主职
-    const main = appts.find((a) => a.primary)!;
-    const pos = ext.positions.find((p) => p.id === main.positionId)!;
-    expect(pos.name).toBe("户部");
+    expect(appts.filter((a) => a.primary)).toHaveLength(0);
+    expect(ext.legacyBindings[0]?.primaryAppointmentId).toBeUndefined();
   });
 
   it("播种只做技术映射：不发明权力/授权/事项要求", () => {
@@ -132,14 +129,14 @@ describe("空名册", () => {
   });
 });
 
-describe("readOrgExt：只读、版本不认识就退回旧档", () => {
+describe("readOrgExt：只读、版本不认识时拒绝回退", () => {
   it("没有 org_ext 返回 null（旧档）", () => {
     expect(readOrgExt({})).toBeNull();
     expect(readOrgExt({ org_ext: undefined })).toBeNull();
   });
 
-  it("版本不认识返回 null，不按错的 schema 解释数据", () => {
-    expect(readOrgExt({ org_ext: { schemaVersion: 99, units: [] } })).toBeNull();
+  it("版本不认识明确报错，不用旧权威掩盖错误", () => {
+    expect(() => readOrgExt({ org_ext: { schemaVersion: 99, units: [] } })).toThrow(/版本或结构/);
   });
 
   it("认识版本时补齐缺省集合", () => {

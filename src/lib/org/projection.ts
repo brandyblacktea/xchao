@@ -29,7 +29,7 @@ export interface LegacyRosterRow {
   fac: string;
   org: string;
   fen: string;
-  since: number;
+  since?: number;
   by?: string;
   duty?: string;
   boss?: string;
@@ -91,25 +91,35 @@ export function projectToLegacyRoster(
       continue;
     }
 
+    const binding = ext.legacyBindings.find((b) => b.characterId === ch.id);
+    if (binding?.primaryAppointmentId && binding.primaryAppointmentId !== chosen.id) {
+      pending.push({ engineName: ch.engineName, reason: "主职与旧字段绑定不一致" });
+      continue;
+    }
     const pos = posById.get(chosen.positionId);
     if (!pos) {
       pending.push({ engineName: ch.engineName, reason: `主职岗位 ${chosen.positionId} 不存在` });
       continue;
     }
     const unit = unitById.get(pos.unitId);
-    if (!unit) {
+    if (!unit || unit.status !== "active") {
       pending.push({ engineName: ch.engineName, reason: `岗位所属组织 ${pos.unitId} 不存在` });
       continue;
     }
 
+    const fac = facetOf(ch.engineName);
+    if (!fac) {
+      pending.push({ engineName: ch.engineName, reason: "派系来源未知，无法无损投影" });
+      continue;
+    }
     roster.push({
       name: ch.engineName,
       post: pos.name,
-      fac: facetOf(ch.engineName) ?? "",
+      fac,
       org: unit.name,
       // 旧引擎物化时缺 fen 取 post（`zonghui.py:47`），这里保持同口径
-      fen: pos.duties || pos.name,
-      since: chosen.startTurn,
+      fen: chosen.fen || pos.name,
+      since: chosen.startTurnKnown === false ? undefined : chosen.startTurn,
       by: "org_ext 投影",
       duty: pos.duties,
       boss: pos.parentPositionId
