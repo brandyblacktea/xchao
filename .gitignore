@@ -15,6 +15,9 @@ next-env.d.ts
 # 用 `.pglite*` 而不是 `.pglite/`：验收脚本会按需开 .pglite-w3、.pglite-accept 这类
 # 带后缀的目录，只写 `.pglite/` 会让它们全部漏进仓库（W3 就误提交了 39MB 本地库）。
 .pglite*
+# PGlite 在 PGLITE_DIR 未设/为空时会把库写到字面量 `undefined/` 下（实测踩过）：
+# 972 个文件、39MB，被 git add -A 一并带进仓库。宁可按最坏情况防。
+undefined/
 
 # 环境变量：只提交 .env.example
 .env
