@@ -28,9 +28,12 @@
 
 from __future__ import annotations
 
+import gzip
+import hmac
 import json
 import os
 import sys
+from http.server import BaseHTTPRequestHandler
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _APP = os.path.dirname(os.path.dirname(_HERE))
@@ -86,5 +89,65 @@ def op(payload: dict) -> dict:
     return {"code": 2, "stderr": "未知的 org_op：%r" % (kind,)}
 
 
-if __name__ == "__main__":  # 便于本地手跑：echo '{"org_op":...}' | python3 api/org/dispatch.py
-    print(json.dumps(op(json.loads(sys.stdin.read())), ensure_ascii=False))
+# ---------------- Vercel Python 函数入口 ----------------
+# `engine-events.ts` 在 http 模式 POST /api/org/dispatch；只导出 `op()` 不是
+# 可部署函数。门禁/JSON/gzip/错误码口径与 `api/engine/index.py` 一致。
+
+class handler(BaseHTTPRequestHandler):  # noqa: N801   Vercel 认这个类名
+    protocol_version = "HTTP/1.1"
+
+    def _authorized(self) -> bool:
+        expected = os.environ.get("ENGINE_TOKEN", "")
+        if not expected:
+            # 没配 token：线上 fail closed，本地（非 Vercel）放行
+            return not os.environ.get("VERCEL")
+        got = self.headers.get("authorization", "")
+        return hmac.compare_digest(got.encode("utf-8"), ("Bearer " + expected).encode("utf-8"))
+
+    def _send(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = [("Content-Type", "application/json; charset=utf-8")]
+        if len(body) > 1024 and "gzip" in (self.headers.get("accept-encoding") or ""):
+            body = gzip.compress(body, 6)
+            headers.append(("Content-Encoding", "gzip"))
+        self.send_response(status)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._authorized():
+            self._send(401, {"error": "unauthorized"})
+            return
+        self._send(200, {"ok": True, "module": "dispatch"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._authorized():
+            self._send(401, {"error": "unauthorized"})
+            return
+        raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        if (self.headers.get("content-encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            self._send(400, {"error": "请求不是合法 JSON：%r" % (exc,)})
+            return
+        self._send(200, {"ok": True, **op(payload)})
+
+
+if __name__ == "__main__":
+    # 便于本地手跑：echo '{"org_op":...}' | python3 api/org/dispatch.py
+    # 或直接起 HTTP 服务（本地开发/测试用）。
+    import select
+
+    if not sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0]:
+        print(json.dumps(op(json.loads(sys.stdin.read())), ensure_ascii=False))
+    else:
+        from http.server import ThreadingHTTPServer
+
+        port = int(os.environ.get("ORG_HTTP_PORT", "8789"))
+        print("dispatch listening on http://127.0.0.1:%d" % port, flush=True)
+        ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()

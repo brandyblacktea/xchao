@@ -39,9 +39,12 @@ SPEC §2.21.3 已经把「哪些职权变更算实质、怎么判」定死了：
 
 from __future__ import annotations
 
+import gzip
+import hmac
 import json
 import os
 import sys
+from http.server import BaseHTTPRequestHandler
 
 # 让本模块能 import 根目录的引擎文件（函数运行时 APP_DIR 是部署根）
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -320,3 +323,61 @@ def op(payload: dict) -> dict:
         v = judge_substantive(w, actor, payload.get("seed"), payload.get("level"))
         return {"code": 0, "stderr": "", "verdict": v}
     return {"code": 2, "stderr": "未知的 org_op：%r" % (kind,)}
+
+# ---------------- Vercel Python 函数入口 ----------------
+# 为什么必须有：`judge.ts` 在 http 模式 POST /api/org/authority_change。
+# 只导出 `op()` 的文件在 Vercel 上不是函数，线上会 404——本地 import 走得通
+# 不能证明生产可调用。门禁/JSON/gzip/错误码口径与 `api/engine/index.py` 一致。
+
+class handler(BaseHTTPRequestHandler):  # noqa: N801   Vercel 认这个类名
+    protocol_version = "HTTP/1.1"
+
+    def _authorized(self) -> bool:
+        expected = os.environ.get("ENGINE_TOKEN", "")
+        if not expected:
+            # 没配 token：线上 fail closed，本地（非 Vercel）放行
+            return not os.environ.get("VERCEL")
+        got = self.headers.get("authorization", "")
+        return hmac.compare_digest(got.encode("utf-8"), ("Bearer " + expected).encode("utf-8"))
+
+    def _send(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = [("Content-Type", "application/json; charset=utf-8")]
+        if len(body) > 1024 and "gzip" in (self.headers.get("accept-encoding") or ""):
+            body = gzip.compress(body, 6)
+            headers.append(("Content-Encoding", "gzip"))
+        self.send_response(status)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802  标准库要求的方法名
+        if not self._authorized():
+            self._send(401, {"error": "unauthorized"})
+            return
+        self._send(200, {"ok": True, "module": "authority_change"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._authorized():
+            self._send(401, {"error": "unauthorized"})
+            return
+        raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        if (self.headers.get("content-encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            self._send(400, {"error": "请求不是合法 JSON：%r" % (exc,)})
+            return
+        self._send(200, {"ok": True, **op(payload)})
+
+
+if __name__ == "__main__":
+    # 本地起一个同款服务（只在开发/测试时用；线上走 Vercel 的 handler）
+    from http.server import ThreadingHTTPServer
+
+    port = int(os.environ.get("ORG_HTTP_PORT", "8788"))
+    print("authority_change listening on http://127.0.0.1:%d" % port, flush=True)
+    ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
