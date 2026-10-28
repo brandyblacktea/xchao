@@ -1,55 +1,49 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { describe, expect, it } from "vitest";
+const state = vi.hoisted(() => ({ db: null as unknown }));
+vi.mock("@/db", () => ({ getDb: () => state.db }));
+import { appendEventLog, kindOfArgv } from "@/ai/edict";
+import { appUser, save, eventLog } from "@/db/schema";
 
-import { kindOfArgv } from "@/ai/edict";
+const client = new PGlite();
+const db = drizzle(client);
+let saveId: string;
 
-/**
- * 起居注索引写入的两条约定。
- *
- * 1. **`seq` 不能用「取最大再 +1」的读-改-写。** 并发下会撞 `(save_id, seq)`
- *    唯一约束，后到的那次直接失败、旬报静默丢失。实测：并发三次，两次报
- *    `Failed query: insert into "event_log"`。W3 时同档结算靠行锁串行所以没露，
- *    W4 有 tick、队列回奏、圣裁多路并发，必须自己扛住。
- * 2. **`kind` 要按真实命令记。** 人事（`roster`）与总会注资（`zh`）都不是旨意，
- *    一律记成 `act` 会让 `save.last_kind` 偏掉——`sim.py:cmd_undo` 用它判
- *    「最近一步是不是空旬」。
- */
+beforeAll(async () => {
+  state.db = db;
+  await migrate(db, { migrationsFolder: "drizzle" });
+  const [user] = await db.insert(appUser).values({ email: "seq@test.invalid" }).returning();
+  const [created] = await db.insert(save).values({ userId: user!.id, name: "并发验收", rulesVersion: "test" }).returning();
+  saveId = created!.id;
+}, 30000);
+afterAll(async () => { await client.close(); });
 
-const src = (): string => readFileSync(path.join(process.cwd(), "src/ai/edict.ts"), "utf8");
-
-describe("event_log 的 seq 分配", () => {
-  it("不再用「先 select max 再 +1」的两步写法", () => {
-    const s = src();
-    // 取最大值的 select 只能出现在注释里；代码里不该再有 `orderBy(desc(eventLog.seq))`
-    expect(s).not.toMatch(/orderBy\(desc\(eventLog\.seq\)\)/);
+describe("起居注写入行为", () => {
+  it("并发写入不丢报告，序号唯一连续且内容关联正确", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await Promise.all(Array.from({ length: 30 }, (_, i) => appendEventLog({
+        saveId, kind: "旨意", line: `原旨-${i}`, report: `旬报-${i}`, res: { 回合: i },
+      })));
+      const rows = await db.select().from(eventLog).orderBy(eventLog.seq);
+      expect(errors).not.toHaveBeenCalled();
+      expect(rows).toHaveLength(30);
+      expect(rows.map((r) => r.seq)).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+      for (const row of rows) expect(row.report).toBe(`旬报-${row.turn}`);
+    } finally { errors.mockRestore(); }
   });
 
-  it("seq 在插入语句里用子查询算（单语句，缩窄竞态窗口）", () => {
-    const s = src();
-    expect(s).toMatch(/max\(\$\{eventLog\.seq\}\)/);
-  });
-
-  it("叠了唯一约束冲突的重试（23505）", () => {
-    const s = src();
-    expect(s).toMatch(/23505/);
-    expect(s).toMatch(/attempt/);
+  it("空日志不产生记录", async () => {
+    await appendEventLog({ saveId, kind: "空旬", line: "", res: null });
+    expect(await db.select().from(eventLog)).toHaveLength(30);
   });
 });
 
-describe("kind 的口径", () => {
-  it("submitEdict 不会把所有命令一律记成 act", () => {
-    const s = src();
-    // 旧的写法是 `argv[0] === "open" ? "open" : "act"`——那会把 roster/zh 都算成旨意
-    expect(s).not.toMatch(/const kind = argv\[0\] === "open" \? "open" : "act";/);
-    expect(s).toMatch(/head === "act" \? "act" : "admin"/);
-  });
-
-  it("kindOfArgv 仍能区分人事/空旬/参数", () => {
-    // 直接验行为，不依赖实现细节
-    expect(kindOfArgv(["roster", "replace", "a", "b"])).toBe("人事");
-    expect(kindOfArgv(["tick", "--slot", "早"])).toBe("空旬");
-    expect(kindOfArgv(["act", "--type", "拨款"])).toBe("旨意");
-  });
+it("展示分类能区分人事、空旬和旨意", () => {
+  expect(kindOfArgv(["roster", "replace", "a", "b"])).toBe("人事");
+  expect(kindOfArgv(["tick", "--slot", "早"])).toBe("空旬");
+  expect(kindOfArgv(["act", "--type", "拨款"])).toBe("旨意");
 });

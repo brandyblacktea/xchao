@@ -9,7 +9,7 @@
 export interface DbProbe {
   probed: boolean;
   reachable: boolean;
-  fingerprint?: string;
+  fingerprint?: string | null;
   hasSysid?: boolean;
   users?: number;
   saves?: number;

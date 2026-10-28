@@ -11,24 +11,9 @@ import { isAuthDisabled, isProduction } from "@/auth/env";
  * 免费调用入口）；要探就显式 `?engine=1`，部署后手点一次。
  */
 /**
- * 库指纹：连一次库，回报**不含任何敏感信息**的几样东西。
- *
- * 为什么需要它：`checks.database` 只看「连接串设没设」，分不出两个部署是不是
- * 指向**同一个库**。而 `spec/运维现状.md` §4 记着一个隐患——预览与生产共用同一个
- * Neon 库。共用的话，预览上的任何写入（建档、下旨、存 API key）都会落进生产数据，
- * 且两边 `APP_SECRET` 不同、解不开对方存的 key。
- *
- * **为什么不用「结构哈希 / 迁移版本」当判据**：两个各自新建、各自迁移过的库，
- * 结构完全相同，哈希也就相同——那样会把「两个隔离的库」误判成「共用一个库」。
- * 实测确认：两个全新 PGlite 库指纹一致。
- *
- * 所以判据用**实例自带的随机标识**：`pg_control_system().system_identifier`。
- * 它是 initdb 时生成、随后固定的 64 位随机数，两个独立初始化的库必然不同
- * （实测两个 PGlite 库分别是 7701584404602486826 / 7701584413491429418）。
- * 注意 Neon **同一实例**的不同分支共享这个值——所以它只用来排除「独立实例」，
- * 判定「同实例不同分支」要靠行数这类内容差异；两者一起看。
- *
- * 只读，不写任何东西。
+ * 只读库探针。指纹只包含稳定的实例标识和库名，不包含行数或服务器地址：
+ * 行数会随正常写入变化，地址也会随连接变化，把它们算进去会把同库误判成隔离。
+ * Neon 分支可能共享实例标识，相同指纹只能表示未证实隔离；无稳定标识也不能放行。
  */
 async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
   if (!(process.env.DATABASE_URL ?? "")) return { probed: true, reachable: false, reason: "未配 DATABASE_URL" };
@@ -40,15 +25,25 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
     const db = getDb();
 
     const run = async (q: ReturnType<typeof sql>): Promise<Record<string, unknown>> => {
-      const res = await Promise.race([
-        db.execute(q),
-        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("库探活超时")), timeoutMs)),
-      ]);
-      return ((res as { rows?: Record<string, unknown>[] }).rows?.[0] ?? {}) as Record<string, unknown>;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const res = await Promise.race([
+          db.execute(q),
+          new Promise<never>((_, rej) => {
+            timer = setTimeout(() => rej(new Error("库探活超时")), timeoutMs);
+          }),
+        ]);
+        // postgres-js 返回行数组，PGlite 返回 { rows }；两种驱动都必须读到实际结果。
+        const rows = Array.isArray(res) ? res : (res as { rows?: Record<string, unknown>[] }).rows;
+        if (!rows?.[0]) throw new Error("库探针未返回结果");
+        return rows[0] as Record<string, unknown>;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     };
 
     // system_identifier 在某些托管 PG（或权限不足时）取不到——取不到就退化为空，
-    // 那时指纹只反映内容，判据会弱一档，所以单独回一个 `sysid: false` 让读者知道。
+    // 无稳定身份时返回空指纹，调用方只能判 unknown，不能用内容差异代替身份。
     let sysid = "";
     try {
       const r = await run(sql`select system_identifier::text as v from pg_control_system()`);
@@ -59,32 +54,23 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
 
     const ident = await run(sql`
       select current_database() as db_name,
-             coalesce(inet_server_addr()::text, 'local') as addr,
              (select count(*) from app_user) as users,
              (select count(*) from save) as saves,
              (select count(*) from event_log) as events`);
 
-    const fingerprint = createHash("sha256")
-      .update(
-        [
-          sysid,
-          String(ident["db_name"] ?? ""),
-          String(ident["addr"] ?? ""),
-          String(ident["users"] ?? 0),
-          String(ident["saves"] ?? 0),
-          String(ident["events"] ?? 0),
-        ].join("|"),
-      )
-      .digest("hex")
-      .slice(0, 12);
+    if (!ident["db_name"]) throw new Error("库探针缺少数据库名");
+    const fingerprint = sysid
+      ? createHash("sha256").update(JSON.stringify([sysid, String(ident["db_name"])]))
+          .digest("hex").slice(0, 24)
+      : null;
 
     return {
       probed: true,
       reachable: true,
       ms: Date.now() - started,
-      // 判据：两个部署的 fingerprint 相同 = 同一个库（含「同实例不同分支且内容一样」这种极端）
+      // 相同指纹不证明共享，但不能据此放行预览写入；不同稳定身份才证明隔离。
       fingerprint,
-      /** system_identifier 是否取到；false 时指纹只能靠内容区分，判据弱一档 */
+      /** false 时指纹为空，隔离检查必须给 unknown */
       hasSysid: sysid.length > 0,
       users: Number(ident["users"] ?? 0),
       saves: Number(ident["saves"] ?? 0),
@@ -173,7 +159,8 @@ export async function GET(request: Request) {
   const ready =
     (!isProduction() || (checks.appPassword && checks.appSecret && checks.database)) &&
     // 探了就得算数：对端不通 = 下不了旨，不能还报绿
-    (!engineProbe || engineProbe.reachable);
+    (!engineProbe || engineProbe.reachable) &&
+    (!dbProbe || dbProbe.reachable === true);
 
   return Response.json(
     {

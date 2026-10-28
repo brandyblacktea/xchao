@@ -10,19 +10,7 @@
  *        node scripts/check-preview-db.mjs \
  *          --prod https://xchao-alpha.vercel.app --preview https://<预览域名>
  *
- *   B. 手上没有仓库（更常见的场景）——把下面这段存成 `/tmp/cpd.mjs` 再跑，
- *      逻辑与 A 相同，只是省掉 import：
- *
- *        const arg=(n)=>{const i=process.argv.indexOf(`--${n}`);return i>=0?process.argv[i+1]:null};
- *        const probe=async(u)=>{try{const r=await fetch(u.replace(/\/+$/,"")+"/api/health?db=1",{signal:AbortSignal.timeout(15000)});
- *          if(!r.ok)return{reachable:false,reason:`HTTP ${r.status}`};return(await r.json()).dbProbe??null}
- *          catch(e){return{reachable:false,reason:String(e)}}};
- *        const [a,b]=await Promise.all([probe(arg("prod")??"https://xchao-alpha.vercel.app"),probe(arg("preview"))]);
- *        const s=(l,p)=>!p?`${l}  无 dbProbe（该部署还没有 ?db=1 探针）`:`${l}  fp=${p.fingerprint??"—"} sysid=${p.hasSysid??"—"} saves=${p.saves??"—"}`;
- *        console.log(s("生产",a));console.log(s("预览",b));
- *        const v=!a||!b?"unknown":(!a.reachable||!b.reachable)?"unknown":(!a.fingerprint||!b.fingerprint)?"unknown":
- *          (a.fingerprint===b.fingerprint?"shared":"isolated");
- *        console.log("结论："+v);process.exit(v==="isolated"?0:1);
+ *   B. 没有仓库时，下载本文件或复制完整文件运行，不能另写简化判据。
  *
  * 为什么要先查这个：`spec/运维现状.md` §4 记着预览与生产共用同一个 Neon 库。
  * 共用的话，**预览上的任何写入都会落进生产数据**——建档、下旨、存玩家 API key
@@ -30,8 +18,9 @@
  * 所以在做「预览写入与调度测试」之前必须先证明两边不是一个库；证不了就不能写。
  *
  * 判据来自 `GET /api/health?db=1` 的 `dbProbe.fingerprint`（只读探针）：
- * - 指纹相同   → shared   → **禁止做预览写入测试**
- * - 指纹不同   → isolated → 可以继续
+ * - 稳定指纹相同 → shared（同源或共享，尚未证实隔离）→ 禁止预览写入
+ * - 两侧均有稳定身份且指纹不同 → isolated → 可以继续
+ * - 缺少稳定身份 → unknown → 不能用内容差异证明隔离
  * - 任一侧没有 dbProbe → unknown → **这不是通过，是没测成**
  *
  * 退出码：0 只有 isolated 才给；1 = shared/unknown（都不该往下做写入测试）。
@@ -54,24 +43,23 @@ export function decide(prod, preview) {
   if (!prod.fingerprint || !preview.fingerprint) {
     return unknown("有一侧没拿到指纹（dbProbe.fingerprint 为空），无法判定是否同一个库");
   }
+  if (!prod.probed || !preview.probed || !prod.hasSysid || !preview.hasSysid) {
+    return unknown("至少一侧缺少稳定数据库身份，不能用行数或内容差异证明隔离；禁止预览写入测试");
+  }
   if (prod.fingerprint === preview.fingerprint) {
     return {
       verdict: "shared",
       message:
-        `两侧指纹相同（${prod.fingerprint}）——**预览与生产是同一个库**。` +
-        "禁止在预览上做任何写入测试（建档/下旨/存 key 都会落进生产数据）。",
+        `两侧指纹相同（${prod.fingerprint}）——可能共享数据库或来自同一实例分支，尚未证实隔离。` +
+        "禁止在预览上做任何写入测试（尚不能排除建档/下旨/存 key 落进生产数据）。",
       prod,
       preview,
     };
   }
-  const weak = !prod.hasSysid || !preview.hasSysid;
   return {
     verdict: "isolated",
     message:
-      `两侧指纹不同（生产 ${prod.fingerprint} / 预览 ${preview.fingerprint}）——已隔离，可以做预览写入与调度测试。` +
-      (weak
-        ? "\n注意：有一侧取不到 system_identifier，指纹只靠内容差异区分，判据弱一档；建议连做两次写入后再比一次。"
-        : ""),
+      `两侧指纹不同（生产 ${prod.fingerprint} / 预览 ${preview.fingerprint}）——稳定数据库身份不同，已隔离，可以做预览写入与调度测试。`,
     prod,
     preview,
   };

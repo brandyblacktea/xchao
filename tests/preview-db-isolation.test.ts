@@ -62,10 +62,14 @@ describe("decide", () => {
     expect(v.message).toContain("库探活超时");
   });
 
-  it("取不到 system_identifier 时仍给结论，但提示判据弱一档", () => {
+  it("取不到稳定身份时即使指纹不同也不能放行", () => {
     const v = decide(ok("a", { hasSysid: false }), ok("b", { hasSysid: true }));
-    expect(v.verdict).toBe("isolated");
-    expect(v.message).toContain("弱一档");
+    expect(v.verdict).toBe("unknown");
+    expect(v.message).toContain("禁止预览写入");
+  });
+
+  it("未执行探测不能仅凭伪指纹放行", () => {
+    expect(decide(ok("a", { probed: false }), ok("b")).verdict).toBe("unknown");
   });
 
   it("空指纹不会被当成「不同」（fail open 就是漏洞）", () => {
