@@ -2,7 +2,7 @@ import { fetchEngineMeta } from "@/ai/meta";
 import { getDb } from "@/db";
 import { loadDir } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
-import { IdempotencyPending, withIdempotency } from "@/engine-client/run";
+import { IdempotencyConflict, IdempotencyPending, withIdempotency } from "@/engine-client/run";
 import { ChangeRejected, VersionConflict, applyEnable } from "@/lib/org/changes/enable";
 import { classifyBatch, classifyOp, CONTEXT_DEPENDENT_OPS, type ChangeOp } from "@/lib/org/changes/classify";
 import {
@@ -20,7 +20,7 @@ import { readOrgExt } from "@/lib/org/schema";
 import { save as saveTable } from "@/db/schema";
 import { writeDir } from "@/engine-client/dir";
 import { and, eq, sql } from "drizzle-orm";
-import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
+import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -113,7 +113,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   }
 
   try {
-    const { replayed, value } = await withIdempotency(key, auth.user.id, async () => {
+    // 同键同载荷返回原结果；同键**异载荷**拒绝（工单 §8），不拿旧结果冒充新方案。
+    const fingerprint = payloadFingerprint({
+      ops,
+      expectedSaveVersion: body.expectedSaveVersion,
+      expectedOrgRevision,
+      actor: body.actor ?? null,
+      seed: body.seed ?? null,
+    });
+    const { replayed, value } = await withIdempotency(
+      key,
+      auth.user.id,
+      async () => {
       const d = getDb();
       return d.transaction(async (tx) => {
         // 行锁 + 版本校验（与 runInSave 同口径）
@@ -323,7 +334,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           projectionPending: projection.pending,
         };
       });
-    });
+      },
+      getDb(),
+      fingerprint,
+    );
 
     return ok({ ...value, replayed });
   } catch (err) {
@@ -331,6 +345,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (err instanceof BlockedPlan) return fail(3, err.message, 400);
     if (err instanceof ChangeRejected) return fail(3, err.message, 200);
     if (err instanceof ChangeError) return fail(err.code, err.message, err.code === 2 ? 400 : 200);
+    if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     return fail(1, err instanceof Error ? err.message : String(err));
   }

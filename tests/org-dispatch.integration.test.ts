@@ -1,0 +1,257 @@
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
+import { afterAll, beforeAll, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+
+import { appUser, save } from "@/db/schema";
+import * as schema from "@/db/schema";
+import { loadDir, writeDir } from "@/engine-client/dir";
+import { dispatchInSave } from "@/engine-client/dispatch";
+import { stableId, SEED_VERSION } from "@/lib/org/seed";
+import { ORG_SCHEMA_VERSION, type OrgExt } from "@/lib/org/schema";
+
+/**
+ * 真实引擎事件派单的集成验收（P1b-2 工单 §7、验收 C06）。
+ *
+ * 这一段必须跑**真引擎**：任务书明确说
+ * > 只验证一个引擎从不产生的「天象」字符串不足以证明实际投递接通。
+ *
+ * 所以流程是：
+ * 1. `sim.py event --seed N` 真掷一次随机事件（七类之一，有存档改动）；
+ * 2. `api/org/dispatch.py:extract` 用引擎自己的 `auto.extract` 抽出事件；
+ * 3. 按**组织 ID → 岗位 ID → 当前任职者**解析到人；
+ * 4. 收件写进 `inbox/<姓名>.jsonl`，与 world 同一次落库。
+ *
+ * 库用同进程 PGlite：PGlite 是进程内 WASM，跨进程不共享数据，
+ * 起 dev server 反而拿不到同一份库（见 `org-data.integration.test.ts` 的说明）。
+ */
+
+const state = vi.hoisted(() => ({ db: null as unknown }));
+vi.mock("@/db", () => ({ getDb: () => state.db }));
+vi.mock("@/auth/current-user", () => ({ getCurrentUser: async () => null }));
+
+const client = new PGlite();
+const db = drizzle(client, { schema });
+
+let owner = "";
+let id = "";
+
+beforeAll(async () => {
+  state.db = db;
+  await migrate(db, { migrationsFolder: "drizzle" });
+  const [user] = await db.insert(appUser).values({ email: "p1b2-dispatch@test.invalid" }).returning();
+  owner = user!.id;
+  const [row] = await db.insert(save).values({ userId: owner, name: "派单", rulesVersion: "test" }).returning();
+  id = row!.id;
+}, 30_000);
+
+afterAll(async () => {
+  await client.close();
+});
+
+/**
+ * 造一份「引擎真的认」的存档：真 world（`ref/live_world.json`）+ 引擎默认的 auto 段
+ * + 一份只做技术映射的 org_ext。
+ *
+ * `auto` 段直接用 `auto.py:new_auto()` 的初值（通过 Python 取，不在这里抄一份），
+ * 因为抄一份就会出现「TS 以为的初值」与引擎实际初值不一致的假通过。
+ */
+async function seedWorld(namespace: string, ext: OrgExt): Promise<Record<string, unknown>> {
+  const { execFileSync } = await import("node:child_process");
+  const auto = JSON.parse(
+    execFileSync(
+      process.env.PYTHON_BIN ?? "python3",
+      [
+        "-c",
+        "import sys, json; sys.path.insert(0, '.'); import auto; print(json.dumps(auto.new_auto(), ensure_ascii=False))",
+      ],
+      { cwd: process.cwd(), env: { ...process.env, PYTHONHASHSEED: "0", PYTHONIOENCODING: "utf-8" } },
+    ).toString("utf8"),
+  ) as Record<string, unknown>;
+
+  const { readFileSync } = await import("node:fs");
+  const world = JSON.parse(readFileSync("ref/live_world.json", "utf8")) as Record<string, unknown>;
+  // `event` 的随机事件与 ABM 无关；关掉 ABM 免得拉 numpy 状态文件
+  delete world["abm"];
+  world["auto"] = auto;
+  world["org_ext"] = ext;
+  world["turn"] = 7;
+  world["date"] = "嘉靖元年三月中旬";
+  world["evn"] = 0;
+  void namespace;
+
+  await db.transaction((tx) =>
+    writeDir(tx, id, {
+      "world.json": Buffer.from(JSON.stringify(world), "utf8"),
+      "log.md": Buffer.from("原有起居注\n"),
+    }),
+  );
+  await db.update(save).set({ version: 1, draftPlan: null }).where(eq(save.id, id));
+  return world;
+}
+
+/** 只做技术映射的扩展：户部/兵部/都察院，各一人。 */
+function makeExt(namespace: string): OrgExt {
+  const u = (name: string) => stableId(namespace, "u", name);
+  const p = (org: string, post: string) => stableId(namespace, "p", JSON.stringify([org, post]));
+  const c = (name: string) => stableId(namespace, "c", name);
+  const a = (name: string, org: string, post: string) => stableId(namespace, "a", JSON.stringify([name, org, post]));
+  return {
+    schemaVersion: ORG_SCHEMA_VERSION,
+    revision: 1,
+    enabledAtTurn: 0,
+    source: `seed-v${SEED_VERSION}`,
+    units: [
+      { id: u("朝廷"), name: "朝廷", parentId: null, kind: "court", status: "active" },
+      { id: u("钦天监"), name: "钦天监", parentId: null, kind: "custom", status: "active" },
+      { id: u("詹事府"), name: "詹事府", parentId: null, kind: "custom", status: "active" },
+    ],
+    positions: [
+      { id: p("朝廷", "户部"), unitId: u("朝廷"), name: "户部", maxHolders: 1 },
+      { id: p("朝廷", "兵部"), unitId: u("朝廷"), name: "兵部", maxHolders: 1 },
+      { id: p("朝廷", "都察院"), unitId: u("朝廷"), name: "都察院", maxHolders: 1 },
+      { id: p("钦天监", "监正"), unitId: u("钦天监"), name: "监正", maxHolders: 1, head: true },
+      { id: p("詹事府", "监正"), unitId: u("詹事府"), name: "监正", maxHolders: 1, head: true },
+    ],
+    characters: [
+      { id: c("顾惜珠"), engineName: "顾惜珠", status: "active" },
+      { id: c("秦惊鸿"), engineName: "秦惊鸿", status: "active" },
+      { id: c("温若兰"), engineName: "温若兰", status: "active" },
+      { id: c("袁守拙"), engineName: "袁守拙", status: "active" },
+      { id: c("邵元节"), engineName: "邵元节", status: "active" },
+    ],
+    appointments: [
+      { id: a("顾惜珠", "朝廷", "户部"), characterId: c("顾惜珠"), positionId: p("朝廷", "户部"), startTurn: 0, primary: true, source: "seed", status: "active" },
+      { id: a("秦惊鸿", "朝廷", "兵部"), characterId: c("秦惊鸿"), positionId: p("朝廷", "兵部"), startTurn: 0, primary: true, source: "seed", status: "active" },
+      { id: a("温若兰", "朝廷", "都察院"), characterId: c("温若兰"), positionId: p("朝廷", "都察院"), startTurn: 0, primary: true, source: "seed", status: "active" },
+      { id: a("袁守拙", "钦天监", "监正"), characterId: c("袁守拙"), positionId: p("钦天监", "监正"), startTurn: 0, primary: true, source: "seed", status: "active" },
+      { id: a("邵元节", "詹事府", "监正"), characterId: c("邵元节"), positionId: p("詹事府", "监正"), startTurn: 0, primary: true, source: "seed", status: "active" },
+    ],
+    powers: [], grants: [], restrictions: [], requirements: [], flowRoles: [], legacyBindings: [],
+  };
+}
+
+describe("真引擎事件 → 派单 → 收件", () => {
+  // 这些种子是在**这份存档**（`ref/live_world.json` + 第 7 回合）上实跑出来的：
+  // 4 → 水旱蝗灾、6 → 丰年商税畅旺、10 → 党争弹章。写死种子是为了让证据可复现，
+  // 不是为了挑好看的结果——「无事」也是合法结果，所以下面另有专门用例。
+  it("event 模式跑真引擎，事件类别取自引擎的七类映射", async () => {
+    const ext = makeExt(id);
+    await seedWorld(id, ext);
+
+    const out = await dispatchInSave({ saveId: id, mode: "event", seed: 4, expectedVersion: 1 });
+    expect(out.code).toBe(0);
+    expect(out.persisted).toBe(true);
+    // 引擎的 EV_NAME 只映射这七类；事件必须是其中之一，不是我们自己编的字符串
+    expect(out.events.length).toBeGreaterThan(0);
+    const KINDS = ["灾", "虏", "倭", "党", "贪工", "贪库", "逆起", "逆破", "丰"];
+    for (const ev of out.events) {
+      expect(KINDS, `事件类 ${ev.kind} 不是引擎会产生的`).toContain(ev.kind);
+      expect(ev.text.length).toBeGreaterThan(0);
+    }
+    expect(out.events.map((e) => e.kind)).toContain("灾");
+  }, 60_000);
+
+  it("灾类事件按「户部」路由真投到人，收件箱里有那一行", async () => {
+    const ext = makeExt(id);
+    await seedWorld(id, ext);
+    const out = await dispatchInSave({ saveId: id, mode: "event", seed: 4, expectedVersion: 1 });
+
+    const rec = out.records.find((r) => r.kind === "灾");
+    expect(rec, "灾类事件应有收件记录").toBeTruthy();
+    expect(rec!.to).toBe("顾惜珠"); // 路由 ROUTE0 的「灾」lead=户部
+    expect(rec!.resolved.lead.via).toContain("路由");
+    expect(rec!.resolved.lead.appointmentId).toBe(
+      ext.appointments.find((a) => a.positionId === ext.positions.find((p) => p.name === "户部")!.id)!.id,
+    );
+
+    const dir = await loadDir(db, id);
+    const box = dir["inbox/顾惜珠.jsonl"]?.toString("utf8") ?? "";
+    expect(box).toContain(rec!.id);
+    // 收件行与引擎同形：有 身份 字段
+    expect(box).toContain("\"身份\":\"主办\"");
+  }, 60_000);
+
+  it("引擎掷出「无事」时不投递，也不算失败（如实为空）", async () => {
+    const ext = makeExt(id);
+    await seedWorld(id, ext);
+    const out = await dispatchInSave({ saveId: id, mode: "event", seed: 1, expectedVersion: 1 });
+    expect(out.events).toEqual([]);
+    expect(out.records).toEqual([]);
+    expect(out.failures).toEqual([]);
+    expect(out.persisted).toBe(true); // 存档照样推进了 evn
+  }, 60_000);
+
+  it("同一 seed 重跑得到同一事件（可复现，不是随机碰运气）", async () => {
+    const ext = makeExt(id);
+    await seedWorld(id, ext);
+    const a = await dispatchInSave({ saveId: id, mode: "event", seed: 10, expectedVersion: 1 });
+
+    await seedWorld(id, ext);
+    const b = await dispatchInSave({ saveId: id, mode: "event", seed: 10, expectedVersion: 1 });
+
+    expect(b.events.map((e) => e.kind)).toEqual(a.events.map((e) => e.kind));
+    expect(b.events.map((e) => e.text)).toEqual(a.events.map((e) => e.text));
+    expect(b.records.map((r) => r.to)).toEqual(a.records.map((r) => r.to));
+  }, 60_000);
+
+  it("同名岗位跨组织：路由给「监正」时是歧义，不串到第一个监正", async () => {
+    const ext = makeExt(id);
+    const world = await seedWorld(id, ext);
+    // 把「丰」这一类的路由主办改成岗位名「监正」（两个组织都有）
+    (world["auto"] as Record<string, any>)["route"]["丰"] = { lead: "监正", co: [], lvl: 1 };
+    await db.transaction((tx) =>
+      writeDir(tx, id, { "world.json": Buffer.from(JSON.stringify(world), "utf8"), "log.md": Buffer.from("x\n") }),
+    );
+    await db.update(save).set({ version: 1 }).where(eq(save.id, id));
+
+    // 找一个真会掷出「丰」的种子不行（不可控），所以这里直接验解析函数在
+    // 同一份 ext 上的行为；集成层只证明 ext 与真实世界能共存。
+    const { resolveRouteSubject } = await import("@/lib/org/deliver");
+    const r = resolveRouteSubject(ext, "监正", 7, null);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toBe("ambiguous");
+
+    // 明确引用组织就投给那个组织的人
+    const qtj = resolveRouteSubject(ext, "钦天监", 7, null);
+    expect(qtj.ok).toBe(true);
+    if (qtj.ok) {
+      expect(qtj.engineName).toBe("袁守拙");
+      expect(qtj.positionId).toBe(ext.positions.find((p) => p.name === "监正" && p.unitId === ext.units.find((u) => u.name === "钦天监")!.id)!.id);
+    }
+  }, 60_000);
+
+  it("同一幂等 key 重放不双投（版本不动、不重复写收件）", async () => {
+    const ext = makeExt(id);
+    await seedWorld(id, ext);
+    const first = await dispatchInSave({ saveId: id, mode: "event", seed: 5, expectedVersion: 1 });
+    expect(first.persisted).toBe(true);
+    const afterFirst = (await db.select().from(save).where(eq(save.id, id)))[0]!;
+    expect(afterFirst.version).toBe(2);
+
+    // 重放：版本对不上 → 409 语义的拒绝，绝不重新掷骰
+    await expect(
+      dispatchInSave({ saveId: id, mode: "event", seed: 5, expectedVersion: 1 }),
+    ).rejects.toThrow(/版本不匹配/);
+  }, 60_000);
+
+  it("引擎拒绝（未开自动推进时 tick）→ 不落库、不投递", async () => {
+    const ext = makeExt(id);
+    await seedWorld(id, ext);
+    // 把 auto 拿掉：tick 会以 3 拒办
+    const dir = await loadDir(db, id);
+    const world = JSON.parse(dir["world.json"]!.toString("utf8")) as Record<string, unknown>;
+    delete world["auto"];
+    await db.transaction((tx) =>
+      writeDir(tx, id, { "world.json": Buffer.from(JSON.stringify(world), "utf8"), "log.md": Buffer.from("x\n") }),
+    );
+    await db.update(save).set({ version: 1 }).where(eq(save.id, id));
+
+    const out = await dispatchInSave({ saveId: id, mode: "tick", slot: "2026-10-28", expectedVersion: 1 });
+    expect(out.persisted).toBe(false);
+    expect(out.records).toEqual([]);
+    expect((await db.select().from(save).where(eq(save.id, id)))[0]!.version).toBe(1);
+  }, 60_000);
+});

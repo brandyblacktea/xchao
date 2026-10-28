@@ -5,6 +5,7 @@ import { requireUser } from "@/auth/current-user";
 
 import { loadOrgView } from "../data";
 import { CharactersView } from "./characters-view";
+import { OrgPanel } from "./org-panel";
 
 /**
  * 角色页（SPEC §4.12，P1a 骨架）。
@@ -48,6 +49,22 @@ export default async function CharactersPage({ params, searchParams }: {
       <div className="mt-6">
         <CharactersView key={typeof group === "string" ? group : ""} view={data.view} initialGroup={typeof group === "string" ? group : ""} />
       </div>
+
+      <OrgPanel
+        saveId={saveId}
+        enabled={data.enabled}
+        saveVersion={data.save.version}
+        orgRevision={data.orgRevision}
+        units={(data.ext?.units ?? []).map((u) => ({ id: u.id, name: u.name, status: u.status }))}
+        positions={(data.ext?.positions ?? []).map((p) => ({ id: p.id, unitId: p.unitId, name: p.name, head: p.head }))}
+        characters={(data.ext?.characters ?? []).map((c) => ({ id: c.id, engineName: c.engineName, status: c.status }))}
+        appointments={(data.ext?.appointments ?? []).map((a) => ({
+          id: a.id, characterId: a.characterId, positionId: a.positionId,
+          status: a.status, primary: a.primary, startTurn: a.startTurn, endTurn: a.endTurn ?? null,
+        }))}
+        draft={(data.draft as { ops: unknown[]; note?: string | null; blocked?: boolean } | null) ?? null}
+        draftStale={data.draftStale}
+      />
     </main>
   );
 }

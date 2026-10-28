@@ -1,8 +1,8 @@
 import { getSave } from "@/engine-client/saves";
-import { IdempotencyPending, withIdempotency } from "@/engine-client/run";
+import { IdempotencyConflict, IdempotencyPending, withIdempotency } from "@/engine-client/run";
 import { dispatchInSave } from "@/engine-client/dispatch";
 import { readOrg } from "@/lib/org/load";
-import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
+import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -49,16 +49,21 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   if (!org?.ext) return fail(3, "该存档尚未启用组织扩展，派单需要组织权威", 200);
 
   try {
-    const { replayed, value } = await withIdempotency(key, auth.user.id, async () => {
-      const out = await dispatchInSave({
-        saveId: id,
-        mode,
-        slot,
-        seed,
-        expectedVersion: row.version,
-      });
-      return out;
-    });
+    const fingerprint = payloadFingerprint({ mode, slot: slot ?? null, seed: seed ?? null });
+    const { replayed, value } = await withIdempotency(
+      key,
+      auth.user.id,
+      async () =>
+        dispatchInSave({
+          saveId: id,
+          mode,
+          slot,
+          seed,
+          expectedVersion: row.version,
+        }),
+      undefined,
+      fingerprint,
+    );
 
     const payload = { ...value, replayed };
     if (value.code !== 0) {
@@ -66,6 +71,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     }
     return ok(payload);
   } catch (err) {
+    if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     if (err instanceof Error && err.name === "VersionConflict") return fail(409, err.message, 409);
     return fail(1, err instanceof Error ? err.message : String(err));

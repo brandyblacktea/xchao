@@ -1,4 +1,5 @@
 import { getCurrentUser, type CurrentUser } from "@/auth/current-user";
+import { createHash } from "node:crypto";
 
 /**
  * 统一信封（SPEC §5.5）：`{ ok, code, data, error }`，`code` 沿用引擎退出码。
@@ -39,4 +40,18 @@ export function idempotencyKey(request: Request): string | null {
   const key = raw.trim();
   if (key.length === 0 || key.length > 64) return null;
   return key;
+}
+
+/**
+ * 载荷指纹（P1b-2 工单 §8「同一键改载荷拒绝」）。
+ *
+ * 只对**会决定结果的那几个字段**取指纹，不把整份 body 拼进去：
+ * - 方案（`ops`）与版本（`expectedSaveVersion`/`expectedOrgRevision`）；
+ * - 主办与种子（判定要用）。
+ *
+ * 刻意**不含**客户端的其他杂物（比如 UI 带来的 `note`、时间戳）——
+ * 那些变了不该算「换了方案」，否则重试会莫名其妙被拒。
+ */
+export function payloadFingerprint(parts: unknown): string {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 }

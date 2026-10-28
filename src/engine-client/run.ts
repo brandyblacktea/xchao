@@ -212,12 +212,19 @@ export async function withIdempotency<T>(
   userId: string,
   fn: () => Promise<T>,
   db: Db = getDb(),
+  /**
+   * 载荷指纹（可选）。给了就要求「同键同载荷」：同一个键换一份载荷必须拒绝，
+   * 而不是把上一次的结果当成这次的结果回放——那会让玩家以为新方案生效了
+   * （P1b-2 工单 §8：「同一键改载荷拒绝」）。
+   */
+  fingerprint?: string,
 ): Promise<{ replayed: boolean; value: T }> {
   if (!key) return { replayed: false, value: await fn() };
 
+  const record = { pending: true, ...(fingerprint ? { fp: fingerprint } : {}) };
   const claimed = await db
     .insert(idempotency)
-    .values({ key, userId, response: { pending: true } as never })
+    .values({ key, userId, response: record as never })
     .onConflictDoNothing()
     .returning();
 
@@ -225,13 +232,18 @@ export async function withIdempotency<T>(
     const [existing] = await db.select().from(idempotency).where(eq(idempotency.key, key)).limit(1);
     if (!existing) return { replayed: false, value: await fn() };
 
-    const body = existing.response as { pending?: boolean } | null;
+    const body = existing.response as { pending?: boolean; fp?: string } | null;
+    if (fingerprint && body?.fp && body.fp !== fingerprint) {
+      throw new IdempotencyConflict(
+        "同一 Idempotency-Key 提交了不同载荷；请换一个键（旧结果不会被新载荷覆盖）",
+      );
+    }
     if (body?.pending) {
       const age = Date.now() - new Date(existing.createdAt).getTime();
       if (age < PENDING_TTL_MS) throw new IdempotencyPending();
       // 上一次没跑完就断了：接管这个 key
       await db.delete(idempotency).where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
-      return withIdempotency(key, userId, fn, db);
+      return withIdempotency(key, userId, fn, db, fingerprint);
     }
     return { replayed: true, value: existing.response as T };
   }
@@ -239,7 +251,16 @@ export async function withIdempotency<T>(
   const value = await fn();
   await db
     .update(idempotency)
-    .set({ response: value as never })
+    // 指纹要跟着结果一起存：否则重放时就无从判断「载荷是不是同一份」
+    .set({ response: { ...(value as object), ...(fingerprint ? { fp: fingerprint } : {}) } as never })
     .where(eq(idempotency.key, key));
   return { replayed: false, value };
+}
+
+/** 同一幂等键配了不同载荷（工单 §8）：拒绝，不覆盖原结果。 */
+export class IdempotencyConflict extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IdempotencyConflict";
+  }
 }
