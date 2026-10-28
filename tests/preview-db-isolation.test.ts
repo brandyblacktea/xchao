@@ -1,16 +1,31 @@
 import { describe, expect, it } from "vitest";
 
-import { decide, type DbProbe } from "../scripts/check-preview-db";
+import { decide } from "../scripts/check-preview-db.mjs";
 
 /**
  * 预览库隔离的判定。
  *
- * 这件事的前提是**先证再写**：`spec/运维现状.md` §4 说预览与生产共用同一个 Neon 库，
- * 共用的话预览上的任何写入都会落进生产数据（建档、下旨、存玩家 API key），
+ * 为什么要有这一步：`spec/运维现状.md` §4 说预览与生产共用同一个 Neon 库。
+ * 共用的话，预览上的任何写入都会落进生产数据（建档、下旨、存玩家 API key），
  * 而且两边 `APP_SECRET` 不同、解不开对方存的 key。
+ * 所以「预览写入与调度测试」之前必须先证明两边不是一个库。
  *
- * 所以判定必须 fail closed：拿不到证据 ≠ 通过。
+ * 判定必须 **fail closed**：拿不到证据 ≠ 通过。
+ *
+ * 判定逻辑只有一份（`scripts/check-preview-db.mjs`，零依赖、可直接 `node` 跑），
+ * 这里测的就是它——不另写一份 TS 版，免得两处逻辑漂移。
  */
+
+type DbProbe = {
+  probed: boolean;
+  reachable: boolean;
+  fingerprint?: string;
+  hasSysid?: boolean;
+  users?: number;
+  saves?: number;
+  events?: number;
+  reason?: string;
+};
 
 const ok = (fp: string, extra: Partial<DbProbe> = {}): DbProbe => ({
   probed: true,
@@ -25,8 +40,7 @@ const ok = (fp: string, extra: Partial<DbProbe> = {}): DbProbe => ({
 
 describe("decide", () => {
   it("指纹不同 → 已隔离，可以测", () => {
-    const v = decide(ok("aaaaaaaaaaaa"), ok("bbbbbbbbbbbb"));
-    expect(v.verdict).toBe("isolated");
+    expect(decide(ok("aaaaaaaaaaaa"), ok("bbbbbbbbbbbb")).verdict).toBe("isolated");
   });
 
   it("指纹相同 → 共用一个库，禁止写入测试", () => {
@@ -54,9 +68,11 @@ describe("decide", () => {
     expect(v.message).toContain("弱一档");
   });
 
-  it("指纹缺失（探针返回了但没给指纹）不会被当成「不同」", () => {
-    const v = decide(ok("", { fingerprint: "" }), ok("b"));
-    // 空指纹不等于「不同」——不该判 isolated
-    expect(v.verdict).not.toBe("isolated");
+  it("空指纹不会被当成「不同」（fail open 就是漏洞）", () => {
+    // 写这条时抓到的真缺陷：原实现只判 `prod.fingerprint === preview.fingerprint`，
+    // 空指纹不等于另一个指纹，于是被判成 isolated——把「没算出来」当成「已隔离」。
+    expect(decide(ok("", { fingerprint: "" }), ok("b")).verdict).not.toBe("isolated");
+    expect(decide(ok("a"), ok("", { fingerprint: "" })).verdict).not.toBe("isolated");
+    expect(decide(ok("", { fingerprint: "" }), ok("", { fingerprint: "" })).verdict).not.toBe("isolated");
   });
 });
