@@ -23,39 +23,15 @@ interface RawMeta {
   edicts: { name: string; doc: string }[];
   types: string[];
   provs: string[];
+  /** 名册：姓名 → 职务（`meta.roster` 的契约，`text_diff.py` 有断言盯着） */
+  roster: Record<string, string>;
   /**
-   * 名册。老版本引擎回 `{姓名: 职务}`；新版回 `{姓名: {post, fac}}`
-   * （P1a 要派系来做旧档组织视图）。两种都认，见 `normaliseRoster`。
+   * 名册派系：姓名 → fac 键。
+   * 新增字段（P1a）：旧档没有存档名册时，组织视图靠它兜底派系显示。
+   * 只加不改——`roster` 的结构保持原样。
    */
-  roster: Record<string, string | { post: string; fac?: string }>;
-  /** 新版引擎另给的纯职务表（兼容字段） */
-  rosterPosts?: Record<string, string>;
+  rosterFacs?: Record<string, string>;
   policies: { name: string; provs: string[]; rng: [number, number]; turns: number; doc: string }[];
-}
-
-/**
- * 名册归一：统一成 `{姓名: 职务}` 供 `EngineMeta.roster` 用，
- * 派系另存一份，供旧档组织视图兜底。
- */
-function normaliseRoster(raw: RawMeta): {
-  posts: Record<string, string>;
-  facs: Record<string, string>;
-} {
-  const posts: Record<string, string> = {};
-  const facs: Record<string, string> = {};
-  for (const [name, v] of Object.entries(raw.roster ?? {})) {
-    if (typeof v === "string") {
-      posts[name] = v;
-    } else if (v && typeof v === "object") {
-      posts[name] = v.post;
-      if (v.fac) facs[name] = v.fac;
-    }
-  }
-  // 老引擎若只给 rosterPosts，以它为准补齐
-  for (const [name, post] of Object.entries(raw.rosterPosts ?? {})) {
-    if (!(name in posts)) posts[name] = post;
-  }
-  return { posts, facs };
 }
 
 /** 走 HTTP 函数取元数据。 */
@@ -118,8 +94,8 @@ export async function fetchEngineMeta(force = false): Promise<EngineMeta> {
     edicts: raw.edicts,
     types: raw.types,
     provs: raw.provs,
-    roster: normaliseRoster(raw).posts,
-    rosterFacs: normaliseRoster(raw).facs,
+    roster: raw.roster,
+    rosterFacs: raw.rosterFacs,
     hasXiang: false, // 存档相关，由调用方按档覆盖
     abm: false,
     policies: raw.policies,

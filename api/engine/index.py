@@ -158,12 +158,14 @@ def meta_op(payload: dict) -> dict:
          "turns": e.get("turns", 0), "doc": e.get("doc", "")}
         for e in sim.EDICTS if e["cat"] == "政令"
     ]
-    # roster 回「姓名 → {post, fac}」：旧档没有存档名册时，网页端要靠它兜底出
-    # 组织视图（派系是分组展示要用的信息，早先只回了 post 就丢了）。
-    # 兼容：老调用方按字符串取用会拿到对象——所以另给一份纯 post 的 `rosterPosts`。
+    # 名册：**`roster` 保持原契约 `{姓名: 职务}` 不变**，派系另给一份 `rosterFacs`。
+    #
+    # 我第一版把 `roster` 改成了 `{姓名: {post, fac}}`，差分测试立刻报了
+    # 「roster 与引擎不一致」——那条断言是对的：`meta.roster` 是给提示词用的契约，
+    # 改结构会静默影响所有调用方。加字段才是不破坏契约的做法。
     roster_pairs = sim.roster_map(None)
-    roster = {n: {"post": v[0], "fac": v[1]} for n, v in roster_pairs.items()}
-    roster_posts = {n: v[0] for n, v in roster_pairs.items()}
+    roster = {n: v[0] for n, v in roster_pairs.items()}
+    roster_facs = {n: v[1] for n, v in roster_pairs.items()}
     return {
         "code": 0,
         "stderr": "",
@@ -173,7 +175,8 @@ def meta_op(payload: dict) -> dict:
             "types": list(sim.TYPES),
             "provs": list(sim.PROVS),
             "roster": roster,
-            "rosterPosts": roster_posts,
+            # 新增：派系。旧档没有存档名册时，网页端靠它兜底组织视图的派系显示。
+            "rosterFacs": roster_facs,
             "policies": policies,
         },
         "ms": int((time.time() - started) * 1000),
