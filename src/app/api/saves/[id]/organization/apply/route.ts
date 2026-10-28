@@ -200,7 +200,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (!ext) throw new ChangeRejected("该存档尚未启用组织扩展，请先执行首次技术启用");
         const turn = Number(world["turn"] ?? 0);
         const active = (world["active"] as ActiveItemRow[] | undefined) ?? [];
-
         // 双版本校验（工单 §8）：save 版本 + org revision
         if ((ext.revision ?? null) !== expectedOrgRevision) {
           throw new VersionConflict(
