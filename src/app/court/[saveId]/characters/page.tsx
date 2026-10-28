@@ -16,16 +16,20 @@ import { CharactersView } from "./characters-view";
  */
 export const dynamic = "force-dynamic";
 
-export default async function CharactersPage({ params }: { params: Promise<{ saveId: string }> }) {
-  const user = await requireUser("/");
+export default async function CharactersPage({ params, searchParams }: {
+  params: Promise<{ saveId: string }>;
+  searchParams: Promise<{ group?: string | string[] }>;
+}) {
   const { saveId } = await params;
+  const user = await requireUser(`/court/${saveId}/characters`);
+  const group = (await searchParams).group;
   const data = await loadOrgView(saveId, user.id);
   if (!data) redirect("/saves");
 
   return (
     <main className="mx-auto min-h-dvh max-w-5xl px-5 py-8">
       <header className="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--color-gold)]/40 pb-4">
-        <div className="flex items-baseline gap-3">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-3">
           <h1 className="text-xl font-semibold tracking-[0.2em]">角色</h1>
           <span className="text-sm text-[var(--color-ink-soft)]">
             {data.save.date} · 第 {data.save.turn} 回合
@@ -42,7 +46,7 @@ export default async function CharactersPage({ params }: { params: Promise<{ sav
       </header>
 
       <div className="mt-6">
-        <CharactersView view={data.view} />
+        <CharactersView key={typeof group === "string" ? group : ""} view={data.view} initialGroup={typeof group === "string" ? group : ""} />
       </div>
     </main>
   );

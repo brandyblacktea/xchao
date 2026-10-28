@@ -1,23 +1,7 @@
 /**
- * 组织派生：从存档名册算出「组织 → 岗位 → 成员」的只读视图。
- *
- * 依据 SPEC §2.23.5、§4.12，实施计划 P1「数据权威与稳定引用」。
- *
- * 三条不可破的规矩：
- *
- * 1. **不新建 organization 表。** 组织不是枚举，也不是独立数据源——它是名册里
- *    出现过的 `org` 值。名册已是权威（§3.8 名册可自定义），再加一张表就有两个源，
- *    必然对不上（本项目在缓存键、库指纹上都栽过同样的跟头）。
- * 2. **派系不等于部门。** 户部、兵部同属 `fac=neige`，但它们是不同部门。
- *    所以分组必须按 `org` + 岗位，**不能按 `fac` 猜部门**（实施计划明写）。
- * 3. **旧档只读浏览，不得写档、不得触发迁移。** 线上现档没有 `roster` 键，
- *    走引擎常量兜底且缺 `fen`/`since`。这里只做派生，缺字段给合理缺省。
- *
- * 本模块是**纯函数**：不吃数据库、不碰网络、不写存档。所以能单测，
- * 也能被服务端、成员卡、模型上下文共用（计划要求「服务端统一派生」）。
+ * P1a 的只读组织投影。旧档取引擎默认归属，自定义档取实际名册；派系不作部门。
+ * 本模块不写存档、不授予权限。稳定 ID、可编辑组织和正式任职扩展仍在 P1b。
  */
-
-/** 名册里的一行（新旧档字段可能不全）。 */
 export interface RosterRow {
   name: string;
   post: string;
@@ -30,29 +14,22 @@ export interface RosterRow {
   boss?: string;
 }
 
-/** 一个岗位（同组织内同名岗位归为一处）。 */
 export interface Office {
-  /** 岗位名（旧档只有 post，没有稳定岗位 ID——见文档 §3 的「待补」） */
   name: string;
-  /** 职责说明（`duty`，旧档通常没有） */
+  department: string;
   duty?: string;
-  /** 上级岗位名（`boss`，旧档通常没有） */
   boss?: string;
-  /** 在任者姓名。空数组 = 出缺 */
   holders: string[];
 }
 
-/** 一个组织（`org` 的一组）。 */
 export interface OrgUnit {
-  /** 组织名（旧档只有字符串，没有稳定 ID——见文档 §3 的「待补」） */
   name: string;
-  /** 该组织下的岗位，按名称排序 */
+  /** 展开部门视图时保留实际所属，不用部门名冒充原 org。 */
+  parent?: string;
   offices: Office[];
-  /** 该组织的人数（兼任者按人计一次） */
   headcount: number;
-  /** 是否出缺首长（没有在任者） */
+  /** 此组无在任者；不表示已经判断过首长出缺。 */
   vacant: boolean;
-  /** 该组织里出现过的派系（只作展示，不作分组依据） */
   factions: string[];
 }
 
@@ -60,219 +37,156 @@ export interface MemberView {
   name: string;
   post: string;
   org: string;
-  /** 分管。缺省取岗位名（与 `zonghui.py:47` 物化时的口径一致） */
+  department: string;
   fen: string;
   fac?: string;
-  /** 任职起（回合）。旧档没有则为 undefined，界面显示「未知」而不是 0 */
   since?: number;
   duty?: string;
   boss?: string;
-  /** 是否去职（在 `roster_gone` 里） */
   gone: boolean;
+  /** 仅为旧预设的宫廷身份展示，不是新增任职或授权。 */
+  displayOnly?: boolean;
 }
 
 export interface OrgView {
   units: OrgUnit[];
-  /**
-   * 姓名 → 该人的**全部**任职（兼任者有多条）。
-   *
-   * 为什么不是「姓名 → 单条」：兼任是 R11 的硬要求（「兼任人物可出现在多个部门，
-   * 仍进入同一私聊」）。我第一版按姓名存单条，兼任者的前一条会被后一条覆盖——
-   * 实测：甲同时任户部与兵部时，结果里只剩兵部。
-   */
+  /** P1a 暂用姓名关联；不冒充已实现稳定人物 ID。 */
   members: Map<string, MemberView[]>;
-  /** 名册来源：存档里有没有 `roster` 键 */
   source: "roster" | "constant";
-  /** 派生时是否发现字段缺失（供界面提示「旧档，字段不全」） */
   sparse: boolean;
 }
 
-/** 「归属未定」的哨兵值。旧档没有 `org` 时用它，界面显示为「归属待配置」。 */
 export const UNASSIGNED = "（归属待配置）";
-
-/** 派系键 → 中文名（与 `sim.py:24` 的 FAC_CN 同口径）。 */
 export const FAC_CN: Record<string, string> = {
-  neige: "内阁",
-  silijian: "司礼监",
-  duchayuan: "都察院",
-  jinyiwei: "锦衣卫",
-  neiwan: "内廷",
+  neige: "内阁", silijian: "司礼监", duchayuan: "都察院", jinyiwei: "锦衣卫", neiwan: "内廷",
 };
 
-/**
- * 名册 → 组织视图。
- *
- * @param roster 名册行。`null` 表示存档没有 `roster` 键（旧档，走常量兜底）
- * @param fallback 旧档兜底：引擎常量名册（`name → [post, fac]`）
- * @param gone 已去职者姓名
- */
+/** 旧朝廷预设的明确岗位/部门绑定；不按派系、关键词或新姓名推断。 */
+const COURT_DEPARTMENTS: Record<string, string> = {
+  "首辅·内阁": "内阁", "次辅·内阁": "内阁", 户部: "户部", 吏部: "吏部", 兵部: "兵部",
+  工部: "工部", 礼部: "礼部", 刑部: "刑部", 都察院: "都察院", 言官: "言官",
+  司礼监: "司礼监", 御马监: "御马监", 锦衣卫: "锦衣卫",
+};
+
+/** 已确认的预设双重身份；只匹配原姓名/原岗位/总会归属，保留实际财务任职。 */
+const INNER_BINDINGS: Record<string, { posts: string[]; title: string }> = {
+  苏婉诗: { posts: ["贵妃·总会"], title: "贵妃" },
+  陆清晏: { posts: ["淑妃"], title: "淑妃" },
+  沈知微: { posts: ["内廷", "德妃·总会 COO"], title: "德妃" },
+};
+
 export function buildOrgView(
   roster: RosterRow[] | null,
   fallback: Record<string, [string, string]>,
   gone: string[] = [],
+  defaults?: RosterRow[],
 ): OrgView {
-  const sparse = roster === null;
-  const rows: RosterRow[] = roster
-    ? roster
-    : Object.entries(fallback).map(([name, [post, fac]]) => ({
-        name,
-        post,
-        fac,
-        // 旧档没有 org 字段。
-        //
-        // **不能猜。** 我试过两种猜法，都不对：
-        //   · 一律当「朝廷」→ 苏婉诗「贵妃·总会」被算进朝廷（实测）；
-        //   · 按「职务含总会」猜 → 陆清晏「淑妃」仍被算进朝廷。
-        //
-        // 实施计划 §7 明写：「`fac=neiwan` 只能作待核对线索，不能把全体内廷派系
-        // 当嫔妃」、旧档要「显式预设绑定」。所以这里如实标成未定，
-        // 由界面提示「归属待配置」，而不是给一个看着像真的答案。
-        org: UNASSIGNED,
-      }));
-
+  // 显式空名册不兜底；不从未知预设中伪造 org/fen/since。
+  const rows: RosterRow[] = roster ?? defaults ?? Object.entries(fallback).map(([name, [post, fac]]) => ({ name, post, fac }));
+  const goneSet = new Set(gone);
   const members = new Map<string, MemberView[]>();
-  for (const r of rows) {
-    const mv: MemberView = {
-      name: r.name,
-      post: r.post,
-      org: r.org || UNASSIGNED,
-      // 缺 fen 视同岗位名——与引擎物化口径一致，界面才不会出现空分管
-      fen: r.fen || r.post,
-      fac: r.fac,
-      // 旧档没有 since：留 undefined，界面显示「未知」，不要伪造成 0
-      since: typeof r.since === "number" ? r.since : undefined,
-      duty: r.duty,
-      boss: r.boss,
-      gone: gone.includes(r.name),
-    };
-    // 兼任者会有多条（同姓名、不同岗位/组织），不能覆盖
-    const list = members.get(r.name) ?? [];
-    list.push(mv);
-    members.set(r.name, list);
+  function append(m: MemberView): void {
+    const list = members.get(m.name) ?? [];
+    if (!list.some((r) => r.org === m.org && r.department === m.department && r.post === m.post)) list.push(m);
+    members.set(m.name, list);
   }
-
-  // 组织 → 岗位 → 人
-  const byOrg = new Map<string, Map<string, string[]>>();
-  const facByOrg = new Map<string, Set<string>>();
-  for (const list of members.values()) {
-    for (const m of list) {
-      const offices = byOrg.get(m.org) ?? new Map<string, string[]>();
-      const holders = offices.get(m.post) ?? [];
-      // 同一人同一岗位可能有多条（数据异常）时去重
-      if (!holders.includes(m.name)) holders.push(m.name);
-      offices.set(m.post, holders);
-      byOrg.set(m.org, offices);
-
-      const facs = facByOrg.get(m.org) ?? new Set<string>();
-      if (m.fac) facs.add(m.fac);
-      facByOrg.set(m.org, facs);
+  for (const r of rows) {
+    const org = r.org || UNASSIGNED;
+    const member: MemberView = {
+      name: r.name, post: r.post, org,
+      department: org === "朝廷"
+        ? Object.hasOwn(COURT_DEPARTMENTS, r.post) ? COURT_DEPARTMENTS[r.post]! : r.post
+        : org,
+      fen: r.fen || r.post, fac: r.fac,
+      since: typeof r.since === "number" && Number.isFinite(r.since) ? r.since : undefined,
+      duty: r.duty, boss: r.boss, gone: goneSet.has(r.name),
+    };
+    append(member);
+    const binding = Object.hasOwn(INNER_BINDINGS, r.name) ? INNER_BINDINGS[r.name] : undefined;
+    if (org === "总会" && binding?.posts.includes(r.post)) {
+      append({ ...member, org: "后宫", department: "后宫", post: binding.title,
+        fen: "宫廷身份", since: undefined, duty: undefined, boss: undefined, displayOnly: true });
     }
   }
+  // 引擎 remove 会从 roster 删除该行，只把姓名留在 roster_gone；保留历史入口但不猜原职。
+  for (const name of goneSet) if (!members.has(name)) {
+    append({ name, post: "原任职未知", org: "历史人物", department: "历史人物", fen: "未记载", gone: true });
+  }
 
-  const units: OrgUnit[] = [...byOrg.entries()]
-    .map(([name, offices]) => {
-      const officeList: Office[] = [...offices.entries()]
-        .map(([officeName, holders]) => {
-          // duty/boss 取任一在任者的（同岗位多任者时以首位的为准；文档 §3 已注明
-          // 「稳定岗位 ID」尚未落地，这里只能如此）
-          const first = members.get(holders[0]!)?.[0];
-          return {
-            name: officeName,
-            duty: first?.duty,
-            boss: first?.boss,
-            holders: [...holders].sort(),
-          };
-        })
-        .sort((a, b) => a.name.localeCompare(b.name, "zh"));
-
-      // 人数按「人」计：兼任者在这个组织里只算一次
-      const headcount = new Set(officeList.flatMap((o) => o.holders)).size;
-
-      return {
-        name,
-        offices: officeList,
-        headcount,
-        // 出缺：该组织一个人都没有（首长是否出缺需要岗位/首长配置，P1b 才有）
-        vacant: headcount === 0,
-        factions: [...(facByOrg.get(name) ?? [])].sort(),
-      };
-    })
-    // 朝廷、总会排在前面，其余按名称——纯展示排序，不影响语义
+  const groups = new Map<string, Map<string, Office>>();
+  for (const posts of members.values()) for (const m of posts) {
+    const offices = groups.get(m.org) ?? new Map<string, Office>();
+    const office = offices.get(m.post) ?? { name: m.post, department: m.department,
+      duty: m.duty, boss: m.boss, holders: [] };
+    if (!office.holders.includes(m.name)) office.holders.push(m.name);
+    offices.set(m.post, office);
+    groups.set(m.org, offices);
+  }
+  const units = [...groups].map(([name, offices]) => makeUnit(name, [...offices.values()], members))
     .sort((a, b) => orgRank(a.name) - orgRank(b.name) || a.name.localeCompare(b.name, "zh"));
-
-  return { units, members, source: roster ? "roster" : "constant", sparse };
+  return { units, members, source: roster === null ? "constant" : "roster",
+    sparse: roster === null || rows.some((r) => !r.org || !r.fen || r.since === undefined) };
 }
 
 function orgRank(name: string): number {
-  // 「归属待配置」排最后，免得旧档的未定项抢在最前面
-  const fixed = ["朝廷", "后宫", "总会"];
-  const i = fixed.indexOf(name);
-  return i >= 0 ? i : fixed.length;
+  const i = ["朝廷", "后宫", "总会"].indexOf(name);
+  return i >= 0 ? i : 3;
 }
 
-/**
- * 某组织的成员（按岗位分组）。
- *
- * 兼任者只出现一次——他在同一 org 下如果有多个 post，`buildOrgView` 会把他
- * 放进多个 Office 的 `holders` 里，所以这里要去重。
- */
-/** 某组织内的**人**（姓名去重）。左栏列成员用它——兼任者只出现一次。 */
+function makeUnit(name: string, offices: Office[], members: OrgView["members"], parent?: string): OrgUnit {
+  const inGroup = [...members.values()].flat().filter((m) => m.org === (parent ?? name)
+    && offices.some((o) => o.name === m.post && o.holders.includes(m.name)));
+  const headcount = new Set(inGroup.filter((m) => !m.gone).map((m) => m.name)).size;
+  return { name, ...(parent ? { parent } : {}),
+    offices: offices.map((o) => ({ ...o, holders: [...o.holders].sort() }))
+      .sort((a, b) => a.name.localeCompare(b.name, "zh")),
+    headcount, vacant: headcount === 0,
+    factions: [...new Set(inGroup.flatMap((m) => m.fac ? [m.fac] : []))].sort() };
+}
+
+/** 展开实际部门供左栏折叠；保留 org 上下文，同名部门不合并。 */
+export function departmentUnits(view: OrgView): OrgUnit[] {
+  return view.units.flatMap((u) => {
+    const byDepartment = new Map<string, Office[]>();
+    for (const office of u.offices) {
+      const list = byDepartment.get(office.department) ?? [];
+      list.push(office);
+      byDepartment.set(office.department, list);
+    }
+    return [...byDepartment].map(([name, offices]) => makeUnit(name, offices, view.members, u.name));
+  });
+}
+
+/** 仅用于界面展开/选择键，不是持久化组织 ID。 */
+export function unitKey(unit: OrgUnit): string {
+  return JSON.stringify([unit.parent ?? unit.name, unit.name]);
+}
+
 export function memberNames(org: OrgUnit): string[] {
   return [...new Set(org.offices.flatMap((o) => o.holders))];
 }
 
-/**
- * 某组织内的**任职条目**（兼任者在同一组织有两个岗位时返回两条）。
- *
- * 与 `memberNames` 的区别：这里要的是「他在这儿的每个岗位」，
- * 成员卡要逐条列出职责。要「列人」用 `memberNames`。
- */
 export function membersOf(org: OrgUnit, members: Map<string, MemberView[]>): MemberView[] {
-  const out: MemberView[] = [];
-  for (const office of org.offices) {
-    for (const name of office.holders) {
-      const inThisOrg = (members.get(name) ?? []).filter((m) => m.org === org.name && m.post === office.name);
-      if (inThisOrg.length) out.push(...inThisOrg);
-    }
-  }
-  return out;
+  return org.offices.flatMap((office) => office.holders.flatMap((name) =>
+    (members.get(name) ?? []).filter((m) => m.org === (org.parent ?? org.name)
+      && m.post === office.name && (!org.parent || m.department === org.name))));
 }
 
-/**
- * 反查：某人在哪些组织里任职。
- *
- * 用于「兼任人物可出现在多个部门，仍进入同一私聊」（R11 验收）。
- */
 export function orgsOfMember(view: OrgView, name: string): string[] {
-  const out: string[] = [];
-  for (const u of view.units) {
-    if (u.offices.some((o) => o.holders.includes(name))) out.push(u.name);
-  }
-  return out;
+  return view.units.filter((u) => memberNames(u).includes(name)).map((u) => u.name);
 }
+export function postsOf(view: OrgView, name: string): MemberView[] { return view.members.get(name) ?? []; }
+/** 仅是首条展示记录，不表示获授「主职」。 */
+export function primaryPost(view: OrgView, name: string): MemberView | undefined { return postsOf(view, name)[0]; }
 
-/** 某人的全部任职；不认识返回空数组。 */
-export function postsOf(view: OrgView, name: string): MemberView[] {
-  return view.members.get(name) ?? [];
-}
-
-/** 某人的主任职（第一条）。界面要显示「当前职务」时用它，不要直接下标。 */
-export function primaryPost(view: OrgView, name: string): MemberView | undefined {
-  return view.members.get(name)?.[0];
-}
-
-/** 按组织名的稳定排序 + 搜索过滤（角色页左栏用）。 */
 export function filterUnits(view: OrgView, query: string): OrgUnit[] {
   const q = query.trim();
   if (!q) return view.units;
-  return view.units
-    .map((u) => {
-      // 组织名命中 → 整组保留；否则只留命中的成员所在岗位
-      if (u.name.includes(q)) return u;
-      const offices = u.offices
-        .map((o) => ({ ...o, holders: o.holders.filter((n) => n.includes(q) || o.name.includes(q)) }))
-        .filter((o) => o.holders.length > 0);
-      return offices.length ? { ...u, offices, headcount: new Set(offices.flatMap((o) => o.holders)).size } : null;
-    })
-    .filter((u): u is OrgUnit => u !== null);
+  return view.units.flatMap((u) => {
+    if (u.name.includes(q) || u.parent?.includes(q)) return [u];
+    const offices = u.offices.map((o) => ({ ...o,
+      holders: o.holders.filter((n) => n.includes(q) || o.name.includes(q) || o.department.includes(q)) }))
+      .filter((o) => o.holders.length > 0);
+    return offices.length ? [makeUnit(u.name, offices, view.members, u.parent)] : [];
+  });
 }

@@ -25,12 +25,10 @@ interface RawMeta {
   provs: string[];
   /** 名册：姓名 → 职务（`meta.roster` 的契约，`text_diff.py` 有断言盯着） */
   roster: Record<string, string>;
-  /**
-   * 名册派系：姓名 → fac 键。
-   * 新增字段（P1a）：旧档没有存档名册时，组织视图靠它兜底派系显示。
-   * 只加不改——`roster` 的结构保持原样。
-   */
+  /** 默认名册派系，独立字段保持旧提示词名册契约。 */
   rosterFacs?: Record<string, string>;
+  /** 引擎默认名册的完整只读归属；不包含虚构的任职起回合。 */
+  rosterDefaults?: { name: string; post: string; fac: string; org: string; fen: string }[];
   policies: { name: string; provs: string[]; rng: [number, number]; turns: number; doc: string }[];
 }
 
@@ -96,6 +94,7 @@ export async function fetchEngineMeta(force = false): Promise<EngineMeta> {
     provs: raw.provs,
     roster: raw.roster,
     rosterFacs: raw.rosterFacs,
+    rosterDefaults: raw.rosterDefaults,
     hasXiang: false, // 存档相关，由调用方按档覆盖
     abm: false,
     policies: raw.policies,

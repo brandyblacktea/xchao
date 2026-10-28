@@ -185,8 +185,7 @@ export async function loadCourt(saveId: string, userId: string): Promise<CourtDa
  * 角色页数据：名册 → 组织视图（P1a，只读）。
  *
  * **不写档、不触发迁移**（实施计划 §7：旧档只读浏览不得触发迁移）。
- * 无 `roster` 键的旧档走引擎常量兜底，`buildOrgView` 会标 `sparse`，
- * 并把归属标成「待配置」而不是编一个。
+ * 无 `roster` 键时从引擎读明确的默认归属；只有来源确实不明才标待配置。
  *
  * 引擎常量名册从 `fetchEngineMeta()` 取（那份元数据由引擎自己吐，不在 TS 抄一份）。
  */
@@ -208,17 +207,14 @@ export async function loadOrgView(saveId: string, userId: string): Promise<{
   const w = JSON.parse(raw.toString("utf8")) as Record<string, any>;
 
   const roster = (w["roster"] as RosterRow[] | undefined) ?? null;
-  // 旧档兜底用引擎常量。派系也从引擎取（`meta_op` 现在回 post+fac）——
-  // 早先只回职务，导致旧档视图 `factions` 全空，界面上看不出派系。
-  const meta = await fetchEngineMeta();
+  // 有存档名册（包括空名册）就直接展示，不因引擎暂时不可用而阻断浏览。
+  const meta = roster === null ? await fetchEngineMeta() : null;
   const fallback: Record<string, [string, string]> = Object.fromEntries(
-    Object.entries(meta.roster).map(([name, post]) => [
-      name,
-      [post, meta.rosterFacs?.[name] ?? ""] as [string, string],
+    Object.entries(meta?.roster ?? {}).map(([name, post]) => [
+      name, [post, meta?.rosterFacs?.[name] ?? ""] as [string, string],
     ]),
   );
-
-  const view = buildOrgView(roster, fallback, (w["roster_gone"] as string[]) ?? []);
+  const view = buildOrgView(roster, fallback, (w["roster_gone"] as string[]) ?? [], meta?.rosterDefaults);
 
   return {
     view,

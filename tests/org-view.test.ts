@@ -4,6 +4,7 @@ import {
   UNASSIGNED,
   buildOrgView,
   filterUnits,
+  departmentUnits,
   memberNames,
   membersOf,
   orgsOfMember,
@@ -12,18 +13,7 @@ import {
   type RosterRow,
 } from "@/lib/org/view";
 
-/**
- * 组织派生（P1a）。
- *
- * 三条来自实施计划 §3／§7 的硬约束，每一条我都先用真实数据踩过：
- *
- * 1. **派系不等于部门**。户部、兵部同属 `fac=neige`，但它们是不同部门。
- * 2. **旧档不能猜归属**。我试过两种猜法都不对：一律当「朝廷」会把苏婉诗
- *    （贵妃·总会）算进朝廷；按「职务含总会」猜，陆清晏（淑妃）仍被算进朝廷。
- *    计划 §7 明写要「显式预设绑定」，所以如实标「归属待配置」。
- * 3. **缺字段给合理缺省，但不伪造**。缺 `fen` 取岗位名（与 `zonghui.py:47` 一致），
- *    缺 `since` 显示「未知」而不是 0。
- */
+/** 组织/派系分离，未知预设不猜归属，显式默认绑定及兼任的只读回归。 */
 
 const roster: RosterRow[] = [
   { name: "沈清漪", post: "首辅·内阁", fac: "neige", org: "朝廷", fen: "首辅·内阁", since: 0 },
@@ -150,4 +140,77 @@ describe("左栏搜索过滤", () => {
   it("无命中时返回空数组", () => {
     expect(filterUnits(v, "不存在的部门")).toEqual([]);
   });
+});
+
+// 审阅回归：默认归属来自引擎，不靠派系或姓名模糊匹配。
+describe("默认预设与兼任展示回归", () => {
+  const defaults: RosterRow[] = [
+    { name: "顾惜珠", post: "户部", fac: "neige", org: "朝廷", fen: "户部" },
+    { name: "秦惊鸿", post: "兵部", fac: "neige", org: "朝廷", fen: "兵部" },
+    { name: "苏婉诗", post: "贵妃·总会", fac: "neiwan", org: "总会", fen: "总裁" },
+    { name: "陆清晏", post: "淑妃", fac: "neiwan", org: "总会", fen: "CFO" },
+  ];
+
+  it("无名册时用明确预设归属，保留财务任职和宫廷身份且不改输入", () => {
+    const before = JSON.stringify(defaults);
+    const view = buildOrgView(null, {}, [], defaults);
+    expect(primaryPost(view, "陆清晏")?.org).toBe("总会");
+    expect(postsOf(view, "苏婉诗").map((m) => [m.org, m.post, m.fen])).toEqual([
+      ["总会", "贵妃·总会", "总裁"], ["后宫", "贵妃", "宫廷身份"],
+    ]);
+    expect(postsOf(view, "苏婉诗")[1]?.displayOnly).toBe(true);
+    expect(JSON.stringify(defaults)).toBe(before);
+  });
+
+  it("显式空名册不因默认预设重新出现人物", () => {
+    expect(buildOrgView([], {}, [], defaults).members.size).toBe(0);
+  });
+
+  it("内廷派系和同名改职人物不自动成为嫔妃", () => {
+    const view = buildOrgView([
+      { name: "自定角色", post: "总会人力", fac: "neiwan", org: "总会" },
+      { name: "苏婉诗", post: "新岗位", fac: "neiwan", org: "总会" },
+    ], {});
+    expect(view.units.some((u) => u.name === "后宫")).toBe(false);
+  });
+
+  it("自定义人名或岗位与对象内置属性同名时不误命中预设", () => {
+    const view = buildOrgView([{ name: "constructor", post: "toString", org: "朝廷" }], {});
+    expect(primaryPost(view, "constructor")?.department).toBe("toString");
+  });
+
+  it("兼任的 duty/boss 必须来自本组织本岗位，不取第一份任职", () => {
+    const view = buildOrgView([
+      { name: "甲", org: "甲组织", post: "监正", duty: "甲职责", boss: "甲首长" },
+      { name: "甲", org: "乙组织", post: "监正", duty: "乙职责", boss: "乙首长" },
+    ], {});
+    const second = view.units.find((u) => u.name === "乙组织")!.offices[0]!;
+    expect(second.duty).toBe("乙职责");
+    expect(second.boss).toBe("乙首长");
+  });
+
+  it("去职者保留可浏览记录，但不计为在任人数", () => {
+    const view = buildOrgView([{ name: "甲", org: "组织", post: "岗位" }], {}, ["甲"]);
+    expect(view.units[0]?.headcount).toBe(0);
+    expect(view.units[0]?.vacant).toBe(true);
+    expect(postsOf(view, "甲")[0]?.gone).toBe(true);
+  });
+
+  it("真实 remove 形态仅在去职名单保留姓名，也有历史入口且不猜原职", () => {
+    const view = buildOrgView([], {}, ["已离任"]);
+    expect(postsOf(view, "已离任")[0]).toMatchObject({ post: "原任职未知", gone: true });
+    expect(view.units[0]?.headcount).toBe(0);
+  });
+});
+
+it("默认朝廷按实际部门展开，同派系不合并，兼任岗位保留上下文", () => {
+  const view = buildOrgView([
+    { name: "甲", post: "户部", org: "朝廷", fac: "neige" },
+    { name: "甲", post: "兵部", org: "朝廷", fac: "neige" },
+  ], {});
+  const departments = departmentUnits(view);
+  expect(departments.map((u) => u.name).sort()).toEqual(["兵部", "户部"]);
+  const war = departments.find((u) => u.name === "兵部")!;
+  expect(membersOf(war, view.members).map((m) => m.post)).toEqual(["兵部"]);
+  expect(filterUnits({ ...view, units: departments }, "朝廷")).toHaveLength(2);
 });

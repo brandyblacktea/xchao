@@ -46,9 +46,12 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
             自动推进：{auto?.on ? `开${auto.cadence ? `（${auto.cadence}）` : ""}` : "关"}
           </span>
         </div>
-        <nav className="flex items-baseline gap-4 text-sm text-[var(--color-ink-soft)]">
+        <nav className="flex flex-wrap items-baseline gap-4 text-sm text-[var(--color-ink-soft)]">
           <Link href={`/court/${court.save.id}/characters`} className="hover:text-[var(--color-gold)]">
             角色
+          </Link>
+          <Link href={`/court/${court.save.id}/harem`} className="hover:text-[var(--color-gold)]">
+            内廷后宫
           </Link>
           <Link href={`/court/${court.save.id}/annals`} className="hover:text-[var(--color-gold)]">
             起居注
