@@ -322,6 +322,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           authorityBefore,
           handover: {
             leaving: plan.leaving,
+            affected: plan.affected,
             handoverTo: plan.handoverTo,
             movedTasks,
             /** 无人接、按规则挂待圣裁的事项 */
@@ -329,6 +330,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             /** 核对阶段已展示过的去向清单 */
             taskPlan: plan.taskPlan,
             tasks: plan.tasks,
+            /** 减兼/撤权后仍需按原职权重验的事项（不是空影响） */
+            requiresReview: plan.tasks.filter((t) => t.requiresReview),
           },
           projectionPending: projection.pending,
         };

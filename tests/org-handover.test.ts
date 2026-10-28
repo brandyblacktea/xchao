@@ -296,3 +296,91 @@ describe("checkHandover 的边界", () => {
     if (!r.ok) expect(r.reason).toContain("须先指定交接对象");
   });
 });
+
+/**
+ * F06：减兼不是「无影响」。
+ *
+ * 苏婉诗保留贵妃、免去总会总裁时，她仍然在任，但「总会查账」的职权来源已经没了。
+ * 这件在办必须进 tasks / taskPlan 供重验交接，不能因为 leaving 为空就消失。
+ */
+describe("减兼：仍留任也要列出原职权名下的在办", () => {
+  it("苏婉诗免总会职：ZH1 出现在 tasks 与 taskPlan，并标待核对", () => {
+    const plan = planHandover(
+      makeExt(),
+      [{ op: "unassign", appointmentId: "a_su_boss" }],
+      [{ id: "ZH1", t: "总会查账", who: "苏婉诗", k: "case", due: 5, p: 0 }],
+      T,
+    );
+    expect(plan.leaving).toEqual([]);
+    expect(plan.affected.map((x) => x.engineName)).toEqual(["苏婉诗"]);
+    expect(plan.tasks.map((t) => t.id)).toEqual(["ZH1"]);
+    expect(plan.tasks[0]!.requiresReview).toBe(true);
+    expect(plan.taskPlan).toEqual([
+      { id: "ZH1", title: "总会查账", to: "待核对（原职权来源未记录）", requiresReview: true },
+    ]);
+    // 仍留任，所以不需要指定接班人
+    expect(plan.blockers).toEqual([]);
+    expect(plan.handoverTo).toBeNull();
+  });
+
+  it("合办事项只保留其他合办人，但仍列为待重验", () => {
+    const plan = planHandover(
+      makeExt(),
+      [{ op: "unassign", appointmentId: "a_su_boss" }],
+      [{ id: "ZH2", t: "总会合投账", who: "苏婉诗/顾惜珠", k: "case" }],
+      T,
+    );
+    expect(plan.tasks.map((t) => t.id)).toEqual(["ZH2"]);
+    expect(plan.taskPlan[0]!.to).toContain("待核对");
+    // 不强行把仍留任的人的事转给皇上
+    expect(plan.leaving).toEqual([]);
+  });
+
+  it("撤权、换主职同样收集在办", () => {
+    const ext = makeExt();
+    ext.grants = [
+      { id: "g_su", grantedBy: "emperor", subjectType: "character", subjectId: "c_su", powerId: "pw", startTurn: 0, status: "active" },
+    ];
+    const revoked = planHandover(ext, [{ op: "revoke-grant", grantId: "g_su" }], [{ id: "ZH1", t: "总会查账", who: "苏婉诗" }], T);
+    expect(revoked.affected.map((x) => x.engineName)).toEqual(["苏婉诗"]);
+    expect(revoked.taskPlan.map((x) => x.id)).toEqual(["ZH1"]);
+    expect(revoked.taskPlan[0]!.requiresReview).toBe(true);
+
+    const primary = planHandover(
+      makeExt(),
+      [{ op: "change-primary", characterId: "c_su", appointmentId: "a_su_boss" }],
+      [{ id: "ZH1", t: "总会查账", who: "苏婉诗" }],
+      T,
+    );
+    expect(primary.taskPlan.map((x) => x.id)).toEqual(["ZH1"]);
+    expect(primary.taskPlan[0]!.requiresReview).toBe(true);
+  });
+
+  it("撤编时仍保留其他职务的人也要重验原组织的事项", () => {
+    const ext = makeExt();
+    ext.units.push({ id: "u_other", name: "别的衙门", parentId: null, kind: "custom", status: "active" });
+    ext.positions.push({ id: "p_other", unitId: "u_other", name: "别的岗位", maxHolders: 1 });
+    ext.appointments.push({ id: "a_gu_other", characterId: "c_gu", positionId: "p_other", startTurn: 0, primary: false, source: "manual", status: "active" });
+    const plan = planHandover(ext, [{ op: "archive-unit", unitId: "u_court" }], ACTIVE, T);
+    // 顾惜珠还保留别处任职，不算离开；但户部名下的 E02 要重验
+    expect(plan.leaving).toEqual([]);
+    expect(plan.tasks.map((x) => x.id)).toEqual(["E02"]);
+    expect(plan.taskPlan[0]!.requiresReview).toBe(true);
+  });
+
+  it("有明确来源且仍保留的事项不打扰玩家；来源被撤的才标复核", () => {
+    const ext = makeExt();
+    // 苏婉诗同时有后宫与总会任职；E10 来源是后宫那条，E11 来源是总会那条
+    const plan = planHandover(
+      ext,
+      [{ op: "unassign", appointmentId: "a_su_boss" }],
+      [
+        { id: "E10", t: "后宫事", who: "苏婉诗", appointmentId: "a_su_fe" },
+        { id: "E11", t: "总会事", who: "苏婉诗", appointmentId: "a_su_boss" },
+      ],
+      T,
+    );
+    expect(plan.tasks.map((x) => x.id).sort()).toEqual(["E10", "E11"]);
+    expect(plan.taskPlan.map((x) => x.id)).toEqual(["E11"]);
+  });
+});

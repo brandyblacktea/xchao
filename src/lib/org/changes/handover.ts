@@ -34,6 +34,12 @@ export interface PendingTask {
   /** 该事项上的主办原值（可能是「甲/乙」） */
   who: string;
   kind?: string;
+  /** 事项记录的职权来源（旧档通常没有；有则用于判断是否真的失权） */
+  positionId?: string;
+  appointmentId?: string;
+  /** 减兼/撤权后仍留在人物名下，但原职权来源需重验 */
+  requiresReview?: boolean;
+  reviewReason?: string;
 }
 
 /**
@@ -48,7 +54,14 @@ export function tasksOf(active: ActiveItemRow[], engineName: string): PendingTas
   if (!engineName || engineName === "皇上") return [];
   return active
     .filter((e) => (e.who ?? "").split("/").map((s) => s.trim()).includes(engineName))
-    .map((e) => ({ id: e.id, title: e.t, who: e.who ?? "", kind: e.k }));
+    .map((e) => ({
+      id: e.id,
+      title: e.t,
+      who: e.who ?? "",
+      kind: e.k,
+      positionId: typeof e.positionId === "string" ? e.positionId : undefined,
+      appointmentId: typeof e.appointmentId === "string" ? e.appointmentId : undefined,
+    }));
 }
 
 /** 某组织全部岗位在任者名下的在办事项（撤编用）。 */

@@ -76,9 +76,10 @@ interface PreviewData {
   techMapping?: { units: number; positions: number; characters: number; appointments: number; notes: string[] };
   handover?: {
     leaving: { engineName: string; reason: string }[];
-    tasks: { id: string; title: string; who: string }[];
+    affected?: { engineName: string; reason: string }[];
+    tasks: { id: string; title: string; who: string; requiresReview?: boolean }[];
     handoverTo: string | null;
-    taskPlan: { id: string; title: string; to: string }[];
+    taskPlan: { id: string; title: string; to: string; requiresReview?: boolean }[];
     blockers: string[];
   };
 }
@@ -334,6 +335,16 @@ export function OrgPanel(props: OrgPanelProps) {
               ? "本批含判定项：执行时掷一次（DC14，党争≥60 时 +1），并推进一旬。封驳则本职不变，党争与人物影响照常入账。"
               : "本批为微调/结构性变更：不掷骰、不推进回合。"}
           </p>
+          {preview.handover && preview.handover.taskPlan.some((t) => t.requiresReview) && (
+            <div className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs">
+              <p>仍需按原职权重验（人物仍在任，但原职权来源已撤或旧档未记录）：</p>
+              <ul className="list-disc pl-4">
+                {preview.handover.taskPlan.filter((t) => t.requiresReview).map((t) => (
+                  <li key={t.id}>{t.id} {t.title} → {t.to}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           {preview.handover && preview.handover.leaving.length > 0 && (
             <div className="mt-2 border-l-2 border-[var(--color-gold)] pl-2 text-xs">
               <p>将离开：{preview.handover.leaving.map((l) => `${l.engineName}（${l.reason}）`).join("、")}</p>
