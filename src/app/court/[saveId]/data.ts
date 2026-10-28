@@ -3,6 +3,8 @@ import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { eventLog, save, worldState } from "@/db/schema";
 import { loadDir } from "@/engine-client/dir";
+import { buildOrgView, type OrgView, type RosterRow } from "@/lib/org/view";
+import { fetchEngineMeta } from "@/ai/meta";
 
 /**
  * 朝堂主界面的数据装配（SPEC §4.2）。
@@ -176,5 +178,56 @@ export async function loadCourt(saveId: string, userId: string): Promise<CourtDa
     latestReport: report?.report ? { text: report.report, src: report.src, turn: report.turn } : null,
     auto: w["auto"] ? { on: true, cadence: String((w["auto"] as any)?.cadence ?? "") } : null,
     flags: (w["flags"] ?? {}) as Record<string, unknown>,
+  };
+}
+
+/**
+ * 角色页数据：名册 → 组织视图（P1a，只读）。
+ *
+ * **不写档、不触发迁移**（实施计划 §7：旧档只读浏览不得触发迁移）。
+ * 无 `roster` 键的旧档走引擎常量兜底，`buildOrgView` 会标 `sparse`，
+ * 并把归属标成「待配置」而不是编一个。
+ *
+ * 引擎常量名册从 `fetchEngineMeta()` 取（那份元数据由引擎自己吐，不在 TS 抄一份）。
+ */
+export async function loadOrgView(saveId: string, userId: string): Promise<{
+  view: OrgView;
+  save: SaveBrief;
+} | null> {
+  const db = getDb();
+  const [row] = await db
+    .select()
+    .from(save)
+    .where(and(eq(save.id, saveId), eq(save.userId, userId)))
+    .limit(1);
+  if (!row) return null;
+
+  const dir = await loadDir(db, saveId);
+  const raw = dir["world.json"];
+  if (!raw) return null;
+  const w = JSON.parse(raw.toString("utf8")) as Record<string, any>;
+
+  const roster = (w["roster"] as RosterRow[] | undefined) ?? null;
+  // 旧档兜底用引擎常量。派系也从引擎取（`meta_op` 现在回 post+fac）——
+  // 早先只回职务，导致旧档视图 `factions` 全空，界面上看不出派系。
+  const meta = await fetchEngineMeta();
+  const fallback: Record<string, [string, string]> = Object.fromEntries(
+    Object.entries(meta.roster).map(([name, post]) => [
+      name,
+      [post, meta.rosterFacs?.[name] ?? ""] as [string, string],
+    ]),
+  );
+
+  const view = buildOrgView(roster, fallback, (w["roster_gone"] as string[]) ?? []);
+
+  return {
+    view,
+    save: {
+      id: row.id,
+      name: row.name,
+      turn: Number(w["turn"] ?? 0),
+      date: String(w["date"] ?? ""),
+      version: row.version,
+    },
   };
 }

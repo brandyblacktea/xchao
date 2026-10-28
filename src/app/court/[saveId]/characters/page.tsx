@@ -1,0 +1,49 @@
+import Link from "next/link";
+import { redirect } from "next/navigation";
+
+import { requireUser } from "@/auth/current-user";
+
+import { loadOrgView } from "../data";
+import { CharactersView } from "./characters-view";
+
+/**
+ * 角色页（SPEC §4.12，P1a 骨架）。
+ *
+ * 只读浏览：左栏按部门列成员，主区看任职与在职状态。
+ * 立绘/单聊/会议在 P2，拟旨流转在 P3。
+ *
+ * 访问控制：`loadOrgView` 按 `userId` 过滤，跨用户拿不到别人的档。
+ */
+export const dynamic = "force-dynamic";
+
+export default async function CharactersPage({ params }: { params: Promise<{ saveId: string }> }) {
+  const user = await requireUser("/");
+  const { saveId } = await params;
+  const data = await loadOrgView(saveId, user.id);
+  if (!data) redirect("/saves");
+
+  return (
+    <main className="mx-auto min-h-dvh max-w-5xl px-5 py-8">
+      <header className="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--color-gold)]/40 pb-4">
+        <div className="flex items-baseline gap-3">
+          <h1 className="text-xl font-semibold tracking-[0.2em]">角色</h1>
+          <span className="text-sm text-[var(--color-ink-soft)]">
+            {data.save.date} · 第 {data.save.turn} 回合
+          </span>
+        </div>
+        <nav className="flex gap-4 text-sm text-[var(--color-ink-soft)]">
+          <Link href={`/court/${saveId}`} className="hover:text-[var(--color-gold)]">
+            回朝堂
+          </Link>
+          <Link href={`/court/${saveId}/annals`} className="hover:text-[var(--color-gold)]">
+            起居注
+          </Link>
+        </nav>
+      </header>
+
+      <div className="mt-6">
+        <CharactersView view={data.view} />
+      </div>
+    </main>
+  );
+}

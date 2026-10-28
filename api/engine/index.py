@@ -158,7 +158,12 @@ def meta_op(payload: dict) -> dict:
          "turns": e.get("turns", 0), "doc": e.get("doc", "")}
         for e in sim.EDICTS if e["cat"] == "政令"
     ]
-    roster = {n: v[0] for n, v in sim.roster_map(None).items()}
+    # roster 回「姓名 → {post, fac}」：旧档没有存档名册时，网页端要靠它兜底出
+    # 组织视图（派系是分组展示要用的信息，早先只回了 post 就丢了）。
+    # 兼容：老调用方按字符串取用会拿到对象——所以另给一份纯 post 的 `rosterPosts`。
+    roster_pairs = sim.roster_map(None)
+    roster = {n: {"post": v[0], "fac": v[1]} for n, v in roster_pairs.items()}
+    roster_posts = {n: v[0] for n, v in roster_pairs.items()}
     return {
         "code": 0,
         "stderr": "",
@@ -168,6 +173,7 @@ def meta_op(payload: dict) -> dict:
             "types": list(sim.TYPES),
             "provs": list(sim.PROVS),
             "roster": roster,
+            "rosterPosts": roster_posts,
             "policies": policies,
         },
         "ms": int((time.time() - started) * 1000),

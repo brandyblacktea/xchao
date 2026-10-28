@@ -44,6 +44,8 @@ export interface EngineMeta {
   provs: string[];
   /** 名册：姓名 → 职务 */
   roster: Record<string, string>;
+  /** 名册派系（旧档组织视图兜底用；引擎常量自带，存档名册则以存档为准） */
+  rosterFacs?: Record<string, string>;
   /** 存档是否有 xiang 键 */
   hasXiang: boolean;
   /** 存档是否开了 ABM */
