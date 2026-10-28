@@ -47,20 +47,11 @@ export function decide(prod, preview) {
     return unknown("至少一侧缺少稳定数据库身份，不能用行数或内容差异证明隔离；禁止预览写入测试");
   }
   if (prod.fingerprint === preview.fingerprint) {
-    // 域名不同可能只是同一端点的 pooled/direct 地址，或同一分支的读副本。
-    // 只有控制面核对 endpoint -> branch 的绑定关系，才能区分这些情况。
-    const sameEndpoint = Boolean(prod.endpoint) && prod.endpoint === preview.endpoint;
-    if (prod.endpoint && preview.endpoint && !sameEndpoint) {
-      return unknown("稳定指纹相同但连接端点不同，仍可能属于同一个分支；须核对 Neon 的端点与分支绑定，禁止预览写入测试");
-    }
-
     return {
       verdict: "shared",
       message:
-        `两侧指纹相同（${prod.fingerprint}）` +
-        (sameEndpoint ? `且连接端点也相同（${prod.endpoint}）` : "，端点无法区分") +
-        `——**很可能就是同一个库**。禁止在预览上做任何写入测试` +
-        "（尚不能排除建档/下旨/存 key 落进生产数据）。",
+        `两侧指纹相同（${prod.fingerprint}）——可能共享数据库或来自同一实例分支，尚未证实隔离。` +
+        "禁止在预览上做任何写入测试（尚不能排除建档/下旨/存 key 落进生产数据）。",
       prod,
       preview,
     };
@@ -106,9 +97,9 @@ async function main() {
 
   const line = (label, p) =>
     !p
-      ? `${label}  （无 dbProbe → 该部署还没有 ?db=1 探针）`
-      : `${label}  fingerprint=${p.fingerprint ?? "—"} endpoint=${p.endpoint ?? "—"} ` +
-        `hasSysid=${p.hasSysid ?? "—"} users=${p.users ?? "—"} saves=${p.saves ?? "—"} events=${p.events ?? "—"}`;
+      ? `${label}  （无 dbProbe → 该部署还没有 ?db=1 探针，先合并 PR #5）`
+      : `${label}  fingerprint=${p.fingerprint ?? "—"} hasSysid=${p.hasSysid ?? "—"} ` +
+        `users=${p.users ?? "—"} saves=${p.saves ?? "—"} events=${p.events ?? "—"}`;
   console.log("\n" + line("生产", prod));
   console.log(line("预览", preview));
   console.log(`\n结论：${v.verdict}\n${v.message}`);

@@ -59,20 +59,6 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
              (select count(*) from event_log) as events`);
 
     if (!ident["db_name"]) throw new Error("库探针缺少数据库名");
-
-    // 配置域名哈希仅供人工核对。不同域名可能是同一库的 pooled/direct 地址
-    // 或同一分支的不同计算端点，不能单凭此值不同放行预览写入。
-    const endpoint = ((): string | null => {
-      try {
-        const url = process.env.DATABASE_URL ?? process.env.DATABASE_URL_UNPOOLED ?? "";
-        if (!url) return null;
-        const host = new URL(url).hostname;
-        return host ? createHash("sha256").update(host).digest("hex").slice(0, 12) : null;
-      } catch {
-        return null; // PGlite 这类没有 URL 的驱动
-      }
-    })();
-
     const fingerprint = sysid
       ? createHash("sha256").update(JSON.stringify([sysid, String(ident["db_name"])]))
           .digest("hex").slice(0, 24)
@@ -86,12 +72,6 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
       fingerprint,
       /** false 时指纹为空，隔离检查必须给 unknown */
       hasSysid: sysid.length > 0,
-      /**
-       * 连接域名的哈希（不含原文）。**不参与 fingerprint**——
-       * 用途是：当两侧 fingerprint 相同时，看 endpoint 是否也不同，
-       * 辅助核对控制面绑定；它本身不能证明是不同分支。
-       */
-      endpoint,
       users: Number(ident["users"] ?? 0),
       saves: Number(ident["saves"] ?? 0),
       events: Number(ident["events"] ?? 0),

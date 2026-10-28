@@ -9,15 +9,8 @@
 export interface DbProbe {
   probed: boolean;
   reachable: boolean;
-  /** 稳定身份：[system_identifier, current_database()] 的哈希；取不到为 null */
   fingerprint?: string | null;
   hasSysid?: boolean;
-  /**
-   * 连接域名的哈希（不含原文）。**不参与 fingerprint**。
-   * 仅用于辅助核对；域名不同可能是同一分支的 pooled/direct 或读副本，
-   * 不能单独证明隔离，须核对 Neon 控制面的端点到分支映射。
-   */
-  endpoint?: string | null;
   users?: number;
   saves?: number;
   events?: number;

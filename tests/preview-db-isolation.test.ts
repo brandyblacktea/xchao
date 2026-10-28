@@ -19,10 +19,8 @@ import { decide } from "../scripts/check-preview-db.mjs";
 type DbProbe = {
   probed: boolean;
   reachable: boolean;
-  fingerprint?: string | null;
+  fingerprint?: string;
   hasSysid?: boolean;
-  /** 连接域名的哈希；不参与 fingerprint */
-  endpoint?: string | null;
   users?: number;
   saves?: number;
   events?: number;
@@ -82,42 +80,3 @@ describe("decide", () => {
     expect(decide(ok("", { fingerprint: "" }), ok("", { fingerprint: "" })).verdict).not.toBe("isolated");
   });
 });
-
-describe("端点不是分支身份证明", () => {
-  it("同指纹不同端点仍需控制面核对，不能直接放行", () => {
-    // 一个分支可以有多个端点，pooled/direct 也有不同域名；哈希不同不是隔离证据。
-    const prod = ok("samefingerprint", { endpoint: "ep-prod-111" });
-    const preview = ok("samefingerprint", { endpoint: "ep-preview-222" });
-    const v = decide(prod, preview);
-    expect(v.verdict).toBe("unknown");
-    expect(v.message).toContain("禁止预览写入");
-  });
-
-  it("同一端点的直连与池化域名不同，也不能判为隔离", () => {
-    const v = decide(ok("same", { endpoint: "direct-host-hash" }), ok("same", { endpoint: "pooler-host-hash" }));
-    expect(v.verdict).not.toBe("isolated");
-  });
-
-  it("同一分支的主计算与读副本端点不同，也不能判为隔离", () => {
-    const v = decide(ok("same", { endpoint: "rw-host-hash" }), ok("same", { endpoint: "ro-host-hash" }));
-    expect(v.verdict).not.toBe("isolated");
-  });
-
-  it("指纹相同、端点也相同 → 仍是 shared，不许写入", () => {
-    const prod = ok("samefp", { endpoint: "ep-same" });
-    const preview = ok("samefp", { endpoint: "ep-same" });
-    const v = decide(prod, preview);
-    expect(v.verdict).toBe("shared");
-    expect(v.message).toContain("禁止在预览上做任何写入测试");
-  });
-
-  it("指纹相同、但端点数拿不到 → shared（不给没证据的放行）", () => {
-    const v = decide(ok("samefp", { endpoint: null }), ok("samefp", { endpoint: "ep-x" }));
-    expect(v.verdict).toBe("shared");
-  });
-
-  it("指纹不同 → isolated，与端点无关", () => {
-    expect(decide(ok("a", { endpoint: "e1" }), ok("b", { endpoint: "e1" })).verdict).toBe("isolated");
-  });
-});
-
