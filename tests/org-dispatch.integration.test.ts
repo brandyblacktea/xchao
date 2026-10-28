@@ -197,6 +197,45 @@ describe("真引擎事件 → 派单 → 收件", () => {
     expect(b.records.map((r) => r.to)).toEqual(a.records.map((r) => r.to));
   }, 60_000);
 
+  it("真事件投到指定组织的在任者，而不是同名的另一组织", async () => {
+    // 路由表是存档参数（`w["auto"]["route"]`），改它不需要新接口。
+    // 把「丰」这一类的 lead 改成**组织名**「詹事府」——两个组织都有「监正」，
+    // 若按岗位名全表找人就会串到钦天监的袁守拙。
+    const ext = makeExt(id);
+    const world = await seedWorld(id, ext);
+    ((world["auto"] as Record<string, any>)["route"] as Record<string, any>)["丰"] = { lead: "詹事府", co: [], lvl: 1 };
+    await db.transaction((tx) =>
+      writeDir(tx, id, { "world.json": Buffer.from(JSON.stringify(world), "utf8"), "log.md": Buffer.from("x\n") }),
+    );
+    await db.update(save).set({ version: 1 }).where(eq(save.id, id));
+
+    // seed 6 在这份数据上掷出「丰年商税畅旺」
+    const out = await dispatchInSave({ saveId: id, mode: "event", seed: 6, expectedVersion: 1 });
+    const rec = out.records.find((r) => r.kind === "丰");
+    expect(rec, "丰类事件应有收件记录").toBeTruthy();
+    expect(rec!.to).toBe("邵元节"); // 詹事府的监正
+    expect(rec!.to).not.toBe("袁守拙"); // 钦天监的监正
+    expect(rec!.resolved.lead.via).toContain("詹事府");
+  }, 60_000);
+
+  it("路由给组织名但该组织首长出缺 → 明确报 vacant，不投给别人", async () => {
+    const ext = makeExt(id);
+    // 把詹事府的监正免掉（改成已结束）——按 engineName 定位，不写死生成出来的 id
+    const shao = ext.characters.find((c) => c.engineName === "邵元节")!;
+    ext.appointments = ext.appointments.map((x) => (x.characterId === shao.id ? { ...x, status: "ended" as const } : x));
+    const world = await seedWorld(id, ext);
+    ((world["auto"] as Record<string, any>)["route"] as Record<string, any>)["丰"] = { lead: "詹事府", co: [], lvl: 1 };
+    await db.transaction((tx) =>
+      writeDir(tx, id, { "world.json": Buffer.from(JSON.stringify(world), "utf8"), "log.md": Buffer.from("x\n") }),
+    );
+    await db.update(save).set({ version: 1 }).where(eq(save.id, id));
+
+    const out = await dispatchInSave({ saveId: id, mode: "event", seed: 6, expectedVersion: 1 });
+    expect(out.records).toEqual([]);
+    const f = out.failures.find((x) => x.kind === "丰");
+    expect(f?.reason).toBe("vacant");
+  }, 60_000);
+
   it("同名岗位跨组织：路由给「监正」时是歧义，不串到第一个监正", async () => {
     const ext = makeExt(id);
     const world = await seedWorld(id, ext);

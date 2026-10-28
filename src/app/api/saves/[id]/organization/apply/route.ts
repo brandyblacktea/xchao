@@ -14,7 +14,7 @@ import {
 } from "@/lib/org/changes/apply";
 import { judgeAndApply, judgeAndApplyRenmian } from "@/lib/org/changes/judge";
 import { planHandover } from "@/lib/org/changes/plan";
-import { transferTasks, type ActiveItemRow } from "@/lib/org/changes/handover";
+import { transferTasks, vacateTasks, type ActiveItemRow } from "@/lib/org/changes/handover";
 import { projectToLegacyRoster } from "@/lib/org/projection";
 import { readOrgExt } from "@/lib/org/schema";
 import { save as saveTable } from "@/db/schema";
@@ -200,7 +200,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (!ext) throw new ChangeRejected("该存档尚未启用组织扩展，请先执行首次技术启用");
         const turn = Number(world["turn"] ?? 0);
         const active = (world["active"] as ActiveItemRow[] | undefined) ?? [];
-
         // 双版本校验（工单 §8）：save 版本 + org revision
         if ((ext.revision ?? null) !== expectedOrgRevision) {
           throw new VersionConflict(
@@ -282,11 +281,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           throw new ChangeRejected(outcome.rejected.map((r) => r.reason).join("；"));
         }
 
-        // 在办事项随交接转移（只有真的生效才转；封驳不转）
+        // 在办事项随交接转移（只有真的生效才动；封驳不动）。
+        // 没指定接班就按引擎规矩挂待圣裁/去掉合办里的自己——**去向在核对阶段已写明**。
         let movedTasks: string[] = [];
-        if (outcome.applied && plan.handoverTo) {
+        let vacatedTasks: string[] = [];
+        if (outcome.applied && plan.leaving.length > 0) {
           for (const l of plan.leaving) {
-            movedTasks = movedTasks.concat(transferTasks(active, l.engineName, plan.handoverTo, turn).moved);
+            if (plan.handoverTo) {
+              movedTasks = movedTasks.concat(transferTasks(active, l.engineName, plan.handoverTo, turn).moved);
+            } else {
+              vacatedTasks = vacatedTasks.concat(vacateTasks(active, l.engineName, turn).vacated);
+            }
           }
         }
 
@@ -328,7 +333,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             leaving: plan.leaving,
             handoverTo: plan.handoverTo,
             movedTasks,
-            /** 未执行的事项清单（核对阶段已看过，这里回执一份） */
+            /** 无人接、按规则挂待圣裁的事项 */
+            vacatedTasks,
+            /** 核对阶段已展示过的去向清单 */
+            taskPlan: plan.taskPlan,
             tasks: plan.tasks,
           },
           projectionPending: projection.pending,

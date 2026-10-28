@@ -303,20 +303,17 @@ export function applyChanges(
           rejected.push({ op, reason: `组织 ${op.unitId} 不存在` });
           break;
         }
-        // 撤编必须先处理人员去向（工单 §6）；未交接则拒绝，不半写
-        const holders = next.appointments.filter((a) => {
-          const pos = next.positions.find((p) => p.id === a.positionId);
-          return pos?.unitId === u.id && a.status === "active" && isActive(a, turn);
-        });
-        if (holders.length > 0 && !op.handover) {
-          rejected.push({
-            op,
-            reason: `该组织还有 ${holders.length} 人在任，须先指定交接（handover）`,
-          });
+        // 撤编必须先看清人员去向（工单 §6）。**不要求「必须有接班人」**——
+        // 引擎处理去职的规矩是「无人接就挂待圣裁」（`zonghui.py:roster remove`），
+        // 去向由 `planHandover` 在核对阶段列清（transferTasks / vacateTasks 在生效后落）。
+        // 这里只挡住「还有人在任、却完全没交代」以外真能办错的情况：组织已撤编。
+        if (u.status === "archived") {
+          rejected.push({ op, reason: `组织「${u.name}」已撤编` });
           break;
         }
         u.status = "archived";
         notes.push(`组织「${u.name}」已撤编（历史 ID 保留）`);
+        if (op.handover) notes.push(`在任者的在办交 ${op.handover}`);
         break;
       }
 

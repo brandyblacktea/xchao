@@ -78,6 +78,7 @@ interface PreviewData {
     leaving: { engineName: string; reason: string }[];
     tasks: { id: string; title: string; who: string }[];
     handoverTo: string | null;
+    taskPlan: { id: string; title: string; to: string }[];
     blockers: string[];
   };
 }
@@ -116,7 +117,7 @@ export function OrgPanel(props: OrgPanelProps) {
     applied?: boolean;
     verdict?: { 结果: string } | null;
     notes?: string[];
-    handover?: { leaving: { engineName: string }[]; handoverTo: string | null; movedTasks: string[]; tasks?: { id: string; title: string }[] };
+    handover?: { leaving: { engineName: string }[]; handoverTo: string | null; movedTasks: string[]; vacatedTasks?: string[]; tasks?: { id: string; title: string }[] };
   } | null>(null);
 
   /** 每次写操作一个新键：重试同一次点击不该重新执行（工单 §8）。 */
@@ -336,12 +337,21 @@ export function OrgPanel(props: OrgPanelProps) {
           {preview.handover && preview.handover.leaving.length > 0 && (
             <div className="mt-2 border-l-2 border-[var(--color-gold)] pl-2 text-xs">
               <p>将离开：{preview.handover.leaving.map((l) => `${l.engineName}（${l.reason}）`).join("、")}</p>
-              {preview.handover.tasks.length > 0 && (
-                <p>名下在办（须交清楚）：{preview.handover.tasks.map((t) => `${t.id} ${t.title}`).join("、")}</p>
+              {preview.handover.taskPlan.length > 0 && (
+                <div>
+                  <p>在办去向（执行后按此落定）：</p>
+                  <ul className="list-disc pl-4">
+                    {preview.handover.taskPlan.map((t) => (
+                      <li key={t.id}>{t.id} {t.title} → {t.to}</li>
+                    ))}
+                  </ul>
+                </div>
               )}
               {preview.handover.handoverTo
-                ? <p>交接给：{preview.handover.handoverTo}</p>
-                : preview.handover.blockers.length > 0 ? <p className="text-[var(--color-cinnabar)]">未指定交接对象</p> : null}
+                ? <p>统一交：{preview.handover.handoverTo}</p>
+                : preview.handover.handoverTo === null && preview.handover.taskPlan.some((t) => t.to.includes("待圣裁"))
+                  ? <p>未指定接班人：无人接的件按规则挂待圣裁（可在上面选「交接对象」改派）</p>
+                  : null}
             </div>
           )}
         </div>
@@ -358,6 +368,11 @@ export function OrgPanel(props: OrgPanelProps) {
           </p>
           {result.handover && result.handover.movedTasks.length > 0 && (
             <p className="text-xs">在办已转给 {result.handover.handoverTo}：{result.handover.movedTasks.join("、")}</p>
+          )}
+          {result.handover && (result.handover.vacatedTasks?.length ?? 0) > 0 && (
+            <p className="text-xs">
+              无人接的在办已挂待圣裁：{result.handover.vacatedTasks!.join("、")}（可在起居注与待圣裁里看到）
+            </p>
           )}
           {result.notes && result.notes.length > 0 && (
             <ul className="mt-1 list-disc pl-5 text-xs text-[var(--color-ink-soft)]">

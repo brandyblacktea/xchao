@@ -211,41 +211,43 @@ export function classifyOp(op: ChangeOp, ctx: ClassifyContext = {}): ClassifiedO
       };
 
     case "assign": {
-      // 新增任职。工单 §5 的分类表：「完全换岗位」接现有任免规则。
-      // 判据不看幅度，看**现状**：此人已有在任岗位 → 兼任（结构性，不掷骰）；
-      // 此人没有在任岗位（新任一职）→ 这就是「任」，按 `do_renmian` 判定。
-      // 没有现状上下文时一律留草稿——宁可不能执行，也不当成免费改动放行。
+      // 任一项职 = SPEC §2.5 的「任免·任」，同样**一律判定**（DC14）。
+      // 兼任不是「免费挂个名字」：§2.5 的任免效果（对象忠 +8、其派 +3、党争 +2）
+      // 是对人的，兼任一职就是多受一次任。把它当微调等于绕开判定白拿人事好处。
+      //
+      // 现状只影响**是否算「离开」**（见 plan.ts），不影响要不要判。
       if (!ext) {
         return {
           op,
           cls: "structural-undefined",
-          note: "新增任职：缺组织现状，无法判断是兼任还是新任；留草稿",
+          note: "新增任职：缺组织现状，无法确认岗位与人物；留草稿",
           dice: false,
           advance: false,
         };
       }
       const ch = ext.appointments.filter((a) => a.characterId === op.characterId && inForce(a, turn));
-      if (ch.length > 0) {
-        return {
-          op,
-          cls: "authority-tweak",
-          note: `兼任：此人已有 ${ch.length} 项在任，新增一项不改原有任职与职权`,
-          dice: false,
-          advance: false,
-        };
-      }
       return {
         op,
         cls: "position-change",
-        note: "新任：接任免规则（DC14，党争≥60 时 +1），成败后才写入任职",
+        note:
+          ch.length > 0
+            ? `兼任：此人已有 ${ch.length} 项在任，新增一项按任免「任」判定（DC14），原有任职不动`
+            : "新任：接任免「任」规则（DC14），成败后才写入任职",
         dice: true,
         advance: true,
       };
     }
 
     case "unassign": {
-      // 免去某项任职。同理：**还有别的在任** → 减兼（结构性，不掷骰）；
-      // 这是此人唯一在任 → 去职，按任免的「免」判定（忠 −20、其派 −5）。
+      // 免去某一任职 = SPEC §2.5 的「任免·免」，**一律判定**（DC14，党同≥60 时 +1）。
+      //
+      // 为什么「还有别的在任」也照样判定：§2.5 的免职效果是「对象忠 −20、其派 −5、
+      // 党争 +4」，这是**对这个人**的，不是对某个岗位的。兼职的人被免一职，
+      // 同样是挨了一次免；工单 §1 也把「免一职」和「成功/封驳」写在一起
+      // （C02「贵妃多任职成功/封驳」）。若把它当免费改动，就变成靠拆分任职白拿免职。
+      //
+      // 但「是否因此离开」要看现状：还有别的在任 → 不减兼交接义务（见 plan.ts），
+      // 这才是「免一职不丢另一职」与「去职须交接」的分界。
       if (!ext) {
         return {
           op,
@@ -268,19 +270,13 @@ export function classifyOp(op: ChangeOp, ctx: ClassifyContext = {}): ClassifiedO
       const rest = ext.appointments.filter(
         (a) => a.characterId === target.characterId && a.id !== target.id && inForce(a, turn),
       );
-      if (rest.length > 0) {
-        return {
-          op,
-          cls: "authority-tweak",
-          note: `减兼：免去此项后仍有 ${rest.length} 项在任，人物、其余任职与个人授权保留`,
-          dice: false,
-          advance: false,
-        };
-      }
       return {
         op,
         cls: "position-change",
-        note: "去职：这是此人唯一在任，接任免「免」规则（DC14），成败后才写",
+        note:
+          rest.length > 0
+            ? `减兼：接任免「免」规则（DC14，成败后才写）；免去后仍有 ${rest.length} 项在任，人物与其余任职保留`
+            : "去职：接任免「免」规则（DC14，成败后才写）；这是此人唯一在任，须先安排在办交接",
         dice: true,
         advance: true,
       };
