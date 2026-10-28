@@ -25,8 +25,19 @@ import { recordUsage } from "./usage";
  *    解析退回本地正则、旬报退回模板。**无 key 时整条链仍要能下旨**（§1.4）。
  */
 
-/** 本期只接这三个；其余留表（工单 §1.2）。 */
-export const TASK_KEYS = ["parse", "report", "open_parse"] as const;
+/**
+ * 已接通的任务键（SPEC §5.7 任务清单里本期可配的那些）。
+ *
+ * - `parse`／`report`／`open_parse`：W3 已接。
+ * - `npc_chat`：玩家与角色**聊天**（P0 只做配置；真实调用随 P2 立绘期验收）。
+ * - `npc_reply`：角色**回奏**。与聊天是两回事——回奏是剧情事件里的应答，
+ *   聊天是玩家主动找某人说话。两者必须能分别选模型，界面上也要分开标注。
+ *
+ * 其余 taskKey（`edict_draft`／`story_interpret`／`portrait_state`／`npc_zou`／
+ * `piao`／`pihong`／`memory_summarize`／`roster_compile`）在 SPEC 表里，
+ * 但还没有调用方，留到对应期再加——不把「留表」当作可用。
+ */
+export const TASK_KEYS = ["parse", "report", "open_parse", "npc_chat", "npc_reply"] as const;
 export type TaskKey = (typeof TASK_KEYS)[number];
 
 export interface TaskInput {

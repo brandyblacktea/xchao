@@ -46,11 +46,31 @@ export class ModelUnavailableError extends Error {
   }
 }
 
-/** 把 base_url 规整成「带 /v1」的形式，再拼路径。 */
+/**
+ * 把 `base_url` 与接口路径拼成完整 URL。
+ *
+ * 现行实现是「不以 `/vN` 结尾就补 `/v1`」，这对 Google 是错的：
+ * 它的 OpenAI 兼容根地址是 `https://generativelanguage.googleapis.com/v1beta/openai/`，
+ * 结尾是 `openai` 而不是 `/vN`，于是会被补成
+ * `…/v1beta/openai/v1/chat/completions` —— 多了一层版本段。
+ *
+ * 现在的规则按顺序（顺序不能换）：
+ * 1. 去尾斜杠；
+ * 2. 若已是「完整前缀」→ 原样拼 `path`；
+ *    完整前缀 = 路径以 `/openai` 结尾，或以 `/vN`、`/vNbeta` 结尾。
+ *    这条同时覆盖：Google（`/v1beta/openai`）、xAI（`/v1`）、
+ *    OpenRouter（`/api/v1`）、智谱（`/api/paas/v4`）。
+ * 3. 否则补 `/v1` 再拼（裸域名：OpenAI、DeepSeek、硅基流动这类）。
+ *
+ * 判据是「路径末段是不是版本段或 openai」，不是「URL 里出现过版本号」——
+ * 智谱的末段是 `v4`，Google 的末段是 `openai`；只检查中间的版本片段并不可靠。
+ */
 export function apiUrl(baseUrl: string, path: string): string {
   const base = baseUrl.trim().replace(/\/+$/, "");
-  const withV1 = /\/v\d+$/.test(base) ? base : `${base}/v1`;
-  return `${withV1}${path.startsWith("/") ? path : `/${path}`}`;
+  // 末段：版本段（v1 / v4 / v1beta）或 Google 的 openai
+  const hasVersionSuffix = /\/(?:v\d+(?:beta|alpha)?|openai)$/i.test(base);
+  const prefix = hasVersionSuffix ? base : `${base}/v1`;
+  return `${prefix}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
 /** 错误正文里抹掉 key（服务商常回显末四位）。 */
