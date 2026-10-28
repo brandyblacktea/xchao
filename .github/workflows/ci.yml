@@ -58,6 +58,19 @@ jobs:
           python3 tools/o1_checks.py
           python3 tools/p4_checks.py
 
+      # W2 金标：同串命令「根目录 Python」与「网页引擎」逐字节比。
+      # 先导金标（根目录 Python 那侧），再对拍（api/engine/index.py 的 run()，即部署上去的那份函数）。
+      # 用 --gen --check 一把跑，顺带证明金标自身可复现。
+      - name: 金标 · 生成并对拍（种子 1–20 × 120 旬 × legacy/bal）
+        working-directory: xchao-sim-dev
+        run: |
+          # pipefail 必须显式开：Actions 默认 shell 是 `bash -e`（不带 pipefail），
+          # `cmd | tee` 的退出码取 tee，对拍失败会被吃掉、CI 报绿。
+          # 再跟一条 grep 兜底，与上面两条老对拍步骤同一口径。
+          set -eo pipefail
+          python3 tools/golden/gen.py --gen --check --seeds 1-20 --turns 120 | tee /tmp/golden.txt
+          grep -q "全部 IDENTICAL" /tmp/golden.txt
+
       - name: 把对拍结果贴进 Job Summary
         if: always()
         run: |
@@ -66,6 +79,46 @@ jobs:
             echo '```'
             cat /tmp/legacy.txt 2>/dev/null || echo "legacy 未产出"
             cat /tmp/bal.txt 2>/dev/null || echo "bal 未产出"
+            echo '```'
+            echo "## 金标对拍（根目录 Python ⇄ 网页引擎）"
+            echo '```'
+            cat /tmp/golden.txt 2>/dev/null || echo "golden 未产出"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  suites:
+    name: 模块套件（有底本就跑，没底本明确跳过）
+    runs-on: ubuntu-latest
+    # 底本副本还没拿到（产品方已确认不阻塞 W2）。这一步的意义是：底本一旦到位，
+    # 把只读副本放到 XCHAO_TEST_BASE 指的路径（或设成 secret），这里就自动开始真跑；
+    # 在此之前它必须**明确报 SKIP**，不得静默通过（工单 §5 验收、SPEC §7.2）。
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: xchao-sim-dev
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: 安装 numpy
+        working-directory: xchao-sim-dev
+        run: python3 -m pip install --upgrade pip numpy
+
+      - name: 模块套件接线
+        working-directory: xchao-sim-dev
+        run: |
+          # 同上：不开 pipefail 的话，底本到位后套件真 FAIL 了也会报绿。
+          set -eo pipefail
+          python3 tools/golden/suite_runner.py | tee /tmp/suites.txt
+
+      - name: 把套件结果贴进 Job Summary
+        if: always()
+        run: |
+          {
+            echo "## 模块套件"
+            echo '```'
+            cat /tmp/suites.txt 2>/dev/null || echo "套件未产出"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

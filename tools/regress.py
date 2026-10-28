@@ -6,11 +6,18 @@
 用法：python3 tools/regress.py [--turns 120] [--seed 1] [--keep] [--mode legacy|bal]
   legacy（默认）：旧 sim_ref.py vs 新 sim.py，旧存档起跑，新侧 init 一律加 --legacy（旧规则新局），须逐字节同；
   bal：P4 冻结基线（含北虏上限、新局默认平衡，20261021 重生成） ref/sim_p4c.py(+socsim) vs 新 sim.py，新局默认平衡规则，须逐字节同（防平衡规则回归）。
-只在 /workspace/xchao-sim-dev/_regress/ 下写文件。"""
+只在 /workspace/xchao-sim-dev/_regress/ 下写文件。
+
+目录名检查：默认仍要求仓库根目录名含 `xchao-sim-dev`（或 `xchao-sim-dev-a`），这是
+防止有人在正式目录里误跑、把 `_regress/` 写进线上树的老保险。CI 用「检出到
+xchao-sim-dev」满足它，故常态下不必改。确需在别的路径跑（如金标生成器要在
+`_golden/` 沙盒里复用本模块的 gen_cmds）时，设 `XCHAO_ALLOW_ANY_DIR=1` 放行。
+"""
 import argparse, glob, hashlib, os, random, shutil, subprocess, sys
 DEV = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOX = os.path.join(DEV, "_regress")
-assert "/xchao-sim-dev/" in BOX + "/" or "/xchao-sim-dev-a/" in BOX + "/"
+if not os.environ.get("XCHAO_ALLOW_ANY_DIR"):
+    assert "/xchao-sim-dev/" in BOX + "/" or "/xchao-sim-dev-a/" in BOX + "/"
 
 ACTORS = ["顾惜珠", "秦惊鸿", "温若兰", "沈清漪", "魏芷凝", "苏婉诗", "林婉清", "萧寒烟", "秦惊鸿/陆璇玑", "无名氏"]
 PROVS = ["北直隶", "浙江", "宣大", "其余诸省"]
