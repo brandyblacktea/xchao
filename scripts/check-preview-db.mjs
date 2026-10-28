@@ -2,15 +2,27 @@
 /**
  * 预览库隔离核查：比对两个部署的库指纹，判定是否指向同一个库。
  *
- * **零依赖、零安装**——只用全局 `fetch`，可以用 `node` 直接跑，不需要 tsx、
- * 不需要 node_modules、不需要在仓库里。这样即使脚本还没合进 master、
- * 或者你在别的目录下，也能照下面这行直接用：
+ * **零依赖**——只用全局 `fetch`，`node` 直接跑，不需要 tsx、不需要 node_modules、
+ * 不需要在仓库根目录。但本仓库是**私有**的，`raw.githubusercontent.com` 匿名取不到，
+ * 所以拿它的两条路：
  *
- *   curl -s "https://raw.githubusercontent.com/brandyblacktea/xchao-sim/<分支>/scripts/check-preview-db.mjs" -o /tmp/cpd.mjs
- *   node /tmp/cpd.mjs --prod https://xchao-alpha.vercel.app --preview https://<预览域名>
+ *   A. 已在仓库里（clone 过、或在本分支）：
+ *        node scripts/check-preview-db.mjs \
+ *          --prod https://xchao-alpha.vercel.app --preview https://<预览域名>
  *
- * 或者已经在仓库里：
- *   node scripts/check-preview-db.mjs --prod https://xchao-alpha.vercel.app --preview https://<预览域名>
+ *   B. 手上没有仓库（更常见的场景）——把下面这段存成 `/tmp/cpd.mjs` 再跑，
+ *      逻辑与 A 相同，只是省掉 import：
+ *
+ *        const arg=(n)=>{const i=process.argv.indexOf(`--${n}`);return i>=0?process.argv[i+1]:null};
+ *        const probe=async(u)=>{try{const r=await fetch(u.replace(/\/+$/,"")+"/api/health?db=1",{signal:AbortSignal.timeout(15000)});
+ *          if(!r.ok)return{reachable:false,reason:`HTTP ${r.status}`};return(await r.json()).dbProbe??null}
+ *          catch(e){return{reachable:false,reason:String(e)}}};
+ *        const [a,b]=await Promise.all([probe(arg("prod")??"https://xchao-alpha.vercel.app"),probe(arg("preview"))]);
+ *        const s=(l,p)=>!p?`${l}  无 dbProbe（该部署还没有 ?db=1 探针）`:`${l}  fp=${p.fingerprint??"—"} sysid=${p.hasSysid??"—"} saves=${p.saves??"—"}`;
+ *        console.log(s("生产",a));console.log(s("预览",b));
+ *        const v=!a||!b?"unknown":(!a.reachable||!b.reachable)?"unknown":(!a.fingerprint||!b.fingerprint)?"unknown":
+ *          (a.fingerprint===b.fingerprint?"shared":"isolated");
+ *        console.log("结论："+v);process.exit(v==="isolated"?0:1);
  *
  * 为什么要先查这个：`spec/运维现状.md` §4 记着预览与生产共用同一个 Neon 库。
  * 共用的话，**预览上的任何写入都会落进生产数据**——建档、下旨、存玩家 API key
