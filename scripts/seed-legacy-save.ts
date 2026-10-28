@@ -19,6 +19,10 @@
  * 所以构造的是**组织数据**（证明同名不串人），事件仍必须是引擎真产的（见
  * `tests/org-dispatch.integration.test.ts` 与 `scripts/acceptance-p1b2.ts`）。
  *
+ * `--seed N` 换掉存档种子。界面不给骰点（客户端提交骰点是明确禁止的），
+ * 所以想演示「判定成行」那条路，只能让存档自己的种子掷出成——
+ * 这不是作弊，是让同一份确定性规则在演示档上走到另一档。
+ *
  * **只写本机测试库**：连接串不是本机就拒绝（与 `check-postgres-concurrency.ts` 同一条纪律）。
  *
  *   DATABASE_URL=postgres://xchao:xchao@127.0.0.1:5432/xchao_p1b2 \
@@ -47,7 +51,9 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const harem = args.includes("--harem");
   const twins = args.includes("--twins");
-  const name = args.find((a) => !a.startsWith("--")) ?? "P1b2 旧档";
+  const seedIdx = args.indexOf("--seed");
+  const seedArg = seedIdx >= 0 ? args[seedIdx + 1] : undefined;
+  const name = args.find((a, i) => !a.startsWith("--") && (i === 0 || args[i - 1] !== "--seed")) ?? "P1b2 旧档";
   const created = await createSave(DEFAULT_USER_ID, { name });
 
   // 名册入档（引擎 `zonghui.py:roster init`，含 org/fen/since）
@@ -63,6 +69,7 @@ async function main(): Promise<void> {
     const dir = await loadDir(tx, created.id);
     const world = JSON.parse(dir["world.json"]!.toString("utf8")) as Record<string, any>;
     delete world["abm"]; // 验收不需要 npz，也免得拉 numpy
+    if (seedArg) world["seed"] = seedArg;
 
     if (harem) {
       const rows = (world["roster"] as { name: string; post: string; org: string; fac?: string; fen?: string; since?: number }[])
