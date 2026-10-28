@@ -187,7 +187,108 @@ def restore_cfg(w: dict, snap: dict) -> None:
     auto["route"] = json.loads(json.dumps(snap.get("route") or {}))
 
 
+# ---------------- 任免（去职 / 新任） ----------------
+
+def op_judge_renmian(payload: dict) -> dict:
+    """任免判定 + 后果，返回新 world。
+
+    直接调用引擎的 `do_renmian`（`sim.py:408`），**不重写**它的四档效果：
+    任：对象忠 +8、好 +5、其派 +3、党争 +2；免：对象忠 −20、其派 −5、党争 +4；
+    封驳：党争 +5、主办好 −3、对象派 +2；大败另民心 −2、主办忠 −5。
+
+    与 `do_renmian` 的唯一差别：它会把结果写进 `w["posts"]`（旧单岗位账），
+    而启用扩展后组织权威在 `org_ext`。所以调用后把这个键**删掉**，
+    避免出现第二个写源（工单 §6「启用后 org_ext 为组织权威」）。
+    """
+    import types
+
+    w = payload.get("world")
+    if not isinstance(w, dict):
+        return {"code": 2, "stderr": "world 必须是对象"}
+    target = payload.get("target")
+    if not isinstance(target, str) or not target:
+        return {"code": 2, "stderr": "须给 target（人物引擎名）"}
+    mode = payload.get("mode")
+    if mode not in ("任", "免"):
+        return {"code": 2, "stderr": "mode 只能是 任/免"}
+    actor = payload.get("actor")
+    if not isinstance(actor, str) or not actor:
+        return {"code": 2, "stderr": "须给 actor（主办）"}
+
+    w2 = json.loads(json.dumps(w))
+    seed = payload.get("seed") or _seed_from(w2, actor) + "|任免|" + target + "|" + mode
+    dice = engine.Dice(seed)
+    a = types.SimpleNamespace(
+        target=target, mode=mode, post=payload.get("post"),
+        faction=payload.get("faction"), level=payload.get("level"),
+        actor=actor, note=payload.get("note"),
+    )
+    notes: list = []
+    try:
+        j, wei, _ev = engine.do_renmian(w2, a, dice, notes)
+    except SystemExit as exc:  # 引擎用 SystemExit 报参数错
+        return {"code": 3, "stderr": str(exc)}
+
+    # 不留第二写源：org_ext 才是组织权威
+    (w2.get("posts") or {}).pop(target, None)
+
+    out = j["结果"]
+    effects = []
+    if out in ("成", "大成"):
+        effects.append(("任：忠+8 好+5 其派+3 党争+2" if mode == "任" else "免：忠−20 其派−5 党争+4"))
+    else:
+        effects.append("封驳：党争+5、主办好感−3、对方派系+2")
+        if out == "大败":
+            effects.append("大败：民心−2、主办忠−5")
+    return {
+        "code": 0,
+        "stderr": "",
+        "verdict": {"判定": j, "魏芷凝": wei, "结果": out, "任免": mode},
+        "world": w2,
+        "outcome": {"结果": out, "生效": out in ("成", "大成"), "效果": effects, "notes": notes},
+    }
+
+
 # ---------------- 供 TS 调用的纯计算入口（不起子进程） ----------------
+
+def op_judge_and_apply(payload: dict) -> dict:
+    """判定 + 应用后果（党争/好感/民心），返回**新的 world**。
+
+    为什么要一次做完：`eff()` 是引擎的数值入口，它处理 clamp、遍历 prov、
+    取整等细节。在 TS 重写一遍必然分叉——本项目在缓存键、指纹、额度上都栽过。
+
+    所以「判定 → 应用后果 → 给出新 world」全在 Python 完成，
+    TS 只负责把新 world 落库（同一事务）。
+    """
+    w = payload.get("world")
+    if not isinstance(w, dict):
+        return {"code": 2, "stderr": "world 必须是对象"}
+    field = payload.get("field")
+    if not isinstance(field, str):
+        return {"code": 2, "stderr": "field 必须是字符串"}
+    try:
+        cls = classify_field(field)
+    except AuthorityChangeError as exc:
+        return {"code": 3, "stderr": str(exc)}
+    if cls != "authority-substantive":
+        return {"code": 2, "stderr": "字段 %s 属 %s，不需掷骰" % (field, cls)}
+    actor = payload.get("actor")
+    if not isinstance(actor, str) or not actor:
+        return {"code": 2, "stderr": "须给 actor（主办）"}
+
+    # 深拷贝：不修改调用方传进来的 world（调用方要能对比前后）
+    w2 = json.loads(json.dumps(w))
+    verdict = judge_substantive(w2, actor, payload.get("seed"), payload.get("level"))
+    notes = []
+    applied = apply_verdict(w2, verdict, actor, notes)
+    return {
+        "code": 0,
+        "stderr": "",
+        "verdict": verdict,
+        "world": w2,
+        "outcome": {"结果": applied["结果"], "生效": applied["生效"], "效果": applied["效果"], "notes": notes},
+    }
+
 
 def op(payload: dict) -> dict:
     """`{"org_op": "judge", ...}` 之类的纯计算入口。
@@ -196,6 +297,10 @@ def op(payload: dict) -> dict:
     这样「核对阶段只判不写」与「apply 阶段判完再写」走同一份规则。
     """
     kind = payload.get("org_op")
+    if kind == "judge_and_apply":
+        return op_judge_and_apply(payload)
+    if kind == "judge_renmian":
+        return op_judge_renmian(payload)
     if kind == "judge":
         w = payload.get("world")
         if not isinstance(w, dict):

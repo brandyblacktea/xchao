@@ -16,6 +16,8 @@
 import { seedOrgExt } from "../seed";
 import { readOrgExt, type OrgExt } from "../schema";
 import { classifyBatch, type ChangeOp } from "./classify";
+import { planHandover, type HandoverPlan } from "./plan";
+import type { ActiveItemRow } from "./handover";
 import { projectToLegacyRoster } from "../projection";
 
 /**
@@ -66,6 +68,8 @@ export interface PreviewResult {
   executory: boolean;
   /** 拒绝执行的原因（人话） */
   blockers: string[];
+  /** 在办交接分析（启用后才有；未启用时为 undefined） */
+  handover?: HandoverPlan;
   /** 版本信息，供 apply 时校验 */
   expectedSaveVersion: number;
   currentOrgRevision: number | null;
@@ -97,7 +101,8 @@ export function previewPlan(
   facetOf: (name: string) => string | undefined = () => undefined,
 ): PreviewResult {
   const ext = readOrgExt(world);
-  const classification = classifyBatch(ops);
+  const turn = Number(world["turn"] ?? 0);
+  const classification = classifyBatch(ops, { ext, turn });
   const blockers: string[] = [];
 
   // 未知/未定操作：整批不可执行（工单：不能以已定部分掩护未定部分）
@@ -119,6 +124,23 @@ export function previewPlan(
     expectedSaveVersion: saveVersion,
     currentOrgRevision: ext?.revision ?? null,
   };
+
+  // 在办交接：谁会离开、事项交不交得掉（工单 §6）
+  if (ext) {
+    const plan = planHandover(ext, ops, (world["active"] as ActiveItemRow[] | undefined) ?? [], turn);
+    result.handover = plan;
+    if (plan.blockers.length > 0) {
+      result.executory = false;
+      result.blockers.push(...plan.blockers);
+    }
+  }
+
+  // 一次动作一次判定：同批两条判定项在 apply 会被拒，核对阶段就要说清
+  const diceCount = classification.ops.filter((c) => c.dice).length;
+  if (diceCount > 1) {
+    result.executory = false;
+    result.blockers.push(`同批有 ${diceCount} 项需判定，须拆成多份方案分别核对（一次动作一次判定）`);
+  }
 
   // 首次启用：算技术映射
   if (!ext && ops.some((o) => o.op === "enable-org-ext")) {

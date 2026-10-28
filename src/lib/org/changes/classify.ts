@@ -28,7 +28,13 @@ export type ChangeOp =
     }
   | { op: "change-primary"; characterId: string; appointmentId: string }
   | { op: "assign"; characterId: string; positionId: string; startTurn?: number }
-  | { op: "unassign"; appointmentId: string; endTurn?: number }
+  | {
+      op: "unassign";
+      appointmentId: string;
+      endTurn?: number;
+      /** 交接对象（另一个人物 ID）。该人还有未执行事项而没给接班时，整批拒绝。 */
+      handoverTo?: string;
+    }
   | { op: "rename-unit"; unitId: string; name: string }
   | { op: "reparent-unit"; unitId: string; parentId: string | null }
   | { op: "archive-unit"; unitId: string; handover?: string }
@@ -123,12 +129,43 @@ export class UnknownOpError extends Error {
 }
 
 /**
+ * 分类的上下文：只看「字段与行为」不够时，需要看当前组织状态。
+ *
+ * 只有 `assign`/`unassign` 用它——它们要判断是「兼任/减兼」还是「完全换岗/去职」，
+ * 而这件事取决于此人**当前还有没有别的在任**。分类结论仍由规则给出（§2.21.3
+ * 「完全换岗位本就是任免」），不是按幅度拍脑袋。
+ */
+export interface ClassifyContext {
+  /** 当前扩展；未启用时为 null（此时只可能有 enable-org-ext） */
+  ext?: OrgExtLike | null;
+  turn?: number;
+}
+
+/** 只读用到的字段，避免与 `schema.ts` 循环引用。 */
+interface OrgExtLike {
+  appointments: { id: string; characterId: string; positionId: string; status: string;
+    startTurn: number; endTurn?: number | null }[];
+  positions: { id: string; unitId: string; name: string; maxHolders?: number }[];
+  units: { id: string; name: string }[];
+}
+
+function inForce(a: OrgExtLike["appointments"][number], turn: number): boolean {
+  return a.status === "active" && a.startTurn <= turn
+    && (a.endTurn === null || a.endTurn === undefined || turn < a.endTurn);
+}
+
+/**
  * 给一条操作分类。
  *
  * 未知 op 直接抛 `UnknownOpError`——工单 §4：「未知操作拒绝」。
  * 不要给它一个默认分类，那会让未实现的操作悄悄执行。
+ *
+ * @param ctx 组织现状。不给时按「无上下文」处理：`assign`/`unassign` 一律留草稿
+ *   （宁可不能执行，也不能在没有现状的情况下当成免费改动放行）。
  */
-export function classifyOp(op: ChangeOp): ClassifiedOp {
+export function classifyOp(op: ChangeOp, ctx: ClassifyContext = {}): ClassifiedOp {
+  const ext = ctx.ext ?? null;
+  const turn = ctx.turn ?? 0;
   switch (op.op) {
     case "enable-org-ext":
       return {
@@ -173,26 +210,81 @@ export function classifyOp(op: ChangeOp): ClassifiedOp {
         advance: false,
       };
 
-    case "assign":
-      // 新增任职。若只是把已在册的人挂到另一岗位（兼任），属结构性；
-      // 若要顶替他人岗位（完全换岗位），调用方应改用 position-change 语义——
-      // 这里不做那种猜测，见 `requiresPositionChange`。
+    case "assign": {
+      // 新增任职。工单 §5 的分类表：「完全换岗位」接现有任免规则。
+      // 判据不看幅度，看**现状**：此人已有在任岗位 → 兼任（结构性，不掷骰）；
+      // 此人没有在任岗位（新任一职）→ 这就是「任」，按 `do_renmian` 判定。
+      // 没有现状上下文时一律留草稿——宁可不能执行，也不当成免费改动放行。
+      if (!ext) {
+        return {
+          op,
+          cls: "structural-undefined",
+          note: "新增任职：缺组织现状，无法判断是兼任还是新任；留草稿",
+          dice: false,
+          advance: false,
+        };
+      }
+      const ch = ext.appointments.filter((a) => a.characterId === op.characterId && inForce(a, turn));
+      if (ch.length > 0) {
+        return {
+          op,
+          cls: "authority-tweak",
+          note: `兼任：此人已有 ${ch.length} 项在任，新增一项不改原有任职与职权`,
+          dice: false,
+          advance: false,
+        };
+      }
       return {
         op,
-        cls: "structural-undefined",
-        note: "新增任职：尚无明确规则；能映射到任免规则的按 position-change 处理，否则留草稿",
-        dice: false,
-        advance: false,
+        cls: "position-change",
+        note: "新任：接任免规则（DC14，党争≥60 时 +1），成败后才写入任职",
+        dice: true,
+        advance: true,
       };
+    }
 
-    case "unassign":
+    case "unassign": {
+      // 免去某项任职。同理：**还有别的在任** → 减兼（结构性，不掷骰）；
+      // 这是此人唯一在任 → 去职，按任免的「免」判定（忠 −20、其派 −5）。
+      if (!ext) {
+        return {
+          op,
+          cls: "structural-undefined",
+          note: "免去任职：缺组织现状，无法判断是减兼还是去职；留草稿",
+          dice: false,
+          advance: false,
+        };
+      }
+      const target = ext.appointments.find((a) => a.id === op.appointmentId);
+      if (!target) {
+        return {
+          op,
+          cls: "structural-undefined",
+          note: `任职 ${op.appointmentId} 不存在；留草稿`,
+          dice: false,
+          advance: false,
+        };
+      }
+      const rest = ext.appointments.filter(
+        (a) => a.characterId === target.characterId && a.id !== target.id && inForce(a, turn),
+      );
+      if (rest.length > 0) {
+        return {
+          op,
+          cls: "authority-tweak",
+          note: `减兼：免去此项后仍有 ${rest.length} 项在任，人物、其余任职与个人授权保留`,
+          dice: false,
+          advance: false,
+        };
+      }
       return {
         op,
-        cls: "structural-undefined",
-        note: "免去某项任职：规则未定；需明确是否属任免（走判定）还是单纯结束任职",
-        dice: false,
-        advance: false,
+        cls: "position-change",
+        note: "去职：这是此人唯一在任，接任免「免」规则（DC14），成败后才写",
+        dice: true,
+        advance: true,
       };
+    }
 
     case "rename-unit":
     case "reparent-unit":
@@ -252,7 +344,11 @@ export function classifyOp(op: ChangeOp): ClassifiedOp {
   }
 }
 
-/** 一批操作的分类汇总。 */
+/** 分类会随组织现状改变的操作：只有这两类。其余操作的分类是纯字段判断。 */
+export const CONTEXT_DEPENDENT_OPS: ReadonlySet<ChangeOp["op"]> = new Set(["assign", "unassign"]);
+
+/**
+ * 一批操作的分类汇总。 */
 export interface BatchClassification {
   ops: ClassifiedOp[];
   /** 整批是否需要掷骰（有一条实质就算） */
@@ -272,8 +368,8 @@ export interface BatchClassification {
  * **不得通过拆请求或先改名/层级来绕开实质职权判定**」。
  * 所以整批的 `dice` 是「或」——只要有一条实质，整批按实质处理。
  */
-export function classifyBatch(ops: ChangeOp[]): BatchClassification {
-  const classified = ops.map(classifyOp);
+export function classifyBatch(ops: ChangeOp[], ctx: ClassifyContext = {}): BatchClassification {
+  const classified = ops.map((o) => classifyOp(o, ctx));
   const counts: Record<ChangeClass, number> = {
     "tech-mapping": 0,
     "authority-substantive": 0,
