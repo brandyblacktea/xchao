@@ -1,0 +1,481 @@
+import { getDb } from "@/db";
+import { loadDir } from "@/engine-client/dir";
+import { runInSave } from "@/engine-client/run";
+import { getSave } from "@/engine-client/saves";
+import { PARSE_SYS, REPORT_SYS, parsePrompt, reportPrompt, type EngineMeta } from "@/prompts";
+import { digest, templateReport } from "@/text/digest";
+import { parseJsonWithRaw } from "@/text/jsonraw";
+import {
+  CONFIRM_RE,
+  STATUS_RE,
+  UNDO_RE,
+  VETO_RE,
+  renshiArgv,
+  shangArgv,
+  xbArgv,
+  xbChuArgv,
+  type WorldView,
+} from "@/text/fastpath";
+import { cn2num } from "@/text/numeral";
+import { badNumbers, misplaced } from "@/text/numbers";
+import { PlayError, validate } from "@/text/validate";
+import { ModelUnavailableError } from "@/ai/openai-compatible";
+import { hasRoute, runTask } from "@/ai/runTask";
+
+import { fetchEngineMeta } from "./meta";
+
+/**
+ * 下旨的编排：**本地快路径 → 模型解析 → 校验 → 结算 → 旬报**。
+ *
+ * 三条硬约束（SPEC §5.10、工单 §1.3）：
+ * - **结算与旬报解耦**：先提交引擎结果（事务），再生成旬报。旬报失败不回滚结算——
+ *   对应现系统「回合已推进但旬报没写成，不要再跑 act」的规矩。
+ * - **编辑后以结构化动作提交，不再调模型**：`submitEdict` 收到 `action` 就直接用它的
+ *   argv，跳过一切解析。
+ * - **无 key 时整条链仍要能下旨**：解析退回本地正则 + 手动表单，旬报退回模板。
+ *
+ * 退出码沿用引擎：0 成／2 类型不支持／3 拒办／4 模型不可用／5 世外待票拟。
+ */
+
+export interface PreviewResult {
+  /** local=本地正则；model=模型解析；cache=缓存；manual=只能手填 */
+  source: "local" | "model" | "cache" | "manual";
+  route: string;
+  argv: string[] | null;
+  /** 解析出的结构化字段，供面板可编辑 */
+  fields: Record<string, string> | null;
+  estimate?: { dc: number | null; note: string };
+  rejectReason?: string;
+  /** 模型不可用时给界面的话术 */
+  degraded?: string;
+  ms: number;
+}
+
+export interface SubmitResult {
+  code: number;
+  res: unknown;
+  report: string;
+  reportSrc: "model" | "template" | "none";
+  logLine: string | null;
+  version: number;
+  persisted: boolean;
+  ms: number;
+  /** 旬报被数字校验挡下的原因（有就说明用了模板兜底） */
+  reportRejected?: string;
+  dirtyOnError?: boolean;
+}
+
+/** 存档 → 快路径要用的摘要。只取这条路径真正需要的键。 */
+export function worldView(w: Record<string, any>, meta: EngineMeta, groups: Record<string, string> = {}): WorldView {
+  const roster = (w["roster"] as { name: string; post: string }[] | undefined) ?? null;
+  const posts: Record<string, string> = roster
+    ? Object.fromEntries(roster.map((r) => [r.name, r.post]))
+    : meta.roster;
+  const ready: Record<string, number> = {};
+  for (const [pv, units] of Object.entries((w["xiang"]?.units ?? {}) as Record<string, any[]>)) {
+    ready[pv] = (units ?? []).filter((b) => (b.left ?? 0) <= 0).reduce((n, b) => n + (b.n ?? 0), 0);
+  }
+  // `w["prov"]` 是 {省名: {tax,grain,min,pop}}，不是数组——省名取它的键（插入序即引擎的省序）。
+  // 引擎侧 `resolve_prov` 判的是 `t in w["prov"]`，所以这里取键就等价。
+  const provMap = w["prov"] as Record<string, unknown> | undefined;
+  const provs = provMap && typeof provMap === "object" ? Object.keys(provMap) : meta.provs;
+  return {
+    hasRoster: "roster" in w,
+    hasZh: Boolean(w["zh"]),
+    hasXiang: Boolean(w["xiang"]),
+    posts,
+    provs,
+    provAlias: ALIAS,
+    groups,
+    rosterGone: (w["roster_gone"] as string[]) ?? [],
+    xiangReady: ready,
+    xiangDefaultActor: Object.keys(posts).find((n) => posts[n] === "兵部") ?? Object.keys(posts)[0] ?? null,
+  };
+}
+
+/** 省名别名（照 `xiangbing.ALIAS`）。 */
+const ALIAS: Record<string, string> = {
+  浙闽: "浙江",
+  浙: "浙江",
+  两浙: "浙江",
+  福建: "其余诸省",
+  闽: "其余诸省",
+  广东: "其余诸省",
+  粤: "其余诸省",
+  南直隶: "其余诸省",
+  山东: "其余诸省",
+  京畿: "北直隶",
+  京师: "北直隶",
+  宣府: "宣大",
+  大同: "宣大",
+};
+
+/** 赏赐 groups（军镇/京营 → 省）。引擎侧可调，这里用缺省值。 */
+const DEFAULT_GROUPS: Record<string, string> = {
+  宣大: "宣大",
+  宣府: "宣大",
+  大同: "宣大",
+  京营: "北直隶",
+  蓟镇: "北直隶",
+  京师: "北直隶",
+};
+
+/** argv → 可编辑的结构化字段（`--flag value` 对）。 */
+export function argvToFields(argv: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const tok = argv[i]!;
+    if (!tok.startsWith("--")) continue;
+    const key = tok.slice(2).replace(/-/g, "_");
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith("--")) {
+      out[key] = "true";
+    } else {
+      out[key] = next;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** 结构化字段 → argv（与 `src/engine-client/act.ts` 同序，保证种子计算口径一致）。 */
+export function fieldsToArgv(fields: Record<string, string>): string[] {
+  const ORDER = [
+    "type",
+    "target",
+    "amount",
+    "actor",
+    "src",
+    "need",
+    "level",
+    "mode",
+    "post",
+    "faction",
+    "grain",
+    "troops",
+    "on_done",
+    "from",
+    "note",
+  ];
+  const argv = ["act"];
+  for (const key of ORDER) {
+    const v = fields[key];
+    if (v === undefined || v === null || v === "") continue;
+    argv.push(`--${key.replace(/_/g, "-")}`, String(v));
+  }
+  return argv;
+}
+
+async function loadWorld(saveId: string): Promise<Record<string, any> | null> {
+  const dir = await loadDir(getDb(), saveId);
+  const raw = dir["world.json"];
+  if (!raw) return null;
+  return JSON.parse(raw.toString("utf8")) as Record<string, any>;
+}
+
+/**
+ * 预览解析：**不写档、不推进**。
+ *
+ * 顺序照 SPEC §4.3：本地正则 → 未命中走 `parse` → 校验 → 给出结构化字段。
+ */
+export async function previewEdict(
+  userId: string,
+  saveId: string,
+  text: string,
+): Promise<PreviewResult> {
+  const started = Date.now();
+  const row = await getSave(userId, saveId);
+  if (!row) throw new Error("存档不存在");
+
+  const w = await loadWorld(saveId);
+  if (!w) throw new Error("该存档还没有 world.json");
+  const meta = await fetchEngineMeta();
+  meta.hasXiang = Boolean(w["xiang"]);
+  meta.abm = Boolean(w["abm"]);
+  const view = worldView(w, meta, (w["shang"]?.groups as Record<string, string>) ?? DEFAULT_GROUPS);
+
+  const done = (r: Partial<PreviewResult> & Pick<PreviewResult, "source" | "route" | "argv">): PreviewResult => ({
+    fields: r.argv ? argvToFields(r.argv) : null,
+    ms: Date.now() - started,
+    ...r,
+  });
+
+  const edict = text.trim();
+  if (!edict) {
+    return done({ source: "manual", route: "reject", argv: null, rejectReason: "未给旨意原文" });
+  }
+
+  // 1. 纯查询与撤销
+  if (UNDO_RE.test(edict) && edict.length <= 12) return done({ source: "local", route: "undo", argv: [] });
+  if (STATUS_RE.test(edict)) return done({ source: "local", route: "status", argv: [] });
+
+  // 2. 人事 / 赏赐 / 募乡兵 / 乡兵出兵（本地正则，不调模型）
+  //    人事不要求存档自带 roster 键：`play.run` 判的是 `"roster" in w`，
+  //    但新局（`init`）根本没有这个键，那时 `roster_map` 会用引擎内置的 ROSTER 常量。
+  //    若这里也要求有键，新局第一道人事旨意就永远走不到快路径——比 Python 还窄。
+  const renshi = renshiArgv(view, edict);
+  if (renshi) return done({ source: "local", route: "roster", argv: renshi });
+  if (edict.includes("赏")) {
+    const a = shangArgv(view, edict, cn2num);
+    if (a) return done({ source: "local", route: "act", argv: a });
+  }
+  if (edict.includes("募") && edict.includes("兵")) {
+    const a = xbArgv(view, edict, cn2num);
+    if (a) return done({ source: "local", route: "act", argv: a });
+  }
+  if (edict.includes("乡兵")) {
+    const a = xbChuArgv(view, edict, cn2num);
+    if (a) return done({ source: "local", route: "act", argv: a });
+  }
+
+  // 3. 准驳（自动推进下的上奏、开放廷议）——要读 active，W4 的奏章箱接管入口，
+  //    这里只做「认得出是准驳」的提示，不擅自结算
+  if (edict.length <= 24 && (CONFIRM_RE.test(edict) || VETO_RE.test(edict))) {
+    const pending = (w["active"] as { src?: string; k?: string; stage?: string }[] | undefined) ?? [];
+    const zou = pending.filter((e) => e.src === "zou" && e.stage === "待圣裁");
+    const tingyi = pending.filter((e) => e.src === "open" && e.k === "decide");
+    if (zou.length || tingyi.length) {
+      return done({
+        source: "local",
+        route: "decide",
+        argv: null,
+        estimate: { dc: null, note: "准驳走奏章箱（W4），此处不下旨" },
+      });
+    }
+  }
+
+  // 4. 模型解析；不可用则降级为手填
+  const active = ((w["active"] as { id: string; t: string; k?: string; cost?: number }[]) ?? []).map((e) => ({
+    id: e.id,
+    t: e.t,
+    k: e.k,
+    cost: e.cost,
+  }));
+
+  if (!(await hasRoute("parse"))) {
+    return done({
+      source: "manual",
+      route: "act",
+      argv: null,
+      degraded: "还没配模型，只能在下面手填结构化字段（本地快路径仍可用）",
+    });
+  }
+
+  try {
+    const out = await runTask({
+      taskKey: "parse",
+      system: PARSE_SYS,
+      user: parsePrompt(meta, active, edict),
+      json: true,
+      saveId,
+      userId,
+    });
+    let cmd: string;
+    let argv: string[];
+    try {
+      const j = parseJsonWithRaw(out.text).value;
+      const v = validate(j, meta, edict, Boolean(w["abm"]));
+      cmd = v.cmd;
+      argv = v.argv;
+      if (cmd === "reject") {
+        const why = (j as Record<string, any>)["why"] ?? "旨意含糊";
+        return done({ source: "model", route: "reject", argv: null, rejectReason: String(why) });
+      }
+    } catch (err) {
+      const msg = err instanceof PlayError ? err.message : err instanceof Error ? err.message : String(err);
+      return done({ source: "model", route: "reject", argv: null, rejectReason: msg });
+    }
+    return done({
+      source: "model",
+      route: cmd,
+      argv,
+      estimate: { dc: null, note: "预估以提交后的结算为准（同旨同种子结果不变）" },
+    });
+  } catch (err) {
+    const degraded =
+      err instanceof ModelUnavailableError
+        ? "钦天监推演未成，可在下面手填结构化字段再下旨"
+        : "解析出错，可手填";
+    return done({ source: "manual", route: "act", argv: null, degraded });
+  }
+}
+
+/**
+ * 提交下旨。`action`/`argv` 给了就**直接用**，不再调模型（工单 §1.3）。
+ */
+export async function submitEdict(
+  userId: string,
+  saveId: string,
+  input: { argv: string[]; note?: string },
+): Promise<SubmitResult> {
+  const started = Date.now();
+  const argv = [...input.argv];
+  // 原旨仍记入 note（编辑过也要记，否则起居注看不出皇上原话）
+  if (input.note && !argv.includes("--note")) argv.push("--note", input.note);
+
+  const kind = argv[0] === "open" ? "open" : "act";
+  const out = await runInSave({ saveId, argv, kind });
+  const dir = await loadDir(getDb(), saveId);
+  const logLine = lastLogLine(dir["log.md"]);
+
+  // 只在真的推进了才写旬报（报错路径引擎不写档）
+  if (out.code !== 0 && out.code !== 5) {
+    return {
+      code: out.code,
+      res: null,
+      report: firstLine(out.stderr || out.stdout),
+      reportSrc: "none",
+      logLine,
+      version: out.version,
+      persisted: out.persisted,
+      ms: Date.now() - started,
+      dirtyOnError: out.dirtyOnError ?? false,
+    };
+  }
+
+  const res = parseSettlement(out.stdout);
+  const { report, src, rejected } = await makeReport(userId, saveId, res, input.note ?? "", out.code);
+  return {
+    code: out.code,
+    res,
+    report,
+    reportSrc: src,
+    logLine,
+    version: out.version,
+    persisted: out.persisted,
+    ms: Date.now() - started,
+    reportRejected: rejected,
+  };
+}
+
+function lastLogLine(log: Buffer | undefined): string | null {
+  const text = log?.toString("utf8");
+  if (!text) return null;
+  const lines = text.split("\n").filter((l) => l.trim().length > 0);
+  return lines.at(-1) ?? null;
+}
+
+function firstLine(text: string): string {
+  return text.trim().split("\n")[0] ?? "";
+}
+
+export function parseSettlement(stdout: string): Record<string, any> | null {
+  const text = stdout.trim();
+  if (!text.startsWith("{")) return null;
+  try {
+    return JSON.parse(text) as Record<string, any>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 旬报：digest → `report` → 数字校验 → 不合格重写一次 → 仍不合格用模板旬报。
+ *
+ * **这一步失败绝不影响已提交的结算**（SPEC §5.10 末条）。
+ */
+export async function makeReport(
+  userId: string,
+  saveId: string,
+  res: Record<string, any> | null,
+  edict: string,
+  engineCode: number,
+): Promise<{ report: string; src: "model" | "template" | "none"; rejected?: string }> {
+  if (!res) return { report: "", src: "none" };
+
+  // 解析结算时保留原始数字字面量：模板旬报要跟 Python 一样写出 400.0 / 2 的区别
+  const parsed = parseJsonWithRaw(JSON.stringify(res));
+  const dg = digest(parsed.value, parsed.raw);
+
+  // 只记账的赏赐：不推进旬，不写旬报（也不调模型）
+  if (res["只记账"]) {
+    return { report: templateTemplateForBookkeeping(res, dg, edict), src: "template" };
+  }
+
+  const source = JSON.stringify(res) + JSON.stringify(dg) + edict;
+
+  if (await hasRoute("report").catch(() => false)) {
+    let hint = "";
+    let rejected = "";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const out = await runTask({
+          taskKey: "report",
+          system: REPORT_SYS,
+          user: reportPrompt(dg, edict) + hint,
+          saveId,
+          userId,
+        });
+        const text = out.text
+          .trim()
+          .replace(/^`+|`+$/g, "")
+          .split("\n")
+          .filter((l) => l.trim())
+          .join("\n");
+        const lines = text.split("\n");
+        const bad = badNumbers(text, source);
+        const mis = misplaced(text, res, dg);
+        const pn =
+          res["状态"] === "待票拟" &&
+          !["骰", "待圣裁"].every((h) =>
+            lines.filter((l) => l.startsWith(h)).every((l) => l.includes("待内阁票拟、司礼监批红，呈皇上裁定")),
+          );
+        if (lines.length <= 8 && bad.length === 0 && mis.length === 0 && !pn) {
+          return { report: text, src: "model" };
+        }
+        rejected = [
+          bad.length ? `结算里没有的数字 ${bad.join("/")}` : "",
+          mis.length ? `数字挂错对象 ${mis.join("/")}` : "",
+          lines.length > 8 ? `超过 8 行（${lines.length}）` : "",
+          pn ? "骰行与待圣裁行须照录「待内阁票拟、司礼监批红，呈皇上裁定」" : "",
+        ]
+          .filter(Boolean)
+          .join("；");
+        hint = `\n上一稿不合格：${rejected}。照要点原样改正。`;
+      } catch (err) {
+        // 模型不可用：直接走模板，别让玩家看到报错
+        rejected = err instanceof Error ? err.message : String(err);
+        break;
+      }
+    }
+    return { report: templateReport(dg, edict), src: "template", rejected };
+  }
+
+  return { report: templateReport(dg, edict), src: "template" };
+}
+
+/** 赏赐只记账的短报（照 `play._report` 的那段，不调模型）。 */
+function templateTemplateForBookkeeping(
+  res: Record<string, any>,
+  dg: ReturnType<typeof digest>,
+  edict: string,
+): string {
+  const ch = (res["变化"] ?? {}) as Record<string, string>;
+  const zh = ["内帑", "太仓", "党争", "民心"]
+    .filter((k) => k in ch)
+    .map((k) => `${k} ${ch[k]}`);
+  const yi = ((res["注"] ?? []) as string[]).filter((n) => /厚赏|频赏|靡费|内廷/.test(n));
+  let text =
+    `【${res["旬"]}·赏赐（只记账，不推进旬）】\n旨：${edict || dg.旨}（${dg.主办}经办）\n` +
+    `果：${dg.果.join("；") || "无"}。\n账：${zh.join("；") || "—"}。`;
+  if (yi.length) text += `\n议：${yi.join("；")}。`;
+  return text;
+}
+
+/** 退出码 → 界面话术（§2.19）。 */
+export function codeMessage(code: number): string {
+  switch (code) {
+    case 0:
+      return "已成";
+    case 2:
+      return "此类旨意暂不支持";
+    case 3:
+      return "此旨未能施行（未推进、未写档）";
+    case 4:
+      return "钦天监推演未成，请稍后再下";
+    case 5:
+      return "世外之事：待内阁票拟、司礼监批红";
+    default:
+      return "出错了（未推进）";
+  }
+}
