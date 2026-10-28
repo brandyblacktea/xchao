@@ -97,17 +97,63 @@ export function transferTasks(
 }
 
 /**
+ * 无人接任时按引擎的规矩挂「待圣裁」（`zonghui.py:roster remove` 原文）：
+ *
+ *     无人接 → `who = 皇上`，并记 `vacant = 原主办`；
+ *     还有合办人 → 只把那一个名字去掉。
+ *
+ * 为什么照抄这条而不是「一律拦下不让执行」：工单 §6 写的是
+ * 「没有接任者时按规则挂待圣裁/出缺；无法完整处理的方案不能执行」——
+ * **挂待圣裁本身就是规则处理过的完整方案**，拦下来等于把玩家逼成一个
+ * 与引擎行为不一致的状态（引擎的 `roster remove` 本来就这么做）。
+ * 真正不能执行的是「说不清去向」（交接对象不在册、给了两个不同的人）。
+ */
+export function vacateTasks(
+  active: ActiveItemRow[],
+  fromName: string,
+  turn: number,
+): { vacated: string[] } {
+  const vacated: string[] = [];
+  for (const e of active) {
+    const parts = (e.who ?? "").split("/").map((s) => s.trim()).filter(Boolean);
+    if (!parts.includes(fromName)) continue;
+    const rest = parts.filter((p) => p !== fromName);
+    if (rest.length > 0) {
+      e.who = rest.join("/");
+    } else {
+      e.who = "皇上";
+      e.vacant = fromName;
+    }
+    e.handoverFrom = fromName;
+    e.handoverTurn = turn;
+    vacated.push(e.id);
+  }
+  return { vacated };
+}
+
+/**
  * 检查一次去职/撤编是否把在办事项交代清楚了。
  *
- * @param leaving 要离开的人（引擎姓名）
- * @param handoverTo 接班人的引擎姓名；没给就要求给
- * @param active 在办事项
+ * 规则（与引擎 `roster remove` 同口径）：
+ * - 给了接班人 → 转给他；
+ * - **没给**接班人 → 允许执行，但每件事的去向要**在核对阶段就写明**：
+ *   有合办人的只去掉自己，独办的挂「待圣裁」（`who = 皇上`，记 `vacant`）。
+ *
+ * 所以这里的 `ok` 只在这些情况下为 false：
+ * - 接班人不在册 / 是自己 / 同批给了两个不同的人；
+ * - 或者调用方明确要求「必须有接班人」（`requireHandover`）。
+ *
+ * 早先的版本是「没有接班就拒绝」。那与工单「没有接任者时按规则挂待圣裁/出缺」
+ * 相违：**挂待圣裁本身就是规则处理过的完整方案**，拦下它等于把玩家逼到一个
+ * 与引擎不一致的状态。
  */
 export function checkHandover(
   leaving: string[],
   handoverTo: string | null,
   active: ActiveItemRow[],
-): { ok: true; tasks: PendingTask[] } | { ok: false; reason: string; tasks: PendingTask[] } {
+  opts: { requireHandover?: boolean; known?: (name: string) => boolean } = {},
+): { ok: true; tasks: PendingTask[]; plan: { id: string; title: string; to: string }[] }
+  | { ok: false; reason: string; tasks: PendingTask[] } {
   const tasks: PendingTask[] = [];
   const seen = new Set<string>();
   for (const name of leaving) {
@@ -117,18 +163,29 @@ export function checkHandover(
       tasks.push(task);
     }
   }
-  if (tasks.length === 0) return { ok: true, tasks };
-  if (!handoverTo) {
+
+  if (handoverTo) {
+    if (leaving.includes(handoverTo)) {
+      return { ok: false, reason: `交接对象不能是自己（${handoverTo}）`, tasks };
+    }
+    if (opts.known && !opts.known(handoverTo)) {
+      return { ok: false, reason: `交接对象「${handoverTo}」不在册或已去职`, tasks };
+    }
+  } else if (tasks.length > 0 && opts.requireHandover) {
     return {
       ok: false,
       reason:
-        `${leaving.join("、")} 名下还有 ${tasks.length} 件在办（${tasks.map((t) => `${t.id} ${t.title}`).join("、")}），` +
-        "须先指定交接对象（handoverTo）；不猜接班、不挂空",
+        `${leaving.join("、")} 名下还有 ${tasks.length} 件在办（${tasks.map((t) => `${t.id} ${t.title}`).join("、")}），须先指定交接对象`,
       tasks,
     };
   }
-  if (leaving.includes(handoverTo)) {
-    return { ok: false, reason: `交接对象不能是自己（${handoverTo}）`, tasks };
-  }
-  return { ok: true, tasks };
+
+  // 每件事的去向：给了接班就转给他；没给就按合办/独办分开写
+  const plan = tasks.map((t) => {
+    if (handoverTo) return { id: t.id, title: t.title, to: handoverTo };
+    const rest = t.who.split("/").map((s) => s.trim()).filter((s) => s && !leaving.includes(s));
+    return { id: t.id, title: t.title, to: rest.length > 0 ? rest.join("/") : "皇上（待圣裁）" };
+  });
+
+  return { ok: true, tasks, plan };
 }

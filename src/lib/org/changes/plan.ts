@@ -24,6 +24,8 @@ export interface HandoverPlan {
   tasks: PendingTask[];
   /** 交接对象（引擎姓名）；无人离开时为 null */
   handoverTo: string | null;
+  /** 每件在办的去向（核对阶段就要显示，工单 §6「须列出去向」） */
+  taskPlan: { id: string; title: string; to: string }[];
   /** 阻断项（有则整批不能执行） */
   blockers: string[];
 }
@@ -99,7 +101,7 @@ export function planHandover(
   }
 
   if (leaving.length === 0) {
-    return { leaving, tasks: [], handoverTo: null, blockers };
+    return { leaving, tasks: [], handoverTo: null, taskPlan: [], blockers };
   }
 
   // 交接对象：方案里显式给的那一个（多个不同的人 = 歧义，不猜）
@@ -110,7 +112,7 @@ export function planHandover(
   }
   if (targets.size > 1) {
     blockers.push(`同批给出了多个交接对象（${[...targets].join("、")}），须统一为一人或分方案核对`);
-    return { leaving, tasks: [], handoverTo: null, blockers };
+    return { leaving, tasks: [], handoverTo: null, taskPlan: [], blockers };
   }
   const handoverTo = targets.size === 1 ? [...targets][0]! : null;
 
@@ -124,12 +126,11 @@ export function planHandover(
     }
   }
 
-  const check = checkHandover(leaving.map((l) => l.engineName), handoverTo, active);
+  const check = checkHandover(leaving.map((l) => l.engineName), handoverTo, active, {
+    requireHandover: false,
+    known: (name) => ext.characters.some((c) => c.engineName === name && c.status === "active"),
+  });
   if (!check.ok) blockers.push(check.reason);
-  if (handoverTo) {
-    const known = ext.characters.some((c) => c.engineName === handoverTo && c.status === "active");
-    if (!known) blockers.push(`交接对象「${handoverTo}」不在册或已去职，不能接办`);
-  }
 
-  return { leaving, tasks, handoverTo, blockers };
+  return { leaving, tasks, handoverTo, blockers, taskPlan: check.ok ? check.plan : [] };
 }
