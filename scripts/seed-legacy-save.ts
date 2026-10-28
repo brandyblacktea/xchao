@@ -10,6 +10,15 @@
  * 两条任职，主职仍按旧投影指向总会）。这不是伪造功能：组织扩展就是存档里的 JSON，
  * 这里只是把「早已存在的兼任」写成它应有的样子，省去在验收里先造组织。
  *
+ * `--twins` 额外种两个**同名岗位分属不同组织**的 fixture（钦天监·监正 / 詹事府·监正，
+ * 各有人）。工单 §7 明确允许用构造数据验解析：
+ *
+ *   > 钦天监/监正另可用明确标注的构造事件测试解析；只验证一个引擎从不产生的
+ *   > 「天象」字符串不足以证明实际投递接通。
+ *
+ * 所以构造的是**组织数据**（证明同名不串人），事件仍必须是引擎真产的（见
+ * `tests/org-dispatch.integration.test.ts` 与 `scripts/acceptance-p1b2.ts`）。
+ *
  * **只写本机测试库**：连接串不是本机就拒绝（与 `check-postgres-concurrency.ts` 同一条纪律）。
  *
  *   DATABASE_URL=postgres://xchao:xchao@127.0.0.1:5432/xchao_p1b2 \
@@ -37,6 +46,7 @@ async function main(): Promise<void> {
 
   const args = process.argv.slice(2);
   const harem = args.includes("--harem");
+  const twins = args.includes("--twins");
   const name = args.find((a) => !a.startsWith("--")) ?? "P1b2 旧档";
   const created = await createSave(DEFAULT_USER_ID, { name });
 
@@ -78,6 +88,46 @@ async function main(): Promise<void> {
         throw new Error(`种兼任后投影仍有待办：${projection.pending.map((p) => p.engineName).join("、")}`);
       }
       void ORG_SCHEMA_VERSION;
+    }
+
+    // 同名岗位跨组织 fixture：两个组织、各一个「监正」，各有人。
+    // 这两个人和这两个组织**只进 org_ext，不进旧名册**——旧名册是引擎的，
+    // 这里验的是派单解析（组织 ID → 岗位 ID → 任职者），不是旧投影的完整性。
+    if (twins) {
+      const base = (world["org_ext"] as OrgExt | undefined) ?? { ...seedOrgExt(created.id, []).ext };
+      const ext: OrgExt = JSON.parse(JSON.stringify(base)) as OrgExt;
+      ext.revision = Math.max(1, ext.revision);
+      ext.enabledAtTurn ??= 0;
+
+      const mkUnit = (id: string, unitName: string) =>
+        ext.units.some((u) => u.id === id) ? null : ext.units.push({ id, name: unitName, parentId: null, kind: "custom", status: "active" });
+      mkUnit("u_qtj_fix", "钦天监");
+      mkUnit("u_zh_fix", "詹事府");
+
+      const mkPos = (id: string, unitId: string, posName: string) => {
+        if (!ext.positions.some((p) => p.id === id)) {
+          ext.positions.push({ id, unitId, name: posName, maxHolders: 1, head: true, powerIds: [] });
+        }
+      };
+      mkPos("p_qtj_jz", "u_qtj_fix", "监正");
+      mkPos("p_zh_jz", "u_zh_fix", "监正");
+
+      const mkChar = (id: string, engineName: string) => {
+        if (!ext.characters.some((c) => c.id === id)) ext.characters.push({ id, engineName, status: "active" });
+      };
+      mkChar("c_yuan_fix", "袁守拙");
+      mkChar("c_shao_fix", "邵元节");
+
+      const mkAppt = (id: string, characterId: string, positionId: string) => {
+        if (!ext.appointments.some((a) => a.id === id)) {
+          ext.appointments.push({ id, characterId, positionId, startTurn: 0, endTurn: null,
+            primary: true, startTurnKnown: true, fen: "监正", source: "manual", status: "active" });
+        }
+      };
+      mkAppt("a_yuan_fix", "c_yuan_fix", "p_qtj_jz");
+      mkAppt("a_shao_fix", "c_shao_fix", "p_zh_jz");
+
+      world["org_ext"] = ext;
     }
 
     await writeDir(tx, created.id, { ...dir, "world.json": Buffer.from(JSON.stringify(world), "utf8") });

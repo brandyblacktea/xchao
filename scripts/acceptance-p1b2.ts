@@ -200,13 +200,39 @@ async function main(): Promise<void> {
   );
 
   // ── C06 同名岗位跨组织不串人（构造 fixture，工单 §7 明确允许） ──
-  const orgNow = (await get<OrgResp>(`/api/saves/${SAVE}/organization`)).data!;
-  const names = orgNow.units.flatMap((u) => u.offices.map((o) => `${u.name}/${o.name}`));
-  check(
-    "C06（fixture 检查）组织树里读得到「组织/岗位」两级，供同名判定",
-    names.length > 0,
-    names.slice(0, 6).join("、") + (names.length > 6 ? "…" : ""),
-  );
+  // 需要存档里有两个同名岗位分属不同组织；用 `seed-legacy-save.ts --twins` 造。
+  const twin = await post<{
+    resolved: boolean;
+    reason?: string;
+    engineName?: string;
+    via?: string;
+    candidates: { unitName: string; positionId: string }[];
+  }>(`/api/saves/${SAVE}/organization/resolve`, { subject: "监正" });
+  const twinData = twin.body.data;
+  if (twinData && twinData.candidates.length >= 2) {
+    check(
+      "C06 同名岗位跨组织：只给岗位名 → 歧义并列出候选，绝不取第一个",
+      twinData.resolved === false && twinData.reason === "ambiguous" && twinData.candidates.length === 2,
+      `${twinData.reason}｜候选 ${twinData.candidates.map((c) => c.unitName).join("、")}`,
+    );
+    const qtj = await post<{ resolved: boolean; engineName?: string; via?: string }>(
+      `/api/saves/${SAVE}/organization/resolve`,
+      { subject: "钦天监" },
+    );
+    const zh = await post<{ resolved: boolean; engineName?: string; via?: string }>(
+      `/api/saves/${SAVE}/organization/resolve`,
+      { subject: "詹事府" },
+    );
+    check(
+      "C06 明确组织后各投各的人（钦天监 ≠ 詹事府）",
+      qtj.body.data?.resolved === true && zh.body.data?.resolved === true
+        && qtj.body.data!.engineName !== zh.body.data!.engineName,
+      `钦天监→${qtj.body.data?.engineName}｜詹事府→${zh.body.data?.engineName}`,
+    );
+  } else {
+    // 没有 fixture 时明确 SKIP，不假装通过
+    console.log("SKIP  C06 同名岗位跨组织  — 该存档没有两个同名岗位；用 --twins 造档后重跑");
+  }
 
   const failed = rows.filter((r) => !r.ok);
   console.log(`\n${rows.length - failed.length}/${rows.length} 通过${failed.length ? `，${failed.length} 未过` : ""}`);
