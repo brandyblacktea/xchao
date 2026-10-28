@@ -7,6 +7,14 @@ import {
 } from "@/lib/org/view";
 
 import type { CharacterAuthority } from "@/lib/org/authority";
+import {
+  applyDepartmentOrder,
+  departmentGroupKey,
+  mergeDepartmentOrder,
+  moveDepartment,
+  moveDepartmentTo,
+  type DepartmentOrders,
+} from "@/lib/org/order";
 import { ChatPanel } from "./chat-panel";
 import { MeetingCreatePanel } from "./meeting-create";
 import { MeetingPanel } from "./meeting-panel";
@@ -24,7 +32,12 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
   const [creatingMeeting, setCreatingMeeting] = useState(false);
   const [meetings, setMeetings] = useState<MeetingData[]>([]);
   const [meetingListError, setMeetingListError] = useState<string | null>(null);
-  const departments = useMemo(() => departmentUnits(view), [view]);
+  const [orders, setOrders] = useState<DepartmentOrders>({});
+  const [orderVersions, setOrderVersions] = useState<Record<string, number>>({});
+  const [orderSaving, setOrderSaving] = useState<string | null>(null);
+  const [orderError, setOrderError] = useState<string | null>(null);
+  const [dragged, setDragged] = useState<OrgUnit | null>(null);
+  const departments = useMemo(() => applyDepartmentOrder(departmentUnits(view), orders), [view, orders]);
   const meetingOptions = useMemo(() => buildMeetingOptions(view), [view]);
 
   const refreshMeetings = useCallback(async () => {
@@ -45,6 +58,105 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
   useEffect(() => {
     void refreshMeetings();
   }, [refreshMeetings]);
+
+  const refreshOrders = useCallback(async () => {
+    try {
+      const response = await fetch(`/api/saves/${saveId}/department-order`);
+      const body = (await response.json()) as {
+        ok: boolean;
+        data?: { orders?: { parentKey: string; departmentIds: string[]; version: number }[] };
+        error?: string;
+      };
+      if (!body.ok || !body.data) {
+        setOrderError(body.error ?? "读取部门顺序失败");
+        return;
+      }
+      const nextOrders: DepartmentOrders = {};
+      const nextVersions: Record<string, number> = {};
+      for (const row of body.data.orders ?? []) {
+        nextOrders[row.parentKey] = row.departmentIds;
+        nextVersions[row.parentKey] = row.version;
+      }
+      setOrders(nextOrders);
+      setOrderVersions(nextVersions);
+      setOrderError(null);
+    } catch (error) {
+      setOrderError(error instanceof Error ? error.message : String(error));
+    }
+  }, [saveId]);
+
+  useEffect(() => {
+    void refreshOrders();
+  }, [refreshOrders]);
+
+  const moveBounds = useMemo(() => {
+    const bounds = new Map<string, { canUp: boolean; canDown: boolean }>();
+    const groups = new Map<string, OrgUnit[]>();
+    for (const unit of departments) {
+      const key = departmentGroupKey(unit);
+      const list = groups.get(key) ?? [];
+      list.push(unit);
+      groups.set(key, list);
+    }
+    for (const [key, group] of groups) {
+      const merged = mergeDepartmentOrder(group.map(unitKey), orders[key] ?? []);
+      merged.forEach((id, index) => {
+        bounds.set(id, { canUp: index > 0, canDown: index < merged.length - 1 });
+      });
+    }
+    return bounds;
+  }, [departments, orders]);
+
+  async function persistOrder(parentKey: string, departmentIds: string[]): Promise<void> {
+    const expectedVersion = orderVersions[parentKey] ?? 0;
+    setOrders((prev) => ({ ...prev, [parentKey]: departmentIds }));
+    setOrderSaving(parentKey);
+    setOrderError(null);
+    try {
+      const response = await fetch(`/api/saves/${saveId}/department-order`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", "idempotency-key": newOrderKey() },
+        body: JSON.stringify({ parentKey, departmentIds, expectedVersion }),
+      });
+      const body = (await response.json()) as {
+        ok: boolean;
+        data?: { parentKey: string; departmentIds: string[]; version: number };
+        error?: string;
+      };
+      if (!body.ok || !body.data) {
+        const message = body.error ?? "保存部门顺序失败";
+        await refreshOrders();
+        setOrderError(message);
+        return;
+      }
+      setOrders((prev) => ({ ...prev, [body.data!.parentKey]: body.data!.departmentIds }));
+      setOrderVersions((prev) => ({ ...prev, [body.data!.parentKey]: body.data!.version }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await refreshOrders();
+      setOrderError(message);
+    } finally {
+      setOrderSaving(null);
+    }
+  }
+
+  async function moveUnit(unit: OrgUnit, delta: -1 | 1): Promise<void> {
+    if (orderSaving) return;
+    const moved = moveDepartment(departments, orders, unit, delta);
+    if (!moved) return;
+    await persistOrder(moved.parentKey, moved.order);
+  }
+
+  async function dropUnit(source: OrgUnit, target: OrgUnit): Promise<void> {
+    if (orderSaving) return;
+    if (departmentGroupKey(source) !== departmentGroupKey(target)) {
+      setOrderError("只能在同一个上级组织内调整部门顺序");
+      return;
+    }
+    const moved = moveDepartmentTo(departments, orders, source, target);
+    if (!moved) return;
+    await persistOrder(moved.parentKey, moved.order);
+  }
   const units = useMemo(() => filterUnits({ ...view,
     units: departments.filter((unit) => category === "全部" || roleGroup(unit) === category),
   }, query), [view, departments, category, query]);
@@ -116,12 +228,20 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
             按引擎预设只读展示；未记载的任职起点显示为未知。
           </p>
         )}
+        {orderSaving && <p className="mt-2 text-xs text-[var(--color-ink-soft)]">正在保存部门顺序…</p>}
+        {orderError && <p className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">{orderError}</p>}
         <ul className="mt-3 space-y-2">
           {units.map((unit) => (
             <li key={unitKey(unit)}>
               <DepartmentGroup unit={unit} collapsed={!query.trim() && collapsed.has(unitKey(unit))}
                 onToggle={() => toggle(unitKey(unit))} selected={selected} view={view}
-                onSelect={(name) => chooseMember(name, unitKey(unit))} />
+                onSelect={(name) => chooseMember(name, unitKey(unit))}
+                bounds={moveBounds.get(unitKey(unit)) ?? { canUp: false, canDown: false }}
+                sorting={orderSaving !== null}
+                onMove={(delta) => void moveUnit(unit, delta)}
+                onDragStart={() => setDragged(unit)}
+                onDrop={() => { if (dragged) void dropUnit(dragged, unit); setDragged(null); }}
+                onDragEnd={() => setDragged(null)} />
             </li>
           ))}
           {units.length === 0 && <li className="py-3 text-sm text-[var(--color-ink-soft)]">没有匹配的部门或人物。</li>}
@@ -177,19 +297,48 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
   );
 }
 
-function DepartmentGroup({ unit, collapsed, onToggle, selected, onSelect, view }: {
+function DepartmentGroup({
+  unit, collapsed, onToggle, selected, onSelect, view, bounds, sorting,
+  onMove, onDragStart, onDrop, onDragEnd,
+}: {
   unit: OrgUnit; collapsed: boolean; onToggle: () => void;
   selected: { name: string; group: string } | null; onSelect: (name: string) => void; view: OrgView;
+  bounds: { canUp: boolean; canDown: boolean };
+  sorting: boolean;
+  onMove: (delta: -1 | 1) => void;
+  onDragStart: () => void;
+  onDrop: () => void;
+  onDragEnd: () => void;
 }) {
   const posts = membersOf(unit, view.members);
   const names = memberNames(unit);
   return (
-    <div className="border border-[var(--color-gold)]/25">
-      <button type="button" onClick={onToggle} aria-expanded={!collapsed}
-        className="flex w-full items-baseline justify-between gap-2 px-2 py-1.5 text-left text-sm hover:text-[var(--color-gold)]">
-        <span>{collapsed ? "▸" : "▾"} {unit.name}</span>
-        <span className="text-xs text-[var(--color-ink-soft)]">{roleGroup(unit) !== "其他" && roleGroup(unit) !== unit.name ? `${roleGroup(unit)} · ` : ""}{unit.headcount} 人在任</span>
-      </button>
+    <div className="border border-[var(--color-gold)]/25"
+      draggable={!sorting}
+      onDragStart={(event) => {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", unitKey(unit));
+        onDragStart();
+      }}
+      onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }}
+      onDrop={(event) => { event.preventDefault(); onDrop(); }}
+      onDragEnd={onDragEnd}>
+      <div className="flex items-baseline justify-between gap-2 px-2 py-1.5 text-sm">
+        <button type="button" onClick={onToggle} aria-expanded={!collapsed}
+          className="flex min-w-0 flex-1 items-baseline justify-between gap-2 text-left hover:text-[var(--color-gold)]">
+          <span className="truncate">{collapsed ? "▸" : "▾"} {unit.name}</span>
+          <span className="shrink-0 text-xs text-[var(--color-ink-soft)]">{roleGroup(unit) !== "其他" && roleGroup(unit) !== unit.name ? `${roleGroup(unit)} · ` : ""}{unit.headcount} 人在任</span>
+        </button>
+        <span className="flex shrink-0 items-baseline gap-1" aria-label={`${unit.name}排序`}>
+          <span aria-hidden="true" title="拖动调整顺序" className="cursor-grab px-1 text-xs text-[var(--color-ink-soft)]">⠿</span>
+          <button type="button" aria-label={`${unit.name}上移`} disabled={sorting || !bounds.canUp}
+            onClick={() => onMove(-1)}
+            className="border border-[var(--color-gold)]/30 px-1.5 py-0.5 text-xs disabled:opacity-30">↑</button>
+          <button type="button" aria-label={`${unit.name}下移`} disabled={sorting || !bounds.canDown}
+            onClick={() => onMove(1)}
+            className="border border-[var(--color-gold)]/30 px-1.5 py-0.5 text-xs disabled:opacity-30">↓</button>
+        </span>
+      </div>
       {!collapsed && <ul className="border-t border-[var(--color-gold)]/20 pb-1">
         {names.map((name) => {
           const currentPosts = posts.filter((m) => m.name === name);
@@ -265,3 +414,11 @@ const MEETING_STATUS_CN: Record<string, string> = {
   canceled: "已取消",
   closed: "已关闭",
 };
+
+/** 部门顺序写请求的幂等键（16 位十六进制）。 */
+function newOrderKey(): string {
+  const bytes = new Uint8Array(8);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}

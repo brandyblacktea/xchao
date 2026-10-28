@@ -43,6 +43,13 @@
       "when": 1793203104677,
       "tag": "0005_meeting",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1793204095799,
+      "tag": "0006_department_order",
+      "breakpoints": true
     }
   ]
 }

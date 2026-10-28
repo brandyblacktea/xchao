@@ -156,11 +156,12 @@ function orgRank(name: string): number {
   return i >= 0 ? i : 3;
 }
 
-function makeUnit(name: string, offices: Office[], members: OrgView["members"], parent?: string, unitId?: string, kind?: string): OrgUnit {
+function makeUnit(name: string, offices: Office[], members: OrgView["members"], parent?: string, unitId?: string, kind?: string, parentId?: string | null): OrgUnit {
   const inGroup = [...members.values()].flat().filter((m) => (unitId ? m.unitId === unitId : m.org === (parent ?? name))
     && offices.some((o) => (o.id ? o.id === m.positionId : o.name === m.post) && o.holders.includes(m.name)));
   const headcount = new Set(inGroup.filter((m) => !m.gone).map((m) => m.name)).size;
   return { name, ...(unitId ? { id: unitId } : {}), ...(kind ? { kind } : {}), ...(parent ? { parent } : {}),
+    ...(parentId !== undefined ? { parentId } : {}),
     offices: offices.map((o) => ({ ...o, holders: [...o.holders].sort() }))
       .sort((a, b) => a.name.localeCompare(b.name, "zh")),
     headcount, vacant: headcount === 0,
@@ -177,7 +178,7 @@ export function departmentUnits(view: OrgView): OrgUnit[] {
       list.push(office);
       byDepartment.set(office.department, list);
     }
-    return [...byDepartment].map(([name, offices]) => makeUnit(name, offices, view.members, u.name, u.id, u.kind));
+    return [...byDepartment].map(([name, offices]) => makeUnit(name, offices, view.members, u.name, u.id, u.kind, u.parentId));
   });
 }
 
@@ -212,6 +213,6 @@ export function filterUnits(view: OrgView, query: string): OrgUnit[] {
     const offices = u.offices.map((o) => ({ ...o,
       holders: o.holders.filter((n) => n.includes(q) || o.name.includes(q) || o.department.includes(q)) }))
       .filter((o) => o.holders.length > 0);
-    return offices.length ? [makeUnit(u.name, offices, view.members, u.parent, u.id, u.kind)] : [];
+    return offices.length ? [makeUnit(u.name, offices, view.members, u.parent, u.id, u.kind, u.parentId)] : [];
   });
 }
