@@ -1,0 +1,75 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+/**
+ * 引擎函数的打包清单。
+ *
+ * 这是上线前发现的一处真事故：`vercel.json` 的 `includeFiles` 原本只列了九个
+ * Python 文件，**没有 `play.py`**。而 W3 新加的 `open_op: "check"` 会走到
+ * `openedict._amt` → `import play`，`text_op` 更是直接 import 它。
+ * 结果是：本地跑得好好的，一上生产，凡带数额的开放旨意一律
+ * `ModuleNotFoundError: No module named 'play'`，而健康检查只列前九个文件、
+ * 照样报 `engineFilesOk: true`。
+ *
+ * 所以这两处必须一起守住：打包清单里有写、健康检查里有查。
+ */
+
+const ROOT = process.cwd();
+
+function vercelIncludeFiles(): string[] {
+  const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
+    functions: Record<string, { includeFiles?: string }>;
+  };
+  const raw = cfg.functions["api/engine/index.py"]?.includeFiles ?? "";
+  // `{sim,auto,...}.py` → ["sim","auto",...]
+  const m = /^\{([^}]+)\}\.py$/.exec(raw.trim());
+  if (!m) throw new Error(`includeFiles 形状不认识：${raw}`);
+  return m[1]!.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+function diagEngineList(): string[] {
+  const src = readFileSync(path.join(ROOT, "api", "engine", "index.py"), "utf8");
+  const m = /engines = \[([\s\S]*?)\]/.exec(src);
+  if (!m) throw new Error("在 index.py 里找不到 engines 清单");
+  return [...m[1]!.matchAll(/"([^"]+\.py)"/g)].map((x) => x[1]!);
+}
+
+/** 引擎要 import 的全部 Python 模块（去掉 .py 后缀）。 */
+const REQUIRED = [
+  "sim",
+  "socsim",
+  "auto",
+  "shangci",
+  "xiangbing",
+  "qi",
+  "zonghui",
+  "openedict",
+  "opennorm",
+  "play",
+];
+
+describe("vercel.json 的 includeFiles", () => {
+  it("包含引擎要 import 的每一个模块", () => {
+    const listed = vercelIncludeFiles();
+    const missing = REQUIRED.filter((m) => !listed.includes(m));
+    expect(missing, `includeFiles 缺：${missing.join(", ")}`).toEqual([]);
+  });
+
+  it("特别要有 play.py（W3 的 open_op / text_op 依赖它）", () => {
+    expect(vercelIncludeFiles()).toContain("play");
+  });
+});
+
+describe("健康检查的文件清单", () => {
+  it("检查的文件都在 includeFiles 里（清单之间不许漂）", () => {
+    const listed = new Set(vercelIncludeFiles().map((s) => `${s}.py`));
+    const missing = diagEngineList().filter((f) => !listed.has(f));
+    expect(missing, `diag 检查了没打包的文件：${missing.join(", ")}`).toEqual([]);
+  });
+
+  it("把 play.py 也列进去了", () => {
+    expect(diagEngineList()).toContain("play.py");
+  });
+});

@@ -348,7 +348,11 @@ def diag() -> dict:
         numpy_version, numpy_dir, numpy_bytes = "ERR:%r" % (exc,), None, 0
 
     engines = ["sim.py", "socsim.py", "auto.py", "shangci.py", "xiangbing.py",
-               "qi.py", "zonghui.py", "openedict.py", "opennorm.py"]
+               "qi.py", "zonghui.py", "openedict.py", "opennorm.py", "play.py"]
+    # play.py 必须在这个清单里、也必须进 vercel.json 的 includeFiles（W3 补）：
+    # `text_op` 直接 import 它，`openedict._amt` 也会 import 它取 normalize。
+    # 少了它，开放旨意一拆到带数额的 spend 就整条报 ModuleNotFoundError，
+    # 而健康检查曾只列前九个、照样报绿——所以这里要显式列上。
     return {
         "python": sys.version.split()[0],
         "numpy": numpy_version,
