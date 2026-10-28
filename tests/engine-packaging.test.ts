@@ -18,11 +18,11 @@ import { describe, expect, it } from "vitest";
 
 const ROOT = process.cwd();
 
-function vercelIncludeFiles(): string[] {
+function vercelIncludeFiles(entry = "api/engine/index.py"): string[] {
   const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
     functions: Record<string, { includeFiles?: string }>;
   };
-  const raw = cfg.functions["api/engine/index.py"]?.includeFiles ?? "";
+  const raw = cfg.functions[entry]?.includeFiles ?? "";
   // `{sim,auto,...}.py` → ["sim","auto",...]
   const m = /^\{([^}]+)\}\.py$/.exec(raw.trim());
   if (!m) throw new Error(`includeFiles 形状不认识：${raw}`);
@@ -71,5 +71,44 @@ describe("健康检查的文件清单", () => {
 
   it("把 play.py 也列进去了", () => {
     expect(diagEngineList()).toContain("play.py");
+  });
+});
+
+/**
+ * P1b-2 新增的 `api/org/authority_change.py` 也要进打包清单。
+ *
+ * 这是 P0 那次 `play.py` 漏打包的同类问题：本地能 import 到，线上函数包里没有，
+ * 一调用就 ModuleNotFoundError。所以两件事都要守：
+ * ① 该文件在 vercel.json 里有一条 functions 条目；
+ * ② 它的 includeFiles 同样含引擎十个模块（它会 import sim）。
+ */
+describe("api/org/authority_change.py 的打包", () => {
+  const ENTRY = "api/org/authority_change.py";
+
+  it("vercel.json 里给这个函数单独配了条目", () => {
+    const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
+      functions?: Record<string, unknown>;
+    };
+    expect(Object.keys(cfg.functions ?? {})).toContain(ENTRY);
+  });
+
+  it("它的 includeFiles 也含引擎要 import 的全部模块", () => {
+    const listed = vercelIncludeFiles(ENTRY);
+    const missing = REQUIRED.filter((m) => !listed.includes(m));
+    expect(missing, `${ENTRY} 的 includeFiles 缺：${missing.join(", ")}`).toEqual([]);
+  });
+
+  it("该文件确实存在（清单不能指向不存在的文件）", () => {
+    expect(() => readFileSync(path.join(ROOT, ENTRY), "utf8")).not.toThrow();
+  });
+
+  it("它 import 的引擎模块都在清单里", () => {
+    const src = readFileSync(path.join(ROOT, ENTRY), "utf8");
+    const listed = new Set(vercelIncludeFiles(ENTRY).map((s) => `${s}.py`));
+    // 只检查它显式 import 的引擎单文件（`import sim as ...` 这类）
+    const imported = [...src.matchAll(/^import (\w+) as engine/gm)].map((m) => `${m[1]}.py`);
+    for (const f of imported) {
+      expect(listed.has(f), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
+    }
   });
 });

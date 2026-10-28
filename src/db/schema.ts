@@ -68,6 +68,13 @@ export const save = pgTable(
     lastKind: text("last_kind"),
     llmBudgetUsd: numeric("llm_budget_usd", { precision: 8, scale: 4 }).notNull().default("0.20"),
     archived: boolean("archived").notNull().default(false),
+    /**
+     * 组织变更草稿（P1b-2）。
+     *
+     * **刻意放在 `save` 行、不写进 `world.json`**：工单 §4 要求「草稿不是世界快照中的
+     * 新官制」。放在这里，旧引擎读存档时看不到它，草稿就不可能被当成已生效的官制。
+     */
+    draftPlan: jsonb("draft_plan"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

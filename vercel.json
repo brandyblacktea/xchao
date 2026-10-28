@@ -4,6 +4,10 @@
     "api/engine/index.py": {
       "maxDuration": 60,
       "includeFiles": "{sim,auto,shangci,xiangbing,qi,zonghui,openedict,opennorm,socsim,play}.py"
+    },
+    "api/org/authority_change.py": {
+      "maxDuration": 60,
+      "includeFiles": "{sim,auto,shangci,xiangbing,qi,zonghui,openedict,opennorm,socsim,play}.py"
     }
   }
 }
