@@ -1,0 +1,213 @@
+import { eq } from "drizzle-orm";
+
+import { getDb } from "@/db";
+import { model as modelTable, provider as providerTable, taskRoute } from "@/db/schema";
+import { KeyConfigError, KeyDecryptError, decryptKey, encryptKey, maskedFromStored } from "@/lib/crypto";
+import { listModels, chat, ModelUnavailableError } from "@/ai/openai-compatible";
+import { apiUser, fail, ok } from "@/lib/api";
+import { TASK_KEYS } from "@/ai/runTask";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+/**
+ * /api/llm：provider / model / task_route 的读写与两步探测（SPEC §5.7 引导流程）。
+ *
+ * GET  列当前配置（**key 只回末四位**，明文永不出服务端）
+ * POST op=provider      新增/更新服务商（含加密存 key）
+ * POST op=probe         探测：列该商当前报告的模型 ID
+ * POST op=model         新增/更新模型
+ * POST op=probe_model   探测：测这个模型真能回话
+ * POST op=route         把任务指向某模型（可一次指多个 taskKey）
+ * POST op=delete_provider / delete_model
+ *
+ * 纪律（§5.12）：key 只在服务端；任何响应都不含明文 key；解不开时回 `keyBroken: true`，
+ * 界面据此提示「去重填 API key」——不把底层「认证数据失败」甩给用户。
+ */
+
+function secret(): string {
+  return process.env.APP_SECRET ?? "";
+}
+
+export async function GET() {
+  const auth = await apiUser();
+  if ("response" in auth) return auth.response;
+
+  const db = getDb();
+  const providers = await db.select().from(providerTable).orderBy(providerTable.createdAt);
+  const models = await db.select().from(modelTable).orderBy(modelTable.createdAt);
+  const routes = await db.select().from(taskRoute).orderBy(taskRoute.taskKey);
+
+  return ok({
+    providers: providers.map((p) => ({
+      id: p.id,
+      name: p.name,
+      kind: p.kind,
+      baseUrl: p.baseUrl,
+      enabled: p.enabled,
+      hasKey: Boolean(p.apiKeyEncrypted),
+      // 只给末四位；解不开给 null，并标 keyBroken，界面提示去重填
+      keyMasked: maskedFromStored(p.apiKeyEncrypted, secret()),
+      keyBroken: Boolean(p.apiKeyEncrypted) && maskedFromStored(p.apiKeyEncrypted, secret()) === null,
+    })),
+    models: models.map((m) => ({
+      id: m.id,
+      providerId: m.providerId,
+      modelId: m.modelId,
+      label: m.label,
+      caps: m.caps,
+      contextLen: m.contextLen,
+      enabled: m.enabled,
+    })),
+    routes: routes.map((r) => ({
+      taskKey: r.taskKey,
+      primaryModelId: r.primaryModelId,
+      fallbackModelId: r.fallbackModelId,
+    })),
+    taskKeys: TASK_KEYS,
+    // 让界面能区分「没配」与「配了但坏了」
+    appSecretSet: secret().length > 0,
+  });
+}
+
+export async function POST(request: Request) {
+  const auth = await apiUser();
+  if ("response" in auth) return auth.response;
+
+  let body: Record<string, any>;
+  try {
+    body = (await request.json()) as Record<string, any>;
+  } catch {
+    return fail(2, "请求体不是合法 JSON", 400);
+  }
+  const op = String(body.op ?? "");
+  const db = getDb();
+
+  try {
+    switch (op) {
+      case "provider": {
+        const name = String(body.name ?? "").trim();
+        const baseUrl = String(body.baseUrl ?? "").trim();
+        if (!name) return fail(2, "服务商要有个名字", 400);
+        if (!/^https?:\/\//.test(baseUrl)) return fail(2, "base_url 要以 http(s):// 开头", 400);
+
+        const key = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+        const patch: Record<string, unknown> = { name, baseUrl, kind: "openai-compatible" };
+        if (key) {
+          // 只有真正填了新 key 才覆盖；留空表示"不改"
+          patch.apiKeyEncrypted = encryptKey(key, secret());
+        }
+        if (body.enabled !== undefined) patch.enabled = Boolean(body.enabled);
+
+        if (body.id) {
+          await db.update(providerTable).set(patch).where(eq(providerTable.id, String(body.id)));
+          return ok({ id: body.id });
+        }
+        const [row] = await db
+          .insert(providerTable)
+          .values({ ...(patch as any), apiKeyEncrypted: (patch.apiKeyEncrypted as string) ?? null })
+          .returning();
+        return ok({ id: row!.id });
+      }
+
+      case "probe": {
+        // 引导第二步：测连通并列出该商当前报告的模型 ID
+        const cfg = await providerConfig(body, db);
+        const ids = await listModels(cfg);
+        return ok({ models: ids, count: ids.length });
+      }
+
+      case "model": {
+        const providerId = String(body.providerId ?? "");
+        const modelId = String(body.modelId ?? "").trim();
+        if (!providerId || !modelId) return fail(2, "要给 providerId 与 modelId", 400);
+        const caps = (body.caps ?? { text: true }) as Record<string, unknown>;
+        const values = {
+          providerId,
+          modelId,
+          label: body.label ? String(body.label) : null,
+          caps,
+          contextLen: body.contextLen ? Number(body.contextLen) : null,
+          enabled: body.enabled === undefined ? true : Boolean(body.enabled),
+        };
+        if (body.id) {
+          await db.update(modelTable).set(values).where(eq(modelTable.id, String(body.id)));
+          return ok({ id: body.id });
+        }
+        const [row] = await db
+          .insert(modelTable)
+          .values(values)
+          .onConflictDoUpdate({ target: [modelTable.providerId, modelTable.modelId], set: values })
+          .returning();
+        return ok({ id: row!.id });
+      }
+
+      case "probe_model": {
+        // 引导第四步：测这个模型真能回话
+        const cfg = await providerConfig(body, db);
+        const out = await chat(cfg, {
+          model: String(body.modelId ?? ""),
+          messages: [{ role: "user", content: "回一个字：好" }],
+          temperature: 0,
+        });
+        return ok({ ok: true, model: out.model, ms: out.ms, sample: out.text.slice(0, 40) });
+      }
+
+      case "route": {
+        const keys: string[] = Array.isArray(body.taskKeys) ? body.taskKeys : [body.taskKey];
+        const primary = body.primaryModelId ? String(body.primaryModelId) : null;
+        const fallback = body.fallbackModelId ? String(body.fallbackModelId) : null;
+        for (const k of keys) {
+          if (!k) continue;
+          if (!(TASK_KEYS as readonly string[]).includes(k)) {
+            return fail(2, `本期只接 ${TASK_KEYS.join("/")} 这三个任务（${k} 留到 W3 之后）`, 400);
+          }
+          await db
+            .insert(taskRoute)
+            .values({ taskKey: k, primaryModelId: primary, fallbackModelId: fallback })
+            .onConflictDoUpdate({
+              target: taskRoute.taskKey,
+              set: { primaryModelId: primary, fallbackModelId: fallback },
+            });
+        }
+        return ok({ taskKeys: keys });
+      }
+
+      case "delete_provider": {
+        await db.delete(providerTable).where(eq(providerTable.id, String(body.id)));
+        return ok({ deleted: body.id });
+      }
+
+      case "delete_model": {
+        await db.delete(modelTable).where(eq(modelTable.id, String(body.id)));
+        return ok({ deleted: body.id });
+      }
+
+      default:
+        return fail(2, `不认识的 op：${op}`, 400);
+    }
+  } catch (err) {
+    // 密钥解不开：明确告诉界面"去重填"，不把底层原因抛出去
+    if (err instanceof KeyDecryptError) return fail(4, err.message, 200);
+    if (err instanceof KeyConfigError) return fail(4, err.message, 200);
+    if (err instanceof ModelUnavailableError) return fail(4, err.message, 200);
+    return fail(1, err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** 取一份可用的 provider 配置：要么给 id，要么给 baseUrl + apiKey（探测新填的）。 */
+async function providerConfig(
+  body: Record<string, any>,
+  db: ReturnType<typeof getDb>,
+): Promise<{ baseUrl: string; apiKey: string; name: string }> {
+  const inlineKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+  if (baseUrl && inlineKey) return { baseUrl, apiKey: inlineKey, name: "probe" };
+
+  const id = String(body.providerId ?? body.id ?? "");
+  if (!id) throw new KeyConfigError("要么给 providerId，要么同时给 baseUrl 与新填的 key");
+  const [p] = await db.select().from(providerTable).where(eq(providerTable.id, id)).limit(1);
+  if (!p) throw new KeyConfigError("服务商不存在");
+  if (!p.apiKeyEncrypted) throw new KeyConfigError("这个服务商还没填 key");
+  return { baseUrl: p.baseUrl, apiKey: decryptKey(p.apiKeyEncrypted, secret()), name: p.name };
+}

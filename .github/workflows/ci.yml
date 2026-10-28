@@ -58,6 +58,28 @@ jobs:
           python3 tools/o1_checks.py
           python3 tools/p4_checks.py
 
+      # W3 文本层差分：Python play.py ⇄ TS src/text/，401 例逐字段比。
+      # 要 Node 与依赖，所以在 engine job 里补一次 setup-node 与 npm ci。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: xchao-sim-dev/package-lock.json
+
+      - name: 安装前端依赖（文本层差分要用 tsx）
+        working-directory: xchao-sim-dev
+        run: npm ci
+
+      - name: 文本层差分（Python play.py ⇄ TS src/text/）
+        working-directory: xchao-sim-dev
+        run: |
+          # 与 W2 那步同口径：pipefail + 正向断言，别让失败被 tee 吃掉。
+          # 跑不起来时脚本会显式 SKIP（例如没有 npx），那时 grep 不到"全部一致"，本步会红——
+          # 这是刻意的：CI 里依赖是齐的，跑不起来就是真出事，不该算通过。
+          set -eo pipefail
+          python3 tools/golden/text_diff.py | tee /tmp/textdiff.txt
+          grep -q "全部一致" /tmp/textdiff.txt
+
       # W2 金标：同串命令「根目录 Python」与「网页引擎」逐字节比。
       # 先导金标（根目录 Python 那侧），再对拍（api/engine/index.py 的 run()，即部署上去的那份函数）。
       # 用 --gen --check 一把跑，顺带证明金标自身可复现。
@@ -70,7 +92,6 @@ jobs:
           set -eo pipefail
           python3 tools/golden/gen.py --gen --check --seeds 1-20 --turns 120 | tee /tmp/golden.txt
           grep -q "全部 IDENTICAL" /tmp/golden.txt
-
       - name: 把对拍结果贴进 Job Summary
         if: always()
         run: |
@@ -83,6 +104,10 @@ jobs:
             echo "## 金标对拍（根目录 Python ⇄ 网页引擎）"
             echo '```'
             cat /tmp/golden.txt 2>/dev/null || echo "golden 未产出"
+            echo '```'
+            echo "## 文本层差分（Python play.py ⇄ TS src/text/）"
+            echo '```'
+            cat /tmp/textdiff.txt 2>/dev/null || echo "textdiff 未产出"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -152,8 +177,30 @@ jobs:
           npm run db:local
           npx tsx scripts/acceptance-w1.ts | tee /tmp/w1.txt
 
+      # W3 验收：本地快路径、手填下旨、模板旬报、数字校验、凭证加密。
+      # 需要真模型的三条会显式 SKIP 并写明原因（CI 里没有玩家的 key）。
+      - name: W3 验收（下旨与文本层）
+        env:
+          PGLITE_DIR: .pglite-w3
+          APP_SECRET: build-time-placeholder
+        run: |
+          set -eo pipefail
+          npm run db:local --silent >/dev/null
+          npx tsx scripts/acceptance-w3.ts | tee /tmp/w3.txt
+          grep -q "通过" /tmp/w3.txt
+
       - name: 构建
         env:
           # 只给构建期占位值；真实值只配在 Vercel 环境变量里
           APP_SECRET: build-time-placeholder
         run: npm run build
+
+      - name: 把 W3 验收结果贴进 Job Summary
+        if: always()
+        run: |
+          {
+            echo "## W3 验收"
+            echo '```'
+            cat /tmp/w3.txt 2>/dev/null || echo "W3 验收未产出"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

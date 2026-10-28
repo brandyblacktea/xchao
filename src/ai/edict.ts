@@ -1,4 +1,7 @@
+import { desc, eq } from "drizzle-orm";
+
 import { getDb } from "@/db";
+import { eventLog } from "@/db/schema";
 import { loadDir } from "@/engine-client/dir";
 import { runInSave } from "@/engine-client/run";
 import { getSave } from "@/engine-client/saves";
@@ -335,6 +338,16 @@ export async function submitEdict(
 
   const res = parseSettlement(out.stdout);
   const { report, src, rejected } = await makeReport(userId, saveId, res, input.note ?? "", out.code);
+  // 起居注索引：正文仍是 log.md 里那一行，这里只补类别/结算 JSON/旬报
+  await appendEventLog({
+    saveId,
+    line: logLine,
+    res,
+    kind: kindOfArgv(argv),
+    edictText: input.note,
+    report,
+    reportSrc: src,
+  });
   return {
     code: out.code,
     res,
@@ -367,6 +380,66 @@ export function parseSettlement(stdout: string): Record<string, any> | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * 追加一条起居注索引（`event_log`）。
+ *
+ * 权威仍是 `log.md` 原文；这张表只给它**加索引**：类别、完整结算 JSON、旬报、
+ * 皇上原话。起居注页面的筛选、展开看结算、导出都靠它，而正文永远取 log.md。
+ * 写失败不影响已提交的结算（同 `recordUsage` 的纪律）。
+ */
+export async function appendEventLog(input: {
+  saveId: string;
+  line: string | null;
+  res: Record<string, any> | null;
+  kind: string;
+  edictText?: string;
+  actor?: string | null;
+  report?: string;
+  reportSrc?: string;
+}): Promise<void> {
+  if (!input.line) return;
+  try {
+    const db = getDb();
+    const [last] = await db
+      .select({ seq: eventLog.seq })
+      .from(eventLog)
+      .where(eq(eventLog.saveId, input.saveId))
+      .orderBy(desc(eventLog.seq))
+      .limit(1);
+    const seq = (last?.seq ?? 0) + 1;
+    await db.insert(eventLog).values({
+      saveId: input.saveId,
+      seq,
+      turn: Number(input.res?.["回合"] ?? 0),
+      kind: input.kind,
+      line: input.line,
+      res: input.res ?? null,
+      edictText: input.edictText ?? null,
+      actor: input.actor ?? (input.res?.["主办"] as string | undefined) ?? null,
+      report: input.report ?? null,
+      reportSrc: input.reportSrc ?? null,
+    });
+  } catch (err) {
+    console.error("[event_log] 写入失败：", err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** 从 argv 猜一次结算的类别（起居注筛选用）。 */
+export function kindOfArgv(argv: string[]): string {
+  const head = argv[0] ?? "";
+  if (head === "act") {
+    const i = argv.indexOf("--type");
+    const typ = i >= 0 ? argv[i + 1] : "";
+    if (typ === "赏赐" || typ === "募乡兵") return "旨意";
+    return "旨意";
+  }
+  if (head === "roster") return "人事";
+  if (head === "zh") return "人事";
+  if (head === "tick") return "空旬";
+  if (head === "policy" || head === "balance" || head === "abm" || head === "open") return "参数";
+  return "旨意";
 }
 
 /**

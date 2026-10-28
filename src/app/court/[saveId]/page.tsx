@@ -1,0 +1,144 @@
+import Link from "next/link";
+import { redirect } from "next/navigation";
+
+import { requireUser } from "@/auth/current-user";
+
+import { logout } from "@/app/login/actions";
+
+import { EdictPanel } from "./edict-panel";
+import { loadCourt, type Tile } from "./data";
+
+/**
+ * 朝堂主界面（SPEC §4.2）：`/court/[saveId]`。
+ *
+ * 只显示真数据：读库里那份 world.json，**不跑引擎、不推进**。
+ * （W0 那张空壳首页挂在根路径上，挂着两行过期文案——「骨架已就绪（W0）」与
+ * 写死的「规则引擎：当前未接线」。根路径已改成单纯的入朝入口，那两行不再出现。）
+ */
+
+export const dynamic = "force-dynamic";
+
+const TONE_CLASS: Record<Tile["tone"], string> = {
+  normal: "text-[var(--color-ink)]",
+  warn: "text-[var(--color-gold)]",
+  danger: "text-[var(--color-cinnabar)]",
+};
+
+export default async function CourtPage({ params }: { params: Promise<{ saveId: string }> }) {
+  const user = await requireUser("/");
+  const { saveId } = await params;
+
+  const court = await loadCourt(saveId);
+  if (!court) redirect("/saves");
+
+  const { tiles, pending, active, latestReport, auto } = court;
+
+  return (
+    <main className="mx-auto min-h-dvh max-w-6xl px-5 py-8">
+      {/* 顶栏 */}
+      <header className="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--color-gold)]/40 pb-4">
+        <div className="flex items-baseline gap-4">
+          <h1 className="text-2xl font-semibold tracking-[0.2em]">X朝</h1>
+          <span className="text-sm text-[var(--color-ink-soft)]">
+            {court.save.date || "新朝"} · 第 {court.save.turn} 回合
+          </span>
+          <span className="text-sm text-[var(--color-ink-soft)]">
+            自动推进：{auto?.on ? `开${auto.cadence ? `（${auto.cadence}）` : ""}` : "关"}
+          </span>
+        </div>
+        <nav className="flex items-baseline gap-4 text-sm text-[var(--color-ink-soft)]">
+          <Link href="/saves" className="hover:text-[var(--color-gold)]">
+            存档
+          </Link>
+          <Link href="/settings/llm" className="hover:text-[var(--color-gold)]">
+            模型设置
+          </Link>
+          <form action={logout}>
+            <button type="submit" className="hover:text-[var(--color-cinnabar)]">
+              退出
+            </button>
+          </form>
+        </nav>
+      </header>
+
+      <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_minmax(0,16rem)]">
+        {/* 左：国势要目 */}
+        <section aria-label="国势要目">
+          <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">国势要目</h2>
+          <dl className="mt-3 divide-y divide-[var(--color-gold)]/20 border-y border-[var(--color-gold)]/20">
+            {tiles.map((t) => (
+              <div key={t.label} className="flex items-baseline justify-between gap-2 py-2">
+                <dt className="text-sm text-[var(--color-ink-soft)]">{t.label}</dt>
+                <dd className={`text-right text-sm tabular-nums ${TONE_CLASS[t.tone]}`}>
+                  {t.value}
+                  {t.note && <span className="ml-1 text-xs">{t.note}</span>}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+
+        {/* 中：旬报 + 下旨 */}
+        <div className="space-y-6">
+          <section aria-label="最新旬报">
+            <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">本旬旬报</h2>
+            {latestReport ? (
+              <pre className="mt-3 whitespace-pre-wrap border-l-2 border-[var(--color-gold)]/60 pl-4 font-[inherit] text-[0.95rem] leading-7">
+                {latestReport.text}
+              </pre>
+            ) : (
+              <p className="mt-3 text-sm text-[var(--color-ink-soft)]">尚未下旨。写一句旨意，或从下方快捷入口开始。</p>
+            )}
+          </section>
+
+          <EdictPanel saveId={court.save.id} />
+        </div>
+
+        {/* 右：待圣裁 + 在办 */}
+        <aside className="space-y-6">
+          <section aria-label="待圣裁">
+            <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">
+              待圣裁{pending.length > 0 && `（${pending.length}）`}
+            </h2>
+            {pending.length === 0 ? (
+              <p className="mt-3 text-sm text-[var(--color-ink-soft)]">无</p>
+            ) : (
+              <ul className="mt-3 space-y-2">
+                {pending.slice(0, 6).map((p) => (
+                  <li key={p.id} className="text-sm">
+                    <span className="text-[var(--color-ink-soft)]">{p.source}·</span> {p.title}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {pending.length > 0 && (
+              <p className="mt-2 text-xs text-[var(--color-ink-soft)]">批阅在奏章箱（W4 接入）</p>
+            )}
+          </section>
+
+          <section aria-label="在办事项">
+            <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">
+              在办{active.length > 0 && `（${active.length}）`}
+            </h2>
+            {active.length === 0 ? (
+              <p className="mt-3 text-sm text-[var(--color-ink-soft)]">无</p>
+            ) : (
+              <ul className="mt-3 space-y-1.5 text-sm">
+                {active.slice(0, 10).map((a) => (
+                  <li key={a.id} className="flex items-baseline justify-between gap-2">
+                    <span className="truncate">
+                      <span className="text-[var(--color-ink-soft)]">{a.id}</span> {a.title}
+                    </span>
+                    <span className="shrink-0 tabular-nums text-[var(--color-ink-soft)]">
+                      {a.progress}%{typeof a.left === "number" ? ` 余${a.left}旬` : ""}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </aside>
+      </div>
+    </main>
+  );
+}

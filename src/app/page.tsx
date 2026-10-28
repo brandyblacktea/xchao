@@ -1,51 +1,23 @@
-import { requireUser } from "@/auth/current-user";
-import { isAuthDisabled } from "@/auth/env";
+import Link from "next/link";
 
-import { logout } from "./login/actions";
+import { requireUser } from "@/auth/current-user";
+import { logout } from "@/app/login/actions";
+
+import { latestSave } from "./court/[saveId]/data";
 
 /**
- * W0 的空壳首页：只证明「站起来了、口令挡住了、环境变量到位」。
- * 朝堂主界面在 W3 接（SPEC §4.2），这里刻意不放假的仪表盘数字。
+ * 站点根：只有一个动作——进朝堂。
+ *
+ * 有档就直接进最近那一档（`/court/<id>`）；没档给「新开一朝」的入口。
+ * 这一页替换了 W0 的空壳首页，不再显示环境自检表——那些是部署期的事，
+ * 玩家不该看。（`ok: false` 那行「规则引擎：当前未接线」是常量，W1 之后已经不成立。）
  */
 
-type Check = { label: string; ok: boolean; note: string };
-
-function envChecks(): Check[] {
-  const hasPassword = (process.env.APP_PASSWORD ?? "").length > 0;
-  const hasSecret = (process.env.APP_SECRET ?? "").length > 0;
-  const hasDb = (process.env.DATABASE_URL ?? "").length > 0;
-
-  return [
-    {
-      label: "访问口令",
-      ok: hasPassword,
-      note: hasPassword ? "已设置" : isAuthDisabled() ? "本地开发未设，不拦截" : "未设置",
-    },
-    {
-      label: "会话密钥",
-      ok: hasSecret,
-      note: hasSecret ? "已设置" : "本地用开发密钥，线上必须设置",
-    },
-    {
-      label: "数据库",
-      ok: hasDb,
-      note: hasDb ? "已配置连接串" : "本地走 PGlite（npm run db:local）",
-    },
-    {
-      label: "规则引擎",
-      ok: false,
-      note: "W1 接入 Python 函数，当前未接线",
-    },
-  ];
-}
-
-// 首页依赖会话 cookie，必须每次请求现算：否则构建期会被预渲染成静态页，
-// 部署后改口令、换会话都不生效。
 export const dynamic = "force-dynamic";
 
-export default async function HomePage() {
+export default async function RootPage() {
   const user = await requireUser("/");
-  const checks = envChecks();
+  const brief = await latestSave(user.id);
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-2xl flex-col justify-center px-6 py-16">
@@ -53,39 +25,43 @@ export default async function HomePage() {
         <p className="text-sm tracking-[0.4em] text-[var(--color-ink-soft)]">嘉靖</p>
         <h1 className="mt-2 text-4xl font-semibold tracking-[0.2em]">X朝</h1>
         <p className="mt-3 text-sm leading-6 text-[var(--color-ink-soft)]">
-          回合制治国模拟。骨架已就绪（W0），朝堂、下旨与奏章箱分别在 W3、W4 接入。
+          回合制治国模拟。用自然语言下旨，规则引擎结算国势。
         </p>
       </header>
 
-      <section className="mt-8">
-        <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">环境自检</h2>
-        <ul className="mt-3 divide-y divide-[var(--color-gold)]/25 border-y border-[var(--color-gold)]/25">
-          {checks.map((check) => (
-            <li key={check.label} className="flex items-baseline justify-between gap-4 py-2.5">
-              <span className="text-base">{check.label}</span>
-              <span className="flex items-baseline gap-3 text-sm text-[var(--color-ink-soft)]">
-                <span>{check.note}</span>
-                <span
-                  className={
-                    check.ok ? "text-[var(--color-gold)]" : "text-[var(--color-ink-soft)]/70"
-                  }
-                  aria-label={check.ok ? "就绪" : "未就绪"}
-                >
-                  {check.ok ? "就绪" : "待接"}
-                </span>
+      <section className="mt-8 space-y-4">
+        {brief ? (
+          <>
+            <p className="text-sm">
+              当前在朝：<span className="font-medium">{brief.name}</span>
+              <span className="ml-3 text-[var(--color-ink-soft)]">
+                {brief.date || "新朝"} · 第 {brief.turn} 回合
               </span>
-            </li>
-          ))}
-        </ul>
+            </p>
+            <Link
+              href={`/court/${brief.id}`}
+              className="inline-block border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/90 px-5 py-2 text-[var(--color-paper)]"
+            >
+              入朝
+            </Link>
+          </>
+        ) : (
+          <>
+            <p className="text-sm">还没有朝代。开一朝，从嘉靖元年正月上旬开始。</p>
+            <Link
+              href="/saves"
+              className="inline-block border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/90 px-5 py-2 text-[var(--color-paper)]"
+            >
+              新开一朝
+            </Link>
+          </>
+        )}
       </section>
 
       <footer className="mt-10 flex items-center justify-between text-sm text-[var(--color-ink-soft)]">
         <span>当前身份：{user.displayName}</span>
         <form action={logout}>
-          <button
-            type="submit"
-            className="rounded-sm border border-[var(--color-ink-soft)]/40 px-3 py-1 transition-colors hover:border-[var(--color-cinnabar)] hover:text-[var(--color-cinnabar)]"
-          >
+          <button type="submit" className="hover:text-[var(--color-cinnabar)]">
             退出
           </button>
         </form>
