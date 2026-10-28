@@ -3,9 +3,16 @@ import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ db: null as unknown, meta: vi.fn() }));
+const state = vi.hoisted(() => ({ db: null as unknown, user: null as { id: string } | null, meta: vi.fn() }));
 vi.mock("@/db", () => ({ getDb: () => state.db }));
+vi.mock("@/auth/current-user", () => ({ getCurrentUser: async () => state.user }));
 vi.mock("@/ai/meta", () => ({ fetchEngineMeta: state.meta }));
+import { GET as orgGet } from "@/app/api/saves/[id]/organization/route";
+import { GET as charGet } from "@/app/api/saves/[id]/characters/[characterId]/route";
+import { departmentUnits } from "@/lib/org/view";
+import { roleGroup } from "@/lib/org/groups";
+import { seedOrgExt } from "@/lib/org/seed";
+import { readCharacter } from "@/lib/org/load";
 import { loadOrgView } from "@/app/court/[saveId]/data";
 import { appUser, save, saveFile, worldState } from "@/db/schema";
 import * as schema from "@/db/schema";
@@ -26,7 +33,7 @@ beforeAll(async () => {
   id = row!.id;
 }, 30000);
 afterAll(async () => { await client.close(); });
-beforeEach(() => { state.meta.mockReset(); });
+beforeEach(() => { state.meta.mockReset(); state.user = { id: owner }; });
 
 async function world(value: object) {
   await db.transaction((tx) => writeDir(tx, id, {
@@ -64,4 +71,57 @@ it("缺名册使用引擎完整归属，浏览前后文件/版本/世界投影�
   expect(data!.view.units.map((u) => u.name)).toEqual(["后宫", "总会"]);
   const after = { files: await db.select().from(saveFile), saves: await db.select().from(save), worlds: await db.select().from(worldState) };
   expect(after).toEqual(before);
+});
+
+it("启用后全部兼任和空部门保留稳定引用，兼容主职投影不替代界面权威", async () => {
+  const roster = [
+    { name: "贵妃%本人", post: "贵妃", org: "后宫", fac: "neiwan" },
+    { name: "贵妃%本人", post: "总裁", org: "总会", fac: "neiwan", fen: "总裁", primary: true },
+  ];
+  const { ext } = seedOrgExt(id, roster);
+  ext.units.push({ id: "empty-unit", name: "尚膳监", kind: "inner", parentId: null, status: "active" });
+  await world({ roster: [roster[1]], org_ext: ext });
+  const before = { files: await db.select().from(saveFile), saves: await db.select().from(save), worlds: await db.select().from(worldState) };
+  const page = await loadOrgView(id, owner);
+  expect(page!.view.members.get("贵妃%本人")).toHaveLength(2);
+  expect(page!.view.units.find((u) => u.id === "empty-unit")?.headcount).toBe(0);
+  expect(page!.view.members.get("贵妃%本人")!.every((m) => m.characterId === ext.characters[0]!.id)).toBe(true);
+  const org = await orgGet(new Request("http://local.invalid"), { params: Promise.resolve({ id }) });
+  const body = await org.json();
+  expect(body.data.characters[0].id).toBe(ext.characters[0]!.id);
+  expect(body.data.appointments).toHaveLength(2);
+  expect(body.data.units.find((u: { id: string }) => u.id === "empty-unit")).toBeTruthy();
+  const route = await charGet(new Request("http://local.invalid"), { params: Promise.resolve({ id, characterId: "贵妃%本人" }) });
+  expect(route.status).toBe(200);
+  expect((await route.json()).data.posts).toHaveLength(2);
+  expect((await readCharacter(id, owner, ext.characters[0]!.id))?.rows).toHaveLength(2);
+  expect(state.meta).not.toHaveBeenCalled();
+  expect({ files: await db.select().from(saveFile), saves: await db.select().from(save), worlds: await db.select().from(worldState) }).toEqual(before);
+});
+
+it("接口拒绝未知版本/坏结构，不静默退旧名册，也不写档", async () => {
+  await world({ roster: [], org_ext: { schemaVersion: 999 } });
+  const response = await orgGet(new Request("http://local.invalid"), { params: Promise.resolve({ id }) });
+  expect(response.status).toBe(409);
+  expect((await response.json()).ok).toBe(false);
+});
+
+it("组织及人物接口拒绝跨用户访问，未登录返回401", async () => {
+  state.user = { id: other };
+  const response = await orgGet(new Request("http://local.invalid"), { params: Promise.resolve({ id }) });
+  expect(response.status).toBe(404);
+  const character = await charGet(new Request("http://local.invalid"), { params: Promise.resolve({ id, characterId: "任意" }) });
+  expect(character.status).toBe(404);
+  state.user = null;
+  expect((await orgGet(new Request("http://local.invalid"), { params: Promise.resolve({ id }) })).status).toBe(401);
+});
+
+it("技术映射后的朝廷旧岗位仍可按部门浏览并区分内廷", async () => {
+  const roster = [{ name: "甲", post: "司礼监", org: "朝廷", fac: "silijian" }, { name: "乙", post: "户部", org: "朝廷", fac: "neige" }];
+  await world({ roster, org_ext: seedOrgExt(id, roster).ext });
+  const page = await loadOrgView(id, owner);
+  const units = departmentUnits(page!.view);
+  expect(units.find((u) => u.name === "司礼监")).toBeTruthy();
+  expect(roleGroup(units.find((u) => u.name === "司礼监")!)).toBe("内廷");
+  expect(roleGroup(units.find((u) => u.name === "户部")!)).toBe("朝廷");
 });

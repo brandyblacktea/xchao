@@ -3,6 +3,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { getDb, type Db } from "@/db";
 import { idempotency, save } from "@/db/schema";
 
+import { orgWriteBlocked } from "@/lib/org/write-guard";
+
 import { callEngine, type EngineResult } from "./client";
 import { dirToPayload, loadDir, payloadToDir, sha256, writeDir } from "./dir";
 
@@ -74,6 +76,10 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
 
     if (persisted) {
       const after = mergeBackups(before, payloadToDir(result.files!));
+      if (orgWriteBlocked(before["world.json"], after["world.json"])) {
+        return { code: 3, stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，任职/职权变更须通过后续受控流程" }),
+          stderr: "", ms: result.ms, version: row.version, persisted: false };
+      }
       await writeDir(tx, opts.saveId, after);
       const autoOn = worldAutoOn(after["world.json"]);
       await tx

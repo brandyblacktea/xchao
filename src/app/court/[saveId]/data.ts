@@ -3,8 +3,8 @@ import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { eventLog, save, worldState } from "@/db/schema";
 import { loadDir } from "@/engine-client/dir";
-import { buildOrgView, type OrgView, type RosterRow } from "@/lib/org/view";
-import { fetchEngineMeta } from "@/ai/meta";
+import type { OrgView } from "@/lib/org/view";
+import { readOrg } from "@/lib/org/load";
 
 /**
  * 朝堂主界面的数据装配（SPEC §4.2）。
@@ -193,37 +193,6 @@ export async function loadOrgView(saveId: string, userId: string): Promise<{
   view: OrgView;
   save: SaveBrief;
 } | null> {
-  const db = getDb();
-  const [row] = await db
-    .select()
-    .from(save)
-    .where(and(eq(save.id, saveId), eq(save.userId, userId)))
-    .limit(1);
-  if (!row) return null;
-
-  const dir = await loadDir(db, saveId);
-  const raw = dir["world.json"];
-  if (!raw) return null;
-  const w = JSON.parse(raw.toString("utf8")) as Record<string, any>;
-
-  const roster = (w["roster"] as RosterRow[] | undefined) ?? null;
-  // 有存档名册（包括空名册）就直接展示，不因引擎暂时不可用而阻断浏览。
-  const meta = roster === null ? await fetchEngineMeta() : null;
-  const fallback: Record<string, [string, string]> = Object.fromEntries(
-    Object.entries(meta?.roster ?? {}).map(([name, post]) => [
-      name, [post, meta?.rosterFacs?.[name] ?? ""] as [string, string],
-    ]),
-  );
-  const view = buildOrgView(roster, fallback, (w["roster_gone"] as string[]) ?? [], meta?.rosterDefaults);
-
-  return {
-    view,
-    save: {
-      id: row.id,
-      name: row.name,
-      turn: Number(w["turn"] ?? 0),
-      date: String(w["date"] ?? ""),
-      version: row.version,
-    },
-  };
+  const org = await readOrg(saveId, userId);
+  return org ? { view: org.view, save: org.save } : null;
 }

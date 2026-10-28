@@ -50,9 +50,6 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
           <Link href={`/court/${court.save.id}/characters`} className="hover:text-[var(--color-gold)]">
             角色
           </Link>
-          <Link href={`/court/${court.save.id}/harem`} className="hover:text-[var(--color-gold)]">
-            内廷后宫
-          </Link>
           <Link href={`/court/${court.save.id}/annals`} className="hover:text-[var(--color-gold)]">
             起居注
           </Link>
