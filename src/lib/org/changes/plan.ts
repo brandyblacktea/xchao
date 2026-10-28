@@ -212,13 +212,16 @@ export function planHandover(
   });
   if (!check.ok) blockers.push(check.reason);
 
+  // 同一件事若已由交接（转移/待圣裁）给出明确去向，就不要再加一条复核项。
+  const planned = check.ok ? check.plan.map((p) => p.id) : [];
+  const planIds = new Set(planned);
   return {
     leaving,
     affected,
     tasks,
     handoverTo,
     blockers,
-    taskPlan: check.ok ? [...check.plan, ...reviewPlan] : reviewPlan,
+    taskPlan: check.ok ? [...check.plan, ...reviewPlan.filter((p) => !planIds.has(p.id))] : reviewPlan,
   };
 }
 
