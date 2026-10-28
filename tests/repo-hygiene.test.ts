@@ -1,5 +1,5 @@
 import { execSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -65,8 +65,10 @@ describe("已跟踪文件里没有不该入库的东西", () => {
     const big = added
       .map((file) => {
         try {
-          const size = Number(execSync(`wc -c < "${file}"`, { cwd: ROOT, encoding: "utf8" }).trim());
-          return { size, file };
+          // 用 statSync 而不是 shell 里 `wc -c < "$file"`：后者要拼命令字符串，
+          // 文件名一有引号/空格就错位（我第一版就拼出了 `undefined/...` 这种假路径，
+          // 于是测试报了一个不存在的 16MB 文件）。
+          return { size: statSync(path.join(ROOT, file)).size, file };
         } catch {
           return { size: 0, file }; // 已删掉的文件
         }
