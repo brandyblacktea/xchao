@@ -1,17 +1,17 @@
 import { createHash } from "node:crypto";
 
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, or, sql } from "drizzle-orm";
 
 import { getDb, type Db } from "@/db";
-import { conversation, message, npcCard } from "@/db/schema";
+import { conversation, message } from "@/db/schema";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { hasRoute as realHasRoute, runTask as realRunTask } from "@/ai/runTask";
+import { loadNpcPersona } from "@/lib/chat/persona";
 import { readCharacter } from "@/lib/org/load";
 import {
   buildNpcChatPrompt,
   type NpcChatContext,
   type NpcChatHistoryItem,
-  type NpcChatPersona,
   type NpcChatPost,
   type NpcChatPower,
 } from "@/prompts/npc-chat";
@@ -485,7 +485,7 @@ export async function sendPlayerMessage(
         userId: input.userId,
         saveId: input.saveId,
         role: "character",
-        characterId: row.characterId,
+        characterId: row.characterId ?? profile.key,
         body: "",
         seq: replySeq,
         summonNo: row.summonNo,
@@ -810,13 +810,16 @@ function assembleView(
   const used = messages.filter(
     (m) => m.role === "player" && m.summonNo === conv.summonNo,
   ).length;
+  // 这个视图只服务 direct；数据库检查保证 direct 两列非空，这里留兜底给旧数据。
+  const characterId = conv.characterId ?? "";
+  const characterName = conv.characterName ?? "";
   return {
     conversation: {
       id: conv.id,
       saveId: conv.saveId,
       kind: conv.kind,
-      characterId: conv.characterId,
-      characterName: conv.characterName,
+      characterId,
+      characterName,
       status: conv.status,
       summonNo: conv.summonNo,
       version: conv.version,
@@ -824,9 +827,9 @@ function assembleView(
       updatedAt: conv.updatedAt.toISOString(),
     },
     character: {
-      key: conv.characterId,
-      characterId: profile?.stableCharacterId ?? (conv.characterId.startsWith("legacy:") ? null : conv.characterId),
-      name: conv.characterName,
+      key: characterId,
+      characterId: profile?.stableCharacterId ?? (characterId.startsWith("legacy:") ? null : characterId),
+      name: characterName,
       turn: profile?.turn ?? 0,
       posts: profile?.posts ?? [],
     },
@@ -883,34 +886,6 @@ async function loadHistory(
   return rows.reverse();
 }
 
-async function loadPersona(db: Db, saveId: string, name: string): Promise<NpcChatPersona> {
-  const [saveCard] = await db
-    .select()
-    .from(npcCard)
-    .where(and(eq(npcCard.saveId, saveId), eq(npcCard.name, name)))
-    .limit(1);
-  const [globalCard] = saveCard
-    ? []
-    : await db
-        .select()
-        .from(npcCard)
-        .where(and(isNull(npcCard.saveId), eq(npcCard.name, name)))
-        .limit(1);
-  const card = saveCard ?? globalCard;
-  return {
-    name,
-    persona: card?.persona ?? null,
-    voice: card?.voice ?? null,
-    selfRef: card?.selfRef ?? null,
-    examples: parseExamples(card?.examples),
-  };
-}
-
-function parseExamples(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
-}
-
 /** 玩家消息载荷指纹：只取规范化正文，UI 杂物不影响同键重试。 */
 function chatFingerprint(text: string): string {
   return createHash("sha256").update(JSON.stringify({ text })).digest("hex").slice(0, 32);
@@ -953,7 +928,7 @@ async function generateReply(
   }));
 
   try {
-    const persona = await loadPersona(getDb(), profile.saveId, profile.name);
+    const persona = await loadNpcPersona(getDb(), profile.saveId, profile.name);
     const ctx: NpcChatContext = {
       persona,
       posts: profile.posts,

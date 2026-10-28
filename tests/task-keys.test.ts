@@ -27,6 +27,10 @@ describe("TASK_KEYS", () => {
     expect("npc_chat").not.toBe("npc_reply");
   });
 
+  it("包含会议纪要 meeting_summary（P2-2 已接调用方）", () => {
+    expect(TASK_KEYS).toContain("meeting_summary");
+  });
+
   it("原有的三个任务键没被改动", () => {
     for (const k of ["parse", "report", "open_parse"]) {
       expect(TASK_KEYS).toContain(k);
@@ -39,5 +43,7 @@ describe("TASK_KEYS", () => {
     for (const k of ["edict_draft", "story_interpret", "portrait_state", "npc_zou", "piao", "pihong"]) {
       expect(TASK_KEYS).not.toContain(k);
     }
+    // meeting_summary 已有真实调用方（src/lib/meeting/service.ts），与上面这些不同。
+    expect(TASK_KEYS).toContain("meeting_summary");
   });
 });

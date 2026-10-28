@@ -1,0 +1,183 @@
+import {
+  formatNpcPower,
+  type NpcChatPersona,
+  type NpcChatPost,
+  type NpcChatPower,
+} from "./npc-chat";
+
+/**
+ * 会议发言与纪要的提示词模板（P2-2，SPEC §4.13／§5.7）。
+ *
+ * 两条边界：
+ * 1. 会议上下文只含**会议可见材料**：主题、议题、参会人与本场已有发言。
+ *    私聊内容、私密记忆不进来。
+ * 2. 发言是意见，不是命令；纪要与决议候选都不得写成已执行、已拨款、已任免。
+ */
+
+export interface MeetingVisibleSpeech {
+  /** 消息 ID，纪要要能追溯到这里 */
+  messageId: string;
+  roundNo: number;
+  speaker: string;
+  body: string;
+}
+
+export interface MeetingSpeechContext {
+  persona: NpcChatPersona;
+  posts: NpcChatPost[];
+  powers: NpcChatPower[];
+  unconfigured?: string[];
+  conflicts?: string[];
+  topic: string;
+  agenda?: string | null;
+  participants: { name: string; post?: string | null }[];
+  history: MeetingVisibleSpeech[];
+  roundNo: number;
+  date?: string | null;
+  turn?: number | null;
+}
+
+export interface MeetingSummaryContext {
+  topic: string;
+  agenda?: string | null;
+  participants: { name: string; post?: string | null }[];
+  speeches: MeetingVisibleSpeech[];
+}
+
+function identityLines(ctx: MeetingSpeechContext): string[] {
+  const lines: string[] = ["【当前身份】"];
+  if (ctx.posts.length === 0) {
+    lines.push("- 当前没有在任岗位（可能已去职）；历史身份保留，可明确说明身份变化。");
+  } else {
+    for (const post of ctx.posts) {
+      const parts = [`${post.org} · ${post.post}`];
+      if (post.fen) parts.push(`分管 ${post.fen}`);
+      if (post.duty) parts.push(`职掌 ${post.duty}`);
+      if (post.gone) parts.push("已去职");
+      lines.push(`- ${parts.join("；")}`);
+    }
+  }
+  lines.push("【现行有效职权】");
+  if (ctx.powers.length === 0) {
+    lines.push("- 现有权限派生没有给出已确认可用的授权；不得自行声称有权办事。");
+  } else {
+    for (const power of ctx.powers) lines.push(formatNpcPower(power));
+  }
+  const caveats = [...(ctx.unconfigured ?? []), ...(ctx.conflicts ?? [])];
+  if (caveats.length > 0) {
+    lines.push("【待核验事项】");
+    for (const caveat of caveats) lines.push(`- ${caveat}`);
+  }
+  return lines;
+}
+
+/** system：会议发言的人设、口吻与边界。 */
+export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
+  const p = ctx.persona;
+  const lines = [
+    `你在参加X朝的一次会议，皇帝主持。你只以角色「${p.name}」的身份说话。`,
+  ];
+  if (p.persona?.trim()) lines.push(`人设：${p.persona.trim()}`);
+  else lines.push("人设：角色卡未提供；不要自行补写身世、年龄或未记载的关系。");
+  if (p.voice?.trim()) lines.push(`口吻：${p.voice.trim()}`);
+  lines.push(`称谓：对皇上称「${p.selfRef?.trim() || "臣"}」。`);
+  if (ctx.date || ctx.turn !== undefined) {
+    lines.push(
+      `游戏内时间：${ctx.date?.trim() || "（未记日期）"}${
+        ctx.turn !== undefined && ctx.turn !== null ? `，第 ${ctx.turn} 回合` : ""
+      }。`,
+    );
+  }
+  lines.push(
+    "会议规则：",
+    "1. 只就会议主题与议题发言，不把私聊、私密记忆或场外消息带进来。",
+    "2. 不得替皇上决定，不得代表其他参会者拍板，不得宣称已经执行。",
+    "3. 建议、分歧、待办都只是意见；不得写成已拨款、已任免、已调兵、已结案或已推进一旬。",
+    "4. 不得引入上下文没有的新数字、日期、钱粮、兵力或进度；确需引用时只照抄原文。",
+    "5. 内容雅正，可含蓄暧昧，不得露骨；只用游戏内时日。",
+    "6. 只输出这一次发言的台词，不输出 JSON、纪要、系统说明或括号旁白。",
+  );
+  return lines.join("\n");
+}
+
+/** user：会议可见材料与已有发言。 */
+export function meetingSpeechUser(ctx: MeetingSpeechContext): string {
+  const p = ctx.persona;
+  const lines: string[] = [
+    "【会议主题】",
+    ctx.topic,
+    "【会议议题】",
+    ctx.agenda?.trim() || "（未另列议题）",
+    "【参会人】",
+    ...ctx.participants.map((participant) =>
+      participant.post ? `- ${participant.name}（${participant.post}）` : `- ${participant.name}`,
+    ),
+    ...identityLines(ctx),
+    "【本场会议已有发言（仅会议可见）】",
+  ];
+  if (ctx.history.length === 0) {
+    lines.push("（尚无发言）");
+  } else {
+    for (const speech of ctx.history) {
+      lines.push(`[${speech.messageId} · 第${speech.roundNo}轮] ${speech.speaker}：${speech.body}`);
+    }
+  }
+  lines.push(
+    `【此刻】轮到你在第 ${ctx.roundNo} 轮发言。请直接以${p.name}的口吻说这一句，只输出台词。`,
+  );
+  return lines.join("\n");
+}
+
+export function buildMeetingSpeechPrompt(ctx: MeetingSpeechContext): { system: string; user: string } {
+  return { system: meetingSpeechSystem(ctx), user: meetingSpeechUser(ctx) };
+}
+
+/** 纪要 system：严格 JSON，意见/分歧/待办/候选分开。 */
+export const MEETING_SUMMARY_SYS =
+  "你是X朝会议记录的书记官。只根据给定的会议可见材料整理纪要，严格只输出一个JSON对象，不输出任何别的字。";
+
+/** 纪要 user：附来源发言 ID，要求候选可追溯。 */
+export function meetingSummaryUser(ctx: MeetingSummaryContext): string {
+  const lines: string[] = [
+    `【会议主题】${ctx.topic}`,
+    `【会议议题】${ctx.agenda?.trim() || "（未另列议题）"}`,
+    "【参会人】",
+    ...ctx.participants.map((participant) =>
+      participant.post ? `- ${participant.name}（${participant.post}）` : `- ${participant.name}`,
+    ),
+    "【本场发言（唯一事实来源；sourceMessageIds 只能填这些 ID）】",
+    ...ctx.speeches.map(
+      (speech) =>
+        `[${speech.messageId} · 第${speech.roundNo}轮] ${speech.speaker}：${speech.body}`,
+    ),
+    "【输出格式】严格 JSON：",
+    JSON.stringify(
+      {
+        opinions: [{ text: "某人的意见", speaker: "姓名", sourceMessageIds: ["消息ID"] }],
+        disagreements: [{ text: "分歧点", topic: "分歧主题", sourceMessageIds: ["消息ID"] }],
+        todos: [{ text: "待办", owner: "姓名或待定", sourceMessageIds: ["消息ID"] }],
+        candidates: [
+          {
+            id: "cand_1",
+            title: "候选标题",
+            body: "候选正文",
+            sourceMessageIds: ["消息ID"],
+          },
+        ],
+      },
+      null,
+      1,
+    ),
+    "要求：",
+    "1. opinions、disagreements、todos、candidates 必须分开列；没有就给空数组。",
+    "2. 每条尽量带 sourceMessageIds，且只能使用上面出现过的消息 ID；候选必须至少有一个来源。",
+    "3. 候选只是**决议候选**，不是已执行命令；不得写“已拨款/已任免/已调兵/已办成”。",
+    "4. 不得引入发言里没有的新数字、日期、钱粮、兵力或进度。",
+    "5. 不改写发言原意；不确定的内容留空，不要猜。",
+  ];
+  return lines.join("\n");
+}
+
+export function buildMeetingSummaryPrompt(ctx: MeetingSummaryContext): { system: string; user: string } {
+  return { system: MEETING_SUMMARY_SYS, user: meetingSummaryUser(ctx) };
+}

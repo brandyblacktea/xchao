@@ -8,10 +8,10 @@ import { CharactersView } from "./characters-view";
 import { OrgPanel } from "./org-panel";
 
 /**
- * 角色页（SPEC §4.12，P1a 骨架）。
+ * 角色页（SPEC §4.12）。
  *
- * 左栏按部门列成员，主区看任职、在职状态并进入单聊（P2-1）。
- * 立绘/会议在后续阶段，拟旨流转在 P3。
+ * 左栏按部门列成员与会议历史，主区看任职、进入单聊（P2-1）或会议（P2-2）。
+ * 参会者立绘栏（R15）与拟旨流转留后续阶段。
  *
  * 访问控制：`loadOrgView` 按 `userId` 过滤，跨用户拿不到别人的档。
  */

@@ -32,12 +32,20 @@ import { recordUsage } from "./usage";
  * - `npc_chat`：玩家与角色**聊天**（P0 做配置，P2-1 已接真实单聊调用）。
  * - `npc_reply`：角色**回奏**。与聊天是两回事——回奏是剧情事件里的应答，
  *   聊天是玩家主动找某人说话。两者必须能分别选模型，界面上也要分开标注。
+ * - `meeting_summary`：会议发言整理成可追溯纪要与决议候选（P2-2）。
  *
  * 其余 taskKey（`edict_draft`／`story_interpret`／`portrait_state`／`npc_zou`／
  * `piao`／`pihong`／`memory_summarize`／`roster_compile`）在 SPEC 表里，
  * 但还没有调用方，留到对应期再加——不把「留表」当作可用。
  */
-export const TASK_KEYS = ["parse", "report", "open_parse", "npc_chat", "npc_reply"] as const;
+export const TASK_KEYS = [
+  "parse",
+  "report",
+  "open_parse",
+  "npc_chat",
+  "npc_reply",
+  "meeting_summary",
+] as const;
 export type TaskKey = (typeof TASK_KEYS)[number];
 
 export interface TaskInput {

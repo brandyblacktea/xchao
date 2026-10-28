@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   FAC_CN, departmentUnits, filterUnits, memberNames, membersOf, unitKey,
   type MemberView, type OrgUnit, type OrgView,
@@ -8,16 +8,43 @@ import {
 
 import type { CharacterAuthority } from "@/lib/org/authority";
 import { ChatPanel } from "./chat-panel";
+import { MeetingCreatePanel } from "./meeting-create";
+import { MeetingPanel } from "./meeting-panel";
+import type { MeetingData, MeetingOption } from "./meeting-types";
 import { ROLE_GROUPS, isRoleGroup, roleGroup, type RoleGroup } from "@/lib/org/groups";
 
-/** 组织浏览与单聊；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
+/** 组织浏览、单聊与会议；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
 export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgView; initialGroup?: string; saveId: string }) {
   const [category, setCategory] = useState<RoleGroup>(isRoleGroup(initialGroup) ? initialGroup : "全部");
   const [query, setQuery] = useState(isRoleGroup(initialGroup) ? "" : initialGroup);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [selected, setSelected] = useState<{ name: string; group: string } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [meetingId, setMeetingId] = useState<string | null>(null);
+  const [creatingMeeting, setCreatingMeeting] = useState(false);
+  const [meetings, setMeetings] = useState<MeetingData[]>([]);
+  const [meetingListError, setMeetingListError] = useState<string | null>(null);
   const departments = useMemo(() => departmentUnits(view), [view]);
+  const meetingOptions = useMemo(() => buildMeetingOptions(view), [view]);
+
+  const refreshMeetings = useCallback(async () => {
+    try {
+      const response = await fetch(`/api/saves/${saveId}/meetings`);
+      const body = (await response.json()) as { ok: boolean; data?: MeetingData[]; error?: string };
+      if (!body.ok || !body.data) {
+        setMeetingListError(body.error ?? "读取会议历史失败");
+        return;
+      }
+      setMeetings(body.data);
+      setMeetingListError(null);
+    } catch (error) {
+      setMeetingListError(error instanceof Error ? error.message : String(error));
+    }
+  }, [saveId]);
+
+  useEffect(() => {
+    void refreshMeetings();
+  }, [refreshMeetings]);
   const units = useMemo(() => filterUnits({ ...view,
     units: departments.filter((unit) => category === "全部" || roleGroup(unit) === category),
   }, query), [view, departments, category, query]);
@@ -31,7 +58,30 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
     const current = selected && departments.find((unit) =>
       (next === "全部" || roleGroup(unit) === next) && memberNames(unit).includes(selected.name));
     setSelected(current && selected ? { name: selected.name, group: unitKey(current) } : null);
+    setMeetingId(null);
+    setCreatingMeeting(false);
     setSidebarOpen(true);
+  }
+
+  function chooseMember(name: string, group: string): void {
+    setSelected({ name, group });
+    setMeetingId(null);
+    setCreatingMeeting(false);
+    setSidebarOpen(false);
+  }
+
+  function chooseMeeting(id: string): void {
+    setMeetingId(id);
+    setSelected(null);
+    setCreatingMeeting(false);
+    setSidebarOpen(false);
+  }
+
+  function openMeetingCreate(): void {
+    setCreatingMeeting(true);
+    setMeetingId(null);
+    setSelected(null);
+    setSidebarOpen(false);
   }
 
   function toggle(key: string): void {
@@ -71,18 +121,55 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
             <li key={unitKey(unit)}>
               <DepartmentGroup unit={unit} collapsed={!query.trim() && collapsed.has(unitKey(unit))}
                 onToggle={() => toggle(unitKey(unit))} selected={selected} view={view}
-                onSelect={(name) => { setSelected({ name, group: unitKey(unit) }); setSidebarOpen(false); }} />
+                onSelect={(name) => chooseMember(name, unitKey(unit))} />
             </li>
           ))}
           {units.length === 0 && <li className="py-3 text-sm text-[var(--color-ink-soft)]">没有匹配的部门或人物。</li>}
         </ul>
+        <div className="mt-5 border-t border-[var(--color-gold)]/25 pt-3">
+          <button type="button" onClick={openMeetingCreate}
+            className="w-full border border-[var(--color-gold)] px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
+            召开会议
+          </button>
+          <h3 className="mt-4 text-xs font-medium tracking-widest text-[var(--color-ink-soft)]">会议历史</h3>
+          {meetingListError && <p className="mt-1 text-xs text-[var(--color-cinnabar)]">{meetingListError}</p>}
+          {meetings.length === 0 ? (
+            <p className="mt-2 text-xs text-[var(--color-ink-soft)]">尚无会议。</p>
+          ) : (
+            <ul className="mt-2 space-y-1">
+              {meetings.map((meeting) => (
+                <li key={meeting.meeting.id}>
+                  <button type="button" onClick={() => chooseMeeting(meeting.meeting.id)}
+                    aria-pressed={meetingId === meeting.meeting.id}
+                    className={`w-full px-2 py-1 text-left text-sm ${meetingId === meeting.meeting.id ? "bg-[var(--color-gold)]/10 text-[var(--color-gold)]" : "hover:text-[var(--color-gold)]"}`}>
+                    <span className="block truncate">{meeting.meeting.title}</span>
+                    <span className="block text-xs text-[var(--color-ink-soft)]">
+                      {MEETING_STATUS_CN[meeting.meeting.status] ?? meeting.meeting.status} · 参会 {meeting.participants.length} · 第 {meeting.currentRound?.roundNo ?? 0} 轮
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </aside>
       <section aria-label="角色详情" className="min-w-0">
-        {member ? <>
+        {creatingMeeting ? (
+          <MeetingCreatePanel saveId={saveId} options={meetingOptions}
+            onCreated={(created) => {
+              setCreatingMeeting(false);
+              setMeetingId(created.meeting.id);
+              setMeetings((prev) => [...prev.filter((m) => m.meeting.id !== created.meeting.id), created]);
+            }}
+            onCancel={() => setCreatingMeeting(false)} />
+        ) : meetingId ? (
+          <MeetingPanel key={meetingId} saveId={saveId} meetingId={meetingId}
+            onChanged={() => void refreshMeetings()} />
+        ) : member ? <>
           <MemberCard member={member} allPosts={allPosts} authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} />
           <ChatPanel saveId={saveId} characterId={member.characterId} name={member.name} post={member.post} />
         </> : (
-          <p className="text-sm text-[var(--color-ink-soft)]">请选择一位角色查看任职并开始单聊。会议与立绘在后续阶段开放。</p>
+          <p className="text-sm text-[var(--color-ink-soft)]">请选择一位角色开始单聊，或在左栏召开会议。</p>
         )}
       </section>
     </div>
@@ -154,3 +241,27 @@ function MemberCard({ member, allPosts, authority, unitNames }: { member: Member
     <p className="mt-2 text-sm text-[var(--color-ink-soft)]">同一人物兼任多个部门仍进入同一个会话；立绘与会议在后续阶段开放。</p>
   </div>;
 }
+
+/** 从只读组织视图抽出「一人一行」的参会人选项，兼任多职合并展示。 */
+function buildMeetingOptions(view: OrgView): MeetingOption[] {
+  const byKey = new Map<string, MeetingOption>();
+  for (const [name, rows] of view.members) {
+    for (const row of rows) {
+      if (row.gone) continue;
+      const key = row.characterId ?? name;
+      const option = byKey.get(key) ?? { key, name, posts: [] };
+      const label = `${row.org} · ${row.post}`;
+      if (!option.posts.includes(label)) option.posts.push(label);
+      byKey.set(key, option);
+    }
+  }
+  return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
+}
+
+const MEETING_STATUS_CN: Record<string, string> = {
+  active: "进行中",
+  paused: "已暂停",
+  ended: "已结束",
+  canceled: "已取消",
+  closed: "已关闭",
+};

@@ -75,6 +75,17 @@ describe("角色选模的保存读取与调用", () => {
     expect(fetchMock.mock.calls[0]![0]).toBe("https://c.invalid/v1/chat/completions");
   });
 
+  it("会议纪要可选主/备用模型并保存读取（meeting_summary）", async () => {
+    vi.stubEnv("APP_SECRET", "当前测试密钥");
+    await post({ op: "route", taskKeys: ["meeting_summary"], primaryModelId: models[0], fallbackModelId: models[1] });
+    const body = await (await GET()).json();
+    const route = body.data.routes.find((r: { taskKey: string }) => r.taskKey === "meeting_summary");
+    expect(body.data.taskKeys).toContain("meeting_summary");
+    expect(route.primaryModelId).toBe(models[0]);
+    expect(route.fallbackModelId).toBe(models[1]);
+    expect(await hasRoute("meeting_summary")).toBe(true);
+  });
+
   it("显式清空备用时才删除备用配置", async () => {
     await post({ op: "route", taskKeys: ["npc_chat"], fallbackModelId: null });
     const body = await (await GET()).json();
