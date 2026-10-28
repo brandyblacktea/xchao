@@ -76,8 +76,203 @@ def _engine_env() -> dict:
     return env
 
 
+def text_op(payload: dict) -> dict:
+    """不调模型的纯文本 op：`normalize` 与 `numbers_in`（W3）。
+
+    为什么留在这里、不在 TS 里另写一份（工单 §1.1）：`openedict.py:205,221` 的
+    `_amt()` / `_amt_in_edict()` 直接 `import play` 用 `play.normalize` 与
+    `play.numbers_in` 来判「模型给的数额见不见于原旨」。若 TS 另写一份，两边对同一句
+    原旨的规范化结果可能不同，**开放旨意的缓存键就对不上了**——同一句话在
+    「TS 算出的键」与「Python 算出的键」下落进两个缓存槽，重下会重复扣钱。
+
+    所以 TS 侧一律调这个 op。它只读文本、不读档、不起子进程、不碰模型。
+
+        {"text_op": "normalize", "args": ["朕欲开海禁，许浙闽通商。"]}
+        → {"code": 0, "result": ["开海许浙闽通商"], "ms": 3}
+
+        {"text_op": "numbers_in", "args": ["拨银三十万两"]}
+        → {"code": 0, "result": [[30.0]], "ms": 1}
+
+    `play.py` 是**惰性导入**的（模块头注明「旧命令永不触及本模块与模型」），
+    这里显式导入它只用到两个纯函数，不触发任何模型调用。
+    """
+    started = time.time()
+    name = payload.get("text_op")
+    args = payload.get("args") or []
+    if name not in ("normalize", "numbers_in"):
+        return {"code": 2, "stderr": "未知的 text_op：%r（只认 normalize / numbers_in）" % (name,),
+                "result": None, "ms": 0}
+    if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+        return {"code": 2, "stderr": "args 必须是字符串数组", "result": None, "ms": 0}
+
+    sys.path.insert(0, APP_DIR)
+    try:
+        import play  # noqa: PLC0415  只用纯文本函数，不调模型
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "导入 play.py 失败：%r" % (exc,), "result": None,
+                "ms": int((time.time() - started) * 1000)}
+
+    try:
+        if name == "normalize":
+            result = [play.normalize(x) for x in args]
+        else:
+            # set 不是 JSON 类型，排好序交出去，便于逐字节对拍
+            result = [sorted(play.numbers_in(x)) for x in args]
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "text_op 失败：%r" % (exc,), "result": None,
+                "ms": int((time.time() - started) * 1000)}
+    return {"code": 0, "stderr": "", "result": result, "ms": int((time.time() - started) * 1000)}
+
+
+def meta_op(payload: dict) -> dict:
+    """规则元数据（W3 提示词与校验要用）。
+
+    为什么要由引擎吐、而不在 TS 里抄一份：`ACT_ARGS` / `EDICTS` / `PROVS` / 名册
+    都是**规则数据**，会随引擎迭代。抄进 TS 就等于给同一份规则留了两个源，
+    迟早对不上（W3 的提示词里连「哪些类别可用哪些参数」都是从这里推出来的）。
+
+        {"meta_op": true}
+        → {"code": 0, "meta": {actArgs, edicts, types, provs, roster, duty, policies}, "ms": 2}
+
+    这是纯读操作：不读档、不写档、不起子进程、不调模型。
+    """
+    started = time.time()
+    sys.path.insert(0, APP_DIR)
+    try:
+        import sim  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "导入 sim.py 失败：%r" % (exc,), "meta": None, "ms": 0}
+
+    act_args = []
+    for flags, kw, used in sim.ACT_ARGS:
+        flag = flags[0][2:]                       # 提示词里用旗标名（如 on-done）
+        name = flag.replace("-", "_")             # 校验时按 dest 名匹配（如 on_done）
+        item = {"name": name, "flag": flag, "used": sorted(used) if used else []}
+        if kw.get("help"):
+            item["help"] = kw["help"]
+        act_args.append(item)
+
+    edicts = [{"name": e["name"], "doc": e.get("doc", "")} for e in sim.EDICTS if e["cat"] == "旨意"]
+    policies = [
+        {"name": e["name"], "provs": list(e.get("provs") or []), "rng": list(e.get("rng") or [0, 0]),
+         "turns": e.get("turns", 0), "doc": e.get("doc", "")}
+        for e in sim.EDICTS if e["cat"] == "政令"
+    ]
+    roster = {n: v[0] for n, v in sim.roster_map(None).items()}
+    return {
+        "code": 0,
+        "stderr": "",
+        "meta": {
+            "actArgs": act_args,
+            "edicts": edicts,
+            "types": list(sim.TYPES),
+            "provs": list(sim.PROVS),
+            "roster": roster,
+            "policies": policies,
+        },
+        "ms": int((time.time() - started) * 1000),
+    }
+
+
+def open_op(payload: dict) -> dict:
+    """开放旨意的纯计算：提示词、校验/定价、缓存键（W3）。
+
+    为什么这些不搬去 TS：`openedict.py` 的 `validate` / `cards` / `price` 是**价目表与
+    规矩**本身（档位→数值、守恒折减、6 旬递减、事项上限），搬一份就等于给同一套平衡
+    留了两个源。TS 只负责「调模型、按 hint 重试、把缓存放进存档目录」。
+
+    三条子操作：
+
+        {"open_op": "prompt",    "edict": "…", "hint": "", "world": {...}}
+          → {"sys": OPEN_SYS, "prompt": "…"}
+
+        {"open_op": "check",     "edict": "…", "plan": {...}, "world": {...}}
+          → {"ok": true,  "estimate": {cost, benefit, factor, verdict, dc, dc_parts, pays, …}}
+          → {"ok": false, "error": "此旨只有好处而无任何代价…", "fatal": bool}
+
+        {"open_op": "cache_key", "edict": "…"}
+          → {"key": "a1b2…", "norm": "开海许浙闽通商"}
+
+    **缓存键必须在这里算。** 它用的是 `opennorm.normalize_edict`（不是 `play.normalize`）；
+    TS 若自己规范化，同一句话会算出两个键、落进两个缓存槽，重下就重复扣钱。
+
+    `world` 由调用方直接传（只读）。这些子操作不写档、不起子进程、不调模型。
+    """
+    started = time.time()
+    op = payload.get("open_op")
+    if op not in ("prompt", "check", "cache_key"):
+        return {"code": 2, "stderr": "未知的 open_op：%r（只认 prompt / check / cache_key）" % (op,),
+                "ms": 0}
+
+    sys.path.insert(0, APP_DIR)
+    try:
+        import openedict as om  # noqa: PLC0415
+        import sim  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "导入 openedict/sim 失败：%r" % (exc,), "ms": 0}
+
+    edict = payload.get("edict") or ""
+
+    if op == "cache_key":
+        try:
+            return {"code": 0, "stderr": "", "key": om.cache_key(edict), "norm": om.norm(edict),
+                    "ms": int((time.time() - started) * 1000)}
+        except Exception as exc:  # noqa: BLE001
+            return {"code": 1, "stderr": "算缓存键失败：%r" % (exc,), "ms": 0}
+
+    w = payload.get("world") or {}
+    if not isinstance(w, dict) or "active" not in w:
+        return {"code": 2, "stderr": "world 不合法（至少要含 active）", "ms": 0}
+
+    if op == "prompt":
+        try:
+            return {
+                "code": 0, "stderr": "",
+                "sys": om.OPEN_SYS,
+                "prompt": om.open_prompt(sim, w, edict, payload.get("hint") or ""),
+                "ms": int((time.time() - started) * 1000),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"code": 1, "stderr": "生成开放提示词失败：%r" % (exc,), "ms": 0}
+
+    # check：validate → cards → price，与 play.open_parse 同序
+    plan = payload.get("plan")
+    if not isinstance(plan, dict):
+        return {"code": 2, "stderr": "plan 必须是对象", "ms": 0}
+    try:
+        P = om.validate(sim, w, plan, edict)
+        om.cards(w, P)
+        pr = om.price(sim, w, P)
+    except om.OpenError as exc:
+        msg = str(exc)
+        # 与 play.open_parse 同一条判别：规矩性拒办不再重拆
+        fatal = any(x in msg for x in ("白得之利", "至多", "已在办", "总会账本铁律"))
+        return {"code": 3, "stderr": "", "ok": False, "error": msg, "fatal": fatal,
+                "ms": int((time.time() - started) * 1000)}
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "校验异常：%r" % (exc,), "ms": 0}
+
+    return {
+        "code": 0, "stderr": "", "ok": True,
+        "estimate": {
+            "cost": pr["cost"], "benefit": pr["benefit"], "factor": pr["factor"],
+            "verdict": pr["verdict"], "dc": pr["dc"], "dc_parts": pr["dc_parts"],
+            "pays": pr["pays"], "hurt": pr["hurt"], "repeat": pr.get("repeat", 0),
+        },
+        "projectCount": len(P["projects"]), "decreeCount": len(P["decrees"]),
+        "ms": int((time.time() - started) * 1000),
+    }
+
+
 def run(payload: dict) -> dict:
     """跑一次引擎：目录进 → CLI → 目录出。纯函数，不碰网络与数据库。"""
+    if payload.get("text_op"):
+        return text_op(payload)
+    if payload.get("meta_op"):
+        return meta_op(payload)
+    if payload.get("open_op"):
+        return open_op(payload)
+
     argv = payload.get("argv") or []
     if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
         return {"code": 2, "stdout": "", "stderr": "argv 必须是字符串数组", "files": None, "ms": 0}
@@ -153,7 +348,11 @@ def diag() -> dict:
         numpy_version, numpy_dir, numpy_bytes = "ERR:%r" % (exc,), None, 0
 
     engines = ["sim.py", "socsim.py", "auto.py", "shangci.py", "xiangbing.py",
-               "qi.py", "zonghui.py", "openedict.py", "opennorm.py"]
+               "qi.py", "zonghui.py", "openedict.py", "opennorm.py", "play.py"]
+    # play.py 必须在这个清单里、也必须进 vercel.json 的 includeFiles（W3 补）：
+    # `text_op` 直接 import 它，`openedict._amt` 也会 import 它取 normalize。
+    # 少了它，开放旨意一拆到带数额的 spend 就整条报 ModuleNotFoundError，
+    # 而健康检查曾只列前九个、照样报绿——所以这里要显式列上。
     return {
         "python": sys.version.split()[0],
         "numpy": numpy_version,

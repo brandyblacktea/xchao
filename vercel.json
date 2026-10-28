@@ -3,7 +3,7 @@
   "functions": {
     "api/engine/index.py": {
       "maxDuration": 60,
-      "includeFiles": "{sim,auto,shangci,xiangbing,qi,zonghui,openedict,opennorm,socsim}.py"
+      "includeFiles": "{sim,auto,shangci,xiangbing,qi,zonghui,openedict,opennorm,socsim,play}.py"
     }
   }
 }

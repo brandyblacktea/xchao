@@ -11,8 +11,10 @@ out/
 next-env.d.ts
 *.tsbuildinfo
 
-# 本地数据库（PGlite）
-.pglite/
+# 本地数据库（PGlite）。
+# 用 `.pglite*` 而不是 `.pglite/`：验收脚本会按需开 .pglite-w3、.pglite-accept 这类
+# 带后缀的目录，只写 `.pglite/` 会让它们全部漏进仓库（W3 就误提交了 39MB 本地库）。
+.pglite*
 
 # 环境变量：只提交 .env.example
 .env
