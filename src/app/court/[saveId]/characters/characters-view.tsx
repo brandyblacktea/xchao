@@ -391,11 +391,11 @@ function MemberCard({ saveId, member, allPosts, authority, unitNames, portraitVe
   const [portraitCollapsed, setPortraitCollapsed] = useState(false);
   const chatRef = useRef<HTMLDivElement | null>(null);
   return <div>
-    <div className="grid gap-4 lg:grid-cols-[minmax(0,14rem)_minmax(0,1fr)] lg:items-stretch">
+    <div className="grid gap-4 lg:h-[30rem] lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)] lg:items-stretch">
       {/* 立绘栏：桌面与右侧聊天面板**同高同顶**；手机可收起。
           顶部不加标题行——那会让两栏的 top 差 28px（审阅量出来的）。
           「收起立绘」按钮绝对定位到图上方，不占布局高度。 */}
-      <div className={`relative min-w-0 ${portraitCollapsed ? "hidden lg:block" : "block"}`}>
+      <div className={`relative min-w-0 lg:h-full ${portraitCollapsed ? "hidden lg:block" : "block"}`}>
         <div className="flex flex-col gap-1 lg:h-full">
           {/*
             桌面：图片撑满整栏高度（`lg:h-full`），宽度由 2:3 算出 —— 与右侧聊天面板**同顶同高**。
@@ -423,7 +423,7 @@ function MemberCard({ saveId, member, allPosts, authority, unitNames, portraitVe
         </div>
       </div>
       {/* 聊天栏：桌面同高，消息区内部滚动 */}
-      <div ref={chatRef} className="min-w-0">
+      <div ref={chatRef} className="min-w-0 lg:h-full lg:min-h-0">
         {portraitCollapsed && (
           <button type="button" onClick={() => setPortraitCollapsed(false)}
             className="mb-2 text-xs text-[var(--color-gold)] underline lg:hidden">

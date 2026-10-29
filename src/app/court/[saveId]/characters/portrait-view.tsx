@@ -164,7 +164,7 @@ export function PortraitImage({
     setBroken(false);
   }, [currentId]);
 
-  const size = heightDriven ? "h-full" : "w-full";
+  const size = heightDriven ? "h-full w-auto max-w-full" : "w-full";
   // 高度驱动时：`h-full` 定住高度，`aspectRatio` 决定宽度 → 既不拉伸也与聊天面板同高
   const style = { aspectRatio: PORTRAIT_ASPECT_CSS };
 
