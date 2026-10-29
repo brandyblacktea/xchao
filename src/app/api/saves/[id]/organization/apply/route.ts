@@ -17,6 +17,7 @@ import {
   ChangeError,
   applyChanges,
   orderAuthorityOps,
+  orderAuthorityTweaks,
   snapshotAuthority,
   writeAuthorityField,
   type Verdict,
@@ -267,9 +268,20 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
         if (diceOps.length === 1) {
           const only = diceOps[0]!;
+          // 同批的**微调**（不掷骰的 set-authority）必须跟着这一次判定一起写：
+          // 判定只有一次，成行才生效、封驳一个都不写（审阅 R3）。
+          // 顺序按 `orderAuthorityTweaks`：先建路由 lead，再改它的 co/lvl/up。
+          const tweakOps = orderAuthorityTweaks(
+            ops.filter(
+              (o): o is Extract<ChangeOp, { op: "set-authority" }> =>
+                o.op === "set-authority" && o !== only.op,
+            ),
+          );
+          const tweaks = tweakOps.map((o) => ({ field: o.field, value: o.value }));
+          if (tweaks.length > 0) authorityBefore = snapshotAuthority(world);
+
           if (only.cls === "authority-substantive" && only.op.op === "set-authority") {
             // 实质职权：完整结算由引擎 cmd_act 做（DC14、后果、推进、随机事件、日志、备份）
-            authorityBefore = snapshotAuthority(world);
             const settled = await settleFormal({
               files: payloadFiles,
               kind: "authority",
@@ -277,6 +289,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
               actor,
               field: only.op.field,
               value: only.op.value,
+              tweaks,
             });
             if (settled.code !== 0) throw new ChangeError(settled.stderr || "职权结算失败", settled.code);
             if (!settled.world || !settled.files) throw new ChangeError("职权结算没有返回目录");
@@ -296,6 +309,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
               actor,
               target: target.name,
               mode: target.mode,
+              tweaks,
             });
             if (settled.code !== 0) throw new ChangeError(settled.stderr || "任免结算失败", settled.code);
             if (!settled.world || !settled.files) throw new ChangeError("任免结算没有返回目录");

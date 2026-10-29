@@ -310,12 +310,15 @@ describe("应用（apply）：缺名册旧档", () => {
       fac: { 谢昭宁: 3 },
       posts: { 谢昭宁: "旧职" },
     });
+    // 这两行有意用**引擎缺字段时的真实返回**（`sim.roster_map` → `sim.ROSTER`）：
+    // 谢昭宁是「言官」、沈知微是「内廷」。原先这里抄的是 ROSTER_FIX 的更正版，
+    // 于是 mock 与引擎实际语义相反，R1 那个 bug 在测试里看不出来。
     state.meta.mockResolvedValue({
-      roster: { 谢昭宁: "次辅·内阁", 沈知微: "德妃·总会 COO" },
-      rosterFacs: { 谢昭宁: "neige", 沈知微: "neiwan" },
+      roster: { 谢昭宁: "言官", 沈知微: "内廷" },
+      rosterFacs: { 谢昭宁: "duchayuan", 沈知微: "neiwan" },
       rosterDefaults: [
-        { name: "谢昭宁", post: "次辅·内阁", fac: "neige", org: "朝廷", fen: "次辅·内阁", since: 0, by: "ROSTER 常量" },
-        { name: "沈知微", post: "德妃·总会 COO", fac: "neiwan", org: "总会", fen: "COO", since: 0, by: "ROSTER 常量" },
+        { name: "谢昭宁", post: "言官", fac: "duchayuan", org: "朝廷", fen: "言官", since: 0, by: "ROSTER 常量" },
+        { name: "沈知微", post: "内廷", fac: "neiwan", org: "总会", fen: "COO", since: 0, by: "ROSTER 常量" },
       ],
     });
     const res = await applyPost(
@@ -333,6 +336,13 @@ describe("应用（apply）：缺名册旧档", () => {
     expect(w.loy).toEqual({ 谢昭宁: [66, 51] });
     expect(w.fac).toEqual({ 谢昭宁: 3 });
     expect(w.posts).toEqual({ 谢昭宁: "旧职" });
+
+    // R1：启用后每个人的**职务**必须与启用前一致（不是只人数一致）
+    const posts = Object.fromEntries(
+      (w.roster as { name: string; post: string }[]).map((r) => [r.name, r.post]),
+    );
+    expect(posts["谢昭宁"]).toBe("言官");
+    expect(posts["沈知微"]).toBe("内廷");
   });
 });
 
@@ -341,9 +351,87 @@ describe("应用（apply）：缺名册旧档", () => {
  */
 describe("应用（apply）：参数校验", () => {
   const cfgSpec = [
-    { name: "liuzhong_turns", default: 2, min: 1, max: 36, doc: "留中几旬" },
-    { name: "piao_posts", default: ["首辅·内阁"], min: null, max: null, doc: "票拟" },
+    { name: "liuzhong_turns", default: 2, min: 1, max: 36, doc: "留中几旬", type: "int" as const },
+    { name: "piao_posts", default: ["首辅·内阁"], min: null, max: null, doc: "票拟", type: "list" as const },
   ];
+
+  /** 启用一份带「首辅·内阁」在任者的档，供映射类用例使用。 */
+  async function enabledWithCourt(): Promise<number> {
+    await world({
+      roster: [
+        { name: "沈清漪", post: "首辅·内阁", fac: "neige", org: "朝廷", fen: "票拟", since: 0 },
+        { name: "顾惜珠", post: "户部", fac: "neige", org: "朝廷", fen: "户部", since: 0 },
+      ],
+    });
+    state.meta.mockResolvedValue({
+      roster: { 沈清漪: "首辅·内阁", 顾惜珠: "户部" },
+      rosterFacs: { 沈清漪: "neige", 顾惜珠: "neige" },
+      cfgSpec,
+      route0: { 灾: { lead: "户部", co: [], lvl: 1 } },
+    });
+    const res = await applyPost(
+      req("http://t/api", { ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null }, `k-r2-enable-${Date.now()}`),
+      params(),
+    );
+    expect(((await res.json()) as { ok: boolean }).ok).toBe(true);
+    const [row] = await db.select().from(save).where(eq(save.id, id));
+    return row!.version;
+  }
+
+  /**
+   * 实质字段（`unit_heads`/`duty_allow`）会走**完整一旬结算**，那要求一份真世界
+   * （`sim.py init` 的完整字段）。上面那个最小 fixture 缺 `tc` 之类，会在
+   * `cmd_act` 里 KeyError——那是夹具不完整，不是校验问题。
+   */
+  async function fullWorldWithCourt(): Promise<{ id: string; version: number }> {
+    const { execFileSync } = await import("node:child_process");
+    const { mkdtempSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const nodePath = await import("node:path");
+    const dir = mkdtempSync(nodePath.join(tmpdir(), "xchao-r2-"));
+    const file = nodePath.join(dir, "world.json");
+    execFileSync(process.env.PYTHON_BIN ?? "python3", ["sim.py", "--world", file, "init", "--force"], { cwd: process.cwd() });
+    const w = JSON.parse(readFileSync(file, "utf8")) as Record<string, any>;
+
+    const roster = [
+      { name: "沈清漪", post: "首辅·内阁", org: "朝廷", fac: "neige", fen: "票拟", since: 0 },
+      { name: "顾惜珠", post: "户部", org: "朝廷", fac: "neige", fen: "户部", since: 0 },
+    ];
+    w.turn = 7;
+    w.date = "嘉靖元年三月中旬";
+    w.roster = roster;
+    w.loy = { ...w.loy, 沈清漪: [100, 100] }; // 判定尽量不封驳（也不强求）
+    w.fac = { ...w.fac, neige: 100 };
+    w.dang = 0;
+    w.active = [];
+    const { ext } = seedOrgExt(id, roster);
+    ext.revision = 1;
+    ext.enabledAtTurn = 0;
+    w.org_ext = ext;
+
+    const [row] = await db.insert(save).values({ userId: owner, name: "R2 映射校验", rulesVersion: "test", version: 1 }).returning();
+    await db.transaction((tx) =>
+      writeDir(tx, row!.id, {
+        "world.json": Buffer.from(JSON.stringify(w)),
+        "log.md": Buffer.from("原日志\n"),
+      }),
+    );
+    await db.update(save).set({ version: 1 }).where(eq(save.id, row!.id));
+    state.meta.mockResolvedValue({
+      roster: { 沈清漪: "首辅·内阁", 顾惜珠: "户部" },
+      rosterFacs: { 沈清漪: "neige", 顾惜珠: "neige" },
+      cfgSpec,
+      route0: { 灾: { lead: "户部", co: [], lvl: 1 } },
+    });
+    return { id: row!.id, version: 1 };
+  }
+
+  function applyTo(saveId: string, ops: unknown[], version: number, tag: string): Promise<Response> {
+    return applyPost(
+      req("http://t/api", { ops, expectedSaveVersion: version, expectedOrgRevision: 1, actor: "沈清漪" }, `k-${tag}-${Date.now()}`),
+      { params: Promise.resolve({ id: saveId }) },
+    );
+  }
 
   it("liuzhong_turns=-999 → 400，world 与 version 都不动", async () => {
     await world();
@@ -373,6 +461,52 @@ describe("应用（apply）：参数校验", () => {
     expect(after["world.json"]!.equals(before["world.json"]!)).toBe(true);
     const [afterSave] = await db.select().from(save).where(eq(save.id, id));
     expect(afterSave!.version).toBe(row!.version);
+  });
+
+  /**
+   * R2（审阅复验）：**合法的映射类值必须能提出**。
+   *
+   * 原先请求 schema 只认「标量 / 数组 / `{kind,value}` / `{name,value}`」，
+   * 而 `unit_heads` 的合法值是 `{组织: 首长岗}`、`duty_allow` 是 `{衙门: [类别…]}`。
+   * 两者都表达不出来，于是合法操作被 `ops.0.value：Invalid input` 挡在门口——
+   * 下游 `checkUnitHeads`/`checkDutyAllow` 明明会验，却永远到不了。
+   *
+   * 这里必须走**真实的 preview/apply 路由**（只调值校验纯函数测不出这个问题，
+   * 因为拦住它的是 schema 那一层）。
+   */
+  it("unit_heads 的映射值能核对通过（不再 400 Invalid input）", async () => {
+    const f = await fullWorldWithCourt();
+    const res = await applyTo(f.id, [{ op: "set-authority", field: "unit_heads", value: { 朝廷: "首辅·内阁" } }], f.version, "r2-heads");
+    const body = (await res.json()) as { ok: boolean; error?: string; data?: { applied: boolean; verdict: { 结果: string } | null } };
+    // 合法性已过：进入正式判定（可能成也可能封驳，但绝不是「请求不合法」）
+    expect(body.ok, `被拒了：${body.error ?? ""}`).toBe(true);
+    expect(body.data!.verdict).not.toBeNull();
+  });
+
+  it("duty_allow 的映射值能核对通过", async () => {
+    const f = await fullWorldWithCourt();
+    const res = await applyTo(f.id, [{ op: "set-authority", field: "duty_allow", value: { 户部: ["赈灾", "拨款"] } }], f.version, "r2-duty");
+    const body = (await res.json()) as { ok: boolean; error?: string };
+    expect(body.ok, `被拒了：${body.error ?? ""}`).toBe(true);
+  });
+
+  it("映射里的错引用仍被拒：组织不存在、类别越界（校验没有放宽）", async () => {
+    const f = await fullWorldWithCourt();
+    const badOrg = await applyTo(f.id, [{ op: "set-authority", field: "unit_heads", value: { 不存在的衙门: "首辅·内阁" } }], f.version, "r2-badorg");
+    expect(badOrg.status).toBe(400);
+    expect(((await badOrg.json()) as { error: string }).error).toContain("不存在或已撤编");
+
+    const badType = await applyTo(f.id, [{ op: "set-authority", field: "duty_allow", value: { 户部: ["封赏"] } }], f.version, "r2-badtype");
+    expect(badType.status).toBe(400);
+    expect(((await badType.json()) as { error: string }).error).toContain("便宜行事只限");
+  });
+
+  it("映射值不能是数组/标量（形状仍严格）", async () => {
+    const f = await fullWorldWithCourt();
+    for (const value of [["朝廷"], "朝廷", 3]) {
+      const res = await applyTo(f.id, [{ op: "set-authority", field: "unit_heads", value }], f.version, "r2-shape");
+      expect(res.status, `value=${JSON.stringify(value)} 不该通过`).toBe(400);
+    }
   });
 });
 
@@ -693,8 +827,98 @@ describe("应用（apply）：F03 完整结算与撤销", () => {
     expect(appt.status).toBe("active");
   });
 
+  /**
+   * R3（审阅复验）：一次正式动作**夹带的微调**不能静默丢弃。
+   *
+   * 原先的分支是二选一：有判定项就只把那一项交给引擎结算，微调只在「没有判定项」
+   * 的 else 分支里写。于是 `unassign + liuzhong_turns=1` 同批提交、判定成行时，
+   * 接口返回 `applied=true`，新 world 里的留中参数却没变。
+   *
+   * 这里除了 response.applied，还要查**实际参数 / 日志 / 恢复快照**——
+   * 只看 applied 正是当初漏掉它的原因。
+   */
+  it("同批正式任免 + 微调：成行时微调必须真的写进 world", async () => {
+    // 微调项要过值校验，所以 meta 里必须有 CFG_SPEC（其它用例用的是空表）
+    state.meta.mockResolvedValue({
+      roster: { 沈清漪: "首辅·内阁", 秦惊鸿: "兵部", 顾惜珠: "户部", 苏婉诗: "贵妃·总会" },
+      rosterFacs: { 沈清漪: "neige", 秦惊鸿: "neige", 顾惜珠: "neige", 苏婉诗: "neiwan" },
+      cfgSpec: [{ name: "liuzhong_turns", default: 2, min: 1, max: 36, doc: "留中几旬", type: "int" as const }],
+    });
+    let checked = 0;
+    for (let i = 0; i < 8; i += 1) {
+      const f = await makeSave(true);
+      const res = await applyPost(
+        reqFor(f.id, {
+          ops: [
+            { op: "unassign", appointmentId: f.appointmentId },
+            { op: "set-authority", field: "liuzhong_turns", value: 1 },
+          ],
+          expectedSaveVersion: 1,
+          expectedOrgRevision: 1,
+          actor: "沈清漪",
+        }, `k-r3-tweak-${Date.now()}-${i}`),
+        paramsFor(f.id),
+      );
+      const body = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        data?: { applied: boolean; verdict: { 结果: string } | null; version: number };
+      };
+      expect(body.ok, `被拒了：${body.error ?? ""}`).toBe(true);
+      const dir = await loadDir(db, f.id);
+      const w = JSON.parse(dir["world.json"]!.toString("utf8"));
+      if (!body.data!.applied) {
+        // 封驳：**一个都不写**（不能半应用）
+        expect(w.auto?.cfg?.liuzhong_turns ?? 2).not.toBe(1);
+        continue;
+      }
+      // 成行：微调真的生效
+      expect(w.auto.cfg.liuzhong_turns).toBe(1);
+      // 任职也真的结束了（两条都到位，不是只写了一个）
+      expect(w.org_ext.appointments.find((a: { id: string }) => a.id === f.appointmentId).status).toBe("ended");
+      // 起居注里同时体现了这次动作
+      expect(dir["log.md"]!.toString()).not.toBe("原日志\n");
+      // 恢复快照必须在（撤回能回到动作前）
+      expect(backups(dir).length).toBeGreaterThan(0);
+      checked += 1;
+      break;
+    }
+    expect(checked, "连续 8 次都没能构造出成行分支，不能代签此用例").toBe(1);
+  }, 30_000);
+
+  it("同批微调 + 实质职权：封驳时微调也不生效", async () => {
+    const cfgSpecFull = [
+      { name: "liuzhong_turns", default: 2, min: 1, max: 36, doc: "留中几旬", type: "int" as const },
+    ];
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec: cfgSpecFull });
+    let sawVeto = false;
+    for (let i = 0; i < 8; i += 1) {
+      const f = await makeSave(false); // 低忠诚/低派系势力 → 更容易败
+      const res = await applyPost(
+        reqFor(f.id, {
+          ops: [
+            { op: "set-authority", field: "liuzhong_turns", value: 1 },
+            { op: "set-authority", field: "piao_posts", value: ["首辅·内阁"] },
+          ],
+          expectedSaveVersion: 1,
+          expectedOrgRevision: 1,
+          actor: "沈清漪",
+        }, `k-r3-veto-${Date.now()}-${i}`),
+        paramsFor(f.id),
+      );
+      const body = (await res.json()) as { ok: boolean; data?: { applied: boolean } };
+      if (body.ok && body.data?.applied === false) {
+        const dir = await loadDir(db, f.id);
+        const w = JSON.parse(dir["world.json"]!.toString("utf8"));
+        expect(w.auto?.cfg?.liuzhong_turns ?? 2).not.toBe(1);
+        sawVeto = true;
+        break;
+      }
+    }
+    expect(sawVeto, "连续 8 次都没掷出封驳，不能代签此用例").toBe(true);
+  }, 30_000);
+
   it("真实 undo 路由把 world（含 org_ext）恢复到动作前", async () => {
-    await world();
     state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec: [] });
     const f = await makeSave(true);
     const before = JSON.parse((await loadDir(db, f.id))["world.json"]!.toString("utf8"));
