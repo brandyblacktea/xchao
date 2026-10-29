@@ -182,8 +182,17 @@ export function departmentUnits(view: OrgView): OrgUnit[] {
   });
 }
 
-/** 仅用于界面展开/选择键，不是持久化组织 ID。 */
+/**
+ * 界面展开/选择与排序用的稳定键。
+ *
+ * - 真实组织节点：用稳定 `id`，改名不丢排序；
+ * - 旧投影拆出的虚拟部门：用 `[来源组织ID, 部门名]`，同名不同父不串；
+ * - 更旧、无 ID 的投影：用 `[父组织名, 部门名]` 兜底。
+ *
+ * 它不是持久化组织 ID；真实组织的权威 ID 仍是 `id` 本身。
+ */
 export function unitKey(unit: OrgUnit): string {
+  if (unit.id && unit.parent === undefined && unit.parentId !== undefined) return unit.id;
   return JSON.stringify([unit.id ?? unit.parent ?? unit.name, unit.name]);
 }
 

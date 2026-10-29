@@ -88,3 +88,61 @@ describe("上移/下移与拖动", () => {
     expect(moveDepartmentTo(units, {}, a, x)).toBeNull();
   });
 });
+
+/**
+ * F11：真正同级的组织节点（不同 ID、相同 parentId）必须能排序。
+ *
+ * 旧实现拿部门自己的 `id` 当组键，户部 u_a / 兵部 u_b 各成一组，
+ * 于是 moveDepartment 永远返回 null。真实组织应按 `parentId` 成组，
+ * 排序项仍用稳定 ID（改名不丢顺序）；不同父级仍拒绝。
+ */
+describe("F11：真实同级组织", () => {
+  const a = unit("户部", { id: "u_a", parentId: "root" });
+  const b = unit("兵部", { id: "u_b", parentId: "root" });
+  const c = unit("礼部", { id: "u_c", parentId: "root" });
+  const units = [a, b, c];
+
+  it("不同 ID、相同 parentId 可上移/下移/拖动", () => {
+    expect(departmentGroupKey(a)).toBe("parent:root");
+    expect(departmentGroupKey(b)).toBe("parent:root");
+    expect(moveDepartment(units, {}, b, -1)?.order).toEqual([unitKey(b), unitKey(a), unitKey(c)]);
+    expect(moveDepartment(units, {}, b, 1)?.order).toEqual([unitKey(a), unitKey(c), unitKey(b)]);
+    expect(moveDepartment(units, {}, a, -1)).toBeNull();
+    expect(moveDepartment(units, {}, c, 1)).toBeNull();
+    expect(moveDepartmentTo(units, {}, c, a)?.order).toEqual([unitKey(c), unitKey(a), unitKey(b)]);
+  });
+
+  it("根级 parentId=null 也按同一父级分组并可排序", () => {
+    const x = unit("内阁", { id: "u_x", parentId: null });
+    const y = unit("都察院", { id: "u_y", parentId: null });
+    expect(departmentGroupKey(x)).toBe("parent:__root__");
+    expect(moveDepartment([x, y], {}, y, -1)?.order).toEqual([unitKey(y), unitKey(x)]);
+    expect(moveDepartmentTo([x, y], {}, y, x)?.order).toEqual([unitKey(y), unitKey(x)]);
+  });
+
+  it("不同父级仍拒绝拖动/移动", () => {
+    const other = unit("织造局", { id: "u_other", parentId: "inner" });
+    expect(departmentGroupKey(other)).toBe("parent:inner");
+    expect(moveDepartmentTo(units, {}, a, other)).toBeNull();
+    expect(moveDepartment([a, other], {}, a, -1)).toBeNull();
+    expect(moveDepartment([a, other], {}, other, 1)).toBeNull();
+  });
+
+  it("改组名不丢顺序（排序项是稳定 ID）", () => {
+    const renamed = { ...b, name: "兵部（改名）" };
+    const ordered = applyDepartmentOrder([a, renamed, c], {
+      "parent:root": [unitKey(b), unitKey(a), unitKey(c)],
+    });
+    expect(ordered.map((u) => u.name)).toEqual(["兵部（改名）", "户部", "礼部"]);
+    expect(moveDepartment([a, renamed], {}, renamed, -1)?.order).toEqual([unitKey(b), unitKey(a)]);
+  });
+
+  it("真实同级节点与旧投影虚拟部门不混组", () => {
+    const virtual = unit("清吏司", { id: "u_a", parent: "户部" });
+    expect(departmentGroupKey(a)).toBe("parent:root");
+    expect(departmentGroupKey(virtual)).toBe("unit:u_a");
+    // 旧投影无来源 ID 时仍按父组织名兜底。
+    const legacy = unit("文选司", { parent: "吏部" });
+    expect(departmentGroupKey(legacy)).toBe("name:吏部");
+  });
+});

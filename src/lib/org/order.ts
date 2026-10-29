@@ -22,14 +22,23 @@ export type DepartmentOrders = Record<string, string[]>;
 /**
  * 同一父级的分组键。
  *
- * - 启用组织扩展：用来源组织的稳定 ID（同一组织的多个部门是一组）；
- * - 旧档/没有组织 ID：用父组织显示名做兼容键。
+ * 三种单位必须分清（F11）：
+ * - **真实组织节点**：有 `parentId`（根级是 null），按真正的父级分组。
+ *   同一父级下不同 ID 的户部/兵部才是同一组，才可互换顺序。
+ * - **旧投影拆出的虚拟部门**：`departmentUnits()` 会给它 `parent`（来源组织名）
+ *   与来源组织 `id`；它们按来源组织分组，不能和真实组织树混在一起。
+ * - 更旧、无 ID 的投影：用父组织显示名兜底。
  *
- * 前缀避免稳定 ID 与旧档姓名撞车。
+ * 前缀避免稳定 ID、父级 ID 与旧档姓名撞车。
  */
 export function departmentGroupKey(
   unit: Pick<OrgUnit, "id" | "parentId" | "parent" | "name">,
 ): string {
+  if (unit.parent !== undefined) {
+    // 虚拟部门：有来源组织 ID 时按来源组织分组；更旧的投影按父组织名兜底。
+    return unit.id ? `unit:${unit.id}` : `name:${unit.parent ?? unit.name}`;
+  }
+  if (unit.parentId !== undefined) return `parent:${unit.parentId ?? "__root__"}`;
   if (unit.id) return `unit:${unit.id}`;
   return `name:${unit.parent ?? unit.name}`;
 }

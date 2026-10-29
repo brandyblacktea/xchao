@@ -21,6 +21,8 @@ import {
   loadDepartmentOrders,
   saveDepartmentOrder,
 } from "@/lib/org/order-store";
+import { applyDepartmentOrder, departmentGroupKey } from "@/lib/org/order";
+import { unitKey, type OrgUnit } from "@/lib/org/view";
 
 /**
  * R14 部门顺序持久化：同进程 PGlite，不连远程库。
@@ -183,5 +185,46 @@ describe("幂等与版本", () => {
       saveId: saveA, userId: owner, parentKey: "unit:u_court",
       departmentIds: ["new"], expectedVersion: 99,
     })).rejects.toBeInstanceOf(OrderVersionConflict);
+  });
+});
+
+/**
+ * F11：真实同级组织保存后，刷新仍能按保存顺序应用。
+ */
+describe("F11：真实同级组织的保存与刷新", () => {
+  function realUnit(id: string, name: string, parentId: string | null): OrgUnit {
+    return { id, name, parentId, offices: [], headcount: 0, vacant: true, factions: [] };
+  }
+
+  it("不同 ID、同 parentId 的部门按 parent:root 保存并在刷新后保持顺序", async () => {
+    const hubu = realUnit("u_a", "户部", "root");
+    const bingbu = realUnit("u_b", "兵部", "root");
+    const libu = realUnit("u_c", "礼部", "root");
+    const units = [hubu, bingbu, libu];
+    const parentKey = departmentGroupKey(hubu);
+    expect(parentKey).toBe("parent:root");
+
+    await saveDepartmentOrder({
+      saveId: saveA,
+      userId: owner,
+      parentKey,
+      departmentIds: [unitKey(bingbu), unitKey(libu), unitKey(hubu)],
+      expectedVersion: 0,
+    });
+    const loaded = await loadDepartmentOrders(saveA, owner);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]!.parentKey).toBe("parent:root");
+
+    // 刷新：从库里重新读，再应用到当前组织树。
+    const refreshed = await loadDepartmentOrders(saveA, owner);
+    const orders = Object.fromEntries(refreshed.map((row) => [row.parentKey, row.departmentIds]));
+    expect(applyDepartmentOrder(units, orders).map((u) => u.name)).toEqual(["兵部", "礼部", "户部"]);
+
+    // 改名不丢顺序（真实组织以稳定 ID 排序）。
+    const renamed = units.map((u) => (u.id === "u_b" ? { ...u, name: "兵部（改名）" } : u));
+    expect(applyDepartmentOrder(renamed, orders).map((u) => u.name)).toEqual(["兵部（改名）", "礼部", "户部"]);
+
+    // 另一存档不共享。
+    expect(await loadDepartmentOrders(saveB, owner)).toEqual([]);
   });
 });
