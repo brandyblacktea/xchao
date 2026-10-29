@@ -209,9 +209,14 @@ const SKIP_DIRS = new Set([
   ".turbo", "coverage",
 ]);
 
-/** 流式扫一个文件：超大文件也扫，只是分块；读失败记 `incomplete`。 */
-function scanFile(file: string, report: ScanReport): void {
-  const rel = path.relative(process.cwd(), file);
+/**
+ * 流式扫一个文件：超大文件也扫，只是分块；读失败记 `incomplete`。
+ *
+ * `root` 只用于报告里的相对路径（`scanWorkspace` 可以指向任意目录，
+ * 测试里就指向临时目录）；不给时退回 `process.cwd()`。
+ */
+function scanFile(file: string, report: ScanReport, root = process.cwd()): void {
+  const rel = path.relative(root, file).split(path.sep).join("/");
   let size: number;
   try {
     size = statSync(file).size;
@@ -266,7 +271,7 @@ function scanFile(file: string, report: ScanReport): void {
 export function scanWorkspace(root = process.cwd()): ScanReport {
   const report: ScanReport = { hits: [], incomplete: [], scannedFiles: 0 };
   const files = walk(root, SKIP_DIRS, [], report.incomplete);
-  for (const file of files) scanFile(file, report);
+  for (const file of files) scanFile(file, report, root);
   return report;
 }
 

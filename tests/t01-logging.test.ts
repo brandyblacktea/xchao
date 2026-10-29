@@ -215,19 +215,27 @@ describe("B5 check-secrets：精确豁免、覆盖、失败不报干净", () => 
   });
 
   it("dotenv 文件在覆盖范围内", () => {
-    // 用真实工作区扫：临时写一个 .env.local，扫完删掉
-    const envFile = path.join(ROOT, ".env.local");
-    const existed = existsSync(envFile);
-    const prev = existed ? readFileSync(envFile, "utf8") : null;
+    // **不在仓库根写凭证形态的文件**：那样万一用例中断就会在仓库里留一份
+    // 「看起来像真凭证」的残留（`repo-hygiene` 与扫描器都会红）。
+    // `scanWorkspace` 接受任意根目录，所以用临时目录验同一条遍历规则。
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-t01b-dotenv-"));
     try {
-      writeFileSync(envFile, `API_KEY=${KEY}\n`);
-      const report = scanWorkspace(ROOT);
-      const hit = report.hits.find((h) => h.where.startsWith(".env.local:"));
-      expect(hit, ".env.local 里的凭证必须被扫出来").toBeTruthy();
-      expect(hit!.where).toBe(".env.local:1");
+      mkdirSync(path.join(dir, "sub"), { recursive: true });
+      writeFileSync(path.join(dir, ".env"), `API_KEY=${KEY}\n`);
+      writeFileSync(path.join(dir, ".env.local"), `API_KEY=${KEY}\n`);
+      writeFileSync(path.join(dir, "sub", ".env.production"), `API_KEY=${KEY}\n`);
+      writeFileSync(path.join(dir, ".env.example"), `API_KEY=\n`);
+
+      const report = scanWorkspace(dir);
+      // `where` 是**相对扫描根**的路径；这里根是临时目录
+      const where = report.hits.map((h) => h.where);
+      expect(where, ".env 必须被扫到").toContain(".env:1");
+      expect(where, ".env.local 必须被扫到").toContain(".env.local:1");
+      expect(where, ".env.production（子目录）也要扫到").toContain("sub/.env.production:1");
+      // `.env.example` 是文档，仍扫；但这里值是空的，所以没有命中
+      expect(where.some((w) => w.startsWith(".env.example"))).toBe(false);
     } finally {
-      if (prev !== null) writeFileSync(envFile, prev);
-      else rmSync(envFile, { force: true });
+      rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
 
