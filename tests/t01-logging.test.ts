@@ -45,6 +45,32 @@ function piRunScrubModule(): Record<string, unknown> {
   return { available: JSON.parse(out) as string[] };
 }
 
+
+/**
+ * 在子进程里跑一段探针脚本（只加载 `pi_run.py` 的脱敏段，不真的调模型）。
+ *
+ * 为什么要写临时脚本文件而不是 `python3 -c`：探针里要写换行、引号、中文，
+ * `-c` 的参数会被 shell/Node 两层转义反复揉，踩过两次（一次直接死循环）。
+ * 写成文件后脚本内容一目了然，也不会被转义改写。
+ */
+function runPyProbe(dir: string, body: string[]): Record<string, unknown> {
+  const script = [
+    "import importlib.util, json, os",
+    `spec = importlib.util.spec_from_file_location("pi_run_head", ${JSON.stringify(path.join(ROOT, "tools", "pi_run.py"))})`,
+    "m = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(m)",
+    "def newline():",
+    "    return chr(10)",
+    "def result(v):",
+    "    print(json.dumps(v, ensure_ascii=False))",
+    ...body,
+  ].join("\n");
+  const file = path.join(dir, "probe.py");
+  writeFileSync(file, script, "utf8");
+  const out = execFileSync(PY, [file], { encoding: "utf8", timeout: 30_000 });
+  return JSON.parse(out.trim().split("\n").at(-1) ?? "{}") as Record<string, unknown>;
+}
+
 describe("B4 pi_run.py：输出在持久化之前脱敏", () => {
   it("脱敏函数在「主流程」之前就有（可单独执行，不需要模型）", () => {
     expect(piRunScrubModule().available).toContain("scrub");
@@ -146,6 +172,103 @@ describe("B4 pi_run.py：输出在持久化之前脱敏", () => {
       }
     } finally {
       rmSync(r.dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("跨 MAX_CARRY 边界的超长行：凭证不被切块绕过（审阅 B-1）", () => {
+    // 审阅实测的失败形态：凭证前 10 字符落在切块边界前、其余在边界后，
+    // 两块各自 scrub 都认不出完整凭证，落盘拼回来就是原文。
+    //
+    // **断言只取布尔值**：这里的内容是 ~1 MB 的填充，一旦让 expect 直接比这个
+    // 大字符串，失败时 vitest 要生成 1 MB 的 diff，慢到像卡死（踩过一次）。
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-t01b-carry-"));
+    const sample = "sk-" + "AbcDeF0123456789".repeat(3);
+    try {
+      const r = runPyProbe(dir, [
+        "sample = " + JSON.stringify(sample),
+        "out = " + JSON.stringify(path.join(dir, "out.log")),
+        "scrub_ok = sample not in m.scrub(sample)",
+        "w = m._ScrubWriter(out)",
+        "w.write(' ' * (w.MAX_CARRY - 10) + sample[:10])",
+        "w.write(sample[10:] + newline())",
+        "w.close()",
+        "text = open(out, encoding='utf-8').read()",
+        "result({'scrub_ok': scrub_ok, 'leaked': sample in text, 'dropped': w.dropped,",
+        "        'placeholder': '整行未落盘' in text, 'size': len(text)})",
+      ]);
+      expect(r.scrub_ok, "先确认 scrub 本身能去掉整条样本（否则这条用例没有意义）").toBe(true);
+      expect(r.leaked, "跨块边界的完整凭证不许落盘").toBe(false);
+      // 这一形态恰好落在「整行一次性 scrub」的路径上（缓冲未超限），所以不进丢弃分支；
+      // 丢弃分支另由下一条用例覆盖。
+      expect(r.size, "内容仍应落盘（不是整份丢掉）").toBeGreaterThan(1_000_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("真正超限的无换行行：整行丢弃并留可见占位", () => {
+    // 一行长到超过 MAX_CARRY 还没换行时，「凭证可能在哪儿结束」不可判定，
+    // 所以整行丢弃（不切块），并用一行占位说明，避免静默消失。
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-t01b-drop-"));
+    const sample = "sk-" + "AbcDeF0123456789".repeat(3);
+    try {
+      const r = runPyProbe(dir, [
+        "sample = " + JSON.stringify(sample),
+        "out = " + JSON.stringify(path.join(dir, "out.log")),
+        "w = m._ScrubWriter(out)",
+        "w.write(' ' * (w.MAX_CARRY + 100) + sample)",
+        "w.write('more' + newline())",
+        "w.close()",
+        "text = open(out, encoding='utf-8').read()",
+        "result({'leaked': sample in text, 'dropped': w.dropped,",
+        "        'placeholder': '整行未落盘' in text, 'size': len(text)})",
+      ]);
+      expect(r.leaked, "整行丢弃后不许留下凭证").toBe(false);
+      expect(r.dropped, "要计入丢弃条数").toBeGreaterThan(0);
+      expect(r.placeholder, "丢弃要可见（有占位行），不能静默").toBe(true);
+      expect(r.size, "丢弃后文件应很小（只留占位行）").toBeLessThan(1000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("超长行之后的内容仍正常落盘（丢弃只影响那一行）", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-t01b-after-"));
+    try {
+      runPyProbe(dir, [
+        "out = " + JSON.stringify(path.join(dir, "out.log")),
+        "w = m._ScrubWriter(out)",
+        "w.write('a' * (w.MAX_CARRY + 100))",
+        "w.write(' 尾部仍属同一行' + newline())",
+        "w.write('下一行正常' + newline())",
+        "w.write('key ' + 'sk-abcdefghijklmnop1234567890' + newline())",
+        "w.close()",
+        "result('ok')",
+      ]);
+      const written = readFileSync(path.join(dir, "out.log"), "utf8");
+      expect(written.includes("下一行正常"), "丢弃只影响那一行，后续照常").toBe(true);
+      expect(written.includes("key ***"), "后续行的凭证仍被脱敏").toBe(true);
+      expect(written.includes("尾部仍属同一行"), "被丢弃行的尾部也不许落盘").toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("正常长行（有换行、未超限）不被误丢", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-t01b-norm-"));
+    try {
+      runPyProbe(dir, [
+        "out = " + JSON.stringify(path.join(dir, "out.log")),
+        "w = m._ScrubWriter(out)",
+        "w.write('x' * 500000 + newline())",
+        "w.close()",
+        "result('ok')",
+      ]);
+      const written = readFileSync(path.join(dir, "out.log"), "utf8");
+      expect(written.length, "未超限的正常长行必须原样保留").toBe(500001);
+      expect(written.includes("整行未落盘"), "不该被当成超长行丢弃").toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
 

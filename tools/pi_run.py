@@ -116,9 +116,23 @@ class _ScrubWriter:
     为什么保留不落盘的尾部：一块数据末尾可能是半个凭证（`sk-abcd…` 被切成两半），
     先落盘就洗不干净了。所以只把「到最后一个换行为止」的前缀交给 `scrub()`，
     剩下的留在内存里等下一块；没有换行就整块留着。
+
+    ## 超长无换行行：丢弃，不强行切块（审阅 B-1）
+
+    原先攒到 `MAX_CARRY` 就 `cut = len(buf) - 1` 强行切一刀。**那是错的**：
+    切点可能与凭证边界无关，凭证被切成两半后两边都识别不出来，落盘后拼回完整原文。
+    「凭证可能在哪结束」在无界行里根本不可判定——`sk-` 后面可以跟任意长度，
+    没有安全的切点。
+
+    所以策略改成**有界丢弃**：一行（到换行为止）长到超过 `MAX_CARRY` 还没结束，
+    说明它不是正常日志，而是被 `read` 进来的大文件/巨串。这时整行替换成一行
+    `<省略：单行过长 N 字符，未落盘>` 并计数，**原文一个字节都不写**。
+    丢弃是安全的（不泄漏），且是可见的（有计数、有占位行），不是静默跳过。
+
+    这样既保住「运行期间盘上不出现原文」，也不靠收尾再洗。
     """
 
-    #: 无换行时最多攒这么多，超过就强制处理（防一行超长把内存吃满）
+    #: 单行最多攒这么多；超过就整行丢弃（不切块）
     MAX_CARRY = 1 << 20
 
     def __init__(self, path):
@@ -126,19 +140,51 @@ class _ScrubWriter:
         self._fh = open(path, "w", encoding="utf-8", newline="")
         self._carry = ""
         self.hits = 0
+        #: 被整行丢弃的超长行条数（写进用量账，便于发现「这里本该有日志」）
+        self.dropped = 0
+        #: 丢弃的字符总数
+        self.dropped_chars = 0
+        #: 当前是否正处在一行被丢弃的状态里（等它的换行）
+        self._dropping = False
 
     def write(self, data):
         if isinstance(data, (bytes, bytearray)):
             data = bytes(data).decode("utf-8", "replace")
         buf = self._carry + data
-        cut = buf.rfind("\n")
-        if cut < 0:
-            if len(buf) < self.MAX_CARRY:
-                self._carry = buf
+        self._carry = ""
+        while buf:
+            if self._dropping:
+                # 正在丢弃这一行：吃掉直到换行（含换行），丢弃状态结束
+                nl = buf.find("\n")
+                if nl < 0:
+                    self.dropped_chars += len(buf)
+                    return
+                self.dropped_chars += nl
+                buf = buf[nl + 1:]
+                self._dropping = False
+                continue
+
+            nl = buf.find("\n")
+            if nl >= 0:
+                # 完整的一行：脱敏后写出
+                line, buf = buf[: nl + 1], buf[nl + 1:]
+                self._emit(line)
+                continue
+
+            # 没有换行：可能是一行还没结束
+            if len(buf) > self.MAX_CARRY:
+                # 超长无换行行 → 整行丢弃，一个字节都不落盘
+                self.dropped += 1
+                self.dropped_chars += len(buf)
+                self._replace_long_line()
+                self._dropping = True
                 return
-            cut = len(buf) - 1
-        head, self._carry = buf[: cut + 1], buf[cut + 1:]
-        self._emit(head)
+            self._carry = buf
+            return
+
+    def _replace_long_line(self):
+        """用一行可见的占位替代被丢弃的超长行（不放任何原文片段）。"""
+        self._fh.write("<省略：单行超过 %d 字符，整行未落盘（防止凭证被切块绕过脱敏）>\n" % self.MAX_CARRY)
 
     def _emit(self, text):
         cleaned = scrub(text)
@@ -151,7 +197,11 @@ class _ScrubWriter:
 
     def close(self):
         # 收尾：尾巴也要脱敏后才写出，然后清空（绝不把原文留在 carry 里）
-        if self._carry:
+        if self._dropping:
+            # 超长行一直到结束都没换行：它已经被替换成占位行，尾巴直接丢
+            self._dropping = False
+        elif self._carry:
+            # 末行没有换行：脱敏后写出（它没过 MAX_CARRY，是正常的一行）
             self._emit(self._carry)
             self._carry = ""
         self._fh.flush()
