@@ -23,6 +23,10 @@
  * 这比「换种子直到掷出想要的结果」更接近真实：生产里玩家也只能接受骰面。
  */
 
+/** 让这个文件是模块：没有 import/export 的脚本会共享全局作用域，
+ *  与其他脚本里的同名 `const` 冲突（CI 上真实红了）。 */
+export {};
+
 const BASE = process.env.BASE ?? "http://localhost:3000";
 const SAVE = process.env.SAVE ?? "";
 

@@ -19,21 +19,63 @@
  * 退出码 0 全过；1 有不符。
  */
 
-import { chromium } from "playwright-core";
+/**
+ * `playwright-core` 是**可选**依赖（只有本机量布局时才需要；CI 里不装，
+ * 也不该为了一个量测脚本把整个浏览器塞进构建）。
+ *
+ * 所以用运行时动态 import：缺失时明确 SKIP 并说明怎么装，
+ * 而不是在 `tsc --noEmit` 阶段报 `Cannot find module` —— 那会让 CI 红在
+ * 一个与产品无关的脚本上（本 PR 第一版就是这样红的）。
+ */
+type ChromiumLauncher = {
+  launch(opts: { executablePath?: string; headless?: boolean }): Promise<BrowserLike>;
+};
+interface PageLike {
+  goto(url: string, opts?: { waitUntil?: string }): Promise<unknown>;
+  evaluate<T>(fn: () => T): Promise<T>;
+  locator(selector: string, opts?: { hasText?: string | RegExp }): LocatorLike;
+  waitForTimeout(ms: number): Promise<void>;
+  screenshot(opts: { path: string; fullPage?: boolean }): Promise<unknown>;
+  close(): Promise<void>;
+}
+interface LocatorLike {
+  first(): LocatorLike;
+  waitFor(opts: { state: string; timeout?: number }): Promise<void>;
+  isVisible(): Promise<boolean>;
+  click(): Promise<void>;
+  count(): Promise<number>;
+}
+interface BrowserLike {
+  newPage(opts?: Record<string, unknown>): Promise<PageLike>;
+  close(): Promise<void>;
+}
+
+async function loadChromium(): Promise<ChromiumLauncher | null> {
+  try {
+    const mod = (await import(/* webpackIgnore: true */ "playwright-core")) as { chromium?: ChromiumLauncher };
+    return mod.chromium ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 让这个文件是模块：没有 import/export 的脚本会共享全局作用域，
+ *  与其他脚本里的同名 `const` 冲突（CI 上真实红了）。 */
+export {};
 
 const BASE = process.env.BASE ?? "http://localhost:3000";
 const SAVE = process.env.SAVE ?? "";
 const CHROME = process.env.CHROME_BIN ?? "/usr/local/bin/google-chrome";
 const OUT = process.env.OUT_DIR ?? "artifacts/p2-layout";
 
-const rows: { name: string; ok: boolean; detail: string }[] = [];
+const results: { name: string; ok: boolean; detail: string }[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
-  rows.push({ name, ok, detail });
+  results.push({ name, ok, detail });
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
 }
 
 /** 打开角色页并选中某个角色（点左栏里的名字按钮）。 */
-async function openCharacter(page: import("playwright-core").Page, name: string): Promise<void> {
+async function openCharacter(page: PageLike, name: string): Promise<void> {
   await page.goto(`${BASE}/court/${SAVE}/characters`, { waitUntil: "networkidle" });
   // 窄屏左栏默认收起，要先点「选择部门与成员」把它打开
   const openSidebar = page.locator("button", { hasText: "选择部门与成员" });
@@ -51,6 +93,12 @@ async function openCharacter(page: import("playwright-core").Page, name: string)
 
 async function main(): Promise<void> {
   if (!SAVE) throw new Error("须给 SAVE（存档 id）");
+  const chromium = await loadChromium();
+  if (!chromium) {
+    console.log("SKIP  立绘布局量测  — 未安装 playwright-core（本机量布局用：npm i -D playwright-core）");
+    console.log("\n没有跑过，不能算通过。");
+    process.exit(0);
+  }
   const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 
   try {
@@ -158,8 +206,8 @@ async function main(): Promise<void> {
     await browser.close();
   }
 
-  const failed = rows.filter((r) => !r.ok);
-  console.log(`\n${rows.length - failed.length}/${rows.length} 通过${failed.length ? `，${failed.length} 未过` : ""}`);
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} 通过${failed.length ? `，${failed.length} 未过` : ""}`);
   process.exit(failed.length === 0 ? 0 : 1);
 }
 
