@@ -546,6 +546,11 @@ export function looksLikeLegacyUndoResult(value: unknown): boolean {
  *
  * 顺序很重要：**必须先 INSERT**（唯一索引锁把新旧入口串行化），再按 userId 读取。
  * 只 SELECT 旧键无法锁住「还不存在的行」，挡不住 A-4 的交错。
+ *
+ * 隔离级别前提：本判定依赖 **READ COMMITTED**（Postgres 默认，也是本仓库连接池的
+ * 默认值）：INSERT 在唯一索引上等待对方提交后，随后的 SELECT 语句能看到对方刚提交
+ * 的行。若将来把事务改成 REPEATABLE READ / SERIALIZABLE，这里必须改成用
+ * `ON CONFLICT DO UPDATE` 或显式加锁，否则会回退到「查不到 → 执行」的双撤路径。
  */
 export async function claimLegacyUndoBoundary(
   tx: Tx,
@@ -553,6 +558,35 @@ export async function claimLegacyUndoBoundary(
   rawKey: string,
   scopedKey: string,
 ): Promise<LegacyUndoBoundaryClaim> {
+  if (await tryClaimRawRow(tx, userId, rawKey, scopedKey)) {
+    return { claimed: true, blocker: null };
+  }
+
+  let row = await readOwnRawRow(tx, userId, rawKey);
+  if (!row) {
+    // F1：旧版本二进制对「陈旧 pending」的 120s TTL 接管是
+    // `DELETE rawKey` 提交后立刻「递归 INSERT 新的 pending」。如果本请求的第一次
+    // INSERT 已经判定与那条陈旧行冲突、而 SELECT 恰好落在 DELETE 之后，就会读到
+    // 「本用户没有行」——这时必须重试一次 INSERT：
+    //   - 旧版递归 INSERT 还没发出 → 重试抢到行（claimed=true），旧版随后命中镜像；
+    //   - 旧版递归 INSERT 未提交 → 重试在唯一索引上等它提交，然后读到本用户 pending；
+    //   - 已提交 → 直接读到本用户 pending。
+    // 旧版接管每个 key 每 120s 至多一次，且 DELETE 之后只有一次递归 INSERT，
+    // 所以这一次重试就能把该间隙封死，不会无限循环。
+    if (await tryClaimRawRow(tx, userId, rawKey, scopedKey)) {
+      return { claimed: true, blocker: null };
+    }
+    row = await readOwnRawRow(tx, userId, rawKey);
+    // 仍无本用户行：唯一可能是 raw 主键被**其他用户**的行占用。A-5 要求不读、
+    // 不阻断、不回放、不泄露，只走本用户自己的 scoped 键路径。
+    if (!row) return { claimed: false, blocker: null };
+  }
+
+  return { claimed: false, blocker: await classifyExistingRawRow(tx, userId, rawKey, scopedKey, row) };
+}
+
+/** 尝试在 raw 主键上插入 pending 镜像行；返回是否占据成功。 */
+async function tryClaimRawRow(tx: Tx, userId: string, rawKey: string, scopedKey: string): Promise<boolean> {
   const claimed = await tx
     .insert(idempotency)
     .values({
@@ -562,88 +596,84 @@ export async function claimLegacyUndoBoundary(
     })
     .onConflictDoNothing()
     .returning();
-  if (claimed.length > 0) return { claimed: true, blocker: null };
+  return claimed.length > 0;
+}
 
-  // 已被占用：只查**当前用户**名下的记录。其他用户的记录不读、不判断、不泄露。
+/** 只读取**当前用户**名下的 raw 行；其他用户的记录不读。 */
+async function readOwnRawRow(tx: Tx, userId: string, rawKey: string) {
   const [row] = await tx
     .select()
     .from(idempotency)
     .where(and(eq(idempotency.key, rawKey), eq(idempotency.userId, userId)))
     .for("update")
     .limit(1);
-  if (!row) return { claimed: false, blocker: null };
+  return row ?? null;
+}
 
+/** 对本用户已存在的 raw 行分类：镜像回放 / A-3 旧记录 409 / 同键跨存档 409。 */
+async function classifyExistingRawRow(
+  tx: Tx,
+  userId: string,
+  rawKey: string,
+  scopedKey: string,
+  row: typeof idempotency.$inferSelect,
+): Promise<LegacyUndoKeyBlocker | null> {
   const body = (row.response ?? null) as Record<string, unknown> | null;
   const alias = body?.[LEGACY_UNDO_ALIAS];
 
   if (alias === scopedKey) {
     // 本请求自己的镜像（重试/并发同键）：交给 scoped 幂等判定回放或拒办。
-    if (body?.pending === true) return { claimed: false, blocker: null };
+    if (body?.pending === true) return null;
     const [scoped] = await tx
       .select({ key: idempotency.key })
       .from(idempotency)
-      .where(eq(idempotency.key, scopedKey))
+      .where(and(eq(idempotency.key, scopedKey), eq(idempotency.userId, userId)))
       .limit(1);
     if (!scoped) {
       return {
-        claimed: false,
-        blocker: {
-          kind: "state-inconsistent",
-          message:
-            "该 Idempotency-Key 的撤销已执行但 scoped 幂等记录缺失；为避免重复撤销，本次未执行。"
-            + "世界、备份和版本均未改动。系统不会自动换键重做。",
-        },
+        kind: "state-inconsistent",
+        message:
+          "该 Idempotency-Key 的撤销已执行但 scoped 幂等记录缺失；为避免重复撤销，本次未执行。"
+          + "世界、备份和版本均未改动。系统不会自动换键重做。",
       };
     }
-    return { claimed: false, blocker: null };
+    return null;
   }
 
   if (typeof alias === "string") {
     return {
-      claimed: false,
-      blocker: {
-        kind: "key-reused",
-        message:
-          "该 Idempotency-Key 已用于本用户的另一笔撤销请求；本次撤销未执行，世界、备份和版本均未改动。"
-          + "系统不会自动换键重做。",
-      },
+      kind: "key-reused",
+      message:
+        "该 Idempotency-Key 已用于本用户的另一笔撤销请求；本次撤销未执行，世界、备份和版本均未改动。"
+        + "系统不会自动换键重做。",
     };
   }
 
   if (body && body.pending === true) {
     return {
-      claimed: false,
-      blocker: {
-        kind: "pending",
-        message:
-          "检测到旧版撤销请求仍在处理或已中断；无法确认它是否已经生效。"
-          + "本次撤销未执行，世界、备份和版本均未改动。请刷新页面核对当前回执与版本后再决定。"
-          + "系统不会自动接管或换键重做。",
-      },
+      kind: "pending",
+      message:
+        "检测到旧版撤销请求仍在处理或已中断；无法确认它是否已经生效。"
+        + "本次撤销未执行，世界、备份和版本均未改动。请刷新页面核对当前回执与版本后再决定。"
+        + "系统不会自动接管或换键重做。",
     };
   }
 
   if (looksLikeLegacyUndoResult(body)) {
     return {
-      claimed: false,
-      blocker: {
-        kind: "undo-unbound",
-        message:
-          "检测到旧版 undo 的幂等记录，但旧记录没有存档标识，无法确认它属于本档；"
-          + "为避免重复撤销，本次未执行。世界、备份和版本均未改动。"
-          + "系统不会自动换键重做，请先核对当前回执与版本。",
-      },
+      kind: "undo-unbound",
+      message:
+        "检测到旧版 undo 的幂等记录，但旧记录没有存档标识，无法确认它属于本档；"
+        + "为避免重复撤销，本次未执行。世界、备份和版本均未改动。"
+        + "系统不会自动换键重做，请先核对当前回执与版本。",
     };
   }
 
   return {
-    claimed: false,
-    blocker: {
-      kind: "other-entry",
-      message:
-        "该 Idempotency-Key 属于旧版其他操作，不能作为本档撤销回执；本次撤销未执行，"
-        + "世界、备份和版本均未改动。系统不会自动换键重做。",
-    },
+    kind: "other-entry",
+    message:
+      "该 Idempotency-Key 属于旧版其他操作，不能作为本档撤销回执；本次撤销未执行，"
+      + "世界、备份和版本均未改动。系统不会自动换键重做。",
   };
 }
 
@@ -655,10 +685,16 @@ export async function completeLegacyUndoBoundary(
   scopedKey: string,
   value: unknown,
 ): Promise<void> {
-  await tx
+  const updated = await tx
     .update(idempotency)
     .set({ response: { ...(value as object), [LEGACY_UNDO_ALIAS]: scopedKey } as never })
-    .where(and(eq(idempotency.key, rawKey), eq(idempotency.userId, userId)));
+    .where(and(eq(idempotency.key, rawKey), eq(idempotency.userId, userId)))
+    .returning();
+  // 本事务自己 INSERT 的行不可能被别人删/改（未提交前不可见）；0 行说明前提被破坏，
+  // 必须整事务回滚，否则会留下 committed pending 镜像，旧二进制 120s 后会 TTL 接管再撤一次。
+  if (updated.length !== 1) {
+    throw new IdempotencyConflict("撤销的 raw 幂等镜像写回失败；本次事务已回滚，世界与备份未改动");
+  }
 }
 
 /** 旧原始键被安全拒绝：路由按 409 明确返回，不执行引擎。 */

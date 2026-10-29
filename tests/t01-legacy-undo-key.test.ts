@@ -219,6 +219,10 @@ describe("A-3 旧撤销键升级兼容", () => {
     expect(res.body.data?.version).toBe(3);
     expect(res.body.data?.persisted).toBe(true);
     expect(JSON.stringify(res.body), "不得泄露他人键的存在").not.toContain("其他用户");
+    // 响应形状与「该 key 完全空闲」时的正常撤销一致，不因他人记录多出任何字段。
+    expect(Object.keys(res.body.data ?? {}).sort()).toEqual(
+      ["code", "ms", "persisted", "replayed", "stderr", "stdout", "version"],
+    );
 
     // 他人记录原样保留：不删除、不改写、不把内容回放给本用户。
     const [otherRow] = await db.select().from(idempotency).where(eq(idempotency.key, key));
@@ -281,6 +285,62 @@ describe("A-3 旧撤销键升级兼容", () => {
     expect(String(retry.body.error)).toContain("其他操作");
     const after = await readWorld(f.id);
     expect(after.files["world.json"]!.equals(before.files["world.json"]!)).toBe(true);
+  }, 30_000);
+
+  it("A-3 遗留的 scoped-only 记录：同键重试回放并补写 raw 镜像", async () => {
+    const f = await fixture({ auto: autoBase });
+    expect((await dispatchEvent(f.id, 4, crypto.randomUUID())).body.ok).toBe(true);
+    expect((await dispatchEvent(f.id, 20, crypto.randomUUID())).body.ok).toBe(true);
+    const key = crypto.randomUUID();
+    const scoped = scopedIdempotencyKey("undo", owner, f.id, key);
+    const before = await readWorld(f.id);
+    const beforeVersion = await versionOf(f.id);
+    // 模拟 A-3 已上线版本写下的“只有 scoped、没有 raw 镜像”的完成记录。
+    await db.insert(idempotency).values({
+      key: scoped,
+      userId: owner,
+      response: {
+        code: 0, stdout: "已回退", stderr: "", version: beforeVersion + 1, persisted: true, ms: 1,
+      } as never,
+    });
+
+    const res = await undoWithKey(f.id, key);
+    expect(res.body.ok, JSON.stringify(res.body)).toBe(true);
+    expect(res.body.data?.replayed).toBe(true);
+    expect(res.body.data?.version).toBe(beforeVersion + 1);
+
+    // 不能重新执行 undo：世界/版本不变。
+    const after = await readWorld(f.id);
+    expect(after.files["world.json"]!.equals(before.files["world.json"]!)).toBe(true);
+    expect(await versionOf(f.id)).toBe(beforeVersion);
+
+    // 同键重试应补写 raw 镜像，且形状是旧二进制认得的 undo 回执。
+    const [mirror] = await db.select().from(idempotency).where(eq(idempotency.key, key));
+    expect(mirror, "应补写 raw 镜像供旧二进制回放").toBeDefined();
+    expect(looksLikeLegacyUndoResult(mirror!.response)).toBe(true);
+    const replay = await withIdempotency(key, owner, async () => {
+      throw new Error("旧入口不得执行");
+    }, db);
+    expect(replay.replayed).toBe(true);
+  }, 60_000);
+
+  it("撤销失败回执也写 raw 镜像，旧入口回放失败回执且不执行", async () => {
+    const f = await fixture(); // 没有备份：undo 会失败（code≠0）
+    const key = crypto.randomUUID();
+    const res = await undoWithKey(f.id, key);
+    expect(res.body.ok).toBe(false);
+
+    const [mirror] = await db.select().from(idempotency).where(eq(idempotency.key, key));
+    expect(mirror, "失败回执也必须写 raw 镜像，否则旧二进制会再执行一次").toBeDefined();
+    expect((mirror!.response as Record<string, unknown>).code).not.toBe(0);
+
+    let executed = false;
+    const replay = await withIdempotency(key, owner, async () => {
+      executed = true;
+      throw new Error("旧入口不得执行");
+    }, db);
+    expect(executed).toBe(false);
+    expect(replay.replayed).toBe(true);
   }, 30_000);
 
   it("发布交错 A-4：旧入口停在新版之后恢复，必须回放而不能再次撤销", async () => {
@@ -365,6 +425,114 @@ describe("A-3 旧撤销键升级兼容", () => {
     expect(old.replayed).toBe(false);
     expect(old.value.code).toBe(0);
   }, 60_000);
+
+  it("旧版 TTL 接管 delete→insert 间隙：claim 会重试一次并抢到 raw 键（F1）", async () => {
+    // 用受控假 tx 精确模拟：第一次 INSERT 撞上旧 pending（返回 0 行），随后旧版接管
+    // 已提交 DELETE、递归 INSERT 还没发出（本用户 SELECT 读不到），claim 必须重试。
+    let insertCalls = 0;
+    let selectCalls = 0;
+    const tx = {
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: () => ({
+            returning: async () => {
+              const ok = insertCalls === 1;
+              insertCalls += 1;
+              return ok ? [{ key: "raw" }] : [];
+            },
+          }),
+        }),
+      }),
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            for: () => ({
+              limit: async () => {
+                selectCalls += 1;
+                return [];
+              },
+            }),
+          }),
+        }),
+      }),
+      update: () => ({ set: () => ({ where: () => ({ returning: async () => [{ key: "raw" }] }) }) }),
+    };
+    const scoped = scopedIdempotencyKey("undo", owner, "fake-save", "fake-raw");
+    const claim = await claimLegacyUndoBoundary(tx as never, owner, "fake-raw", scoped);
+    expect(claim, "重试后应占据 raw 键").toEqual({ claimed: true, blocker: null });
+    expect(insertCalls, "第一次冲突后必须再 INSERT 一次").toBe(2);
+    expect(selectCalls).toBe(1);
+  }, 10_000);
+
+  it("F1 重试后仍读不到本用户行：不阻断（其他用户的 raw 行，A-5）", async () => {
+    let insertCalls = 0;
+    let selectCalls = 0;
+    const tx = {
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: () => ({
+            returning: async () => {
+              insertCalls += 1;
+              return [];
+            },
+          }),
+        }),
+      }),
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            for: () => ({
+              limit: async () => {
+                selectCalls += 1;
+                return [];
+              },
+            }),
+          }),
+        }),
+      }),
+      update: () => ({ set: () => ({ where: () => ({ returning: async () => [] }) }) }),
+    };
+    const scoped = scopedIdempotencyKey("undo", owner, "fake-save2", "fake-raw2");
+    const claim = await claimLegacyUndoBoundary(tx as never, owner, "fake-raw2", scoped);
+    expect(claim).toEqual({ claimed: false, blocker: null });
+    expect(insertCalls).toBe(2);
+    expect(selectCalls).toBe(2);
+  }, 10_000);
+
+  it("F1 重试后读到本用户 pending：按旧 pending 409，不执行", async () => {
+    let insertCalls = 0;
+    let selectCalls = 0;
+    const tx = {
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: () => ({
+            returning: async () => {
+              insertCalls += 1;
+              return [];
+            },
+          }),
+        }),
+      }),
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            for: () => ({
+              limit: async () => {
+                selectCalls += 1;
+                return selectCalls === 2 ? [{ userId: owner, response: { pending: true } }] : [];
+              },
+            }),
+          }),
+        }),
+      }),
+      update: () => ({ set: () => ({ where: () => ({ returning: async () => [] }) }) }),
+    };
+    const scoped = scopedIdempotencyKey("undo", owner, "fake-save3", "fake-raw3");
+    const claim = await claimLegacyUndoBoundary(tx as never, owner, "fake-raw3", scoped);
+    expect(claim.blocker?.kind).toBe("pending");
+    expect(insertCalls).toBe(2);
+    expect(selectCalls).toBe(2);
+  }, 10_000);
 
   it("同一用户同原始键跨存档：第二档 409，不回放第一档结果", async () => {
     const a = await fixture({ auto: autoBase });
