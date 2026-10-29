@@ -393,6 +393,44 @@ describe("A-2 连续撤销与备份来源", () => {
     expect(changedBackupPaths({}, dir)).toEqual([oldA, oldB, newA, newB].sort((a, b) => backupSortKey(a).localeCompare(backupSortKey(b))));
   });
 
+
+  it("旧记录兼容：没有备份绑定、只有 preDigest 时仍按备份内容定位来源", async () => {
+    const f = await fixture({ auto: autoBase });
+    const a = await dispatchEvent(f.id, 23, crypto.randomUUID());
+    const b = await dispatchEvent(f.id, 29, crypto.randomUUID());
+    expect(a.body.ok && b.body.ok).toBe(true);
+    // 模拟本次修复前写入的旧台账：业务台账在，备份→版本绑定不在。
+    await db.delete(schema.idempotency).where(like(schema.idempotency.key, `ledger-backup:${f.id}:%`));
+
+    expect((await doUndo(f.id)).body.ok).toBe(true);
+    expect((await doUndo(f.id)).body.ok).toBe(true);
+    expect((await readAction(db, f.id, a.body.data.ledgerVersion))?.voided).toBe(true);
+    expect((await readAction(db, f.id, b.body.data.ledgerVersion))?.voided).toBe(true);
+  }, 60_000);
+
+  it("有活台账但备份无法关联时，undo 拒办且零副作用", async () => {
+    const f = await fixture({ auto: autoBase });
+    const a = await dispatchEvent(f.id, 31, crypto.randomUUID());
+    expect(a.body.ok).toBe(true);
+    const versionBefore = await versionOf(f.id);
+    const before = await readWorld(f.id);
+    await db.delete(schema.idempotency).where(like(schema.idempotency.key, `ledger-backup:${f.id}:%`));
+
+    // 把最新备份内容改成另一份合法 world，使其摘要不再等于任何台账的 preDigest。
+    const dir = await loadDir(db, f.id);
+    const top = latestBackupPath(dir)!;
+    const tampered = JSON.parse(dir[top]!.toString("utf8")) as Record<string, any>;
+    tampered.nt = Number(tampered.nt ?? 0) + 7;
+    await db.transaction((tx) => writeDir(tx, f.id, { ...dir, [top]: Buffer.from(JSON.stringify(tampered)) }));
+
+    const out = await doUndo(f.id);
+    expect(out.body.ok).toBe(false);
+    expect(out.body.code).toBe(3);
+    expect(await versionOf(f.id)).toBe(versionBefore);
+    expect((await readWorld(f.id)).world.nt).toBe(before.world.nt);
+    expect((await readAction(db, f.id, a.body.data.ledgerVersion))?.voided).toBe(false);
+  }, 60_000);
+
   it("台账列表能同时看到业务动作与撤销审计，后者不冒充业务回执", async () => {
     const f = await fixture({ auto: autoBase });
     const a = await dispatchEvent(f.id, 17, crypto.randomUUID());
