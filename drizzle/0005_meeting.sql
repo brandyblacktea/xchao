@@ -25,12 +25,17 @@ CREATE TABLE "meeting_round" (
 	"queue" jsonb DEFAULT '[]'::jsonb NOT NULL,
 	"cursor" integer DEFAULT 0 NOT NULL,
 	"max_calls" integer DEFAULT 0 NOT NULL,
+	"generation_epoch" integer DEFAULT 0 NOT NULL,
+	"generation_token" text,
+	"generation_message_id" uuid,
+	"lease_until" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "meeting_round_meeting_round_key" UNIQUE("meeting_id","round_no"),
 	CONSTRAINT "meeting_round_status_check" CHECK ("meeting_round"."status" in ('running','generating','paused','done','failed','canceled')),
 	CONSTRAINT "meeting_round_cursor_check" CHECK ("meeting_round"."cursor" >= 0 and "meeting_round"."max_calls" >= 0),
-	CONSTRAINT "meeting_round_round_check" CHECK ("meeting_round"."round_no" >= 1)
+	CONSTRAINT "meeting_round_round_check" CHECK ("meeting_round"."round_no" >= 1),
+	CONSTRAINT "meeting_round_generation_epoch_check" CHECK ("meeting_round"."generation_epoch" >= 0)
 );
 --> statement-breakpoint
 CREATE TABLE "meeting_summary" (

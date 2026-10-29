@@ -545,6 +545,17 @@ export const meetingRound = pgTable(
     cursor: integer("cursor").notNull().default(0),
     /** 本轮最多几次模型调用（=队列长度，开始前返回给界面） */
     maxCalls: integer("max_calls").notNull().default(0),
+    /**
+     * 生成失效版本：每次生成/重试 +1；暂停/结束/取消也 +1 并清空 token。
+     * 收尾必须同时匹配 token + messageId，否则只丢弃自己那条。
+     */
+    generationEpoch: integer("generation_epoch").notNull().default(0),
+    /** 本次生成持有权令牌 */
+    generationToken: text("generation_token"),
+    /** 本次生成对应的发言 message.id；用于区分「同一轮的下一条」 */
+    generationMessageId: uuid("generation_message_id"),
+    /** 生成租约；过期 generating 视为断线，可回收 */
+    leaseUntil: timestamp("lease_until", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -557,6 +568,7 @@ export const meetingRound = pgTable(
     ),
     check("meeting_round_cursor_check", sql`${t.cursor} >= 0 and ${t.maxCalls} >= 0`),
     check("meeting_round_round_check", sql`${t.roundNo} >= 1`),
+    check("meeting_round_generation_epoch_check", sql`${t.generationEpoch} >= 0`),
   ],
 );
 

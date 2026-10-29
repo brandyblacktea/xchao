@@ -944,6 +944,31 @@
           "notNull": true,
           "default": 0
         },
+        "generation_epoch": {
+          "name": "generation_epoch",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "0"
+        },
+        "generation_token": {
+          "name": "generation_token",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "generation_message_id": {
+          "name": "generation_message_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lease_until": {
+          "name": "lease_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -1047,6 +1072,10 @@
         "meeting_round_round_check": {
           "name": "meeting_round_round_check",
           "value": "\"meeting_round\".\"round_no\" >= 1"
+        },
+        "meeting_round_generation_epoch_check": {
+          "name": "meeting_round_generation_epoch_check",
+          "value": "\"meeting_round\".\"generation_epoch\" >= 0"
         }
       },
       "isRLSEnabled": false
