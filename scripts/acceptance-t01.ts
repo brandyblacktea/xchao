@@ -145,6 +145,39 @@ async function main(): Promise<void> {
   check("撤销后世界里的值也确实回退了", turns !== undefined && Number(turns) !== 5,
     `liuzhong_turns=${String(turns)}`);
 
+  // ── 3b. 真 HTTP 连续撤销：两笔派单 → undo → undo → 原键回放 ──
+  {
+    const stamp = Date.now();
+    const ka = `t01-e2e-dispatch-a-${stamp}`;
+    const kb = `t01-e2e-dispatch-b-${stamp}`;
+    const a = await post<{ persisted: boolean; ledgerVersion?: number }>(
+      `/api/saves/${save.id}/organization/dispatch`,
+      { mode: "event", seed: 4 },
+      ka,
+    );
+    const b = await post<{ persisted: boolean; ledgerVersion?: number }>(
+      `/api/saves/${save.id}/organization/dispatch`,
+      { mode: "event", seed: 20 },
+      kb,
+    );
+    check("连续撤销前置：两笔派单 HTTP 都落库", a.body.ok && b.body.ok && a.body.data?.persisted === true && b.body.data?.persisted === true,
+      `a=${a.status}/${a.body.data?.persisted} b=${b.status}/${b.body.data?.persisted}`);
+
+    const u1 = await post<{ code: number }>(`/api/saves/${save.id}/undo`, {}, `t01-e2e-undo-a-${stamp}`);
+    const u2 = await post<{ code: number }>(`/api/saves/${save.id}/undo`, {}, `t01-e2e-undo-b-${stamp}`);
+    check("连续两次 undo HTTP 都成功", u1.body.ok && u2.body.ok && u1.body.data?.code === 0 && u2.body.data?.code === 0,
+      `code=${u1.body.data?.code}/${u2.body.data?.code}`);
+
+    const replayA = await post<{ replayed: boolean; voided?: boolean }>(
+      `/api/saves/${save.id}/organization/dispatch`, { mode: "event", seed: 4 }, ka,
+    );
+    const replayB = await post<{ replayed: boolean; voided?: boolean }>(
+      `/api/saves/${save.id}/organization/dispatch`, { mode: "event", seed: 20 }, kb,
+    );
+    check("A 原键回放标 voided（HTTP A-2）", replayA.body.data?.replayed === true && replayA.body.data?.voided === true);
+    check("B 原键回放标 voided（HTTP A-2）", replayB.body.data?.replayed === true && replayB.body.data?.voided === true);
+  }
+
   // ── 4. 读回真实页面 HTML ──
   // 回执在客户端 state 里，服务端首屏没有它（也不该有——首屏不代表「刚执行过」）。
   // 所以这里只断言**页面能渲染出组织面板**；「失效文案怎么显示」由
