@@ -4,6 +4,7 @@ import { engineTransport } from "@/engine-client/client";
 import { parseJsonWithRaw } from "@/text/jsonraw";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { runTask } from "@/ai/runTask";
+import { ambientSecrets, redactLog } from "@/lib/redact";
 
 import { and, eq } from "drizzle-orm";
 import { spawn } from "node:child_process";
@@ -125,7 +126,7 @@ export async function putCachedPlan(saveId: string, edict: string, plan: OpenPla
       .values({ saveId, key, plan: plan as never })
       .onConflictDoUpdate({ target: [openCache.saveId, openCache.key], set: { plan: plan as never } });
   } catch (err) {
-    console.error("[open_cache] 写入失败：", err instanceof Error ? err.message : String(err));
+    console.error("[open_cache] 写入失败：", redactLog(err, ambientSecrets()));
   }
 }
 

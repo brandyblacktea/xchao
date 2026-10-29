@@ -129,12 +129,15 @@ describe("authority_change：真实 HTTP 与子进程同结果", () => {
   }, 20_000);
 
   it("没有 token 时 401，空 token 且 VERCEL 时 fail closed", async () => {
-    const port = await startServer("authority_change", { ENGINE_TOKEN: "F01-secret" });
+    // token 现生成，不在源码里留固定串——否则凭证扫描（scripts/check-secrets.ts）
+    // 会把这份测试自己报成泄漏，久而久之大家就习惯忽略那个红灯了。
+    const token = `t${Math.random().toString(36).slice(2)}`;
+    const port = await startServer("authority_change", { ENGINE_TOKEN: token });
     const noAuth = await post(port, { org_op: "judge", world, field: "piao_posts", actor: "沈清漪" });
     expect(noAuth.status).toBe(401);
 
     const withAuth = await post(port, { org_op: "judge", world, field: "piao_posts", actor: "沈清漪" },
-      { authorization: "Bearer F01-secret" });
+      { authorization: `Bearer ${token}` });
     expect(withAuth.status).toBe(200);
 
     // VERCEl 环境且没配 token：必须拒绝，不能放行公网可写端点
