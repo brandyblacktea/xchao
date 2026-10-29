@@ -30,9 +30,9 @@ import { ORG_SCHEMA_VERSION, type OrgExt } from "@/lib/org/schema";
  * 起 dev server 反而拿不到同一份库（见 `org-data.integration.test.ts` 的说明）。
  */
 
-const state = vi.hoisted(() => ({ db: null as unknown }));
+const state = vi.hoisted(() => ({ db: null as unknown, user: null as { id: string } | null }));
 vi.mock("@/db", () => ({ getDb: () => state.db }));
-vi.mock("@/auth/current-user", () => ({ getCurrentUser: async () => null }));
+vi.mock("@/auth/current-user", () => ({ getCurrentUser: async () => state.user }));
 
 const client = new PGlite();
 const db = drizzle(client, { schema });
@@ -45,6 +45,7 @@ beforeAll(async () => {
   await migrate(db, { migrationsFolder: "drizzle" });
   const [user] = await db.insert(appUser).values({ email: "p1b2-dispatch@test.invalid" }).returning();
   owner = user!.id;
+  state.user = { id: owner };
   const [row] = await db.insert(save).values({ userId: owner, name: "派单", rulesVersion: "test" }).returning();
   id = row!.id;
 }, 30_000);
@@ -276,6 +277,54 @@ describe("真引擎事件 → 派单 → 收件", () => {
     await expect(
       dispatchInSave({ saveId: id, mode: "event", seed: 5, expectedVersion: 1 }),
     ).rejects.toThrow(/版本不匹配/);
+  }, 60_000);
+
+  /**
+   * 真缺陷（本轮验收发现）：派单路由的载荷指纹里塞了 `row.version`。
+   *
+   * `row.version` 是服务端每次调用时现读的——第一次写完后它必然变了。
+   * 于是「同键同载荷重试」被判成「同键异载荷」，回 409：
+   * 玩家点重试永远拿不到原结果，幂等形同失效（还容易让人以为是自己操作错了）。
+   *
+   * 版本冲突本来就该由 `dispatchInSaveTx` 的 `expectedVersion` 校验负责，
+   * 不该混进载荷指纹。这里走**真实路由**（指纹在路由里算，纯函数测不到）。
+   */
+  it("同键同载荷重试走真实路由 → 回放原结果，不是 409", async () => {
+    const { POST } = await import("@/app/api/saves/[id]/organization/dispatch/route");
+    const ext = makeExt(id);
+    await seedWorld(id, ext);
+    const key = `k-same-payload-${Date.now()}`;
+    const req = (): Request =>
+      new Request("http://local/api", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ mode: "event", seed: 7 }),
+      });
+    const params = { params: Promise.resolve({ id }) };
+
+    state.user = { id: owner };
+    const first = await POST(req(), params);
+    const firstBody = (await first.json()) as { ok: boolean; data?: { replayed: boolean; version: number } };
+    expect(firstBody.ok).toBe(true);
+    expect(firstBody.data!.replayed).toBe(false);
+
+    // 同一键、同一载荷（seed 一样）——重试必须回放
+    const again = await POST(req(), params);
+    const againBody = (await again.json()) as { ok: boolean; data?: { replayed: boolean; version: number }; error?: string };
+    expect(againBody.ok, `重试被拒：${againBody.error ?? ""}`).toBe(true);
+    expect(againBody.data!.replayed).toBe(true);
+    expect(againBody.data!.version).toBe(firstBody.data!.version);
+
+    // 换载荷（seed 改了）→ 仍必须拒绝
+    const changed = await POST(
+      new Request("http://local/api", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ mode: "event", seed: 8 }),
+      }),
+      params,
+    );
+    expect(changed.status).toBe(409);
   }, 60_000);
 
   it("引擎拒绝（未开自动推进时 tick）→ 不落库、不投递", async () => {
