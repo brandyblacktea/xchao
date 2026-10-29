@@ -1,6 +1,7 @@
 import type { EngineMeta } from "@/prompts";
 
 import { engineTransport } from "@/engine-client/client";
+import { engineChildEnv } from "@/engine-client/child-env";
 import { spawn } from "node:child_process";
 import path from "node:path";
 
@@ -75,10 +76,8 @@ async function viaLocal(): Promise<RawMeta> {
     "print(json.dumps(m.run({'meta_op': True})['meta'], ensure_ascii=False))",
   ].join("\n");
 
-  const env: NodeJS.ProcessEnv = { ...process.env, PYTHONHASHSEED: "0", PYTHONIOENCODING: "utf-8" };
-  for (const k of ["DATABASE_URL", "DATABASE_URL_UNPOOLED", "APP_SECRET", "APP_PASSWORD", "ENGINE_TOKEN", "CRON_SECRET"]) {
-    delete env[k];
-  }
+  // 白名单环境（复验 B5 第 3 条）
+  const env = engineChildEnv();
 
   const out = await new Promise<string>((resolve, reject) => {
     const child = spawn(py, ["-c", code], { env });
