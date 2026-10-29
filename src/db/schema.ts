@@ -639,6 +639,34 @@ export const resolutionDraft = pgTable(
   ],
 );
 
+// ── 角色页部门展示顺序（R14）────────────────────────────────────
+//
+// 只存**展示偏好**：不写 world.json / org_ext，也不改 save.version。
+// 同一父级（组织 ID 或旧档分组键）一行；`department_ids` 是有序的部门稳定键。
+
+export const departmentOrder = pgTable(
+  "department_order",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** 父组织 ID（`unit:<id>`）或旧档分组键（`name:<名称>`） */
+    parentKey: text("parent_key").notNull(),
+    /** 有序部门稳定键；显示时按合并规则过滤已撤编/不存在的键 */
+    departmentIds: jsonb("department_ids").notNull().default(sql`'[]'::jsonb`),
+    /** 乐观锁：PUT 带 expectedVersion */
+    version: bigint("version", { mode: "number" }).notNull().default(0),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.saveId, t.parentKey] }),
+    index("department_order_save_idx").on(t.saveId, t.userId),
+  ],
+);
+
 // ── LLM 网关（SPEC §5.7）─────────────────────────────────────────
 // 玩家自带 key：key 只以密文入库（§5.12），模型 ID 一律来自数据库，不在代码里写死。
 
