@@ -52,7 +52,12 @@ interface BrowserLike {
 
 async function loadChromium(): Promise<ChromiumLauncher | null> {
   try {
-    const mod = (await import(/* webpackIgnore: true */ "playwright-core")) as { chromium?: ChromiumLauncher };
+    // 用 `createRequire` 走运行时解析，**不让 tsc 静态解析这个模块名**。
+    // 写成 `await import("playwright-core")` 时 tsc 仍会去解析模块，
+    // 没装就是 `TS2307 Cannot find module`——CI 上真实红了两次。
+    const { createRequire } = await import("node:module");
+    const req = createRequire(import.meta.url);
+    const mod = req("playwright-core") as { chromium?: ChromiumLauncher };
     return mod.chromium ?? null;
   } catch {
     return null;
