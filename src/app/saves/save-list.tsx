@@ -247,7 +247,9 @@ export function SaveList({ userId }: { userId: string }) {
 
   /** 记下「正在提交」阶段（仍保留记录：回执可能丢）。 */
   function markCommitting(record: ImportRecoveryRecord): void {
-    writeRecovery(browserStorage(), advanceRecovery(record, { phase: "committing", now: Date.now() }));
+    if (!writeRecovery(browserStorage(), advanceRecovery(record, { phase: "committing", now: Date.now() }))) {
+      throw new Error("浏览器无法保存导入恢复信息，本次尚未提交建档。请允许浏览器存储后检查恢复。");
+    }
   }
 
   /** 确认完成：清理记录、提示回执、刷新列表。 */
@@ -347,7 +349,11 @@ export function SaveList({ userId }: { userId: string }) {
       archiveSha256: prepared.archiveSha256,
       now: Date.now(),
     });
-    writeRecovery(browserStorage(), record);
+    if (!writeRecovery(browserStorage(), record)) {
+      // 尚未传片或提交，新批次没有正式存档；清理失败可由服务端TTL回收。
+      try { await cancelRemote(importId); } catch { /* 不影响尚未建档的判定。 */ }
+      throw new Error("浏览器无法保存导入恢复信息，本次未开始上传或建档。请允许浏览器存储后重试。");
+    }
     try {
       await uploadChunks(importId, prepared, 0, `导入「${prepared.file.name}」`);
       markCommitting(record);
@@ -392,17 +398,22 @@ export function SaveList({ userId }: { userId: string }) {
     }
   }
 
-  /** 服务端取消（尽力而为：失败也不阻塞本地清理）。 */
-  async function cancelRemote(importId: string): Promise<void> {
-    try {
-      await fetch("/api/saves/import", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ phase: "cancel", importId }),
-      });
-    } catch {
-      // 批次过期会由服务端惰性清理；本地记录清掉即可，不向用户报二次错误。
-    }
+  /** 取消也须确认结果：已提交就取原回执，响应不明则保留恢复记录。 */
+  async function cancelRemote(importId: string): Promise<{ status: "cancelled" | "committed"; result?: { id: string } }> {
+    const res = await fetch("/api/saves/import", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ phase: "cancel", importId }),
+    });
+    const body = (await res.json()) as {
+      ok: boolean;
+      data?: { status: "cancelled" | "committed"; result?: { id: string } };
+      error?: string;
+    };
+    if (!body.ok || !body.data) throw new Error(body.error ?? "未能确认取消结果，请检查恢复。");
+    if (body.data.status === "committed" && body.data.result?.id) return body.data;
+    if (body.data.status === "cancelled") return body.data;
+    throw new Error("服务端未确认取消或完成回执，请保留恢复记录后重试检查。");
   }
 
   /** 统一包一层：错误原文照实显示，并把恢复卡片重新挂到记录上。 */
@@ -447,7 +458,11 @@ export function SaveList({ userId }: { userId: string }) {
   /** 放弃：服务端 cancel + 清本地记录。 */
   async function discard(record: ImportRecoveryRecord): Promise<void> {
     await runAttempt("放弃上次导入…", async () => {
-      await cancelRemote(record.importId);
+      const outcome = await cancelRemote(record.importId);
+      if (outcome.status === "committed") {
+        finishImport(outcome.result!.id, true);
+        return;
+      }
       clearRecovery(browserStorage(), userId);
       setRecovery(null);
       setPendingChoice(null);
@@ -461,18 +476,23 @@ export function SaveList({ userId }: { userId: string }) {
     setRecovery(null);
     setPendingChoice(null);
     setMessage("请选择要另导入的存档文件。");
-    void cancelRemote(record.importId);
+    // 用户已明确选择另导入一份；旧批次取消未确认时仍须如实提示。
+    void cancelRemote(record.importId).catch(() => {
+      setMessage("已选择另导入一份；上次导入的取消尚未确认，请同时核对存档列表。");
+    });
     fileInputRef.current?.click();
   }
 
   /** 用户选择「另导入这份」：旧批次取消，所选文件走全新导入。 */
   async function importAsNewChoice(choice: PendingChoice): Promise<void> {
     await runAttempt(`导入「${choice.prepared.file.name}」`, async () => {
-      await cancelRemote(choice.record.importId);
+      const outcome = await cancelRemote(choice.record.importId);
       clearRecovery(browserStorage(), userId);
       setPendingChoice(null);
       if (choice.kind === "committed-new-file") {
         setMessage(`上次导入已完成（存档 ${choice.saveId.slice(0, 8)}）；正在另导入所选文件。`);
+      } else if (outcome.status === "committed") {
+        setMessage(`上次导入已完成（存档 ${outcome.result!.id.slice(0, 8)}）；正在按你的选择另导入文件。`);
       }
       await startNewImport(choice.prepared);
     });

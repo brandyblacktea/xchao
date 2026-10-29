@@ -165,7 +165,7 @@ export function readRecovery(storage: StorageLike | null, userId: string): Impor
   };
 }
 
-/** 写记录；存储不可用（隐私模式/配额满）时返回 false，导入本身不因此失败。 */
+/** 写记录；存储不可用时返回false，调用方须在提交建档前保留恢复边界。 */
 export function writeRecovery(storage: StorageLike | null, record: ImportRecoveryRecord): boolean {
   if (!storage) return false;
   try {

@@ -93,7 +93,8 @@ async function openCharacter(page: PageLike, name: string): Promise<void> {
   await btn.click();
   // 等详情区出现（立绘或占位都行）
   await page.locator('section[aria-label="角色详情"]').waitFor({ state: "visible", timeout: 15_000 });
-  await page.waitForTimeout(600);
+  // 验收fixture有图，须等形象接口完成；固定600ms会把加载中的占位误判为布局失败。
+  await page.locator('section[aria-label="角色详情"] img').first().waitFor({ state: "visible", timeout: 15_000 });
 }
 
 async function main(): Promise<void> {
