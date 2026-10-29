@@ -65,7 +65,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       mode,
       slot: slot ?? null,
       seed: seed ?? null,
-      expectedVersion: row.version,
+      // **不包含 `row.version`**：它由服务端在每次调用时读取，重试时必然已经变了，
+      // 把它算进指纹会让「同键同载荷重试」被判成「异载荷」——那正是幂等要避免的。
+      // 版本冲突由 `dispatchInSaveTx` 自己的 expectedVersion 校验负责，不靠指纹。
     });
     // 幂等记录与派单写档同一事务：崩溃一起回滚，不留 pending/半份。
     const { replayed, value } = await getDb().transaction(async (tx) =>
