@@ -10,7 +10,7 @@
 
 - 分支：`cursor/t01-consistency-5cac`
 - 基线：`a970d8d`
-- 最终提交：`defde52ac3975b3713acfc3c4053cea781735e1f`
+- 最终提交：`b6bcf500d5f01d0fedbe0f31b9348f7cb92e7815`
 - 改动：13 文件（新增 6）
 - 方案文档：`spec/T01_技术方案_2026-10-29.md`
 
