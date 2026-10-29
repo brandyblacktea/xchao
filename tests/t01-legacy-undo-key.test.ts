@@ -9,11 +9,14 @@ import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * T01-A · A-3 旧撤销键升级兼容。
+ * T01-A · A-3 旧撤销键升级兼容 / A-4 发布交错共享边界 / A-5 用户隔离。
  *
- * 旧生产 undo 用原始 Idempotency-Key 存库；新版用 scoped undo 键。
- * 这些用例覆盖：旧成功、旧失败、旧 pending/中断、跨用户/存档/域键重用、
- * 新旧键交错、同键异载荷；共同硬断言是旧键重试绝不再撤一次、世界/备份/版本不变。
+ * 旧生产 undo 用原始 Idempotency-Key 存库；新版用 scoped undo 键，同时在 raw 键上
+ * 写一条镜像行，让新旧入口共用同一个唯一索引边界（A-4）。
+ *
+ * 覆盖：旧成功、旧失败、旧 pending/中断、同用户跨存档/域键重用、新版完成后旧入口
+ * 恢复（发布交错）、同键异载荷；跨用户键必须互不影响、不读取、不回放、不泄露（A-5）。
+ * 共同硬断言：同一业务请求最多执行一次撤销，世界/备份/版本不被二次消耗。
  */
 
 const state = vi.hoisted(() => ({
@@ -27,7 +30,13 @@ vi.mock("@/ai/meta", () => ({ fetchEngineMeta: async () => ({}) }));
 import * as schema from "@/db/schema";
 import { appUser, idempotency, save } from "@/db/schema";
 import { loadDir, writeDir } from "@/engine-client/dir";
-import { runInSave, scopedIdempotencyKey, withIdempotency } from "@/engine-client/run";
+import {
+  claimLegacyUndoBoundary,
+  looksLikeLegacyUndoResult,
+  runInSave,
+  scopedIdempotencyKey,
+  withIdempotency,
+} from "@/engine-client/run";
 import { POST as undo } from "@/app/api/saves/[id]/undo/route";
 import { POST as dispatch } from "@/app/api/saves/[id]/organization/dispatch/route";
 import { seedOrgExt } from "@/lib/org/seed";
@@ -195,17 +204,46 @@ describe("A-3 旧撤销键升级兼容", () => {
     expect(after.files["world.json"]!.equals(before.files["world.json"]!)).toBe(true);
   }, 30_000);
 
-  it("跨用户原始键：409，不泄露、不执行", async () => {
+  it("跨用户原始键：他人的记录不影响本用户撤销，也不被读取/回放/改写", async () => {
     const f = await fixture({ auto: autoBase });
+    expect((await dispatchEvent(f.id, 4, crypto.randomUUID())).body.ok).toBe(true);
     const [other] = await db.insert(appUser).values({ email: "t01-a3-other@test.invalid" }).returning();
     const key = crypto.randomUUID();
-    await insertRaw(key, other!.id, { code: 0, stdout: "已回退到第0回合", stderr: "", version: 2, persisted: true, ms: 1 });
-    const before = await readWorld(f.id);
-    const retry = await undoWithKey(f.id, key);
-    expect(retry.status).toBe(409);
-    expect(String(retry.body.error)).toContain("其他用户");
-    const after = await readWorld(f.id);
-    expect(after.files["world.json"]!.equals(before.files["world.json"]!)).toBe(true);
+    const otherResponse = { code: 0, stdout: "他人已撤销", stderr: "", version: 2, persisted: true, ms: 1 };
+    await insertRaw(key, other!.id, otherResponse);
+
+    // 本用户从未用过这个键：必须按自己的 scoped 键正常撤销一次。
+    const res = await undoWithKey(f.id, key);
+    expect(res.body.ok, JSON.stringify(res.body)).toBe(true);
+    expect(res.body.data?.replayed).toBe(false);
+    expect(res.body.data?.version).toBe(3);
+    expect(res.body.data?.persisted).toBe(true);
+    expect(JSON.stringify(res.body), "不得泄露他人键的存在").not.toContain("其他用户");
+
+    // 他人记录原样保留：不删除、不改写、不把内容回放给本用户。
+    const [otherRow] = await db.select().from(idempotency).where(eq(idempotency.key, key));
+    expect(otherRow!.userId).toBe(other!.id);
+    expect(otherRow!.response).toEqual(otherResponse);
+
+    // 本用户自己的 scoped 记录存在，且 raw 键仍归他人所有（没有抢占）。
+    const scoped = scopedIdempotencyKey("undo", owner, f.id, key);
+    const own = await db.select().from(idempotency).where(eq(idempotency.key, scoped));
+    expect(own.length).toBe(1);
+    expect((own[0]!.response as Record<string, any>).version).toBe(3);
+    const rawRows = await db.select().from(idempotency).where(eq(idempotency.key, key));
+    expect(rawRows.length).toBe(1);
+  }, 30_000);
+
+  it("跨用户 pending 原始键：同样不阻断本用户撤销", async () => {
+    const f = await fixture({ auto: autoBase });
+    expect((await dispatchEvent(f.id, 4, crypto.randomUUID())).body.ok).toBe(true);
+    const [other] = await db.insert(appUser).values({ email: "t01-a3-other-pending@test.invalid" }).returning();
+    const key = crypto.randomUUID();
+    await db.insert(idempotency).values({ key, userId: other!.id, response: { pending: true } as never });
+
+    const res = await undoWithKey(f.id, key);
+    expect(res.body.ok, JSON.stringify(res.body)).toBe(true);
+    expect(res.body.data?.version).toBe(3);
   }, 30_000);
 
   it("跨存档重用旧 undo 键：不把 A 的回执回放给 B", async () => {
@@ -244,6 +282,109 @@ describe("A-3 旧撤销键升级兼容", () => {
     const after = await readWorld(f.id);
     expect(after.files["world.json"]!.equals(before.files["world.json"]!)).toBe(true);
   }, 30_000);
+
+  it("发布交错 A-4：旧入口停在新版之后恢复，必须回放而不能再次撤销", async () => {
+    const f = await fixture({ auto: autoBase });
+    expect((await dispatchEvent(f.id, 4, crypto.randomUUID())).body.ok).toBe(true);
+    expect((await dispatchEvent(f.id, 20, crypto.randomUUID())).body.ok).toBe(true);
+    const key = crypto.randomUUID();
+    const beforeVersion = await versionOf(f.id);
+
+    // 新版先执行同一原始键（旧请求此刻还没做 raw 键 INSERT）。
+    const newer = await undoWithKey(f.id, key);
+    expect(newer.body.ok).toBe(true);
+    expect(newer.body.data?.replayed).toBe(false);
+    const afterNew = await readWorld(f.id);
+    const afterNewVersion = await versionOf(f.id);
+    expect(afterNewVersion).toBe(beforeVersion + 1);
+
+    // 旧入口按生产旧代码继续：withIdempotency(rawKey) 先 INSERT 再跑 undo。
+    // 新版已占据 raw 键，旧入口必须读到完成结果回放，绝不调用引擎。
+    let executed = false;
+    const older = await withIdempotency(key, owner, async () => {
+      executed = true;
+      const out = await runInSave({ saveId: f.id, argv: ["undo"], kind: "admin" });
+      return {
+        code: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        version: out.version,
+        persisted: out.persisted,
+        ms: out.ms,
+      };
+    }, db);
+    expect(executed, "旧入口回放时不得再次执行引擎").toBe(false);
+    expect(older.replayed).toBe(true);
+    expect(older.value.version).toBe(afterNewVersion);
+    // raw 镜像行的 response 必须仍是旧二进制认得的 undo 结果形状。
+    const [mirror] = await db.select().from(idempotency).where(eq(idempotency.key, key));
+    expect(mirror!.userId).toBe(owner);
+    expect(looksLikeLegacyUndoResult(mirror!.response)).toBe(true);
+
+    // 世界、版本、备份都只变化一次。
+    expect(await versionOf(f.id)).toBe(afterNewVersion);
+    const after = await readWorld(f.id);
+    expect(after.files["world.json"]!.equals(afterNew.files["world.json"]!)).toBe(true);
+    expect(backupCount(after.files)).toBe(backupCount(afterNew.files));
+    expect(backupCount(after.files)).toBe(1);
+  }, 60_000);
+
+  it("新版边界申请后事务回滚：raw 键不残留，旧入口仍可正常执行一次", async () => {
+    const f = await fixture({ auto: autoBase });
+    expect((await dispatchEvent(f.id, 4, crypto.randomUUID())).body.ok).toBe(true);
+    expect((await dispatchEvent(f.id, 20, crypto.randomUUID())).body.ok).toBe(true);
+    const key = crypto.randomUUID();
+    const scoped = scopedIdempotencyKey("undo", owner, f.id, key);
+
+    await expect(
+      db.transaction(async (tx) => {
+        const boundary = await claimLegacyUndoBoundary(tx, owner, key, scoped);
+        expect(boundary.claimed).toBe(true);
+        throw new Error("模拟新版事务失败");
+      }),
+    ).rejects.toThrow("模拟新版事务失败");
+
+    // 事务回滚后不能留下 pending 镜像行，否则旧入口会被误判为“正在处理”。
+    const leftovers = await db.select().from(idempotency).where(eq(idempotency.key, key));
+    expect(leftovers.length).toBe(0);
+
+    let executed = false;
+    const old = await withIdempotency(key, owner, async () => {
+      executed = true;
+      const out = await runInSave({ saveId: f.id, argv: ["undo"], kind: "admin" });
+      return {
+        code: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        version: out.version,
+        persisted: out.persisted,
+        ms: out.ms,
+      };
+    }, db);
+    expect(executed).toBe(true);
+    expect(old.replayed).toBe(false);
+    expect(old.value.code).toBe(0);
+  }, 60_000);
+
+  it("同一用户同原始键跨存档：第二档 409，不回放第一档结果", async () => {
+    const a = await fixture({ auto: autoBase });
+    const b = await fixture({ auto: autoBase });
+    expect((await dispatchEvent(a.id, 4, crypto.randomUUID())).body.ok).toBe(true);
+    expect((await dispatchEvent(a.id, 20, crypto.randomUUID())).body.ok).toBe(true);
+    const key = crypto.randomUUID();
+    expect((await undoWithKey(a.id, key)).body.ok).toBe(true);
+    const beforeB = await readWorld(b.id);
+    const beforeBVersion = await versionOf(b.id);
+
+    const second = await undoWithKey(b.id, key);
+    expect(second.status).toBe(409);
+    expect(second.body.ok).toBe(false);
+    expect(String(second.body.error)).toContain("另一笔撤销");
+
+    const afterB = await readWorld(b.id);
+    expect(afterB.files["world.json"]!.equals(beforeB.files["world.json"]!), "不能把 A 的结果用到 B").toBe(true);
+    expect(await versionOf(b.id)).toBe(beforeBVersion);
+  }, 60_000);
 
   it("旧键 409 后新键只撤一次；新键同键异载荷 409", async () => {
     const f = await fixture({ auto: autoBase });
