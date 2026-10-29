@@ -24,6 +24,33 @@
 | `C1-mobile.png` | 手机视口，无横向滚动 |
 | `C2-mobile-panel.png` | 手机视口下的管理面板 |
 
+## `p2-layout/` —— 立绘布局（审阅 F1 修复后）
+
+由 `scripts/check-portrait-layout.ts` 生成，**量的是数字不是印象**：
+
+```
+PASS  F1 桌面：立绘在左、聊天在右（并列）  — imgRight=748 chatLeft=764
+PASS  F1 桌面：两栏同顶  — imgTop=155 chatTop=155
+PASS  F1 桌面：两栏同高  — imgH=336 chatH=336
+PASS  F1 桌面：立绘比例仍是 2:3（0.667）  — aspect=0.667
+PASS  F1 桌面：看不见「收起立绘」（窄屏入口不该出现在宽屏）
+PASS  F1 手机：无横向溢出  — scrollWidth=390 clientWidth=390
+PASS  F1 手机：有「收起立绘」按钮
+PASS  F1 手机：收起后主立绘看不见
+PASS  F1 手机：收起立绘后聊天面板仍在
+PASS  F1 手机：有「展开立绘」按钮
+PASS  F1 手机：展开后立绘回来
+11/11 通过
+```
+
+| 图 | 内容 |
+|---|---|
+| `01-desktop.png` | 1440×1000：立绘在左、聊天在右，同顶 155px、同高 336px |
+| `02-full.png` | 整页（确认没有异常） |
+| `03-mobile.png` | 390×844：立绘在上、聊天在下，无横向溢出 |
+| `04-collapsed.png` | 点「收起立绘」后：主立绘不可见，聊天面板仍在 |
+| `05-expanded.png` | 点「展开立绘」后回来 |
+
 ## `p2-portrait2/` —— 立绘（P2 下一期）
 
 存档「立绘验收2」。6 张。**这一轮是修复后复验**：上一轮「切换形象后大立绘不跟着变」已修。

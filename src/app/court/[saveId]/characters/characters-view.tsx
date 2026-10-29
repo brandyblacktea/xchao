@@ -296,7 +296,6 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
           <MemberCard saveId={saveId} member={member} allPosts={allPosts} portraitVersion={portraitVersion}
             onPortraitChanged={() => setPortraitVersion((v) => v + 1)}
             authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} />
-          <ChatPanel saveId={saveId} characterId={member.characterId} name={member.name} post={member.post} />
           <PortraitManager saveId={saveId} characterKey={member.characterId ?? member.name} name={member.name}
             version={portraitVersion} onChanged={() => setPortraitVersion((v) => v + 1)} />
         </> : (
@@ -369,21 +368,73 @@ function DepartmentGroup({
   );
 }
 
+/**
+ * 人物区（SPEC §3.9 + 产品方 2026-10-29 明确要求）：
+ *
+ * > 点击角色聊天时，**立绘与聊天框同高**；桌面立绘在左、完整聊天面板（含输入区）在右。
+ *
+ * 三条实现要点（对应审阅 F1）：
+ * 1. **桌面并列同高**：`lg:grid-cols-[立绘|聊天]` + `lg:items-stretch`，两栏都是
+ *    `h-full`，聊天面板内部用 `flex-col` 让消息区吃剩余高度并 `overflow-y-auto`。
+ *    这样「上下对齐、同高」，长消息只在消息区内滚动，不把整页撑长。
+ * 2. **手机上下布局、立绘可收起**：`< lg` 时是一栏；立绘上方有「收起立绘」按钮，
+ *    收起后只剩姓名与聊天入口（§4.9「无立绘时保留名字／聊天按钮入口」）。
+ * 3. **图片保持 2:3 不拉伸**：比例仍只从 `PORTRAIT_ASPECT_CSS` 来。
+ *
+ * 人物资料（任职、职权）放在聊天面板**下方**，不再挤进立绘右侧——
+ * 那是审阅指出的「只把人物资料放在图旁边」。
+ */
 function MemberCard({ saveId, member, allPosts, authority, unitNames, portraitVersion, onPortraitChanged }: { saveId: string; member: MemberView; allPosts: MemberView[]; authority?: CharacterAuthority; unitNames: Map<string, string>; portraitVersion: number; onPortraitChanged: () => void }) {
-  // 人物详情：完整展示立绘（不裁切），点击进入同一个会话（§4.9「不为每个入口另建一套人物」）。
   const { current } = usePortraitLibrary(saveId, member.characterId ?? member.name, portraitVersion);
   void onPortraitChanged;
+  /** 手机上立绘是否收起（桌面恒显示，收起按钮只在窄屏出现） */
+  const [portraitCollapsed, setPortraitCollapsed] = useState(false);
   const chatRef = useRef<HTMLDivElement | null>(null);
   return <div>
-    <div className="grid gap-4 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
-      <ClickablePortrait
-        saveId={saveId}
-        portrait={current}
-        name={member.name}
-        crop="full"
-        onChat={() => chatRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
-      />
-      <div className="min-w-0">
+    <div className="grid gap-4 lg:grid-cols-[minmax(0,14rem)_minmax(0,1fr)] lg:items-stretch">
+      {/* 立绘栏：桌面与右侧聊天面板**同高同顶**；手机可收起。
+          顶部不加标题行——那会让两栏的 top 差 28px（审阅量出来的）。
+          「收起立绘」按钮绝对定位到图上方，不占布局高度。 */}
+      <div className={`relative min-w-0 ${portraitCollapsed ? "hidden lg:block" : "block"}`}>
+        <div className="flex flex-col gap-1 lg:h-full">
+          {/*
+            桌面：图片撑满整栏高度（`lg:h-full`），宽度由 2:3 算出 —— 与右侧聊天面板**同顶同高**。
+            服装/表情/状态那行只在窄屏显示：桌面留着它会让左栏比右栏矮 19px（量过）。
+          */}
+          <div className="relative flex h-full items-start justify-center">
+            <ClickablePortrait
+              saveId={saveId}
+              portrait={current}
+              name={member.name}
+              crop="full"
+              heightDriven
+              className="lg:h-full"
+              onChat={() => chatRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+            />
+            <button type="button" onClick={() => setPortraitCollapsed(true)}
+              aria-expanded={!portraitCollapsed}
+              className="absolute right-0 top-0 border border-[var(--color-gold)]/40 bg-[var(--color-paper)] px-1.5 py-0.5 text-[10px] text-[var(--color-ink-soft)] lg:hidden">
+              收起立绘
+            </button>
+          </div>
+          <p className="text-center text-[10px] text-[var(--color-ink-soft)] lg:hidden">
+            {current ? `${current.outfit} · ${current.expression} · ${current.state}` : "暂无立绘，显示姓名占位"}
+          </p>
+        </div>
+      </div>
+      {/* 聊天栏：桌面同高，消息区内部滚动 */}
+      <div ref={chatRef} className="min-w-0">
+        {portraitCollapsed && (
+          <button type="button" onClick={() => setPortraitCollapsed(false)}
+            className="mb-2 text-xs text-[var(--color-gold)] underline lg:hidden">
+            展开立绘
+          </button>
+        )}
+        <ChatPanel saveId={saveId} characterId={member.characterId} name={member.name} post={member.post}
+          className="lg:h-full" scrollBody />
+      </div>
+    </div>
+    <div className="min-w-0">
     <h2 className="text-xl font-semibold tracking-[0.1em]">{member.name}</h2>
     <p className="mt-1 text-sm text-[var(--color-ink-soft)]">
       {member.fac ? `派系：${Object.hasOwn(FAC_CN, member.fac) ? FAC_CN[member.fac] : member.fac} · ` : ""}{roleGroup({ name: member.department, parent: member.org }) === "其他" ? member.org : roleGroup({ name: member.department, parent: member.org })} · {member.post}
@@ -415,9 +466,7 @@ function MemberCard({ saveId, member, allPosts, authority, unitNames, portraitVe
       点击立绘即可开始单聊；同一人物兼任多个部门仍进入同一个会话。
       在聊天区下方可上传、切换与管理形象（比例须为宽:高 = 2:3）。
     </p>
-      </div>
     </div>
-    <div ref={chatRef} />
   </div>;
 }
 

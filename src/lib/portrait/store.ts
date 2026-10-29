@@ -30,8 +30,17 @@ import {
   type PortraitSize,
 } from "./core";
 
-/** 单张立绘的大小上限（字节）。超过就拒绝——立绘不是相册。 */
-export const MAX_PORTRAIT_BYTES = 8 * 1024 * 1024;
+/**
+ * 单张立绘的大小上限。
+ *
+ * **为什么是 3 MB 而不是 8 MB**（审阅 F2）：Vercel Functions 的请求体上限是 4.5 MB，
+ * 而上传走 multipart（base64 之前就已经是原字节），再加 multipart 边界与表单字段，
+ * 8 MB 的单图在**真实平台上根本进不来**——本地能收只是因为没有那层限制。
+ *
+ * 3 MB 留足了 4.5 MB 的余量，也够一张 1200×1800 的高质量立绘（WebP 通常几百 KB，
+ * PNG 在 1–2 MB）。超过就要求先压缩，而不是收下来之后再出问题。
+ */
+export const MAX_PORTRAIT_BYTES = 3 * 1024 * 1024;
 
 /** 允许的图片格式（与 `readImageSize` 支持的三种一致）。 */
 export const ALLOWED_MIME = ["image/png", "image/jpeg", "image/webp"] as const;
@@ -141,19 +150,27 @@ export async function assertSaveOwner(saveId: string, userId: string): Promise<v
  *
  * 返回 `{ key, alias }`：`alias` 是另一种写法，读取时两种都要匹配——
  * 已经写在库里的旧行不会被这次修正弄丢。
+ *
+ * **注意不能在事务里调用它**：它读 `save_file` 用的是 `getDb()` 的连接。
+ * PGlite 是单连接，事务内再开一条查询会互相等待（实测 10 秒超时）。
+ * 所以调用方要先解析、再开事务，并把解析结果带进去。
  */
 export async function resolveCharacterKey(
   saveId: string,
   input: string,
+  world?: Record<string, any> | null,
 ): Promise<{ key: string; aliases: string[] }> {
   const raw = (input ?? "").trim();
   if (!raw) return { key: raw, aliases: [] };
 
-  const dir = await loadDir(getDb(), saveId);
-  const rawWorld = dir["world.json"];
-  if (!rawWorld) return { key: raw, aliases: [] };
-  const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, any>;
-  const ext = readOrgExt(world);
+  // 调用方已经读过 world 时直接用，省一次目录读取（也是为了不在事务里开新连接）
+  let ext = world ? readOrgExt(world) : null;
+  if (!world) {
+    const dir = await loadDir(getDb(), saveId);
+    const rawWorld = dir["world.json"];
+    if (!rawWorld) return { key: raw, aliases: [] };
+    ext = readOrgExt(JSON.parse(rawWorld.toString("utf8")) as Record<string, any>);
+  }
   if (!ext) return { key: raw, aliases: [] }; // 旧档：只能用姓名
 
   const byId = ext.characters.find((c) => c.id === raw);
@@ -304,6 +321,9 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
   const ext = mime === "image/png" ? "png" : mime === "image/jpeg" ? "jpg" : "webp";
   const filePath = `portraits/${row.id}.${ext}`;
 
+  // 开事务**之前**把「这个人的全部写法」解析好（事务内不能再开新连接）
+  const keySet = await portraitKeySet(input.saveId, characterKey);
+
   await db.transaction(async (tx) => {
     // 图片字节进 blob 表（与 world.json 同一套机制，导出/撤销才带得走）
     await tx
@@ -324,7 +344,8 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
       .set({ path: filePath, updatedAt: sql`now()` })
       .where(and(eq(portrait.id, row.id), eq(portrait.saveId, input.saveId)));
     if (input.select !== false) {
-      await selectPortraitTx(tx, input.saveId, characterKey, row.id, "upload");
+      // 清同组时覆盖这个人的**全部写法**（含启用扩展前上传的姓名旧行）
+      await selectPortraitTx(tx, input.saveId, keySet.keys, row.id, "upload");
     }
   });
 
@@ -332,22 +353,78 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
   return toRow(saved!);
 }
 
-/** 同角色只留一条 selected。 */
+/**
+ * 同一人物只留一条 selected。
+ *
+ * **按这个人的全部别名清**（审阅 F6）：同一人物可能同时存在「姓名写法」的旧行
+ * （组织扩展启用前上传）与「稳定 ID 写法」的新行。只按目标行自己的 key 清，
+ * 两种写法就会各留一条 `selected=true`，而 `pickPortrait` 依列表顺序取，
+ * 于是「玩家选的」和「大图显示的」可能不是同一张。
+ *
+ * @param keys 该人物的全部写法（稳定 ID + 引擎姓名 + 调用方原样传入的串）
+ */
 async function selectPortraitTx(
   tx: Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0],
   saveId: string,
-  characterKey: string,
+  keys: string[],
   portraitId: string,
   source: PortraitRow["source"],
 ): Promise<void> {
   await tx
     .update(portrait)
     .set({ selected: false, updatedAt: sql`now()` })
-    .where(and(eq(portrait.saveId, saveId), eq(portrait.characterKey, characterKey)));
+    .where(and(eq(portrait.saveId, saveId), inArray(portrait.characterKey, [...new Set(keys)])));
   await tx
     .update(portrait)
     .set({ selected: true, source, updatedAt: sql`now()` })
     .where(and(eq(portrait.id, portraitId), eq(portrait.saveId, saveId)));
+}
+
+/**
+ * 该人物的**全部写法**（稳定 ID + 引擎姓名 + 库里历史遗留的写法）。
+ *
+ * 为什么要扫库：库里的旧行可能用的是启用扩展前的姓名写法。只按「当前解析出来的
+ * 两种」清，会漏掉库里的第三种历史写法，于是同一人物留下两条 `selected=true`，
+ * 而 `pickPortrait` 依列表顺序取——玩家选的与大图显示的可能不是同一张（审阅 F6）。
+ *
+ * **必须在开事务之前调用**：它要读 `save_file` 与 `portrait` 表。PGlite 是单连接，
+ * 事务内再开新查询会互相等待（实测 10 秒超时）。解析结果由调用方带进事务。
+ */
+export async function portraitKeySet(
+  saveId: string,
+  characterKey: string,
+): Promise<{ stableKey: string; keys: string[] }> {
+  const dir = await loadDir(getDb(), saveId);
+  const rawWorld = dir["world.json"];
+  const world = rawWorld ? (JSON.parse(rawWorld.toString("utf8")) as Record<string, any>) : null;
+  const ext = world ? readOrgExt(world) : null;
+
+  const raw = (characterKey ?? "").trim();
+  let stableKey = raw;
+  const keys = new Set<string>([raw]);
+
+  if (ext) {
+    const byId = ext.characters.find((c) => c.id === raw);
+    const byName = ext.characters.find((c) => c.engineName === raw);
+    const hit = byId ?? byName;
+    if (hit) {
+      stableKey = hit.id;
+      keys.add(hit.id);
+      keys.add(hit.engineName);
+    }
+  }
+
+  // 库里已有的写法：能归到同一个人的也一并纳入
+  const db = getDb();
+  const rows = await db.select({ k: portrait.characterKey }).from(portrait).where(eq(portrait.saveId, saveId));
+  for (const r of rows) {
+    if (keys.has(r.k)) continue;
+    if (!ext) continue; // 旧档：写法就是姓名，已包含
+    const ch = ext.characters.find((c) => c.id === r.k || c.engineName === r.k);
+    if (ch && ch.id === stableKey) keys.add(r.k);
+  }
+
+  return { stableKey, keys: [...keys] };
 }
 
 /**
@@ -362,25 +439,31 @@ export async function selectPortrait(
   portraitId: string,
 ): Promise<PortraitLibrary> {
   await assertSaveOwner(saveId, userId);
-  // 键可能是姓名或稳定 ID，先规范化，否则「清掉同角色其它 selected」会漏掉另一种写法的行
-  const { key, aliases } = await resolveCharacterKey(saveId, characterKey);
-  const keys = new Set([key, ...aliases, characterKey]);
+  // 键可能是姓名或稳定 ID；清同组时要覆盖**这个人的全部写法**（审阅 F6）。
+  // 解析必须在开事务之前（事务内不能再开新连接）。
+  const keySet = await portraitKeySet(saveId, characterKey);
   const db = getDb();
-  const [row] = await db
-    .select()
-    .from(portrait)
-    .where(and(
-      eq(portrait.id, portraitId),
-      eq(portrait.saveId, saveId),
-      inArray(portrait.characterKey, [...keys]),
-    ))
-    .limit(1);
-  if (!row) throw new PortraitError("这套形象不存在", 404);
-  if (!isPortraitRatio({ width: row.width, height: row.height })) {
-    throw new PortraitError("这套形象尺寸不符合 2:3，不能作为当前形象");
+
+  // 整个「查 → 验 → 写」放进一个事务，并先对同人物的行加锁。
+  // 不加锁的话，AI 的晚到建议可能在这中间读到旧状态并覆盖（审阅 F5）。
+  const outcome = await db.transaction(async (tx) => {
+    const rows = await tx
+      .select()
+      .from(portrait)
+      .where(and(eq(portrait.saveId, saveId), inArray(portrait.characterKey, keySet.keys)))
+      .for("update");
+    const row = rows.find((r) => r.id === portraitId);
+    if (!row) return { error: "这套形象不存在", code: 404 } as const;
+    if (!isPortraitRatio({ width: row.width, height: row.height })) {
+      return { error: "这套形象尺寸不符合 2:3，不能作为当前形象", code: 2 } as const;
+    }
+    await selectPortraitTx(tx, saveId, keySet.keys, portraitId, "manual");
+    return { ok: true } as const;
+  });
+
+  if (outcome.ok !== true) {
+    throw new PortraitError(outcome.error ?? "切换失败", outcome.code ?? 2);
   }
-  // 以这一行自己的 key 为准去清同组，避免把别的写法留下未取消的 selected
-  await db.transaction((tx) => selectPortraitTx(tx, saveId, row.characterKey, portraitId, "manual"));
   return loadPortraitLibrary(saveId, userId, characterKey);
 }
 
@@ -410,8 +493,19 @@ export async function deletePortrait(
  *
  * 两条纪律：
  * 1. **只从已有图库里选**，不会凭空造图；找不到就返回 `switched: false` + 原因。
- * 2. **手动选择优先**：若当前是 `manual`，AI 不覆盖（返回 `blockedByManual`）。
- *    这挡住的是「先前发起、晚到的 AI 切换」——它可能晚于玩家的手动操作到达。
+ * 2. **手动选择优先**，且**判断与写入必须在同一个受锁边界内**（审阅 F5）。
+ *
+ * 为什么第 2 条要「同一边界」：原先在事务外读 `current.source`，到更新时不重验。
+ * 竞争窗口是这样的——
+ *
+ *   1. 玩家的手动选择事务已写入但**尚未提交**；
+ *   2. AI 读到旧状态（`upload`），通过「不是 manual」的检查，进入自己的选择事务；
+ *   3. 手动提交；
+ *   4. AI 随后提交 → 覆盖掉玩家的选择。
+ *
+ * 现在把「读当前状态 → 判手动优先 → 选目标 → 写」全放进一个事务，并且先对
+ * 同人物的行加行锁（`FOR UPDATE`）。这样 AI 的那一步会**等**手动事务提交，
+ * 提交后再读就是 `manual`，于是按规则让路——而不是把玩家的选择盖掉。
  */
 export async function suggestPortraitSwitch(
   saveId: string,
@@ -419,29 +513,41 @@ export async function suggestPortraitSwitch(
   characterKey: string,
   want: { outfit?: string; expression?: string; state?: string },
 ): Promise<{ switched: boolean; reason?: string; library: PortraitLibrary }> {
-  const library = await loadPortraitLibrary(saveId, userId, characterKey);
-  if (library.current?.source === "manual") {
-    return {
-      switched: false,
-      reason: "当前形象是玩家手动选的，AI 不覆盖（SPEC §3.9）",
-      library,
-    };
-  }
-  const match = library.all.find((r) =>
-    (want.outfit === undefined || r.outfit === want.outfit)
-    && (want.expression === undefined || r.expression === want.expression)
-    && (want.state === undefined || r.state === want.state));
-  if (!match) {
-    return {
-      switched: false,
-      reason: "图库里没有符合这个情景的形象，保留当前图（不假称已换装）",
-      library,
-    };
-  }
+  await assertSaveOwner(saveId, userId);
+  // 解析在事务之前（事务内不能再开新连接）
+  const keySet = await portraitKeySet(saveId, characterKey);
   const db = getDb();
-  // 用匹配到的那一行自己的 key 清同组（可能是姓名写法，也可能是稳定 ID 写法）
-  await db.transaction((tx) => selectPortraitTx(tx, saveId, match.characterKey, match.id, "ai"));
-  return { switched: true, library: await loadPortraitLibrary(saveId, userId, characterKey) };
+
+  const decision = await db.transaction(async (tx) => {
+    // 行锁：同人物的形象行全部锁住，等并发的手动选择提交后再继续
+    const rows = await tx
+      .select()
+      .from(portrait)
+      .where(and(eq(portrait.saveId, saveId), inArray(portrait.characterKey, keySet.keys)))
+      .for("update");
+
+    const mine = rows.map(toRow);
+    const current = pickPortrait(mine);
+    if (current?.source === "manual") {
+      return { switched: false as const, reason: "当前形象是玩家手动选的，AI 不覆盖（SPEC §3.9）" };
+    }
+    const match = mine.find((r) =>
+      isPortraitRatio(r)
+      && (want.outfit === undefined || r.outfit === want.outfit)
+      && (want.expression === undefined || r.expression === want.expression)
+      && (want.state === undefined || r.state === want.state));
+    if (!match) {
+      return { switched: false as const, reason: "图库里没有符合这个情景的形象，保留当前图（不假称已换装）" };
+    }
+    await selectPortraitTx(tx, saveId, keySet.keys, match.id, "ai");
+    return { switched: true as const };
+  });
+
+  return {
+    switched: decision.switched,
+    ...(decision.reason ? { reason: decision.reason } : {}),
+    library: await loadPortraitLibrary(saveId, userId, characterKey),
+  };
 }
 
 /** 读一套形象的字节（走归属校验；给图片路由用）。 */

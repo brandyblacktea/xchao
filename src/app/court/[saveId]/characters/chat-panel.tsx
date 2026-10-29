@@ -88,11 +88,17 @@ export function ChatPanel({
   characterId,
   name,
   post,
+  /** 外层容器附加类（并列布局里由父级控制高度，见 characters-view） */
+  className = "",
+  /** 消息区是否用内部滚动（并列同高时需要，否则长消息把整页撑长） */
+  scrollBody = false,
 }: {
   saveId: string;
   characterId?: string;
   name: string;
   post?: string;
+  className?: string;
+  scrollBody?: boolean;
 }) {
   /** 稳定 ID 优先；旧档没有稳定 ID 时用姓名，与服务层的兼容键保持一致。 */
   const key = characterId || name;
@@ -268,7 +274,8 @@ export function ChatPanel({
   const blockedByRounds = Boolean(data?.rounds.mustSummonAgain);
 
   return (
-    <section aria-label={`与${name}单聊`} className="mt-8 border border-[var(--color-gold)]/40">
+    <section aria-label={`与${name}单聊`}
+      className={`${scrollBody ? "flex min-h-0 flex-col" : ""} border border-[var(--color-gold)]/40 ${className}`}>
       <header className="border-b border-[var(--color-gold)]/25 px-4 py-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 className="text-base font-medium tracking-widest">与 {data?.character.name ?? name} 对话</h3>
@@ -295,7 +302,8 @@ export function ChatPanel({
         </p>
       </header>
 
-      <div className="px-4 py-3">
+      {/* 消息区：并列布局时占满剩余高度并内部滚动，长对话不会把整页撑长 */}
+      <div className={scrollBody ? "min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3" : "px-4 py-3"}>
         {entry.loading && <p className="text-sm text-[var(--color-ink-soft)]">正在读取会话…</p>}
         {entry.error && (
           <p role="alert" className="mb-3 border-l-2 border-[var(--color-cinnabar)] pl-2 text-sm text-[var(--color-cinnabar)]">

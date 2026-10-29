@@ -47,8 +47,14 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   }
 }
 
-/** 允许的上传体积上限（与 `MAX_PORTRAIT_BYTES` 一致；留一点 multipart 开销）。 */
-const MAX_UPLOAD_BYTES = 9 * 1024 * 1024;
+/**
+ * 允许的上传体积上限。
+ *
+ * 平台（Vercel Functions）请求体上限 4.5 MB。这里取 4 MB：留出 multipart 边界与
+ * 表单字段的余量，也保证「声明能收」与「真实平台能收」是同一个数——
+ * 本地没有那层限制，靠本地测得出来不等于线上收得下（审阅 F2 的教训）。
+ */
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const auth = await apiUser();

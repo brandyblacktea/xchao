@@ -4,10 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   PORTRAIT_ASPECT_CSS,
-  buildPortraitLibrary,
   placeholderText,
   type PortraitRow,
 } from "@/lib/portrait/core";
+import { isCurrentTicket, issueTicket, type RequestClock } from "@/lib/portrait/request";
 
 /**
  * 立绘组件（SPEC §3.9、R15）。
@@ -38,6 +38,16 @@ interface PortraitLibraryResponse {
  * 若各自持有一份状态，在管理里切换后**大图不会跟着变**（刷新才变）——
  * 这正是页面验收抓到的那条。现在由上层传一个版本号下来，切换后自增，
  * 两处一起重新取。
+ *
+ * **请求代次（审阅 F4）**：只检查「组件是否存活」不够。换人时组件被复用，
+ * 旧请求依然能 `setState`——于是出现「A 的图显示在 B 名下」：
+ *
+ * 1. 打开 A，`GET ?character=A` 发出（慢）；
+ * 2. 切到 B，`GET ?character=B` 发出（快），B 的图先到并显示；
+ * 3. A 的响应迟到，`setState` 把 B 的图换成 A 的，而标题仍是 B。
+ *
+ * 现在每次请求带一个自增代次，**只有代次仍是最新的响应才允许写入状态**；
+ * 换人时立刻清空旧状态（不显示上一个人的图），旧响应一律丢弃。
  */
 export function usePortraitLibrary(saveId: string, characterKey: string | null, version = 0): {
   current: PortraitRow | null;
@@ -54,28 +64,40 @@ export function usePortraitLibrary(saveId: string, characterKey: string | null, 
   }>({ current: null, all: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const alive = useRef(true);
 
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
+  /**
+   * 请求代次：每发一次请求 +1。收尾时比对，过期响应不写入。
+   *
+   * 用 ref 而不是 state：代次不参与渲染，写 state 会多一轮无意义的重渲，
+   * 而且并发时 state 的值在闭包里是旧的（读不到最新代次）。
+   */
+  const clock = useRef<RequestClock>({ gen: 0, identity: "" });
 
   const load = useCallback(async (): Promise<void> => {
+    // 代次 +1 并记下身份；只有「代次仍最新且身份没变」的响应可以写入
+    const issued = issueTicket(clock.current, saveId, characterKey, version);
+    clock.current = issued.clock;
+    const ticket = issued.ticket;
+
     if (!characterKey) {
+      // 没有人物：立刻清空，且这一代就是最新的一代（旧响应自然作废）
       setState({ current: null, all: [] });
+      setLoading(false);
       return;
     }
+
+    // **换人就先清空**：宁可短暂显示占位，也不显示上一个人的图。
+    setState({ current: null, all: [] });
     setLoading(true);
+
     try {
       const res = await fetch(
         `/api/saves/${saveId}/portraits?character=${encodeURIComponent(characterKey)}`,
         { cache: "no-store" },
       );
       const body = (await res.json()) as PortraitLibraryResponse;
-      if (!alive.current) return;
+      // 过期响应：代次已变，或身份已变（同代次也不该写到别人身上）
+      if (!isCurrentTicket(clock.current, ticket)) return;
       if (!body.ok || !body.data) {
         setError("读取形象失败");
         setState({ current: null, all: [] });
@@ -84,15 +106,19 @@ export function usePortraitLibrary(saveId: string, characterKey: string | null, 
       setError(null);
       setState(body.data.library);
     } catch (e) {
-      if (!alive.current) return;
+      if (!isCurrentTicket(clock.current, ticket)) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (alive.current) setLoading(false);
+      if (isCurrentTicket(clock.current, ticket)) setLoading(false);
     }
   }, [saveId, characterKey, version]);
 
   useEffect(() => {
     void load();
+    // 卸载时让所有在途响应失效（组件本身可能被复用，所以还要比代次）
+    return () => {
+      clock.current = { ...clock.current, gen: clock.current.gen + 1 };
+    };
   }, [load]);
 
   return { ...state, reload: () => void load(), loading, error };
@@ -117,12 +143,19 @@ export function PortraitImage({
   name,
   crop = "full",
   className = "",
+  /**
+   * 高度驱动：桌面并列布局里，立绘栏要**跟聊天面板一样高**。
+   * 打开这个开关后图片不再用 `w-full` 撑宽，而是 `h-full w-auto` ——
+   * 宽度由高度按 2:3 算出，所以既同高又不变形（审阅 F1）。
+   */
+  heightDriven = false,
 }: {
   saveId: string;
   portrait: PortraitRow | null;
   name: string;
   crop?: "full" | "bust";
   className?: string;
+  heightDriven?: boolean;
 }) {
   const [broken, setBroken] = useState(false);
   // 换图时重置失败标记（否则上一张坏了以后，新图也一律显示占位）
@@ -131,7 +164,9 @@ export function PortraitImage({
     setBroken(false);
   }, [currentId]);
 
-  const style = useMemo(() => ({ aspectRatio: PORTRAIT_ASPECT_CSS }), []);
+  const size = heightDriven ? "h-full" : "w-full";
+  // 高度驱动时：`h-full` 定住高度，`aspectRatio` 决定宽度 → 既不拉伸也与聊天面板同高
+  const style = { aspectRatio: PORTRAIT_ASPECT_CSS };
 
   if (!portrait || broken) {
     return (
@@ -139,7 +174,7 @@ export function PortraitImage({
         style={style}
         aria-label={`${name}（暂无立绘，显示姓名占位）`}
         role="img"
-        className={`flex items-center justify-center border border-[var(--color-gold)]/30 bg-[var(--color-paper)] text-[var(--color-ink-soft)] ${className}`}
+        className={`flex items-center justify-center border border-[var(--color-gold)]/30 bg-[var(--color-paper)] text-[var(--color-ink-soft)] ${size} ${className}`}
       >
         <span className="text-2xl font-medium tracking-widest">{placeholderText(name)}</span>
       </div>
@@ -157,7 +192,7 @@ export function PortraitImage({
       height={portrait.height}
       style={style}
       onError={() => setBroken(true)}
-      className={`border border-[var(--color-gold)]/30 bg-[var(--color-paper)] object-cover ${crop === "bust" ? "object-top" : "object-center"} ${className}`}
+      className={`border border-[var(--color-gold)]/30 bg-[var(--color-paper)] object-cover ${size} ${crop === "bust" ? "object-top" : "object-center"} ${className}`}
     />
   );
 }
@@ -175,6 +210,7 @@ export function ClickablePortrait({
   crop = "full",
   onChat,
   className = "",
+  heightDriven = false,
 }: {
   saveId: string;
   portrait: PortraitRow | null;
@@ -182,15 +218,16 @@ export function ClickablePortrait({
   crop?: "full" | "bust";
   onChat: () => void;
   className?: string;
+  heightDriven?: boolean;
 }) {
   return (
     <button
       type="button"
       onClick={onChat}
       aria-label={`与${name}对话`}
-      className={`block w-full cursor-pointer text-left transition-opacity hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-gold)] ${className}`}
+      className={`block w-full cursor-pointer text-left transition-opacity hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-gold)] ${heightDriven ? "flex h-full items-start justify-center" : ""} ${className}`}
     >
-      <PortraitImage saveId={saveId} portrait={portrait} name={name} crop={crop} />
+      <PortraitImage saveId={saveId} portrait={portrait} name={name} crop={crop} heightDriven={heightDriven} />
     </button>
   );
 }
