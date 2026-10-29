@@ -8,7 +8,9 @@ import { eq } from "drizzle-orm";
 import { appUser, save } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { loadDir, writeDir } from "@/engine-client/dir";
-import { dispatchInSave } from "@/engine-client/dispatch";
+import { dispatchInSave, readInbox } from "@/engine-client/dispatch";
+import { runInSave } from "@/engine-client/run";
+import { redeliverEngineEvents } from "@/lib/org/redeliver";
 import { stableId, SEED_VERSION } from "@/lib/org/seed";
 import { ORG_SCHEMA_VERSION, type OrgExt } from "@/lib/org/schema";
 
@@ -293,4 +295,211 @@ describe("真引擎事件 → 派单 → 收件", () => {
     expect(out.records).toEqual([]);
     expect((await db.select().from(save).where(eq(save.id, id)))[0]!.version).toBe(1);
   }, 60_000);
+});
+
+/**
+ * F07：普通推进（runInSave 的 act）必须按 org_ext 重投真实事件。
+ *
+ * 旧引擎 `auto._holder` 只按职务名在全表找人；这里用两个组织各有一个「监正」，
+ * 路由把「灾」交给「钦天监」（首长岗）与「詹事府」协办，验证收件人按组织解析，
+ * 且同一事件不会因同名岗位串到另一个人。
+ */
+describe("普通推进：org_ext 重投", () => {
+  const ACT = (seed: number): string[] => [
+    "act", "--type", "赈灾", "--target", "浙江", "--amount", "10",
+    "--actor", "沈清漪", "--seed", String(seed),
+  ];
+
+  async function prepare(
+    ext: OrgExt,
+    mutate?: (world: Record<string, any>) => void,
+  ): Promise<void> {
+    await seedWorld(id, ext);
+    const dir = await loadDir(db, id);
+    const world = JSON.parse(dir["world.json"]!.toString("utf8")) as Record<string, any>;
+    world.auto.route["灾"] = { lead: "钦天监", co: ["詹事府"], lvl: 1 };
+    mutate?.(world);
+    await db.transaction((tx) =>
+      writeDir(tx, id, {
+        ...dir,
+        "world.json": Buffer.from(JSON.stringify(world), "utf8"),
+      }),
+    );
+    await db.update(save).set({ version: 1 }).where(eq(save.id, id));
+  }
+
+  async function runAct(
+    seed: number,
+    ext: OrgExt,
+    mutate?: (world: Record<string, any>) => void,
+  ): Promise<{ dir: Record<string, Buffer>; stdout: string; world: Record<string, any> }> {
+    await prepare(ext, mutate);
+    const out = await runInSave({ saveId: id, argv: ACT(seed), kind: "act", expectedVersion: 1 });
+    expect(out.code).toBe(0);
+    const dir = await loadDir(db, id);
+    const world = JSON.parse(dir["world.json"]!.toString("utf8")) as Record<string, any>;
+    return { dir, stdout: out.stdout, world };
+  }
+
+  async function findDisasterSeed(ext: OrgExt): Promise<number> {
+    for (let seed = 1; seed <= 40; seed += 1) {
+      await prepare(ext);
+      const out = await runInSave({ saveId: id, argv: ACT(seed), kind: "act", expectedVersion: 1 });
+      if (out.code !== 0) continue;
+      const res = JSON.parse(out.stdout) as { 随机事件?: { 事件?: string } };
+      if (res["随机事件"]?.["事件"] === "水旱蝗灾") return seed;
+    }
+    throw new Error("40 个种子内没有掷出「水旱蝗灾」");
+  }
+
+  it("同名岗位按组织解析，不跨组织串人；协办只收一次", async () => {
+    const ext = makeExt(id);
+    const seed = await findDisasterSeed(ext);
+    const { dir } = await runAct(seed, ext);
+
+    const yuan = readInbox(dir, "袁守拙");
+    expect(yuan).toHaveLength(1);
+    expect(yuan[0]!.kind).toBe("灾");
+    expect(yuan[0]!.to).toBe("袁守拙");
+    expect(yuan[0]!.co).toEqual(["邵元节"]);
+    expect(readInbox(dir, "邵元节")[0]!.身份).toBe("协办");
+    // 旧路由若按职务名串人，可能落到名册里的司礼监；新路由不该有它
+    expect(readInbox(dir, "魏芷凝")).toEqual([]);
+  }, 120_000);
+
+  it("首长出缺时不投给任何人（不退回旧名册）", async () => {
+    const ext = makeExt(id);
+    const seed = await findDisasterSeed(ext);
+    const { dir } = await runAct(seed, ext, (world) => {
+      const ch = world.org_ext.characters.find((c: { engineName: string }) => c.engineName === "袁守拙");
+      const appointment = world.org_ext.appointments.find((a: { characterId: string }) => a.characterId === ch.id);
+      appointment.status = "ended";
+    });
+    expect(readInbox(dir, "袁守拙")).toEqual([]);
+    expect(readInbox(dir, "邵元节")).toEqual([]);
+  }, 120_000);
+
+  it("任职到期视为出缺，不投旧人", async () => {
+    const ext = makeExt(id);
+    const seed = await findDisasterSeed(ext);
+    const { dir } = await runAct(seed, ext, (world) => {
+      const ch = world.org_ext.characters.find((c: { engineName: string }) => c.engineName === "袁守拙");
+      const appointment = world.org_ext.appointments.find((a: { characterId: string }) => a.characterId === ch.id);
+      appointment.endTurn = 7; // 当前 turn=7，endTurn 不含终点
+    });
+    expect(readInbox(dir, "袁守拙")).toEqual([]);
+  }, 120_000);
+
+  it("换任后投给新在任者", async () => {
+    const ext = makeExt(id);
+    const seed = await findDisasterSeed(ext);
+    const { dir } = await runAct(seed, ext, (world) => {
+      const e = world.org_ext;
+      const ch = e.characters.find((c: { engineName: string }) => c.engineName === "袁守拙");
+      const old = e.appointments.find((a: { characterId: string }) => a.characterId === ch.id);
+      old.status = "ended";
+      e.characters.push({ id: "c_new", engineName: "继任监正", status: "active" });
+      e.appointments.push({
+        id: "a_new", characterId: "c_new", positionId: old.positionId,
+        startTurn: 0, primary: true, source: "manual", status: "active",
+      });
+    });
+    const records = readInbox(dir, "继任监正");
+    expect(records).toHaveLength(1);
+    expect(records[0]!.to).toBe("继任监正");
+  }, 120_000);
+
+  it("同人兼任主办与协办只收一次", async () => {
+    const ext = makeExt(id);
+    const seed = await findDisasterSeed(ext);
+    const { dir } = await runAct(seed, ext, (world) => {
+      world.auto.route["灾"] = { lead: "钦天监", co: ["钦天监"], lvl: 1 };
+    });
+    const records = readInbox(dir, "袁守拙");
+    expect(records).toHaveLength(1);
+    expect(records[0]!.co).toEqual([]);
+  }, 120_000);
+});
+
+/**
+ * F07：tick 也必须重投，并修正 `ticks.jsonl` 最后一行的 recs。
+ */
+describe("普通推进：tick 重投", () => {
+  async function prepareTick(ext: OrgExt, worldSeed: number): Promise<void> {
+    await seedWorld(id, ext);
+    const dir = await loadDir(db, id);
+    const world = JSON.parse(dir["world.json"]!.toString("utf8")) as Record<string, any>;
+    world.seed = worldSeed;
+    world.auto.route["灾"] = { lead: "钦天监", co: ["詹事府"], lvl: 1 };
+    await db.transaction((tx) =>
+      writeDir(tx, id, { ...dir, "world.json": Buffer.from(JSON.stringify(world), "utf8") }),
+    );
+    await db.update(save).set({ version: 1 }).where(eq(save.id, id));
+  }
+
+  async function findTickSeed(ext: OrgExt): Promise<number> {
+    for (let seed = 1; seed <= 50; seed += 1) {
+      await prepareTick(ext, seed);
+      const out = await runInSave({
+        saveId: id,
+        argv: ["tick", "--slot", "2026-10-28"],
+        kind: "tick",
+        expectedVersion: 1,
+      });
+      if (out.code !== 0) continue;
+      const obj = JSON.parse(out.stdout) as { 旬?: { 随机事件?: { 事件?: string } }[] };
+      if (obj["旬"]?.[0]?.["随机事件"]?.["事件"] === "水旱蝗灾") return seed;
+    }
+    throw new Error("50 个世界种子内 tick 没有掷出「水旱蝗灾」");
+  }
+
+  it("runInSave tick 按 org_ext 重投，ticks.jsonl 的 recs 指向新记录", async () => {
+    const ext = makeExt(id);
+    const seed = await findTickSeed(ext);
+    await prepareTick(ext, seed);
+    const out = await runInSave({
+      saveId: id,
+      argv: ["tick", "--slot", "2026-10-28"],
+      kind: "tick",
+      expectedVersion: 1,
+    });
+    expect(out.code).toBe(0);
+    const body = JSON.parse(out.stdout) as { 旬?: unknown[] };
+    expect(Array.isArray(body["旬"])).toBe(true);
+
+    const dir = await loadDir(db, id);
+    const records = readInbox(dir, "袁守拙");
+    expect(records.length).toBeGreaterThan(0);
+
+    const ticks = dir["ticks.jsonl"]!.toString("utf8").split("\n").filter((l) => l.trim());
+    const last = JSON.parse(ticks.at(-1)!) as { r: string; recs?: string[] };
+    expect(last.r).toBe("推进");
+    expect(last.recs).toContain(records[0]!.id);
+  }, 180_000);
+
+  it("dispatchInSave 的 tick 模式同样重投且返回 events/records", async () => {
+    const ext = makeExt(id);
+    const seed = await findTickSeed(ext);
+    await prepareTick(ext, seed);
+    const out = await dispatchInSave({
+      saveId: id,
+      mode: "tick",
+      slot: "2026-10-28",
+      expectedVersion: 1,
+    });
+    expect(out.persisted).toBe(true);
+    expect(out.events.length).toBeGreaterThan(0);
+    expect(out.records.length).toBeGreaterThan(0);
+  }, 180_000);
+
+  it("无 org_ext 时 redeliver 不碰目录（字节不变）", async () => {
+    const world = Buffer.from(JSON.stringify({ turn: 1, auto: { defer: [] } }));
+    const before = { "world.json": world, "log.md": Buffer.from("x\n") };
+    const after = { "world.json": world, "log.md": before["log.md"] };
+    const out = await redeliverEngineEvents({ before, after, stdout: "{}", kind: "act" });
+    expect(out.dir["world.json"]).toBe(world);
+    expect(out.dir["world.json"]!.equals(world)).toBe(true);
+    expect(out.records).toEqual([]);
+    expect(out.events).toEqual([]);
+  });
 });

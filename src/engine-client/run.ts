@@ -6,6 +6,7 @@ import { getDb, type Db } from "@/db";
 import { idempotency, save } from "@/db/schema";
 
 import { orgWriteBlocked } from "@/lib/org/write-guard";
+import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver";
 
 import { callEngine, type EngineResult } from "./client";
 import { dirToPayload, loadDir, payloadToDir, sha256, writeDir, type Tx } from "./dir";
@@ -64,10 +65,18 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
     // 2) 取整份目录
     const before = await loadDir(tx, opts.saveId);
     const payload = dirToPayload(trimForTransport(before));
+    const hasOrgExt = worldHasOrgExt(before["world.json"]);
+    const redeliveryKind: RedeliveryKind | null = hasOrgExt && ["act", "open", "tick"].includes(opts.argv[0] ?? "")
+      ? (opts.argv[0] as RedeliveryKind)
+      : null;
+    // tick 的普通文本没有逐旬 res；启用组织扩展时才强制 --json 取结算。
+    const argv = redeliveryKind === "tick" && !opts.argv.includes("--json")
+      ? [...opts.argv, "--json"]
+      : opts.argv;
 
     // 3) 跑引擎（网络/子进程调用；锁仍握着，这就是串行化）
     const result: EngineResult = await callEngine({
-      argv: opts.argv,
+      argv,
       files: payload,
       timeout: opts.timeout,
     });
@@ -78,6 +87,11 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
 
     if (persisted) {
       const after = mergeBackups(before, payloadToDir(result.files!));
+      // 启用组织扩展的 act/open/tick：引擎按旧职务名写的收件行撤回，按 org_ext 重投。
+      // 无扩展时这个函数不碰目录（字节不变）。
+      if (redeliveryKind) {
+        await redeliverEngineEvents({ before, after, stdout: result.stdout, kind: redeliveryKind });
+      }
       // `undo` 是唯一的“回退”入口：它把最近一次备份原样恢复（那份备份由受控
       // 流程写入，org_ext/roster 本身一致）。其余引擎写入仍须过只读闸。
       const isUndo = opts.argv[0] === "undo";
@@ -177,6 +191,16 @@ export function sentBackupPaths(dir: Record<string, Buffer>): Set<string> {
   const npz = newestJson.replace(/\.json$/, ".npz");
   if (dir[npz]) out.add(npz);
   return out;
+}
+
+function worldHasOrgExt(raw: Buffer | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const w = JSON.parse(raw.toString("utf8")) as { org_ext?: unknown };
+    return w.org_ext !== undefined && w.org_ext !== null;
+  } catch {
+    return false;
+  }
 }
 
 function worldAutoOn(raw: Buffer | undefined): boolean {

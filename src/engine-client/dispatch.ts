@@ -29,6 +29,8 @@ import { mergeBackups, trimForTransport } from "@/engine-client/run";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { extractEvents, routeOf } from "@/lib/org/engine-events";
 import { deliverEvent, type DeliveryRecord, type EngineEvent } from "@/lib/org/deliver";
+import { appendInbox } from "@/lib/org/inbox";
+import { eventOwner, redeliverEngineEvents } from "@/lib/org/redeliver";
 import { readOrgExt } from "@/lib/org/schema";
 import type { OrgExt } from "@/lib/org/schema";
 
@@ -94,10 +96,13 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     const before = await loadDir(tx, opts.saveId);
     const payload = dirToPayload(trimForTransport(before));
 
+    const beforeWorld = before["world.json"]
+      ? JSON.parse(before["world.json"].toString("utf8")) as { org_ext?: unknown }
+      : {};
     const argv =
       opts.mode === "event"
         ? ["event", ...(opts.seed !== undefined ? ["--seed", String(opts.seed)] : [])]
-        : ["tick", ...(opts.slot ? ["--slot", opts.slot] : [])];
+        : ["tick", ...(opts.slot ? ["--slot", opts.slot] : []), ...(beforeWorld.org_ext ? ["--json"] : [])];
     const result: EngineResult = await callEngine({ argv, files: payload, timeout: opts.timeout });
 
     const persisted = PERSIST_CODES.has(result.code) && result.files !== null;
@@ -142,8 +147,32 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     const date = String(world["date"] ?? "");
 
     // ── 引擎事件 → 收件记录 ──
-    const outcome = await planDelivery({ ext, world, stdout: result.stdout, mode: opts.mode, turn, date, cc: opts.cc });
-    if (outcome.records.length > 0) {
+    let outcome: {
+      events: EngineEvent[];
+      records: DeliveryRecord[];
+      failures: { kind: string; subject: string; reason: string; message: string }[];
+      skipped: { kind: string; reason: string }[];
+    };
+    let deliveredByRedelivery = false;
+    if (opts.mode === "tick" && ext) {
+      // tick 的普通文本没有逐旬 res；走与 runInSave 同一条重投：撤旧收件、按 org_ext 重投。
+      const redelivered = await redeliverEngineEvents({
+        before,
+        after: dir,
+        stdout: result.stdout,
+        kind: "tick",
+      });
+      deliveredByRedelivery = true;
+      outcome = {
+        events: redelivered.events,
+        records: redelivered.records,
+        failures: redelivered.failures,
+        skipped: redelivered.skipped,
+      };
+    } else {
+      outcome = await planDelivery({ ext, world, stdout: result.stdout, mode: opts.mode, turn, date, cc: opts.cc });
+    }
+    if (!deliveredByRedelivery && outcome.records.length > 0) {
       appendInbox(dir, outcome.records);
     }
 
@@ -176,10 +205,8 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
  * - `event` 的 stdout 是 `{"随机事件": {...}, "变化": {...}}`（`sim.py:1022`）
  * - `tick` 的 stdout 是旬报**文本**；事件不在这份文本里（`--json` 才有）
  *
- * 所以 `tick` 模式取 `dir["ticks.jsonl"]` 最后一条里的 `recs`（引擎自己记下的
- * 收件 id），但没有文本，无法重投。为保持「事件来源可核」，
- * `tick` 模式只做**核对**（列出引擎自己投给了谁），不做二次投递；
- * `event` 模式才做真投递。这是有意收窄：宁可只验一条真链，也不伪造两条。
+ * `tick` 在 `--json` 下会给出逐旬 res，由 `redeliverEngineEvents`（与 runInSave
+ * 共用）重投；本函数只处理手动 `event` 路径（stdout 就是一份结算 JSON）。
  */
 async function planDelivery(input: {
   ext: OrgExt | null;
@@ -232,64 +259,6 @@ async function planDelivery(input: {
   return { events, records, failures, skipped };
 }
 
-/** 事件里的人：`@被劾` 之类引用的对象。E 编号则查在办事项的主办。 */
-function eventOwner(world: Record<string, any>, ev: EngineEvent): string | null {
-  if (ev.who) return String(ev.who).split("/")[0] ?? null;
-  const active = (world["active"] as { id: string; who?: string }[] | undefined) ?? [];
-  const e = ev.ref ? active.find((x) => x.id === ev.ref) : undefined;
-  const who = e?.who;
-  if (!who || who === "皇上") return null;
-  return String(who).split("/")[0] ?? null;
-}
-
-/**
- * 把记录写进 `inbox/<姓名>.jsonl`，与 `auto.write_inbox`（`auto.py:325`）同形。
- *
- * 三条必须对齐引擎：
- * - 文件名是 `<姓名>.jsonl`，一人一个；
- * - 同一 `id` 已在文件里就跳过（引擎的去重口径，也是「重试不重复投递」的保证）；
- * - 每条带 `身份`：`主办` / `协办` / `抄送`。
- */
-export function appendInbox(dir: DirMap, records: DeliveryRecord[]): void {
-  for (const r of records) {
-    const groups: [string, "主办" | "协办" | "抄送"][] = [
-      [r.to, "主办"],
-      ...r.co.map((n): [string, "协办"] => [n, "协办"]),
-      ...r.cc.map((n): [string, "抄送"] => [n, "抄送"]),
-    ];
-    const done = new Set<string>();
-    for (const [name, identity] of groups) {
-      if (!name || done.has(name)) continue;
-      done.add(name);
-      const path = `inbox/${name}.jsonl`;
-      const existing = dir[path]?.toString("utf8") ?? "";
-      // 去重按解析后的 id 比，不按字符串包含（JSON 有无空格不该影响判定）
-      const dup = existing
-        .split("\n")
-        .filter((l) => l.trim())
-        .some((l) => {
-          try {
-            return (JSON.parse(l) as { id?: unknown }).id === r.id;
-          } catch {
-            return false;
-          }
-        });
-      if (dup) continue;
-      const line = JSON.stringify({ ...r, resolved: undefined, 身份: identity });
-      dir[path] = Buffer.from(existing + line + "\n", "utf8");
-    }
-  }
-}
-
-/** 供测试用：读某个人的收件箱（不写档）。 */
-export function readInbox(dir: DirMap, name: string): Record<string, unknown>[] {
-  const raw = dir[`inbox/${name}.jsonl`];
-  if (!raw) return [];
-  return raw
-    .toString("utf8")
-    .split("\n")
-    .filter((l) => l.trim())
-    .map((l) => JSON.parse(l) as Record<string, unknown>);
-}
+export { appendInbox, readInbox } from "@/lib/org/inbox";
 
 export type { Tx };
