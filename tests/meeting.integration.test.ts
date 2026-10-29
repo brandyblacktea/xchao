@@ -18,7 +18,7 @@ vi.mock("@/ai/runTask", () => ({ runTask: state.runTask, hasRoute: state.hasRout
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { GET as meetingGet } from "@/app/api/saves/[id]/meetings/[meetingId]/route";
 import { POST as meetingCreatePost } from "@/app/api/saves/[id]/meetings/route";
-import { appUser, meetingSummary, message, resolutionDraft, save } from "@/db/schema";
+import { appUser, meetingRound, meetingSummary, message, resolutionDraft, save } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { loadDir, writeDir } from "@/engine-client/dir";
 import { sendPlayerMessage } from "@/lib/chat/service";
@@ -287,7 +287,7 @@ describe("轮次、点名与恢复", () => {
 });
 
 describe("暂停 / 结束与晚到响应", () => {
-  async function lateScenario(status: "paused" | "ended") {
+  async function lateScenario(status: "paused" | "ended" | "canceled") {
     const a = await makeSave(`晚到-${status}`);
     const meeting = await makeMeeting(a, ["顾惜珠"]);
     const started = await startMeetingRound({
@@ -327,6 +327,10 @@ describe("暂停 / 结束与晚到响应", () => {
 
   it("结束后晚到响应被丢弃", async () => {
     await lateScenario("ended");
+  });
+
+  it("取消后晚到响应被丢弃", async () => {
+    await lateScenario("canceled");
   });
 });
 
@@ -494,5 +498,209 @@ describe("访问控制", () => {
       { params: Promise.resolve({ id: a.id }) },
     );
     expect(response.status).toBe(400);
+  });
+});
+
+/**
+ * F10：暂停恢复后的旧响应不能完成新一轮的 B 发言，也不能把 B 所在轮次
+ * 提前置 done/running。每次生成用 token + epoch + messageId 持有，
+ * 收尾只允许改自己仍持有的消息/轮次。
+ */
+describe("F10：晚到旧尝试与租约", () => {
+  it("暂停→恢复→B 生成中，旧 A 晚到只丢自己，不改 B 的轮次", async () => {
+    const a = await makeSave("F10 暂停恢复");
+    const meeting = await makeMeeting(a, ["顾惜珠", "秦惊鸿"]);
+    const started = await startMeetingRound({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+    });
+    const pendingA = deferred<ReturnType<typeof fakeAnswer>>();
+    const pendingB = deferred<ReturnType<typeof fakeAnswer>>();
+    const enteredA = deferred<void>();
+    const enteredB = deferred<void>();
+    state.runTask
+      .mockImplementationOnce(() => { enteredA.resolve(); return pendingA.promise; })
+      .mockImplementationOnce(() => { enteredB.resolve(); return pendingB.promise; });
+
+    const first = generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    await enteredA.promise;
+
+    await updateMeetingStatus({ meetingId: meeting.meeting.id, userId: owner, saveId: a.id, status: "paused" });
+    let [round] = await db.select().from(meetingRound).where(eq(meetingRound.meetingId, meeting.meeting.id));
+    expect(round!.status).toBe("paused");
+    expect(round!.generationToken).toBeNull();
+
+    await updateMeetingStatus({ meetingId: meeting.meeting.id, userId: owner, saveId: a.id, status: "active" });
+    [round] = await db.select().from(meetingRound).where(eq(meetingRound.meetingId, meeting.meeting.id));
+    expect(round!.status).toBe("running");
+    expect(round!.generationToken).toBeNull();
+
+    // B：恢复后的下一位（秦惊鸿）开始生成。
+    const second = generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    await enteredB.promise;
+    [round] = await db.select().from(meetingRound).where(eq(meetingRound.meetingId, meeting.meeting.id));
+    expect(round!.status).toBe("generating");
+    const bToken = round!.generationToken;
+    expect(bToken).toBeTruthy();
+
+    // A 晚到：只丢 A 自己，B 的轮次仍是 generating，token 不变。
+    pendingA.resolve(fakeAnswer("旧 A 的晚到回复"));
+    const resultA = await first;
+    expect(resultA.speech?.discarded).toBe(true);
+    [round] = await db.select().from(meetingRound).where(eq(meetingRound.meetingId, meeting.meeting.id));
+    expect(round!.status).toBe("generating");
+    expect(round!.generationToken).toBe(bToken);
+
+    // B 正常收尾后才由 B 改轮次；因本轮 A 已失败，终态是 failed（可重试 A），
+    // 但绝不能是 A 晚到时提前置的 done/running。
+    pendingB.resolve(fakeAnswer("B 的新回复"));
+    const resultB = await second;
+    expect(resultB.speech?.discarded).toBe(false);
+    [round] = await db.select().from(meetingRound).where(eq(meetingRound.meetingId, meeting.meeting.id));
+    expect(round!.status).toBe("failed");
+
+    const rows = await db.select().from(message).where(eq(message.conversationId, meeting.meeting.id));
+    expect(rows.find((m) => m.characterId === cid(a, "顾惜珠"))!.body).toBe("");
+    expect(rows.find((m) => m.characterId === cid(a, "秦惊鸿"))!.body).toBe("B 的新回复");
+  });
+
+  it("单条重试只改自己，不影响本轮已成功的发言", async () => {
+    const a = await makeSave("F10 单条重试");
+    const meeting = await makeMeeting(a, ["顾惜珠", "秦惊鸿"]);
+    const started = await startMeetingRound({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+    });
+    const first = await generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    expect(first.messages[0]!.body).toBe("臣以为应先核账。");
+
+    state.runTask.mockRejectedValueOnce(new ModelUnavailableError("第二位失败"));
+    const failed = await generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    expect(failed.messages[1]!.status).toBe("failed");
+
+    state.runTask.mockResolvedValueOnce(fakeAnswer("第二位补上"));
+    const retried = await retryMeetingSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      messageId: failed.messages[1]!.id,
+    });
+    expect(retried.speech?.status).toBe("done");
+    expect(retried.messages[0]!.body).toBe("臣以为应先核账。");
+    expect(retried.messages[0]!.status).toBe("done");
+    expect(retried.messages[1]!.body).toBe("第二位补上");
+    expect(retried.currentRound?.status).toBe("done");
+    expect(state.runTask).toHaveBeenCalledTimes(3);
+  });
+
+  it("过期 generating 租约被读取时回收为 failed，旧请求晚到也不改轮次", async () => {
+    const a = await makeSave("F10 过期回收");
+    const meeting = await makeMeeting(a, ["顾惜珠"]);
+    const started = await startMeetingRound({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+    });
+    const pending = deferred<ReturnType<typeof fakeAnswer>>();
+    const entered = deferred<void>();
+    state.runTask.mockImplementationOnce(() => { entered.resolve(); return pending.promise; });
+    const generation = generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    await entered.promise;
+
+    await db
+      .update(meetingRound)
+      .set({ leaseUntil: new Date(Date.now() - 1000) })
+      .where(eq(meetingRound.meetingId, meeting.meeting.id));
+
+    const view = await loadMeetingView(meeting.meeting.id, owner, a.id);
+    expect(view!.messages[0]!.status).toBe("failed");
+    expect(view!.messages[0]!.error).toContain("生成中断");
+    expect(view!.currentRound?.status).toBe("failed");
+    let [round] = await db.select().from(meetingRound).where(eq(meetingRound.meetingId, meeting.meeting.id));
+    expect(round!.generationToken).toBeNull();
+    expect(round!.leaseUntil).toBeNull();
+
+    pending.resolve(fakeAnswer("断线后才到的回复"));
+    const late = await generation;
+    expect(late.speech?.discarded).toBe(true);
+    [round] = await db.select().from(meetingRound).where(eq(meetingRound.meetingId, meeting.meeting.id));
+    expect(round!.status).toBe("failed");
+    const rows = await db.select().from(message).where(eq(message.conversationId, meeting.meeting.id));
+    expect(rows[0]!.body).toBe("");
+    expect(rows[0]!.status).toBe("failed");
+
+    // 回收后可以单独重试这条，不新增玩家/其他发言。
+    state.runTask.mockResolvedValueOnce(fakeAnswer("补上的发言"));
+    const retried = await retryMeetingSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      messageId: rows[0]!.id,
+    });
+    expect(retried.speech?.status).toBe("done");
+    expect(retried.messages).toHaveLength(1);
+  });
+});
+
+/**
+ * 配额：SPEC §4.13 已明确、可落地的会议限制。
+ *
+ * - 每轮每位参会人最多发言一次；
+ * - 单次生成只推进一位，不无限自动互聊；
+ * - 下一轮必须由玩家显式触发；
+ * - 开始一轮前返回本轮最多调用次数（maxCalls）。
+ *
+ * 「每档每日 LLM 调用次数上限」数值未定（SPEC §3.5.4:900、§5.9:1419），
+ * 这里不写死任何每日数值，也不宣称已有限额停止自动轮。
+ */
+describe("配额：会议每轮限制", () => {
+  it("每人每轮一次、单次生成不自动续跑、下一轮由玩家触发，并显示 maxCalls", async () => {
+    const a = await makeSave("配额会议");
+    const meeting = await makeMeeting(a, ["顾惜珠", "秦惊鸿"]);
+    const started = await startMeetingRound({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+    });
+    expect(started.startedRound.maxCalls).toBe(2);
+    expect(started.startedRound.queue).toHaveLength(2);
+
+    await generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    // 一次接口调用只生成一位；不会自动把下一位也调模型。
+    expect(state.runTask).toHaveBeenCalledTimes(1);
+    const midway = await loadMeetingView(meeting.meeting.id, owner, a.id);
+    expect(midway!.rounds).toHaveLength(1);
+    expect(midway!.currentRound?.status).toBe("running");
+    expect(midway!.currentRound?.cursor).toBe(1);
+    expect(midway!.messages).toHaveLength(1);
+
+    // 已发过言的人不能再被点名重复发言。
+    await expect(generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+      speakerId: cid(a, "顾惜珠"),
+    })).rejects.toBeInstanceOf(MeetingConflictError);
+
+    // 本轮结束后不会自动开下一轮；必须玩家显式 startMeetingRound。
+    await generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    const done = await loadMeetingView(meeting.meeting.id, owner, a.id);
+    expect(done!.rounds).toHaveLength(1);
+    expect(done!.currentRound?.status).toBe("done");
+    const next = await startMeetingRound({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+    });
+    expect(next.startedRound.roundNo).toBe(2);
+    expect(next.startedRound.maxCalls).toBe(2);
   });
 });

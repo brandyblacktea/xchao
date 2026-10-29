@@ -931,6 +931,25 @@
           "primaryKey": false,
           "notNull": false
         },
+        "generation_attempt": {
+          "name": "generation_attempt",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "0"
+        },
+        "generation_token": {
+          "name": "generation_token",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lease_until": {
+          "name": "lease_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -1081,6 +1100,10 @@
         "message_summon_check": {
           "name": "message_summon_check",
           "value": "\"message\".\"summon_no\" >= 1 and \"message\".\"round_no\" >= 1"
+        },
+        "message_generation_attempt_check": {
+          "name": "message_generation_attempt_check",
+          "value": "\"message\".\"generation_attempt\" >= 0"
         }
       },
       "isRLSEnabled": false

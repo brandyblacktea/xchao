@@ -65,7 +65,7 @@ const veto = (r: "败" | "大败" = "败"): Verdict => ({
 describe("贵妃兼任：免一职不丢另一职（验收主线）", () => {
   it("免去总会任职后，后宫任职、人物 ID、个人授权全部保留", () => {
     const before = makeExt();
-    const out = applyChanges(before, [{ op: "unassign", appointmentId: "a_su_boss", endTurn: T }], null, T);
+    const out = applyChanges(before, [{ op: "unassign", appointmentId: "a_su_boss", endTurn: T }], pass(), T);
 
     expect(out.applied).toBe(true);
     const su = out.ext.characters.find((c) => c.id === "c_su");
@@ -92,8 +92,18 @@ describe("贵妃兼任：免一职不丢另一职（验收主线）", () => {
     expect(appts).toHaveLength(2);
   });
 
+  it("免一职被封驳 → 两条任职都还在，一条都不动", () => {
+    const before = makeExt();
+    const out = applyChanges(before, [{ op: "unassign", appointmentId: "a_su_boss", endTurn: T }], veto(), T);
+    expect(out.applied).toBe(false);
+    expect(out.ext.appointments).toEqual(before.appointments);
+    expect(out.ext.grants).toEqual(before.grants);
+    // 封驳也是一次已完成的判定：revision 仍 +1
+    expect(out.ext.revision).toBe(before.revision + 1);
+  });
+
   it("免主任职后，主职让给仅剩的那条（唯一时明确顺延）", () => {
-    const out = applyChanges(makeExt(), [{ op: "unassign", appointmentId: "a_su_fe", endTurn: T }], null, T);
+    const out = applyChanges(makeExt(), [{ op: "unassign", appointmentId: "a_su_fe", endTurn: T }], pass(), T);
     expect(out.applied).toBe(true);
     // 原主职是 a_su_fe，它结束后只剩 a_su_boss
     const boss = out.ext.appointments.find((a) => a.id === "a_su_boss")!;
@@ -104,30 +114,30 @@ describe("贵妃兼任：免一职不丢另一职（验收主线）", () => {
   it("不修改原 ext（纯函数）", () => {
     const before = makeExt();
     const snapshot = JSON.stringify(before);
-    applyChanges(before, [{ op: "unassign", appointmentId: "a_su_boss", endTurn: T }], null, T);
+    applyChanges(before, [{ op: "unassign", appointmentId: "a_su_boss", endTurn: T }], pass(), T);
     expect(JSON.stringify(before)).toBe(snapshot);
   });
 
   it("revision 递增", () => {
-    const out = applyChanges(makeExt(), [{ op: "unassign", appointmentId: "a_su_boss", endTurn: T }], null, T);
+    const out = applyChanges(makeExt(), [{ op: "unassign", appointmentId: "a_su_boss", endTurn: T }], pass(), T);
     expect(out.ext.revision).toBe(4);
   });
 });
 
 describe("判定失败（封驳）：业务数据不动，但记一次变更", () => {
-  it("含实质变更且判定失败 → applied=false，任职/授权原样", () => {
+  it("含判定项且失败 → applied=false，任职/授权原样", () => {
     const before = makeExt();
     const out = applyChanges(
       before,
       [
         { op: "set-authority", field: "piao_posts", value: ["首辅·内阁"] },
-        { op: "unassign", appointmentId: "a_su_boss", endTurn: T },
+        // 微调项不掷骰，跟着同批走：封驳时它也不能生效（整批一个结果）
+        { op: "set-authority", field: "hui_max", value: 4 },
       ],
       veto(),
       T,
     );
     expect(out.applied).toBe(false);
-    // 封驳时连 unassign 都不执行（整批按实质处理）
     expect(out.ext.appointments).toEqual(before.appointments);
     expect(out.ext.grants).toEqual(before.grants);
     // 但 revision 仍 +1（这是一次已完成的判定）
@@ -135,18 +145,24 @@ describe("判定失败（封驳）：业务数据不动，但记一次变更", (
     expect(out.notes.join("")).toContain("封驳未行");
   });
 
+  it("免职被封驳时连任职都不结束（判定的后果另由 Python 落）", () => {
+    const before = makeExt();
+    const out = applyChanges(before, [{ op: "unassign", appointmentId: "a_su_boss", endTurn: T }], veto(), T);
+    expect(out.applied).toBe(false);
+    expect(out.ext.appointments).toEqual(before.appointments);
+  });
+
   it("判定成功 → 整批都执行", () => {
     const out = applyChanges(
       makeExt(),
       [
         { op: "set-authority", field: "piao_posts", value: ["首辅·内阁"] },
-        { op: "unassign", appointmentId: "a_su_boss", endTurn: T },
+        { op: "set-authority", field: "hui_max", value: 4 },
       ],
       pass(),
       T,
     );
     expect(out.applied).toBe(true);
-    expect(out.ext.appointments.find((a) => a.id === "a_su_boss")!.status).toBe("ended");
   });
 
   it("需要掷骰却没给 verdict → 抛错（不能静默当成微调）", () => {
@@ -154,14 +170,28 @@ describe("判定失败（封驳）：业务数据不动，但记一次变更", (
       applyChanges(makeExt(), [{ op: "set-authority", field: "piao_posts", value: [] }], null, T),
     ).toThrow();
   });
+
+  it("同批两个判定项 → 拒绝（一次动作一次判定）", () => {
+    expect(() =>
+      applyChanges(
+        makeExt(),
+        [
+          { op: "set-authority", field: "piao_posts", value: ["首辅·内阁"] },
+          { op: "unassign", appointmentId: "a_su_boss", endTurn: T },
+        ],
+        pass(),
+        T,
+      ),
+    ).toThrow(/一个需要判定的动作/);
+  });
 });
 
 describe("兼任新增与人数上限", () => {
-  it("空岗可新增任职（兼任）", () => {
+  it("空岗可新增任职（走任免「任」的判定，成功后写入）", () => {
     const out = applyChanges(
       makeExt(),
       [{ op: "assign", characterId: "c_gu", positionId: "p_empty", startTurn: T }],
-      null,
+      pass(),
       T,
     );
     expect(out.applied).toBe(true);
@@ -174,11 +204,23 @@ describe("兼任新增与人数上限", () => {
     expect(out.ext.appointments.find((a) => a.id === "a_gu")!.primary).toBe(true);
   });
 
-  it("顶替已满员岗位 → 拒绝（须走任免判定）", () => {
+  it("新增任职被封驳 → 不写入任何任职", () => {
+    const before = makeExt();
+    const out = applyChanges(
+      before,
+      [{ op: "assign", characterId: "c_gu", positionId: "p_empty", startTurn: T }],
+      veto(),
+      T,
+    );
+    expect(out.applied).toBe(false);
+    expect(out.ext.appointments).toEqual(before.appointments);
+  });
+
+  it("顶替已满员岗位 → 拒绝（须先免去在任者）", () => {
     const out = applyChanges(
       makeExt(),
       [{ op: "assign", characterId: "c_gu", positionId: "p_boss", startTurn: T }],
-      null,
+      pass(),
       T,
     );
     expect(out.applied).toBe(false);
@@ -189,7 +231,7 @@ describe("兼任新增与人数上限", () => {
     const out = applyChanges(
       makeExt(),
       [{ op: "assign", characterId: "c_gu", positionId: "p_hubu", startTurn: T }],
-      null,
+      pass(),
       T,
     );
     expect(out.applied).toBe(false);
@@ -226,10 +268,22 @@ describe("组织：改名按 ID、禁止成环、撤编须交接", () => {
     expect(out.applied).toBe(false);
   });
 
-  it("撤编有在任者且未指定交接 → 拒绝", () => {
+  it("撤编有在任者：允许，但核对阶段必须列出在办去向（不在这里硬拦）", () => {
+    // 去向由 planHandover 负责（transferTasks/vacateTasks 生效后落库）。
+    // 这里只验 apply 层不再以「没给接班人」为由拒绝——那与引擎「无人接挂待圣裁」相违。
     const out = applyChanges(makeExt(), [{ op: "archive-unit", unitId: "u_harem" }], null, T);
+    expect(out.applied).toBe(true);
+    expect(out.ext.units.find((u) => u.id === "u_harem")!.status).toBe("archived");
+    // 人还在、任职也还在（撤编不删人，去向另记）
+    expect(out.ext.characters.some((c) => c.id === "c_su")).toBe(true);
+  });
+
+  it("撤编已撤编的组织 → 拒绝（不重复撤）", () => {
+    const ext = makeExt();
+    ext.units = ext.units.map((u) => (u.id === "u_harem" ? { ...u, status: "archived" as const } : u));
+    const out = applyChanges(ext, [{ op: "archive-unit", unitId: "u_harem" }], null, T);
     expect(out.applied).toBe(false);
-    expect(out.rejected[0]!.reason).toContain("须先指定交接");
+    expect(out.rejected[0]!.reason).toContain("已撤编");
   });
 
   it("撤编无人组织 → 允许（空部门不同于撤编，但空组织可直接撤）", () => {

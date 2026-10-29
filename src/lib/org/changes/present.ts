@@ -37,6 +37,8 @@ export interface StateView {
   blockers: string[];
   /** 影响范围（组织/岗位/任职计数） */
   impact: { units: number; positions: number; appointments: number; authority: number };
+  /** 仍留任、但原职权来源被撤/未记录，需要按原职权重验的事项 */
+  reviewTasks: { id: string; title: string; to: string }[];
 }
 
 const LABELS: Record<ChangeState, string> = {
@@ -68,6 +70,9 @@ export function stateOf(input: {
   const impact = countImpact(ops);
 
   const blockers: string[] = [];
+  const reviewTasks = (preview?.handover?.taskPlan ?? [])
+    .filter((t) => t.requiresReview)
+    .map((t) => ({ id: t.id, title: t.title, to: t.to }));
   if (classification.blocked) {
     blockers.push(
       `含尚无明确规则的操作（${classification.ops
@@ -92,6 +97,7 @@ export function stateOf(input: {
       needsJudgement,
       blockers,
       impact,
+      reviewTasks,
     };
   }
 
@@ -104,6 +110,7 @@ export function stateOf(input: {
       needsJudgement,
       blockers,
       impact,
+      reviewTasks,
     };
   }
 
@@ -116,6 +123,7 @@ export function stateOf(input: {
       needsJudgement,
       blockers,
       impact,
+      reviewTasks,
     };
   }
 
@@ -129,6 +137,7 @@ export function stateOf(input: {
     needsJudgement,
     blockers,
     impact,
+    reviewTasks,
   };
 }
 

@@ -303,20 +303,17 @@ export function applyChanges(
           rejected.push({ op, reason: `组织 ${op.unitId} 不存在` });
           break;
         }
-        // 撤编必须先处理人员去向（工单 §6）；未交接则拒绝，不半写
-        const holders = next.appointments.filter((a) => {
-          const pos = next.positions.find((p) => p.id === a.positionId);
-          return pos?.unitId === u.id && a.status === "active" && isActive(a, turn);
-        });
-        if (holders.length > 0 && !op.handover) {
-          rejected.push({
-            op,
-            reason: `该组织还有 ${holders.length} 人在任，须先指定交接（handover）`,
-          });
+        // 撤编必须先看清人员去向（工单 §6）。**不要求「必须有接班人」**——
+        // 引擎处理去职的规矩是「无人接就挂待圣裁」（`zonghui.py:roster remove`），
+        // 去向由 `planHandover` 在核对阶段列清（transferTasks / vacateTasks 在生效后落）。
+        // 这里只挡住「还有人在任、却完全没交代」以外真能办错的情况：组织已撤编。
+        if (u.status === "archived") {
+          rejected.push({ op, reason: `组织「${u.name}」已撤编` });
           break;
         }
         u.status = "archived";
         notes.push(`组织「${u.name}」已撤编（历史 ID 保留）`);
+        if (op.handover) notes.push(`在任者的在办交 ${op.handover}`);
         break;
       }
 
@@ -412,6 +409,18 @@ export function writeAuthorityField(
   field: string,
   value: unknown,
 ): void {
+  if (field === "roster.fen") {
+    if (!value || typeof value !== "object" || Array.isArray(value)
+      || typeof (value as { name?: unknown }).name !== "string"
+      || typeof (value as { value?: unknown }).value !== "string") {
+      throw new ChangeError("roster.fen 的改动须给 {name, value}");
+    }
+    const { name } = value as { name: string };
+    const row = ((world["roster"] as { name: string; fen?: string }[] | undefined) ?? []).find((r) => r.name === name);
+    if (!row) throw new ChangeError(`名册里没有「${name}」`);
+    row.fen = (value as { value: string }).value;
+    return;
+  }
   const auto = (world["auto"] ??= {});
   if (field.startsWith("route.")) {
     const key = field.slice("route.".length);
@@ -423,12 +432,36 @@ export function writeAuthorityField(
     }
     const { kind } = value as { kind: string };
     auto["route"] ??= {};
-    const rt = (auto["route"][kind] ??= { lead: "司礼监", co: [], lvl: 0 });
+    let rt = auto["route"][kind] as Record<string, unknown> | undefined;
+    if (!rt) {
+      // 新类目只能由 **显式** route.lead 建立；不得暗造「司礼监」主办。
+      if (key !== "lead") {
+        throw new ChangeError(`路由类目「${kind}」不存在，须先显式设置 lead`);
+      }
+      rt = {};
+      auto["route"][kind] = rt;
+    }
     rt[key] = (value as { value: unknown }).value;
     return;
   }
   auto["cfg"] ??= {};
   auto["cfg"][field] = value;
+}
+
+/**
+ * 同批 set-authority 的写入顺序：先建路由（`route.lead`），再改其协办/级别。
+ *
+ * 校验允许 `route.co` 与同批的 `route.lead` 一起提交；若按客户端顺序先写 co，
+ * 写入层会以为类目不存在。排序只影响同一类路由的建立顺序，不改变各条的值。
+ */
+export function orderAuthorityOps(ops: ChangeOp[]): ChangeOp[] {
+  const rank = (op: ChangeOp): number => {
+    if (op.op !== "set-authority") return 0;
+    if (op.field === "route.lead") return 1;
+    if (op.field === "route.co" || op.field === "route.lvl" || op.field === "route.up") return 2;
+    return 0;
+  };
+  return [...ops].sort((a, b) => rank(a) - rank(b));
 }
 
 /**

@@ -1,4 +1,6 @@
-import { and, asc, eq, sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+
+import { and, asc, eq, isNull, lt, or, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import {
@@ -46,6 +48,14 @@ import {
 
 export const MEETING_SETTINGS_PATH = "/settings/llm";
 export const MEETING_HISTORY_LIMIT = 20;
+
+/** 一次会议发言生成持有的租约；过期 generating 视为断线，可回收。 */
+export const MEETING_GENERATION_LEASE_MS = 5 * 60 * 1000;
+export const MEETING_STALE_GENERATION_ERROR = "生成中断，可重试";
+
+function meetingLeaseFromNow(now = Date.now()): Date {
+  return new Date(now + MEETING_GENERATION_LEASE_MS);
+}
 
 export interface MeetingDeps {
   runTask: typeof realRunTask;
@@ -256,6 +266,69 @@ function messageStatus(raw: string): "pending" | "done" | "failed" {
   return raw === "done" ? "done" : raw === "failed" ? "failed" : "pending";
 }
 
+/**
+ * 回收过期 generating 轮次（进程中断/请求丢失）。
+ *
+ * 只回收本轮 pending 的那条发言，把轮次标 failed 并清空 token/租约；
+ * 不碰其它轮次、不碰已成功发言。玩家之后可单独重试这条发言。
+ */
+export async function recoverStaleMeetingGenerations(
+  meetingId: string,
+  userId: string,
+  saveId: string,
+  now: Date = new Date(),
+): Promise<number> {
+  const db = getDb();
+  const stale = await db
+    .select()
+    .from(meetingRound)
+    .where(and(
+      eq(meetingRound.meetingId, meetingId),
+      eq(meetingRound.userId, userId),
+      eq(meetingRound.saveId, saveId),
+      eq(meetingRound.status, "generating"),
+      or(isNull(meetingRound.leaseUntil), lt(meetingRound.leaseUntil, now)),
+    ));
+  let recovered = 0;
+  for (const round of stale) {
+    const changed = await db.transaction(async (tx) => {
+      const [current] = await tx
+        .select()
+        .from(meetingRound)
+        .where(and(eq(meetingRound.id, round.id), eq(meetingRound.status, "generating")))
+        .for("update")
+        .limit(1);
+      if (!current) return false;
+      if (current.leaseUntil && current.leaseUntil >= now) return false;
+      await tx
+        .update(message)
+        .set({ status: "failed", error: MEETING_STALE_GENERATION_ERROR, updatedAt: sql`now()` })
+        .where(and(
+          eq(message.conversationId, meetingId),
+          eq(message.userId, userId),
+          eq(message.saveId, saveId),
+          eq(message.roundNo, round.roundNo),
+          eq(message.role, "character"),
+          eq(message.status, "pending"),
+        ));
+      await tx
+        .update(meetingRound)
+        .set({
+          status: "failed",
+          generationEpoch: sql`${meetingRound.generationEpoch} + 1`,
+          generationToken: null,
+          generationMessageId: null,
+          leaseUntil: null,
+          updatedAt: sql`now()`,
+        })
+        .where(eq(meetingRound.id, round.id));
+      return true;
+    });
+    if (changed) recovered += 1;
+  }
+  return recovered;
+}
+
 function postView(row: {
   positionId?: string;
   appointmentId?: string;
@@ -443,6 +516,9 @@ export async function loadMeetingView(
     .limit(1);
   if (!meeting) return null;
 
+  // 进程中断留下的 generating 轮次：先回收，否则界面会永久卡在「生成中」。
+  await recoverStaleMeetingGenerations(meeting.id, userId, saveId);
+
   const [participants, rounds, messages, summaries, resolutions] = await Promise.all([
     db
       .select()
@@ -620,6 +696,7 @@ export async function startMeetingRound(
   deps: MeetingDeps = defaultMeetingDeps,
 ): Promise<MeetingRoundStartResult> {
   await assertMeetingInSave(input.meetingId, input.userId, input.saveId);
+  await recoverStaleMeetingGenerations(input.meetingId, input.userId, input.saveId);
   if (input.speakerIds !== undefined && !Array.isArray(input.speakerIds)) {
     throw new MeetingError("speakerIds 必须是数组", 2, 400);
   }
@@ -729,6 +806,7 @@ export async function generateNextSpeech(
   deps: MeetingDeps = defaultMeetingDeps,
 ): Promise<MeetingSpeechResult> {
   await assertMeetingInSave(input.meetingId, input.userId, input.saveId);
+  await recoverStaleMeetingGenerations(input.meetingId, input.userId, input.saveId);
   const db = getDb();
   const prepared = await db.transaction(async (tx) => {
     const [meeting] = await tx
@@ -818,6 +896,9 @@ export async function generateNextSpeech(
         eq(message.saveId, input.saveId),
       ));
     const seq = Number(maxRow?.maxSeq ?? 0) + 1;
+    const generationToken = randomUUID();
+    const generationEpoch = round.generationEpoch + 1;
+    const leaseUntil = meetingLeaseFromNow();
     const [speech] = await tx
       .insert(message)
       .values({
@@ -833,6 +914,9 @@ export async function generateNextSpeech(
         idempotencyKey: `meeting:${round.id}:${round.cursor}:${participant.characterId}`,
         requestFingerprint: null,
         status: "pending",
+        generationAttempt: generationEpoch,
+        generationToken,
+        leaseUntil,
       })
       .returning();
     if (!speech) throw new MeetingError("发言写入失败，请重试");
@@ -842,10 +926,15 @@ export async function generateNextSpeech(
         queue,
         cursor: round.cursor + 1,
         status: "generating",
+        generationEpoch,
+        generationToken,
+        generationMessageId: speech.id,
+        leaseUntil,
         updatedAt: sql`now()`,
       })
       .where(eq(meetingRound.id, round.id))
       .returning();
+    if (!nextRound) throw new MeetingError("轮次状态写入失败，请重试");
     await tx
       .update(conversation)
       .set({ version: sql`${conversation.version} + 1`, updatedAt: sql`now()` })
@@ -854,11 +943,13 @@ export async function generateNextSpeech(
     const history = await loadMeetingHistory(tx, meeting.id, input.userId, input.saveId, seq);
     return {
       meeting,
-      round: nextRound ?? round,
+      round: nextRound,
       participant,
       participants,
       speech,
       history,
+      generationToken,
+      generationEpoch,
     };
   });
 
@@ -869,6 +960,8 @@ export async function generateNextSpeech(
     saveId: input.saveId,
     roundNo: input.roundNo,
     speechId: prepared.speech.id,
+    generationToken: prepared.generationToken,
+    generationEpoch: prepared.generationEpoch,
     generated,
   }, deps);
   return finalized;
@@ -880,6 +973,7 @@ export async function retryMeetingSpeech(
   deps: MeetingDeps = defaultMeetingDeps,
 ): Promise<MeetingSpeechResult> {
   await assertMeetingInSave(input.meetingId, input.userId, input.saveId);
+  await recoverStaleMeetingGenerations(input.meetingId, input.userId, input.saveId);
   const db = getDb();
   const prepared = await db.transaction(async (tx) => {
     const [meeting] = await tx
@@ -947,16 +1041,35 @@ export async function retryMeetingSpeech(
       throw new MeetingConflictError("会议已暂停/取消，不能重试这条发言");
     }
 
+    const generationToken = randomUUID();
+    const generationEpoch = round.generationEpoch + 1;
+    const leaseUntil = meetingLeaseFromNow();
     const [claimed] = await tx
       .update(message)
-      .set({ status: "pending", error: null, updatedAt: sql`now()` })
+      .set({
+        status: "pending",
+        error: null,
+        generationAttempt: generationEpoch,
+        generationToken,
+        leaseUntil,
+        updatedAt: sql`now()`,
+      })
       .where(and(eq(message.id, speech.id), eq(message.status, "failed")))
       .returning();
     if (!claimed) throw new MeetingBusyError();
-    await tx
+    const [claimedRound] = await tx
       .update(meetingRound)
-      .set({ status: "generating", updatedAt: sql`now()` })
-      .where(eq(meetingRound.id, round.id));
+      .set({
+        status: "generating",
+        generationEpoch,
+        generationToken,
+        generationMessageId: claimed.id,
+        leaseUntil,
+        updatedAt: sql`now()`,
+      })
+      .where(eq(meetingRound.id, round.id))
+      .returning();
+    if (!claimedRound) throw new MeetingBusyError();
 
     const participants = await tx
       .select()
@@ -969,7 +1082,17 @@ export async function retryMeetingSpeech(
     const participant = participants.find((p) => p.characterId === claimed.characterId);
     if (!participant) throw new MeetingConflictError("发言人已不在会，请刷新名单");
     const history = await loadMeetingHistory(tx, meeting.id, input.userId, input.saveId, claimed.seq);
-    return { done: false as const, meeting, round, speech: claimed, participant, participants, history };
+    return {
+      done: false as const,
+      meeting,
+      round: claimedRound,
+      speech: claimed,
+      participant,
+      participants,
+      history,
+      generationToken,
+      generationEpoch,
+    };
   });
 
   if (prepared.done) {
@@ -1000,6 +1123,8 @@ export async function retryMeetingSpeech(
     saveId: input.saveId,
     roundNo: prepared.round.roundNo,
     speechId: prepared.speech.id,
+    generationToken: prepared.generationToken,
+    generationEpoch: prepared.generationEpoch,
     generated,
   }, deps);
 }
@@ -1012,6 +1137,8 @@ type PreparedSpeech = {
   speech: typeof message.$inferSelect;
   history: (typeof message.$inferSelect)[];
   participantName?: string;
+  generationToken: string;
+  generationEpoch: number;
 };
 
 type Generated = {
@@ -1120,6 +1247,8 @@ async function finalizeSpeech(input: {
   saveId: string;
   roundNo: number;
   speechId: string;
+  generationToken: string;
+  generationEpoch: number;
   generated: Generated;
 }, deps: MeetingDeps): Promise<MeetingSpeechResult> {
   const db = getDb();
@@ -1150,25 +1279,44 @@ async function finalizeSpeech(input: {
       .limit(1);
     if (!round) throw new MeetingNotFoundError("找不到这一轮");
 
-    const stillGenerating = meeting.status === "active" && round.status === "generating";
-    const discarded = !stillGenerating;
-    const status = stillGenerating && input.generated.ok ? "done" : "failed";
-    const error = discarded
-      ? "会议已暂停/结束，晚到回复已丢弃"
-      : input.generated.ok
-        ? null
-        : input.generated.error;
-    const body = stillGenerating && input.generated.ok ? input.generated.text : "";
-    await tx
-      .update(message)
-      .set({ body, status, error, updatedAt: sql`now()` })
-      .where(and(
-        eq(message.id, input.speechId),
-        eq(message.userId, input.userId),
-        eq(message.saveId, input.saveId),
-      ));
+    // 只有当轮次仍由**本次生成**持有（token + epoch + messageId 全匹配）才可收尾。
+    // 暂停/结束会清空 token；新一轮 B 会写入自己的 messageId；旧 A 晚到一律丢弃。
+    const holdsCurrent =
+      meeting.status === "active"
+      && round.status === "generating"
+      && round.generationToken === input.generationToken
+      && round.generationEpoch === input.generationEpoch
+      && round.generationMessageId === input.speechId;
+    const discarded = !holdsCurrent;
+    // 同一发言已被新 attempt 接管：旧 attempt 连这条消息都不能改。
+    const newerAttemptOnSameSpeech =
+      round.generationMessageId === input.speechId
+      && round.generationToken !== input.generationToken;
 
-    if (stillGenerating) {
+    let status: "done" | "failed";
+    let error: string | null;
+    let body: string;
+    if (holdsCurrent) {
+      status = input.generated.ok ? "done" : "failed";
+      error = input.generated.ok ? null : (input.generated.error ?? "生成失败");
+      body = input.generated.ok ? input.generated.text : "";
+      const [saved] = await tx
+        .update(message)
+        .set({ body, status, error, updatedAt: sql`now()` })
+        .where(and(
+          eq(message.id, input.speechId),
+          eq(message.userId, input.userId),
+          eq(message.saveId, input.saveId),
+          eq(message.status, "pending"),
+          eq(message.generationToken, input.generationToken),
+          eq(message.generationAttempt, input.generationEpoch),
+        ))
+        .returning();
+      if (!saved) {
+        // 消息已被别的 attempt 接管；轮次也不能由本次改。
+        return { discarded: true, status: "failed" as const, body: "", error: MEETING_STALE_GENERATION_ERROR };
+      }
+
       const failedRows = await tx
         .select({ count: sql<number>`count(*)::int` })
         .from(message)
@@ -1190,11 +1338,36 @@ async function finalizeSpeech(input: {
       });
       await tx
         .update(meetingRound)
-        .set({ status: nextStatus, updatedAt: sql`now()` })
-        .where(eq(meetingRound.id, round.id));
+        .set({
+          status: nextStatus,
+          generationToken: null,
+          generationMessageId: null,
+          leaseUntil: null,
+          updatedAt: sql`now()`,
+        })
+        .where(and(
+          eq(meetingRound.id, round.id),
+          eq(meetingRound.generationToken, input.generationToken),
+          eq(meetingRound.generationEpoch, input.generationEpoch),
+        ));
+    } else {
+      status = "failed";
+      body = "";
+      error = "会议已暂停/结束/新一轮已开始，晚到回复已丢弃";
+      if (!newerAttemptOnSameSpeech) {
+        await tx
+          .update(message)
+          .set({ body: "", status: "failed", error, updatedAt: sql`now()` })
+          .where(and(
+            eq(message.id, input.speechId),
+            eq(message.userId, input.userId),
+            eq(message.saveId, input.saveId),
+            eq(message.status, "pending"),
+          ));
+      }
     }
 
-    return { discarded, status: status as "done" | "failed", body, error };
+    return { discarded, status, body, error };
   });
 
   const view = await loadMeetingView(input.meetingId, input.userId, input.saveId, deps);
@@ -1286,6 +1459,10 @@ export async function updateMeetingStatus(
             .update(meetingRound)
             .set({
               status: round.cursor >= queue.length ? "done" : "running",
+              generationEpoch: sql`${meetingRound.generationEpoch} + 1`,
+              generationToken: null,
+              generationMessageId: null,
+              leaseUntil: null,
               updatedAt: sql`now()`,
             })
             .where(eq(meetingRound.id, round.id));
@@ -1296,7 +1473,14 @@ export async function updateMeetingStatus(
         if (round.status === "running" || round.status === "generating") {
           await tx
             .update(meetingRound)
-            .set({ status: "paused", updatedAt: sql`now()` })
+            .set({
+              status: "paused",
+              generationEpoch: sql`${meetingRound.generationEpoch} + 1`,
+              generationToken: null,
+              generationMessageId: null,
+              leaseUntil: null,
+              updatedAt: sql`now()`,
+            })
             .where(eq(meetingRound.id, round.id));
         }
       }
@@ -1305,7 +1489,14 @@ export async function updateMeetingStatus(
         if (["running", "generating", "paused"].includes(round.status)) {
           await tx
             .update(meetingRound)
-            .set({ status: "canceled", updatedAt: sql`now()` })
+            .set({
+              status: "canceled",
+              generationEpoch: sql`${meetingRound.generationEpoch} + 1`,
+              generationToken: null,
+              generationMessageId: null,
+              leaseUntil: null,
+              updatedAt: sql`now()`,
+            })
             .where(eq(meetingRound.id, round.id));
         }
       }
@@ -1318,6 +1509,25 @@ export async function updateMeetingStatus(
         eq(meetingParticipant.saveId, input.saveId),
       ));
     }
+    // 暂停/结束/取消后，本轮未完成的发言立即标失败：即使进程同时中断，
+    // 也不会留下永久 pending。晚到的旧回复随后只会命中「非 pending」条件。
+    if (target !== "active") {
+      await tx
+        .update(message)
+        .set({
+          status: "failed",
+          body: "",
+          error: "会议已暂停/结束，晚到回复已丢弃",
+          updatedAt: sql`now()`,
+        })
+        .where(and(
+          eq(message.conversationId, meeting.id),
+          eq(message.userId, input.userId),
+          eq(message.saveId, input.saveId),
+          eq(message.role, "character"),
+          eq(message.status, "pending"),
+        ));
+    }
     await tx
       .update(conversation)
       .set({ status: target, version: sql`${conversation.version} + 1`, updatedAt: sql`now()` })
@@ -1326,7 +1536,14 @@ export async function updateMeetingStatus(
     if (target === "ended" || target === "canceled") {
       await tx
         .update(meetingRound)
-        .set({ status: "canceled", updatedAt: sql`now()` })
+        .set({
+          status: "canceled",
+          generationEpoch: sql`${meetingRound.generationEpoch} + 1`,
+          generationToken: null,
+          generationMessageId: null,
+          leaseUntil: null,
+          updatedAt: sql`now()`,
+        })
         .where(
           and(
             eq(meetingRound.meetingId, meeting.id),

@@ -129,6 +129,40 @@ async function checkSeqConcurrency(): Promise<void> {
   check("seq 连续无洞（1..N）", contiguous, `seq=${seqs.slice(0, 5).join(",")}…（共 ${seqs.length}）`);
 }
 
+/**
+ * 4. 组织变更的「双版本校验」在并发下只让一个赢（P1b-2 工单 §8）。
+ *
+ * 模拟两次**基于同一版本**的受控变更同时提交：都锁同一行、都校验
+ * `version === expected`，只允许一个成功。第二个必须被版本冲突挡下，
+ * 且**不能留下半份**（version 只 +1）。
+ *
+ * 这里复刻的是 apply / dispatch 编排里那两行（行锁 + 版本比对），
+ * 不是另建一套逻辑——如果产品那边改成别的写法，这条会立刻失真，
+ * 所以两处必须一起看。
+ */
+async function checkOrgApplyRace(): Promise<void> {
+  const db = getDb();
+  const id = await newSave("组织变更并发");
+  const expected = 0;
+
+  async function attempt(tag: string): Promise<"ok" | "conflict"> {
+    return db.transaction(async (tx) => {
+      const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
+      if (!row || row.version !== expected) return "conflict";
+      // 组织写入 + 版本 +1 在同一事务里（与 apply 路由同形）
+      await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "admin" }).where(eq(save.id, id));
+      void tag;
+      return "ok";
+    });
+  }
+
+  const results = await Promise.all([attempt("a"), attempt("b")]);
+  const wins = results.filter((r) => r === "ok").length;
+  const [after] = await db.select().from(save).where(eq(save.id, id));
+  check("同一版本的两份方案只有一份生效", wins === 1, `成功 ${wins} 份（应为 1）`);
+  check("冲突方没有半写（version 只 +1）", after?.version === 1, `version=${after?.version}`);
+}
+
 async function main(): Promise<void> {
   if (!process.env.DATABASE_URL) {
     skip("真 Postgres 并发检查", "未配 DATABASE_URL（PGlite 是单连接，验不出行锁；见文件头用法）");
@@ -146,6 +180,7 @@ async function main(): Promise<void> {
   await checkRowLock();
   await checkConcurrentIncrement();
   await checkSeqConcurrency();
+  await checkOrgApplyRace();
 
   const failed = rows.filter((r) => !r.ok);
   console.log("");

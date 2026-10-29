@@ -44,6 +44,50 @@ function toSeedRows(
 
 type SeedRows = Parameters<typeof seedOrgExt>[1];
 
+/** 引擎默认名册的一行（`meta.rosterDefaults`）。 */
+export interface DefaultRosterRow {
+  name: string;
+  post: string;
+  fac: string;
+  org: string;
+  fen: string;
+  since?: number;
+  by?: string;
+}
+
+/**
+ * 解析启用要用的名册。
+ *
+ * 三种情况必须严格分开，不能都退成 `[]`：
+ * - **缺字段**（旧档没有 `roster` 键）→ 用引擎默认名册；拿不到就拒绝启用；
+ * - **显式 `[]`** → 仍为空（工单 §4：不补默认人物）；
+ * - **非数组** → 数据坏了，明确拒绝，不猜。
+ *
+ * @throws ChangeRejected 无法无损取得名册时
+ */
+export function resolveEnableRoster(
+  world: Record<string, any>,
+  defaultRoster?: readonly DefaultRosterRow[] | null,
+): SeedRows {
+  const raw = world["roster"];
+  if (raw === undefined) {
+    if (!Array.isArray(defaultRoster)) {
+      throw new ChangeRejected("存档缺名册，且无法取得引擎默认名册，不能无损启用");
+    }
+    return defaultRoster.map((r) => ({
+      name: r.name,
+      post: r.post,
+      org: r.org,
+      fac: r.fac,
+      fen: r.fen,
+      since: typeof r.since === "number" ? r.since : 0,
+    }));
+  }
+  if (!Array.isArray(raw)) {
+    throw new ChangeRejected("名册字段不是数组，无法无损启用");
+  }
+  return raw as SeedRows;
+}
 
 /** 核对结果：给人看的差异清单 + 能否执行。 */
 export interface PreviewResult {
@@ -99,6 +143,8 @@ export function previewPlan(
   ops: ChangeOp[],
   saveVersion: number,
   facetOf: (name: string) => string | undefined = () => undefined,
+  /** 引擎默认名册（`meta.rosterDefaults`）：缺 `roster` 字段的旧档用 */
+  defaultRoster?: readonly DefaultRosterRow[] | null,
 ): PreviewResult {
   const ext = readOrgExt(world);
   const turn = Number(world["turn"] ?? 0);
@@ -144,10 +190,16 @@ export function previewPlan(
 
   // 首次启用：算技术映射
   if (!ext && ops.some((o) => o.op === "enable-org-ext")) {
-    const roster = (world["roster"] as { name: string; post: string; org?: string; fac?: string; fen?: string; since?: number }[] | undefined) ?? null;
-
-    // 空名册仍然为空——不补默认人物（工单 §4）。
-    const { rows, missing } = toSeedRows(roster ?? []);
+    let roster: SeedRows;
+    try {
+      // 缺字段用引擎默认名册；显式 [] 仍为空；非数组拒绝。
+      roster = resolveEnableRoster(world, defaultRoster);
+    } catch (err) {
+      result.executory = false;
+      result.blockers.push(err instanceof Error ? err.message : String(err));
+      return result;
+    }
+    const { rows, missing } = toSeedRows(roster);
     if (missing.length) {
       result.executory = false;
       result.blockers.push(
@@ -205,6 +257,8 @@ export function applyEnable(
    * 拿不到派系就不能投影（审阅方在 P1b-1 后加的规则），否则等于猜。
    */
   facetOf: (name: string) => string | undefined = () => undefined,
+  /** 引擎默认名册（`meta.rosterDefaults`）：缺 `roster` 字段的旧档用 */
+  defaultRoster?: readonly DefaultRosterRow[] | null,
 ): ApplyResult {
   // 版本双校验（工单 §8）
   if (saveVersion !== expectedSaveVersion) {
@@ -219,9 +273,9 @@ export function applyEnable(
     throw new ChangeRejected("该存档已启用组织扩展，不能重复启用");
   }
 
-  const roster =
-    (world["roster"] as { name: string; post: string; org?: string; fac?: string; fen?: string; since?: number }[] | undefined) ?? [];
-  // 空名册仍为空；缺归属则拒绝启用（不猜）
+  // 缺字段用引擎默认名册；显式 [] 仍为空；非数组/无默认名册则拒绝。
+  const roster = resolveEnableRoster(world, defaultRoster);
+  // 缺归属则拒绝启用（不猜）
   const { rows, missing } = toSeedRows(roster);
   if (missing.length) {
     throw new ChangeRejected(
