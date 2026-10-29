@@ -569,7 +569,7 @@ try {
     });
     const afterVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
     const [foreignRow] = await db.select().from(idempotency).where(eq(idempotency.key, rawKey));
-    check("跨用户 raw 记录不阻断本用户", claimBlocked === false);
+    check("跨用户 raw 记录不阻断本用户", !claimBlocked);
     check("跨用户原始键下本用户撤销成功一次",
       out.value.code === 0 && afterVersion === beforeVersion + 1,
       `code=${out.value.code}，version ${beforeVersion}→${afterVersion}`);
