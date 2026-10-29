@@ -26,8 +26,9 @@ if (!url) {
 
 const sql = postgres(url, { max: 8, prepare: false });
 const db = drizzle(sql, { schema });
-const userId = "00000000-0000-0000-0000-000000000001";
 const tag = `r17-race-${Date.now()}`;
+// 用独立 user，避免测试清理误删默认用户（默认用户会级联所有存档）。
+const userId = crypto.randomUUID();
 let failures = 0;
 function check(name: string, cond: boolean, detail?: unknown) {
   if (cond) console.log(`PASS ${name}`);
