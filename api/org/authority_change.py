@@ -189,10 +189,17 @@ def write_substantive_field(w: dict, field: str, value) -> None:
 
     注意：**本函数不做判定**——判定在 `judge_substantive`，
     调用方必须在判定为「成/大成」时才调它。
+
+    `roster.fen` 是有 `org_ext` 时的特例：**权威在任职**（`org_ext.appointments[].fen`），
+    写 `w["roster"]` 只会被兼容投影覆盖（复验 B1）。所以已启用扩展的存档在这里
+    明确拒绝，由 TS 侧写任职；只有旧档（无扩展）保留写旧名册字段的兼容行为。
     """
     if field == "roster.fen":
         if not isinstance(value, dict) or not isinstance(value.get("name"), str) or not isinstance(value.get("value"), str):
             raise AuthorityChangeError("roster.fen 的改动须给 {name, value}")
+        if w.get("org_ext") is not None:
+            raise AuthorityChangeError(
+                "该存档已启用组织扩展：分管须写任职（org_ext.appointments[].fen），不能改投影出来的旧名册字段")
         row = next((r for r in (w.get("roster") or []) if r.get("name") == value["name"]), None)
         if row is None:
             raise AuthorityChangeError("名册里没有「%s」" % value["name"])

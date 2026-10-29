@@ -5,6 +5,22 @@ import { and, eq, sql } from "drizzle-orm";
 import { getDb, type Db } from "@/db";
 import { idempotency, save } from "@/db/schema";
 
+import {
+  backupSortKey,
+  backupWorldDigest,
+  changedBackupPaths,
+  deleteBackupLinks,
+  findActionByBackupDigest,
+  hasLiveBusinessActions,
+  latestBackupPath,
+  markRestoredFrom,
+  recordAction,
+  recordBackupLinks,
+  removedBackupPaths,
+  UndoSourceUnknown,
+  readBackupLink,
+} from "@/lib/org/changes/undo-ledger";
+import { worldDigest } from "@/lib/org/changes/receipt";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver";
 
@@ -27,6 +43,8 @@ export type EngineKind = "act" | "open" | "tick" | "book" | "admin" | "import";
 
 export interface RunOptions {
   saveId: string;
+  /** 所属用户；给了就与 saveId 一起过滤（写接口必须带）。 */
+  userId?: string;
   argv: string[];
   kind: EngineKind;
   /** 乐观锁：客户端带上读到的 version，不匹配就是 409（防止基于旧状态的重复提交） */
@@ -52,9 +70,20 @@ const PERSIST_CODES = new Set([0, 5]);
 
 export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
   const db = getDb();
-  return db.transaction(async (tx) => {
+  return db.transaction((tx) => runInSaveTx(tx, opts));
+}
+
+/**
+ * 同事务版本：调用方已开事务（撤销路由的幂等记录必须与世界/台账一起提交）。
+ *
+ * 顺序仍是「行锁 → 取档 → 跑引擎 → 落库」；区别只是事务由调用方持有。
+ */
+export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome> {
     // 1) 行锁：同档请求在这里排队，不会双推
-    const [row] = await tx.select().from(save).where(eq(save.id, opts.saveId)).for("update").limit(1);
+    const owner = opts.userId
+      ? and(eq(save.id, opts.saveId), eq(save.userId, opts.userId))
+      : eq(save.id, opts.saveId);
+    const [row] = await tx.select().from(save).where(owner).for("update").limit(1);
     if (!row) throw new Error("存档不存在：" + opts.saveId);
     if (opts.expectedVersion !== undefined && row.version !== opts.expectedVersion) {
       const err = new Error(`版本不匹配：库中 ${row.version}，请求 ${opts.expectedVersion}`);
@@ -64,6 +93,12 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
 
     // 2) 取整份目录
     const before = await loadDir(tx, opts.saveId);
+    const isUndo = opts.argv[0] === "undo";
+    // **引擎 undo 前**先确定它要消费哪份备份、这份备份由哪次落库生成。
+    // 此时备份还在库里；调用之后引擎会删掉它。
+    const undoSource = isUndo
+      ? await resolveUndoSource(tx, opts.saveId, row.userId, before, row.version)
+      : null;
     const payload = dirToPayload(trimForTransport(before));
     const hasOrgExt = worldHasOrgExt(before["world.json"]);
     const redeliveryKind: RedeliveryKind | null = hasOrgExt && ["act", "open", "tick"].includes(opts.argv[0] ?? "")
@@ -94,13 +129,13 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
       }
       // `undo` 是唯一的“回退”入口：它把最近一次备份原样恢复（那份备份由受控
       // 流程写入，org_ext/roster 本身一致）。其余引擎写入仍须过只读闸。
-      const isUndo = opts.argv[0] === "undo";
       if (!isUndo && orgWriteBlocked(before["world.json"], after["world.json"])) {
         return { code: 3, stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，任职/职权变更须通过后续受控流程" }),
           stderr: "", ms: result.ms, version: row.version, persisted: false };
       }
       await writeDir(tx, opts.saveId, after);
       const autoOn = worldAutoOn(after["world.json"]);
+      const newVersion = row.version + 1;
       await tx
         .update(save)
         .set({
@@ -110,6 +145,50 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
           updatedAt: sql`now()`,
         })
         .where(eq(save.id, opts.saveId));
+
+      const afterWorld = JSON.parse(after["world.json"]!.toString("utf8")) as Record<string, any>;
+      const beforeWorld = before["world.json"]
+        ? (JSON.parse(before["world.json"]!.toString("utf8")) as Record<string, any>)
+        : null;
+      const createdBackups = changedBackupPaths(before, after);
+      const removedBackups = removedBackupPaths(before, after);
+
+      // ── 操作台账（审阅 A-1/A-2）──
+      // 撤销按「实际恢复的备份来源」定位，不按撤销前 save.version 猜。
+      if (isUndo) {
+        if (undoSource?.sourceVersion != null) {
+          await markRestoredFrom(tx, opts.saveId, undoSource.sourceVersion, newVersion, row.userId);
+        }
+        // 撤销自身也记审计行，但 actionKind="undo" 不参与业务回执与后续作废范围。
+        await recordAction(tx, row.userId, {
+          saveId: opts.saveId,
+          versionAfter: newVersion,
+          actionKind: "undo",
+          idempotencyKey: null,
+          preDigest: worldDigest(beforeWorld),
+          postDigest: worldDigest(afterWorld),
+          turnBefore: Number(beforeWorld?.["turn"] ?? 0),
+          turnAfter: Number(afterWorld["turn"] ?? 0),
+          backupPaths: [],
+          undoOfVersion: undoSource?.sourceVersion ?? null,
+          restoredFrom: undoSource?.restorePath ?? null,
+        });
+      } else {
+        await recordAction(tx, row.userId, {
+          saveId: opts.saveId,
+          versionAfter: newVersion,
+          actionKind: opts.kind,
+          idempotencyKey: null,
+          preDigest: worldDigest(beforeWorld),
+          postDigest: worldDigest(afterWorld),
+          turnBefore: Number(beforeWorld?.["turn"] ?? 0),
+          turnAfter: Number(afterWorld["turn"] ?? 0),
+          backupPaths: createdBackups,
+        });
+        await recordBackupLinks(tx, row.userId, opts.saveId, newVersion, createdBackups, opts.kind);
+      }
+      // 轮转或被 undo 消费掉的备份，绑定也一起清掉（同一事务）。
+      await deleteBackupLinks(tx, opts.saveId, removedBackups);
     } else if (result.files) {
       // 报错却改了档：记下来（不影响返回，落库仍然不做）
       dirtyOnError = digestChanged(before, payloadToDir(result.files));
@@ -124,7 +203,40 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
       persisted,
       dirtyOnError,
     };
-  });
+}
+
+/**
+ * 撤销前解析「实际恢复来源」：
+ * 1. 引擎顺序的最新备份 → `ledger-backup:` 绑定；
+ * 2. 旧备份没有绑定时，用**备份自身的 world 摘要**匹配动作的 `preDigest`；
+ * 3. 还有活台账却仍无法定位 → 引擎调用前拒办，绝不执行一笔记不上账的撤销；
+ * 4. 完全没有台账的旧档 → 按旧行为放行，不标任何记录。
+ */
+async function resolveUndoSource(
+  tx: Tx,
+  saveId: string,
+  userId: string,
+  before: Record<string, Buffer>,
+  currentVersion: number,
+): Promise<{ restorePath: string | null; sourceVersion: number | null }> {
+  const restorePath = latestBackupPath(before);
+  if (!restorePath) return { restorePath: null, sourceVersion: null };
+
+  const link = await readBackupLink(tx, saveId, restorePath, userId);
+  if (link) return { restorePath, sourceVersion: link.versionAfter };
+
+  const digest = backupWorldDigest(before[restorePath]);
+  if (digest) {
+    const match = await findActionByBackupDigest(tx, saveId, digest, currentVersion, userId);
+    if (match) return { restorePath, sourceVersion: match.versionAfter };
+  }
+
+  if (await hasLiveBusinessActions(tx, saveId, userId)) {
+    throw new UndoSourceUnknown(
+      `无法把最新备份 ${restorePath} 关联到操作台账；本次未撤销，世界、备份与台账均未改动`,
+    );
+  }
+  return { restorePath, sourceVersion: null };
 }
 
 /**
@@ -193,7 +305,7 @@ export function mergeBackups(before: Record<string, Buffer>, after: Record<strin
   // 只留 10 份最新（与引擎自己的轮转口径一致：按文件名排序即按时间先后）
   const jsons = Object.keys(merged)
     .filter((p) => p.startsWith(BACKUP_PREFIX) && p.endsWith(".json"))
-    .sort();
+    .sort((a, b) => latestBackupSort(a, b));
   for (const stale of jsons.slice(0, Math.max(0, jsons.length - 10))) {
     delete merged[stale];
     delete merged[stale.replace(/\.json$/, ".npz")];
@@ -201,13 +313,15 @@ export function mergeBackups(before: Record<string, Buffer>, after: Record<strin
   return merged;
 }
 
+/** 按引擎备份排序比较两个相对路径（旧/新命名都支持）。 */
+function latestBackupSort(a: string, b: string): number {
+  return backupSortKey(a).localeCompare(backupSortKey(b));
+}
+
 /** 送出去的那一对（json + 同名 npz）。裁剪与合并必须用同一套规则。 */
 export function sentBackupPaths(dir: Record<string, Buffer>): Set<string> {
   const out = new Set<string>();
-  const newestJson = Object.keys(dir)
-    .filter((p) => p.startsWith(BACKUP_PREFIX) && p.endsWith(".json"))
-    .sort()
-    .at(-1);
+  const newestJson = latestBackupPath(dir);
   if (!newestJson) return out;
   out.add(newestJson);
   const npz = newestJson.replace(/\.json$/, ".npz");
@@ -319,7 +433,7 @@ export async function withIdempotency<T>(
  * 互相回放。作用域化之后，同档同键才是同一个动作，跨档/跨用户自然隔离。
  */
 export function scopedIdempotencyKey(
-  domain: "apply" | "dispatch",
+  domain: "apply" | "dispatch" | "undo",
   userId: string,
   saveId: string,
   rawKey: string,
@@ -389,6 +503,231 @@ export async function withIdempotencyTx<T>(
     .set({ response: { ...(value as object), ...(fingerprint ? { fp: fingerprint } : {}) } as never })
     .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
   return { replayed: false, value };
+}
+
+/**
+ * 旧版 undo 的原始键记录（A-3）与跨版本发布交错边界（A-4）。
+ *
+ * 旧生产入口用 `withIdempotency(rawKey, userId, …)`：先把**原始键**写进
+ * `idempotency`（pending），再在另一个事务里跑 undo，最后把结果写回同一行。
+ * 新版 undo 用 scoped 键（`org:undo:<hash>`），与旧键不同主键，升级窗口里同一个
+ * 原始键会落到两个键空间——只读预检（A-3）能挡住「旧键已存在」的重试，却挡不住
+ * 「旧请求停在 raw 键插入之前、新版先完成、旧请求随后继续」的交错（A-4）。
+ *
+ * 因此新版在同一个事务里**先占据 raw 键**（写入 pending 镜像行），旧版本二进制
+ * 随后恢复时，它自己的 `INSERT … ON CONFLICT DO NOTHING` 会落在这条镜像行上：
+ * - 新版已提交 → 旧入口读到完成结果，直接回放，不再执行 undo；
+ * - 新版未提交 → 旧入口的 INSERT 在唯一索引上等待，等不到「两边都执行」；
+ * - 旧入口先插入 → 新版看到同一用户的 pending/旧记录，明确 409，不再执行。
+ *
+ * 这样 raw 主键（全局唯一）就是新旧入口共同的一次性边界，不再依赖对不存在的行做
+ * `SELECT … FOR UPDATE`（那锁不住还没插入的行）。
+ *
+ * 所有读取都按 `user_id` 过滤（CLAUDE 硬性规则 4）：如果 raw 主键恰好被**其他用户**
+ * 的旧记录占用，本条请求不读、不阻断、不回放、不泄露，只走自己的 scoped 键路径。
+ * 代价是「两个不同用户在同一时刻使用同一个原始 key」的交错窗口无法由新版单方面消除
+ * （旧二进制只认自己 userId 的行）；原始 key 由客户端按请求生成，正常不跨用户复用。
+ */
+export type LegacyUndoKeyKind =
+  | "pending"
+  | "undo-unbound"
+  | "other-entry"
+  | "key-reused"
+  | "state-inconsistent";
+
+/** 镜像行在 response 里记下它属于哪个 scoped undo 键；旧记录没有这个字段。 */
+const LEGACY_UNDO_ALIAS = "legacyUndoOf";
+
+export interface LegacyUndoKeyBlocker {
+  kind: LegacyUndoKeyKind;
+  message: string;
+}
+
+export interface LegacyUndoBoundaryClaim {
+  /** true：本事务成功占据 raw 键，提交前须用 completeLegacyUndoBoundary 写回结果。 */
+  claimed: boolean;
+  /** 非空：本用户的旧记录/其他请求占用该键，调用方应 409 且不执行。 */
+  blocker: LegacyUndoKeyBlocker | null;
+}
+
+/** 旧 undo response 的形状：stdout/stderr 字符串 + version/persisted/code。 */
+export function looksLikeLegacyUndoResult(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const body = value as Record<string, unknown>;
+  return (
+    typeof body.stdout === "string"
+    && typeof body.stderr === "string"
+    && typeof body.version === "number"
+    && typeof body.persisted === "boolean"
+    && typeof body.code === "number"
+  );
+}
+
+/**
+ * A-4 共享边界：在同一事务里尝试占据 raw 键，并判定本用户是否已有旧记录。
+ *
+ * 顺序很重要：**必须先 INSERT**（唯一索引锁把新旧入口串行化），再按 userId 读取。
+ * 只 SELECT 旧键无法锁住「还不存在的行」，挡不住 A-4 的交错。
+ *
+ * 隔离级别前提：本判定依赖 **READ COMMITTED**（Postgres 默认，也是本仓库连接池的
+ * 默认值）：INSERT 在唯一索引上等待对方提交后，随后的 SELECT 语句能看到对方刚提交
+ * 的行。若将来把事务改成 REPEATABLE READ / SERIALIZABLE，这里必须改成用
+ * `ON CONFLICT DO UPDATE` 或显式加锁，否则会回退到「查不到 → 执行」的双撤路径。
+ */
+export async function claimLegacyUndoBoundary(
+  tx: Tx,
+  userId: string,
+  rawKey: string,
+  scopedKey: string,
+): Promise<LegacyUndoBoundaryClaim> {
+  if (await tryClaimRawRow(tx, userId, rawKey, scopedKey)) {
+    return { claimed: true, blocker: null };
+  }
+
+  let row = await readOwnRawRow(tx, userId, rawKey);
+  if (!row) {
+    // F1：旧版本二进制对「陈旧 pending」的 120s TTL 接管是
+    // `DELETE rawKey` 提交后立刻「递归 INSERT 新的 pending」。如果本请求的第一次
+    // INSERT 已经判定与那条陈旧行冲突、而 SELECT 恰好落在 DELETE 之后，就会读到
+    // 「本用户没有行」——这时必须重试一次 INSERT：
+    //   - 旧版递归 INSERT 还没发出 → 重试抢到行（claimed=true），旧版随后命中镜像；
+    //   - 旧版递归 INSERT 未提交 → 重试在唯一索引上等它提交，然后读到本用户 pending；
+    //   - 已提交 → 直接读到本用户 pending。
+    // 旧版接管每个 key 每 120s 至多一次，且 DELETE 之后只有一次递归 INSERT，
+    // 所以这一次重试就能把该间隙封死，不会无限循环。
+    if (await tryClaimRawRow(tx, userId, rawKey, scopedKey)) {
+      return { claimed: true, blocker: null };
+    }
+    row = await readOwnRawRow(tx, userId, rawKey);
+    // 仍无本用户行：唯一可能是 raw 主键被**其他用户**的行占用。A-5 要求不读、
+    // 不阻断、不回放、不泄露，只走本用户自己的 scoped 键路径。
+    if (!row) return { claimed: false, blocker: null };
+  }
+
+  return { claimed: false, blocker: await classifyExistingRawRow(tx, userId, rawKey, scopedKey, row) };
+}
+
+/** 尝试在 raw 主键上插入 pending 镜像行；返回是否占据成功。 */
+async function tryClaimRawRow(tx: Tx, userId: string, rawKey: string, scopedKey: string): Promise<boolean> {
+  const claimed = await tx
+    .insert(idempotency)
+    .values({
+      key: rawKey,
+      userId,
+      response: { pending: true, [LEGACY_UNDO_ALIAS]: scopedKey } as never,
+    })
+    .onConflictDoNothing()
+    .returning();
+  return claimed.length > 0;
+}
+
+/** 只读取**当前用户**名下的 raw 行；其他用户的记录不读。 */
+async function readOwnRawRow(tx: Tx, userId: string, rawKey: string) {
+  const [row] = await tx
+    .select()
+    .from(idempotency)
+    .where(and(eq(idempotency.key, rawKey), eq(idempotency.userId, userId)))
+    .for("update")
+    .limit(1);
+  return row ?? null;
+}
+
+/** 对本用户已存在的 raw 行分类：镜像回放 / A-3 旧记录 409 / 同键跨存档 409。 */
+async function classifyExistingRawRow(
+  tx: Tx,
+  userId: string,
+  rawKey: string,
+  scopedKey: string,
+  row: typeof idempotency.$inferSelect,
+): Promise<LegacyUndoKeyBlocker | null> {
+  const body = (row.response ?? null) as Record<string, unknown> | null;
+  const alias = body?.[LEGACY_UNDO_ALIAS];
+
+  if (alias === scopedKey) {
+    // 本请求自己的镜像（重试/并发同键）：交给 scoped 幂等判定回放或拒办。
+    if (body?.pending === true) return null;
+    const [scoped] = await tx
+      .select({ key: idempotency.key })
+      .from(idempotency)
+      .where(and(eq(idempotency.key, scopedKey), eq(idempotency.userId, userId)))
+      .limit(1);
+    if (!scoped) {
+      return {
+        kind: "state-inconsistent",
+        message:
+          "该 Idempotency-Key 的撤销已执行但 scoped 幂等记录缺失；为避免重复撤销，本次未执行。"
+          + "世界、备份和版本均未改动。系统不会自动换键重做。",
+      };
+    }
+    return null;
+  }
+
+  if (typeof alias === "string") {
+    return {
+      kind: "key-reused",
+      message:
+        "该 Idempotency-Key 已用于本用户的另一笔撤销请求；本次撤销未执行，世界、备份和版本均未改动。"
+        + "系统不会自动换键重做。",
+    };
+  }
+
+  if (body && body.pending === true) {
+    return {
+      kind: "pending",
+      message:
+        "检测到旧版撤销请求仍在处理或已中断；无法确认它是否已经生效。"
+        + "本次撤销未执行，世界、备份和版本均未改动。请刷新页面核对当前回执与版本后再决定。"
+        + "系统不会自动接管或换键重做。",
+    };
+  }
+
+  if (looksLikeLegacyUndoResult(body)) {
+    return {
+      kind: "undo-unbound",
+      message:
+        "检测到旧版 undo 的幂等记录，但旧记录没有存档标识，无法确认它属于本档；"
+        + "为避免重复撤销，本次未执行。世界、备份和版本均未改动。"
+        + "系统不会自动换键重做，请先核对当前回执与版本。",
+    };
+  }
+
+  return {
+    kind: "other-entry",
+    message:
+      "该 Idempotency-Key 属于旧版其他操作，不能作为本档撤销回执；本次撤销未执行，"
+      + "世界、备份和版本均未改动。系统不会自动换键重做。",
+  };
+}
+
+/** 新版撤销提交前，把完成结果写回 raw 镜像行；旧版本二进制回放时读到它就不再执行。 */
+export async function completeLegacyUndoBoundary(
+  tx: Tx,
+  userId: string,
+  rawKey: string,
+  scopedKey: string,
+  value: unknown,
+): Promise<void> {
+  const updated = await tx
+    .update(idempotency)
+    .set({ response: { ...(value as object), [LEGACY_UNDO_ALIAS]: scopedKey } as never })
+    .where(and(eq(idempotency.key, rawKey), eq(idempotency.userId, userId)))
+    .returning();
+  // 本事务自己 INSERT 的行不可能被别人删/改（未提交前不可见）；0 行说明前提被破坏，
+  // 必须整事务回滚，否则会留下 committed pending 镜像，旧二进制 120s 后会 TTL 接管再撤一次。
+  if (updated.length !== 1) {
+    throw new IdempotencyConflict("撤销的 raw 幂等镜像写回失败；本次事务已回滚，世界与备份未改动");
+  }
+}
+
+/** 旧原始键被安全拒绝：路由按 409 明确返回，不执行引擎。 */
+export class LegacyUndoKeyConflict extends Error {
+  constructor(
+    public readonly kind: LegacyUndoKeyKind,
+    message: string,
+  ) {
+    super(message);
+    this.name = "LegacyUndoKeyConflict";
+  }
 }
 
 /** 同一幂等键配了不同载荷（工单 §8）：拒绝，不覆盖原结果。 */

@@ -35,7 +35,7 @@ export async function createSave(userId: string, input: CreateSaveInput) {
 
   try {
     // `init` 会自己写 world.json / log.md；目录是空的，正好验证「引擎造档」这条路
-    const out = await runInSave({ saveId: row.id, argv: ["init"], kind: "admin" });
+    const out = await runInSave({ saveId: row.id, userId, argv: ["init"], kind: "admin" });
     if (out.code !== 0) throw new Error(`初始化失败（退出码 ${out.code}）：${out.stdout || out.stderr}`);
 
     if (input.diff && input.diff !== "常例") {

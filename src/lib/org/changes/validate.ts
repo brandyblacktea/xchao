@@ -18,6 +18,7 @@ import type { EngineMeta } from "@/prompts";
 import { resolveRouteSubject } from "../deliver";
 import type { OrgExt } from "../schema";
 import { AUTHORITY_FIELDS, type AuthorityField, type ChangeOp } from "./classify";
+import { resolveFenBinding } from "./fen";
 
 /** 请求本身不合法（HTTP 400）：不执行业务、不留下副作用。 */
 export class ChangeValidationError extends Error {
@@ -364,6 +365,12 @@ export function validateChangeOps(ops: ChangeOp[], ctx: ValidationContext): void
       const hits = roster.filter((r) => r.name === (value as { name: string }).name);
       if (hits.length === 0) throw new ChangeValidationError(`名册里没有「${(value as { name: string }).name}」`);
       if (hits.length > 1) throw new ChangeValidationError(`名册里「${(value as { name: string }).name}」重名，无法确定改谁`);
+      // 已启用扩展时，权威在任职：核对阶段就用**同一套绑定规则**验一遍，
+      // 免得「核对通过、执行才报错」（复验 B1 的写入口在这里定死）。
+      if (ctx.ext) {
+        const bound = resolveFenBinding(ctx.ext, (value as { name: string }).name, ctx.turn ?? 0);
+        if (!bound.ok) throw new ChangeValidationError(bound.reason);
+      }
       continue;
     }
     if (field.startsWith("route.")) {
