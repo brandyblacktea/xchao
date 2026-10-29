@@ -667,6 +667,51 @@ export const departmentOrder = pgTable(
   ],
 );
 
+// ── 立绘（SPEC §3.9、R15）────────────────────────────────────────
+//
+// 一位角色多套形象，按「服装 × 表情 × 状态」组织；比例统一 2:3（见
+// `src/lib/portrait/core.ts`，比例只定义一处）。
+//
+// 图片字节存 `save_file`（与 world.json、inbox 同一个 blob 表），
+// 所以导出/复制/撤销沿用的是同一套目录机制，不需要第二套文件存储。
+// 这一行只存**元数据**：谁的、什么标签、尺寸、是否选中。
+//
+// 为什么 `characterKey` 同时允许稳定 ID 与引擎姓名：启用 `org_ext` 的存档有稳定
+// 人物 ID，旧档只有姓名。两者都不猜、不互相转换，界面按当前存档的形态用。
+
+export const portrait = pgTable(
+  "portrait",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** 稳定人物 ID（`org_ext.characters[].id`）或引擎姓名（旧档） */
+    characterKey: text("character_key").notNull(),
+    /** 服装（自由标签，如「朝服」「常服」「甲胄」） */
+    outfit: text("outfit").notNull().default("常态"),
+    /** 表情（自由标签） */
+    expression: text("expression").notNull().default("平静"),
+    /** 状态（自由标签） */
+    state: text("state").notNull().default("常态"),
+    /** 图片在本应用 blob 表里的路径（`portraits/<id>.png`） */
+    path: text("path").notNull(),
+    width: integer("width").notNull(),
+    height: integer("height").notNull(),
+    /** 当前选中。同一角色至多一条为 true（应用层保证；DB 层不建部分唯一索引以免迁移变重） */
+    selected: boolean("selected").notNull().default(false),
+    /** 来源：玩家上传 / 玩家手动选 / AI 建议。手动优先于 AI（§3.9） */
+    source: text("source").notNull().default("upload"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("portrait_save_character_idx").on(t.saveId, t.characterKey),
+    // 同一角色同一「服装×表情×状态」只能有一张，否则玩家分不清
+    unique("portrait_save_character_combo_key").on(t.saveId, t.characterKey, t.outfit, t.expression, t.state),
+  ],
+);
+
 // ── LLM 网关（SPEC §5.7）─────────────────────────────────────────
 // 玩家自带 key：key 只以密文入库（§5.12），模型 ID 一律来自数据库，不在代码里写死。
 

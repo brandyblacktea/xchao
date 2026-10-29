@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FAC_CN, departmentUnits, filterUnits, memberNames, membersOf, unitKey,
   type MemberView, type OrgUnit, type OrgView,
@@ -20,6 +20,8 @@ import { MeetingCreatePanel } from "./meeting-create";
 import { MeetingPanel } from "./meeting-panel";
 import type { MeetingData, MeetingOption } from "./meeting-types";
 import { ROLE_GROUPS, isRoleGroup, roleGroup, type RoleGroup } from "@/lib/org/groups";
+import { ClickablePortrait, usePortraitLibrary } from "./portrait-view";
+import { PortraitManager } from "./portrait-manager";
 
 /** 组织浏览、单聊与会议；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
 export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgView; initialGroup?: string; saveId: string }) {
@@ -28,6 +30,11 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [selected, setSelected] = useState<{ name: string; group: string } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  /**
+   * 立绘版本：形象管理里切换/上传后自增，让**人物详情的大立绘**也重新取。
+   * 不加这个状态时，切换后大图要刷新页面才变——页面验收抓到过。
+   */
+  const [portraitVersion, setPortraitVersion] = useState(0);
   const [meetingId, setMeetingId] = useState<string | null>(null);
   const [creatingMeeting, setCreatingMeeting] = useState(false);
   const [meetings, setMeetings] = useState<MeetingData[]>([]);
@@ -286,8 +293,12 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
           <MeetingPanel key={meetingId} saveId={saveId} meetingId={meetingId}
             onChanged={() => void refreshMeetings()} />
         ) : member ? <>
-          <MemberCard member={member} allPosts={allPosts} authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} />
+          <MemberCard saveId={saveId} member={member} allPosts={allPosts} portraitVersion={portraitVersion}
+            onPortraitChanged={() => setPortraitVersion((v) => v + 1)}
+            authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} />
           <ChatPanel saveId={saveId} characterId={member.characterId} name={member.name} post={member.post} />
+          <PortraitManager saveId={saveId} characterKey={member.characterId ?? member.name} name={member.name}
+            version={portraitVersion} onChanged={() => setPortraitVersion((v) => v + 1)} />
         </> : (
           <p className="text-sm text-[var(--color-ink-soft)]">请选择一位角色开始单聊，或在左栏召开会议。</p>
         )}
@@ -358,8 +369,21 @@ function DepartmentGroup({
   );
 }
 
-function MemberCard({ member, allPosts, authority, unitNames }: { member: MemberView; allPosts: MemberView[]; authority?: CharacterAuthority; unitNames: Map<string, string> }) {
+function MemberCard({ saveId, member, allPosts, authority, unitNames, portraitVersion, onPortraitChanged }: { saveId: string; member: MemberView; allPosts: MemberView[]; authority?: CharacterAuthority; unitNames: Map<string, string>; portraitVersion: number; onPortraitChanged: () => void }) {
+  // 人物详情：完整展示立绘（不裁切），点击进入同一个会话（§4.9「不为每个入口另建一套人物」）。
+  const { current } = usePortraitLibrary(saveId, member.characterId ?? member.name, portraitVersion);
+  void onPortraitChanged;
+  const chatRef = useRef<HTMLDivElement | null>(null);
   return <div>
+    <div className="grid gap-4 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
+      <ClickablePortrait
+        saveId={saveId}
+        portrait={current}
+        name={member.name}
+        crop="full"
+        onChat={() => chatRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+      />
+      <div className="min-w-0">
     <h2 className="text-xl font-semibold tracking-[0.1em]">{member.name}</h2>
     <p className="mt-1 text-sm text-[var(--color-ink-soft)]">
       {member.fac ? `派系：${Object.hasOwn(FAC_CN, member.fac) ? FAC_CN[member.fac] : member.fac} · ` : ""}{roleGroup({ name: member.department, parent: member.org }) === "其他" ? member.org : roleGroup({ name: member.department, parent: member.org })} · {member.post}
@@ -386,8 +410,14 @@ function MemberCard({ member, allPosts, authority, unitNames }: { member: Member
     </div> : <p className="mt-2 border-l-2 border-[var(--color-gold)]/50 pl-3 text-sm text-[var(--color-ink-soft)]">
       职权与授权清单尚未接入，此页只读展示身份，不授予新的办事权限。
     </p>}
-    <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">单聊</h3>
-    <p className="mt-2 text-sm text-[var(--color-ink-soft)]">同一人物兼任多个部门仍进入同一个会话；立绘与会议在后续阶段开放。</p>
+    <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">立绘</h3>
+    <p className="mt-2 text-sm text-[var(--color-ink-soft)]">
+      点击立绘即可开始单聊；同一人物兼任多个部门仍进入同一个会话。
+      在聊天区下方可上传、切换与管理形象（比例须为宽:高 = 2:3）。
+    </p>
+      </div>
+    </div>
+    <div ref={chatRef} />
   </div>;
 }
 
