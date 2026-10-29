@@ -648,3 +648,59 @@ describe("F10：晚到旧尝试与租约", () => {
     expect(retried.messages).toHaveLength(1);
   });
 });
+
+/**
+ * 配额：SPEC §4.13 已明确、可落地的会议限制。
+ *
+ * - 每轮每位参会人最多发言一次；
+ * - 单次生成只推进一位，不无限自动互聊；
+ * - 下一轮必须由玩家显式触发；
+ * - 开始一轮前返回本轮最多调用次数（maxCalls）。
+ *
+ * 「每档每日 LLM 调用次数上限」数值未定（SPEC §3.5.4:900、§5.9:1419），
+ * 这里不写死任何每日数值，也不宣称已有限额停止自动轮。
+ */
+describe("配额：会议每轮限制", () => {
+  it("每人每轮一次、单次生成不自动续跑、下一轮由玩家触发，并显示 maxCalls", async () => {
+    const a = await makeSave("配额会议");
+    const meeting = await makeMeeting(a, ["顾惜珠", "秦惊鸿"]);
+    const started = await startMeetingRound({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+    });
+    expect(started.startedRound.maxCalls).toBe(2);
+    expect(started.startedRound.queue).toHaveLength(2);
+
+    await generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    // 一次接口调用只生成一位；不会自动把下一位也调模型。
+    expect(state.runTask).toHaveBeenCalledTimes(1);
+    const midway = await loadMeetingView(meeting.meeting.id, owner, a.id);
+    expect(midway!.rounds).toHaveLength(1);
+    expect(midway!.currentRound?.status).toBe("running");
+    expect(midway!.currentRound?.cursor).toBe(1);
+    expect(midway!.messages).toHaveLength(1);
+
+    // 已发过言的人不能再被点名重复发言。
+    await expect(generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+      speakerId: cid(a, "顾惜珠"),
+    })).rejects.toBeInstanceOf(MeetingConflictError);
+
+    // 本轮结束后不会自动开下一轮；必须玩家显式 startMeetingRound。
+    await generateNextSpeech({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    const done = await loadMeetingView(meeting.meeting.id, owner, a.id);
+    expect(done!.rounds).toHaveLength(1);
+    expect(done!.currentRound?.status).toBe("done");
+    const next = await startMeetingRound({
+      meetingId: meeting.meeting.id, userId: owner, saveId: a.id,
+    });
+    expect(next.startedRound.roundNo).toBe(2);
+    expect(next.startedRound.maxCalls).toBe(2);
+  });
+});
