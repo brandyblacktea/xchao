@@ -168,9 +168,23 @@ function makeUnit(name: string, offices: Office[], members: OrgView["members"], 
     factions: [...new Set(inGroup.flatMap((m) => m.fac ? [m.fac] : []))].sort() };
 }
 
-/** 展开实际部门供左栏折叠；保留 org 上下文，同名部门不合并。 */
+/**
+ * 展开实际部门供左栏折叠。
+ *
+ * **必须分清两种单位**（审阅 R5）：
+ *
+ * 1. **真实组织节点**（`load.ts` 从 `org_ext.units` 建出来的，一定有 `id`）：
+ *    它本身就是部门，保留稳定 `id`、真实 `parentId`、名字和空态，**不拆、不加 `parent`**。
+ *    一旦给它加上 `parent`，`departmentGroupKey` 会当它是虚拟部门，
+ *    同父级的户部/兵部各成一组，`moveDepartment` 永远返回 null——排序接不上。
+ * 2. **旧聚合名册投影**（旧档没有 `org_ext` 时的 `buildOrgView`，unit 没有 `id`；
+ *    或种子把十二个衙门压在一个 "朝廷" 节点里的 `legacy-court`）：
+ *    按 `office.department` 拆成旧部门名，并标记 `parent`。这是历史口径，继续兼容。
+ */
 export function departmentUnits(view: OrgView): OrgUnit[] {
   return view.units.flatMap((u) => {
+    const legacyAggregate = u.kind === "legacy-court" || u.id === undefined;
+    if (!legacyAggregate) return [u];
     if (u.offices.length === 0) return [{ ...u, parent: u.name }];
     const byDepartment = new Map<string, Office[]>();
     for (const office of u.offices) {
@@ -217,7 +231,8 @@ export function filterUnits(view: OrgView, query: string): OrgUnit[] {
   const q = query.trim();
   if (!q) return view.units;
   return view.units.flatMap((u) => {
-    if (u.offices.length === 0) return [{ ...u, parent: u.name }];
+    // 空部门原样保留（真实节点不能因为「没人」就被加上 parent 变成虚拟部门）
+    if (u.offices.length === 0) return [u];
     if (u.name.includes(q) || u.parent?.includes(q)) return [u];
     const offices = u.offices.map((o) => ({ ...o,
       holders: o.holders.filter((n) => n.includes(q) || o.name.includes(q) || o.department.includes(q)) }))
