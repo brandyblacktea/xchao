@@ -78,7 +78,10 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
 
     if (persisted) {
       const after = mergeBackups(before, payloadToDir(result.files!));
-      if (orgWriteBlocked(before["world.json"], after["world.json"])) {
+      // `undo` 是唯一的“回退”入口：它把最近一次备份原样恢复（那份备份由受控
+      // 流程写入，org_ext/roster 本身一致）。其余引擎写入仍须过只读闸。
+      const isUndo = opts.argv[0] === "undo";
+      if (!isUndo && orgWriteBlocked(before["world.json"], after["world.json"])) {
         return { code: 3, stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，任职/职权变更须通过后续受控流程" }),
           stderr: "", ms: result.ms, version: row.version, persisted: false };
       }

@@ -19,14 +19,16 @@ vi.mock("@/ai/meta", () => ({ fetchEngineMeta: state.meta }));
 
 import { POST as previewPost } from "@/app/api/saves/[id]/organization/preview/route";
 import { POST as applyPost } from "@/app/api/saves/[id]/organization/apply/route";
+import { POST as undoPost } from "@/app/api/saves/[id]/undo/route";
 import { GET as draftsGet, POST as draftsPost } from "@/app/api/saves/[id]/organization/drafts/route";
-import { appUser, idempotency, save, saveFile } from "@/db/schema";
+import { appUser, eventLog, idempotency, save, saveFile } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { writeDir, loadDir } from "@/engine-client/dir";
 import { scopedIdempotencyKey } from "@/engine-client/run";
 import { readOrg } from "@/lib/org/load";
 import { resolveHolder } from "@/lib/org/dispatch";
 import { readOrgExt } from "@/lib/org/schema";
+import { seedOrgExt } from "@/lib/org/seed";
 
 const client = new PGlite();
 const db = drizzle(client, { schema });
@@ -527,24 +529,29 @@ describe("应用（apply）：服务端种子", () => {
     return { version: row!.version, revision: 1 };
   }
 
-  it("同一动作换幂等键，判定结果不变（不重掷）", async () => {
+  it("同键重试不重掷：replayed、判定相同、回合不再推进", async () => {
     const start = await enabledForSeed();
     const op = { op: "set-authority", field: "piao_posts", value: ["贵妃·总会"] };
+    const key = `k-f08-same-${Date.now()}`;
+    const body = { ops: [op], expectedSaveVersion: start.version, expectedOrgRevision: start.revision };
 
-    const a = await applyPost(
-      req("http://t/api", { ops: [op], expectedSaveVersion: start.version, expectedOrgRevision: start.revision }, `k-f08-a-${Date.now()}`),
-      params(),
-    );
-    const aj = (await a.json()) as { ok: boolean; data: { verdict: any; orgRevision: number; version: number }; error?: string };
+    const a = await applyPost(req("http://t/api", body, key), params());
+    const aj = (await a.json()) as {
+      ok: boolean;
+      data: { verdict: any; orgRevision: number; version: number; turn: number };
+    };
     expect(aj.ok).toBe(true);
 
-    const b = await applyPost(
-      req("http://t/api", { ops: [op], expectedSaveVersion: aj.data.version, expectedOrgRevision: aj.data.orgRevision }, `k-f08-b-${Date.now()}`),
-      params(),
-    );
-    const bj = (await b.json()) as { ok: boolean; data: { verdict: any } };
+    const b = await applyPost(req("http://t/api", body, key), params());
+    const bj = (await b.json()) as {
+      ok: boolean;
+      data: { replayed: boolean; verdict: any; turn: number; version: number };
+    };
     expect(bj.ok).toBe(true);
+    expect(bj.data.replayed).toBe(true);
     expect(bj.data.verdict).toEqual(aj.data.verdict);
+    expect(bj.data.turn).toBe(aj.data.turn);
+    expect(bj.data.version).toBe(aj.data.version);
   });
 
   it("客户端传 seed → 400，零副作用", async () => {
@@ -565,4 +572,270 @@ describe("应用（apply）：服务端种子", () => {
     const [row] = await db.select().from(save).where(eq(save.id, id));
     expect(row!.version).toBe(start.version);
   });
+});
+
+/**
+ * F03：正式动作必须走引擎完整结算（推进一旬、起居注、备份），且可被真实 undo 撤回。
+ *
+ * 这里用 `sim.py init` 的完整世界 + 一份 org_ext，才能真跑 `cmd_act`。
+ * 成功/封驳都通过调整主办忠诚/派系，让判定落在目标档位；若骰子恰好不配合，
+ * 最多换几个新存档重试（同一批断言不放宽）。
+ */
+describe("应用（apply）：F03 完整结算与撤销", () => {
+  const formalRoster = [
+    { name: "沈清漪", post: "首辅·内阁", org: "朝廷", fac: "neige", fen: "票拟", since: 0 },
+    { name: "秦惊鸿", post: "兵部", org: "朝廷", fac: "neige", fen: "戎政", since: 0 },
+    { name: "顾惜珠", post: "户部", org: "朝廷", fac: "neige", fen: "户部", since: 0 },
+    { name: "苏婉诗", post: "贵妃·总会", org: "总会", fac: "neiwan", fen: "总裁", since: 0 },
+  ];
+  let baseFull: Record<string, any> | null = null;
+
+  async function fullWorld(): Promise<Record<string, any>> {
+    if (!baseFull) {
+      const { execFileSync } = await import("node:child_process");
+      const { mkdtempSync, readFileSync } = await import("node:fs");
+      const { tmpdir } = await import("node:os");
+      const path = await import("node:path");
+      const dir = mkdtempSync(path.join(tmpdir(), "xchao-f03-"));
+      const file = path.join(dir, "world.json");
+      execFileSync(process.env.PYTHON_BIN ?? "python3", ["sim.py", "--world", file, "init", "--force"], { cwd: process.cwd() });
+      baseFull = JSON.parse(readFileSync(file, "utf8")) as Record<string, any>;
+    }
+    return JSON.parse(JSON.stringify(baseFull)) as Record<string, any>;
+  }
+
+  async function makeSave(highRoll: boolean): Promise<{ id: string; world: Record<string, any>; appointmentId: string }> {
+    const [row] = await db.insert(save).values({ userId: owner, name: "F03 正式动作", rulesVersion: "test", version: 1 }).returning();
+    const world = await fullWorld();
+    world.turn = 7;
+    world.date = "嘉靖元年三月中旬";
+    world.roster = formalRoster;
+    world.loy = { ...world.loy, 沈清漪: highRoll ? [100, 100] : [0, 0] };
+    world.fac = { ...world.fac, neige: highRoll ? 100 : 0 };
+    world.dang = 0;
+    world.active = [{ id: "E01", t: "兵部旧案", who: "秦惊鸿", k: "case", due: 5, p: 0 }];
+    const { ext } = seedOrgExt(row!.id, formalRoster);
+    ext.revision = 1;
+    ext.enabledAtTurn = 0;
+    world.org_ext = ext;
+    const qin = ext.characters.find((c) => c.engineName === "秦惊鸿")!;
+    const appointmentId = ext.appointments.find((a) => a.characterId === qin.id)!.id;
+    await db.transaction((tx) =>
+      writeDir(tx, row!.id, {
+        "world.json": Buffer.from(JSON.stringify(world)),
+        "log.md": Buffer.from("原日志\n"),
+      }),
+    );
+    return { id: row!.id, world, appointmentId };
+  }
+
+  function reqFor(saveId: string, body: unknown, key: string): Request {
+    return req(`http://t/api/${saveId}`, body, key);
+  }
+  function paramsFor(saveId: string): { params: Promise<{ id: string }> } {
+    return { params: Promise.resolve({ id: saveId }) };
+  }
+  function backups(files: Record<string, Buffer>): string[] {
+    return Object.keys(files).filter((p) => p.startsWith("backups/") && p.endsWith(".json"));
+  }
+
+  async function applyUntil(save: (high: boolean) => Promise<{ id: string; world: Record<string, any>; appointmentId: string }>,
+    highRoll: boolean, wantPass: boolean) {
+    for (let i = 0; i < 6; i += 1) {
+      const f = await save(highRoll);
+      const res = await applyPost(
+        reqFor(f.id, {
+          ops: [{ op: "unassign", appointmentId: f.appointmentId }],
+          expectedSaveVersion: 1,
+          expectedOrgRevision: 1,
+          actor: "沈清漪",
+        }, `k-f03-${Date.now()}-${i}`),
+        paramsFor(f.id),
+      );
+      const body = (await res.json()) as { ok: boolean; data: { verdict: { 结果: string }; turn: number; version: number }; error?: string };
+      const passed = body.data?.verdict?.结果 === "成" || body.data?.verdict?.结果 === "大成";
+      if (body.ok && passed === wantPass) return { f, body };
+    }
+    throw new Error(`连续 6 次仍未得到${wantPass ? "成行" : "封驳"}判定`);
+  }
+
+  it("正式任免成行：恰好推进一旬、写起居注、留备份", async () => {
+    await world();
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec: [] });
+    const { f, body } = await applyUntil(makeSave, true, true);
+    expect(body.data.turn).toBe(8);
+    expect(body.data.version).toBe(2);
+
+    const dir = await loadDir(db, f.id);
+    const w = JSON.parse(dir["world.json"]!.toString("utf8"));
+    expect(w.turn).toBe(8);
+    expect(dir["log.md"]!.toString()).not.toBe("原日志\n");
+    expect(dir["log.md"]!.toString()).toContain("组织任免");
+    expect(backups(dir).length).toBeGreaterThan(0);
+    const appt = w.org_ext.appointments.find((a: { id: string }) => a.id === f.appointmentId);
+    expect(appt.status).toBe("ended");
+
+    const rows = await db.select().from(eventLog).where(eq(eventLog.saveId, f.id));
+    expect(rows.some((r) => r.turn === 8 && r.line.includes("组织任免"))).toBe(true);
+  });
+
+  it("正式任免封驳：同样恰好推进一旬、写起居注、留备份，但任职不动", async () => {
+    await world();
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec: [] });
+    const { f, body } = await applyUntil(makeSave, false, false);
+    expect(body.data.turn).toBe(8);
+    const dir = await loadDir(db, f.id);
+    const w = JSON.parse(dir["world.json"]!.toString("utf8"));
+    expect(w.turn).toBe(8);
+    expect(dir["log.md"]!.toString()).not.toBe("原日志\n");
+    expect(backups(dir).length).toBeGreaterThan(0);
+    const appt = w.org_ext.appointments.find((a: { id: string }) => a.id === f.appointmentId);
+    expect(appt.status).toBe("active");
+  });
+
+  it("真实 undo 路由把 world（含 org_ext）恢复到动作前", async () => {
+    await world();
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec: [] });
+    const f = await makeSave(true);
+    const before = JSON.parse((await loadDir(db, f.id))["world.json"]!.toString("utf8"));
+    const res = await applyPost(
+      reqFor(f.id, {
+        ops: [{ op: "unassign", appointmentId: f.appointmentId }],
+        expectedSaveVersion: 1,
+        expectedOrgRevision: 1,
+        actor: "沈清漪",
+      }, `k-f03-undo-apply-${Date.now()}`),
+      paramsFor(f.id),
+    );
+    expect(((await res.json()) as { ok: boolean }).ok).toBe(true);
+
+    const undo = await undoPost(reqFor(f.id, {}, `k-f03-undo-${Date.now()}`), paramsFor(f.id));
+    const undoBody = (await undo.json()) as { ok: boolean; data?: { code: number } };
+    expect(undo.status).toBe(200);
+    expect(undoBody.ok).toBe(true);
+    expect(undoBody.data?.code).toBe(0);
+
+    const after = JSON.parse((await loadDir(db, f.id))["world.json"]!.toString("utf8"));
+    expect(after).toEqual(before);
+    expect(after.org_ext).toEqual(before.org_ext);
+    expect(after.active.find((x: { id: string }) => x.id === "E01").who).toBe("秦惊鸿");
+  });
+
+  it("校验拒绝不推进、不写日志、不留备份", async () => {
+    await world();
+    state.meta.mockResolvedValue({
+      roster: {}, rosterFacs: {},
+      cfgSpec: [{ name: "liuzhong_turns", default: 2, min: 1, max: 36, doc: "留中" }],
+    });
+    const f = await makeSave(true);
+    const before = await loadDir(db, f.id);
+    const res = await applyPost(
+      reqFor(f.id, {
+        ops: [{ op: "set-authority", field: "liuzhong_turns", value: -999 }],
+        expectedSaveVersion: 1,
+        expectedOrgRevision: 1,
+      }, `k-f03-invalid-${Date.now()}`),
+      paramsFor(f.id),
+    );
+    expect(res.status).toBe(400);
+    const after = await loadDir(db, f.id);
+    expect(JSON.parse(after["world.json"]!.toString("utf8")).turn).toBe(7);
+    expect(after["log.md"]!.equals(before["log.md"]!)).toBe(true);
+    expect(backups(after)).toEqual([]);
+  });
+
+  it("微调不推进，但写起居注、留备份", async () => {
+    await world();
+    state.meta.mockResolvedValue({
+      roster: {}, rosterFacs: {},
+      cfgSpec: [{ name: "liuzhong_turns", default: 2, min: 1, max: 36, doc: "留中" }],
+    });
+    const f = await makeSave(true);
+    const res = await applyPost(
+      reqFor(f.id, {
+        ops: [{ op: "set-authority", field: "liuzhong_turns", value: 5 }],
+        expectedSaveVersion: 1,
+        expectedOrgRevision: 1,
+      }, `k-f03-tweak-${Date.now()}`),
+      paramsFor(f.id),
+    );
+    const body = (await res.json()) as { ok: boolean; data: { turn: number } };
+    expect(body.ok).toBe(true);
+    expect(body.data.turn).toBe(7);
+    const dir = await loadDir(db, f.id);
+    const w = JSON.parse(dir["world.json"]!.toString("utf8"));
+    expect(w.turn).toBe(7);
+    expect(w.auto.cfg.liuzhong_turns).toBe(5);
+    expect(dir["log.md"]!.toString()).toContain("组织变更：职权 liuzhong_turns");
+    expect(backups(dir).length).toBeGreaterThan(0);
+  });
+
+  it("同动作幂等重试不双推进", async () => {
+    await world();
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec: [] });
+    const f = await makeSave(true);
+    const key = `k-f03-idem-${Date.now()}`;
+    const body = {
+      ops: [{ op: "unassign", appointmentId: f.appointmentId }],
+      expectedSaveVersion: 1,
+      expectedOrgRevision: 1,
+      actor: "沈清漪",
+    };
+    const a = await applyPost(reqFor(f.id, body, key), paramsFor(f.id));
+    const aj = (await a.json()) as { ok: boolean; data: { turn: number; version: number } };
+    expect(aj.ok).toBe(true);
+
+    const b = await applyPost(reqFor(f.id, body, key), paramsFor(f.id));
+    const bj = (await b.json()) as { ok: boolean; data: { replayed: boolean; turn: number; version: number } };
+    expect(bj.ok).toBe(true);
+    expect(bj.data.replayed).toBe(true);
+    expect(bj.data.turn).toBe(aj.data.turn);
+    expect(bj.data.version).toBe(aj.data.version);
+
+    const dir = await loadDir(db, f.id);
+    expect(JSON.parse(dir["world.json"]!.toString("utf8")).turn).toBe(8);
+    expect(backups(dir).length).toBe(1);
+  });
+  async function applyAuthorityUntil(highRoll: boolean, wantPass: boolean) {
+    for (let i = 0; i < 6; i += 1) {
+      const f = await makeSave(highRoll);
+      const res = await applyPost(
+        reqFor(f.id, {
+          ops: [{ op: "set-authority", field: "piao_posts", value: ["兵部"] }],
+          expectedSaveVersion: 1,
+          expectedOrgRevision: 1,
+          actor: "沈清漪",
+        }, `k-f03-auth-${Date.now()}-${i}`),
+        paramsFor(f.id),
+      );
+      const body = (await res.json()) as { ok: boolean; data: { verdict: { 结果: string }; turn: number }; error?: string };
+      const passed = body.data?.verdict?.结果 === "成" || body.data?.verdict?.结果 === "大成";
+      if (body.ok && passed === wantPass) return { f, body };
+    }
+    throw new Error(`连续 6 次仍未得到职权${wantPass ? "成行" : "封驳"}判定`);
+  }
+
+  it("实质职权成行/封驳都推进一旬；封驳不改 cfg", async () => {
+    await world();
+    state.meta.mockResolvedValue({
+      roster: {}, rosterFacs: {},
+      cfgSpec: [{ name: "piao_posts", default: ["首辅·内阁"], min: null, max: null, doc: "票拟" }],
+    });
+    const win = await applyAuthorityUntil(true, true);
+    expect(win.body.data.turn).toBe(8);
+    const winDir = await loadDir(db, win.f.id);
+    const winWorld = JSON.parse(winDir["world.json"]!.toString("utf8"));
+    expect(winWorld.turn).toBe(8);
+    expect(winWorld.auto.cfg.piao_posts).toEqual(["兵部"]);
+    expect(winDir["log.md"]!.toString()).toContain("组织职权");
+
+    const lose = await applyAuthorityUntil(false, false);
+    expect(lose.body.data.turn).toBe(8);
+    const loseDir = await loadDir(db, lose.f.id);
+    const loseWorld = JSON.parse(loseDir["world.json"]!.toString("utf8"));
+    expect(loseWorld.turn).toBe(8);
+    expect(loseWorld.auto?.cfg?.piao_posts).toBeUndefined();
+    expect(loseDir["log.md"]!.toString()).toContain("组织职权");
+  });
+
 });
