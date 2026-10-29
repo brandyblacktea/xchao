@@ -20,7 +20,7 @@
 import { eq } from "drizzle-orm";
 
 import { getDb } from "../src/db";
-import { appUser, save } from "../src/db/schema";
+import { appUser, idempotency, save } from "../src/db/schema";
 import { loadDir, writeDir } from "../src/engine-client/dir";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
@@ -231,6 +231,108 @@ try {
     check("第二次 undo 不再误查第一次 undo 的版本",
       (await readAction(db, f.id, a.ledgerVersion!, user!.id))?.voided === true
       && (await readAction(db, f.id, b.ledgerVersion!, user!.id))?.voided === true);
+  }
+
+  // ── 1d. 旧原始键预检：只读拒办，不撤、不写、不消耗备份（A-3） ──
+  {
+    const f = await makeSave("T01 PG 旧键预检");
+    const { execFileSync } = await import("node:child_process");
+    const auto = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3",
+      ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    await db.transaction(async (tx) => {
+      const files = await loadDir(tx, f.id);
+      const w = JSON.parse(files["world.json"]!.toString("utf8")) as Record<string, any>;
+      w.auto = auto;
+      await writeDir(tx, f.id, { ...files, "world.json": Buffer.from(JSON.stringify(w)) });
+    });
+    const { dispatchInSave } = await import("../src/engine-client/dispatch");
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 4, userId: user!.id });
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 20, userId: user!.id });
+
+    const oldKey = `pg-legacy-undo-${Date.now()}`;
+    const { runInSave, withIdempotency, legacyUndoKeyBlocker, scopedIdempotencyKey } =
+      await import("../src/engine-client/run");
+    const old = await withIdempotency(oldKey, user!.id, async () => {
+      const out = await runInSave({ saveId: f.id, argv: ["undo"], kind: "admin" });
+      return {
+        code: out.code, stdout: out.stdout, stderr: out.stderr,
+        version: out.version, persisted: out.persisted, ms: out.ms,
+      };
+    });
+    check("旧生产原始键 undo 成功", old.value.code === 0, `code=${old.value.code}`);
+
+    const before = await loadDir(db, f.id);
+    const beforeVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    let kind = "";
+    await db.transaction(async (tx) => {
+      const blocker = await legacyUndoKeyBlocker(tx, user!.id, oldKey);
+      kind = blocker?.kind ?? "";
+    });
+    const after = await loadDir(db, f.id);
+    const afterVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const scoped = scopedIdempotencyKey("undo", user!.id, f.id, oldKey);
+    const scopedRow = await db.select().from(idempotency).where(eq(idempotency.key, scoped));
+    const beforeBackups = Object.keys(before).filter((p) => p.startsWith("backups/")).length;
+    const afterBackups = Object.keys(after).filter((p) => p.startsWith("backups/")).length;
+    check("旧原始键被判为无法归属本档", kind === "undo-unbound", `kind=${kind}`);
+    check("旧键预检不改世界/版本/备份",
+      after["world.json"]!.equals(before["world.json"]!)
+      && afterVersion === beforeVersion && afterBackups === beforeBackups,
+      `version ${beforeVersion}→${afterVersion}，备份 ${beforeBackups}→${afterBackups}`);
+    check("旧键预检不创建 scoped pending", scopedRow.length === 0);
+  }
+
+  // ── 1e. 新版同一 scoped undo 键并发：只撤一次 ──
+  {
+    const f = await makeSave("T01 PG undo 同键并发");
+    const { execFileSync } = await import("node:child_process");
+    const auto = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3",
+      ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    await db.transaction(async (tx) => {
+      const files = await loadDir(tx, f.id);
+      const w = JSON.parse(files["world.json"]!.toString("utf8")) as Record<string, any>;
+      w.auto = auto;
+      await writeDir(tx, f.id, { ...files, "world.json": Buffer.from(JSON.stringify(w)) });
+    });
+    const { dispatchInSave } = await import("../src/engine-client/dispatch");
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 4, userId: user!.id });
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 20, userId: user!.id });
+
+    const { runInSaveTx, scopedIdempotencyKey, withIdempotencyTx } = await import("../src/engine-client/run");
+    const key = scopedIdempotencyKey("undo", user!.id, f.id, `pg-undo-same-${Date.now()}`);
+    const before = await loadDir(db, f.id);
+    const beforeVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const run = () => db.transaction((tx) =>
+      withIdempotencyTx(tx, key, user!.id, async () => {
+        const out = await runInSaveTx(tx, { saveId: f.id, userId: user!.id, argv: ["undo"], kind: "admin" });
+        return { code: out.code, version: out.version, persisted: out.persisted };
+      }, "same-payload"),
+    );
+    const settled = await Promise.allSettled([run(), run()]);
+    const fulfilled = settled.filter((r) => r.status === "fulfilled") as PromiseFulfilledResult<{ value: { code: number } }>[];
+    const after = await loadDir(db, f.id);
+    const afterVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const beforeBackups = Object.keys(before).filter((p) => p.startsWith("backups/")).length;
+    const afterBackups = Object.keys(after).filter((p) => p.startsWith("backups/")).length;
+    check("同 scoped undo 键并发都得到可用结果", fulfilled.length >= 1, `fulfilled=${fulfilled.length}`);
+    check("同 scoped undo 键并发只撤一次",
+      afterVersion === beforeVersion + 1 && afterBackups === beforeBackups - 1,
+      `version ${beforeVersion}→${afterVersion}，备份 ${beforeBackups}→${afterBackups}`);
+  }
+
+  // ── 1f. undo 失败回滚：无备份时不改世界/版本/台账 ──
+  {
+    const f = await makeSave("T01 PG undo 失败回滚");
+    const before = await loadDir(db, f.id);
+    const beforeVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const { runInSave } = await import("../src/engine-client/run");
+    const out = await runInSave({ saveId: f.id, userId: user!.id, argv: ["undo"], kind: "admin" });
+    const after = await loadDir(db, f.id);
+    const afterVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    check("无备份 undo 失败且不落库", out.code === 1 && out.persisted === false, `code=${out.code}`);
+    check("undo 失败世界/版本不变",
+      after["world.json"]!.equals(before["world.json"]!) && afterVersion === beforeVersion,
+      `version ${beforeVersion}→${afterVersion}`);
   }
 
   // ── 2. 并发同键只结算一次（两条独立连接） ──
