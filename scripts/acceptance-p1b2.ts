@@ -219,6 +219,10 @@ async function main(): Promise<void> {
   }
 
   // ── R4：撤销后的回放 ──
+  //
+  // 关键：重试必须是**原键 + 原载荷**（含原来的版本号）。若把版本号也改成新的，
+  // 那就是「同键异载荷」，会被 409 正确拒绝——那验的是另一件事。
+  // 原载荷在版本上必然已过期，所以：命中幂等 → 回放 + voided；没命中 → 409 版本冲突。
   const kR4 = newKey("r4");
   const orgBefore = await orgOf();
   const tweakBody = {
@@ -229,17 +233,14 @@ async function main(): Promise<void> {
   const r4a = await post<ApplyResp>(`/api/saves/${SAVE}/organization/apply`, tweakBody, kR4);
   if (r4a.body.ok) {
     const undo = await post(`/api/saves/${SAVE}/undo`, {}, newKey("undo"));
-    const after = await orgOf();
     const replay = await post<{ replayed: boolean; voided?: boolean; voidedReason?: string }>(
-      `/api/saves/${SAVE}/organization/apply`,
-      { ...tweakBody, expectedSaveVersion: after.saveVersion, expectedOrgRevision: after.orgRevision },
-      kR4);
+      `/api/saves/${SAVE}/organization/apply`, tweakBody, kR4);
     if (undo.body.ok && replay.body.ok) {
-      check("C08/R4 撤销后回放标 voided，不宣称仍生效",
+      check("C08/R4 撤销后用原键原载荷回放 → 标 voided，不宣称仍生效",
         replay.body.data?.replayed === true && replay.body.data?.voided === true,
         replay.body.data?.voidedReason?.slice(0, 36) ?? "");
     } else {
-      skip("C08/R4 撤销后回放", `undo HTTP ${undo.status}，replay HTTP ${replay.status}`);
+      skip("C08/R4 撤销后回放", `undo HTTP ${undo.status}，replay HTTP ${replay.status}：${replay.body.error ?? ""}`);
     }
   } else {
     skip("C08/R4 撤销后回放", `微调被拒：${r4a.body.error ?? ""}`);
