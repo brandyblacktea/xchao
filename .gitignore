@@ -33,6 +33,17 @@ coverage/
 # 本地工作区数据（助手的工作日志，不入库）
 .workbuddy-ai/
 
+# 外部 Harness（pi_run.py）的运行产物：**不是源码**。
+# 104 个文件、162 MB，里面是完整的模型对话转录（含工具输出、被读过的文件内容）。
+# 它们曾经被 git add -A 一并带进仓库；产品方 2026-10-29 明确要求把日志来源与
+# 同步去向查清楚，所以这里按「产物」处理：忽略，并已用 git rm --cached 移出索引。
+# `pi_tasks/` 是任务书（提示词），属于源码，继续跟踪。
+pi_logs/
+pi_usage.jsonl
+
+# 凭证扫描的临时输出
+.security-scan/
+
 # Neon 集成顺带装的 agent skills，与本应用无关
 .agents/
 .claude/

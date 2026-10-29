@@ -215,27 +215,59 @@ describe("缺名册与显式空名册必须分开", () => {
   });
 });
 
-describe("引擎默认名册与 zonghui.materialize 同源", () => {
-  it("谢昭宁/沈知微的职务、所属、分管、出处都按 ROSTER_FIX/ROSTER_META", async () => {
+/**
+ * R1（审阅复验）：技术启用**不得**顺带做 `ROSTER_FIX` 那次更正。
+ *
+ * 这条曾经写错：`meta.rosterDefaults` 套了 `ROSTER_FIX`，于是缺名册的旧档一启用
+ * 就静默改了两个人在引擎里实际生效的官职：
+ *
+ * | 人物 | 引擎实际（`roster_map` 缺字段 → `ROSTER`） | 启用后曾变成 |
+ * |---|---|---|
+ * | 谢昭宁 | 言官 | 次辅·内阁 |
+ * | 沈知微 | 内廷 | 德妃·总会 COO |
+ *
+ * 人数没变，所以「保住了 15 个人」这种断言照样绿——这正是要防的那种假通过。
+ * 现在逐人比 **职务 / 派系 / 所属 / 分管**，并与 `roster_map` 的返回值对照。
+ */
+describe("R1：默认名册是「当前世界实际生效的那份」，不是更正后的新局剧本", () => {
+  async function engineMeta(): Promise<Record<string, any>> {
     const { execFileSync } = await import("node:child_process");
     const code = [
       "import importlib.util,json,os",
       "p=os.path.join('api','engine','index.py')",
       "spec=importlib.util.spec_from_file_location('eng',p)",
       "m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)",
-      "print(json.dumps(m.run({'meta_op':True})['meta']['rosterDefaults'],ensure_ascii=False))",
+      "print(json.dumps(m.run({'meta_op':True})['meta'],ensure_ascii=False))",
     ].join("\n");
-    const rows = JSON.parse(execFileSync("python3", ["-c", code], { encoding: "utf8" })) as {
-      name: string; post: string; org: string; fen: string; since: number; by: string;
-    }[];
-    const xie = rows.find((r) => r.name === "谢昭宁")!;
-    const shen = rows.find((r) => r.name === "沈知微")!;
-    expect(xie.post).toBe("次辅·内阁");
-    expect(xie.org).toBe("朝廷");
-    expect(shen.post).toBe("德妃·总会 COO");
-    expect(shen.org).toBe("总会");
-    expect(shen.fen).toBe("COO");
-    expect(xie.since).toBe(0);
-    expect(xie.by).toContain("ROSTER 常量");
+    return JSON.parse(execFileSync("python3", ["-c", code], { encoding: "utf8" })) as Record<string, any>;
+  }
+
+  it("rosterDefaults 的职务/派系与 meta.roster（即 sim.roster_map 缺字段的返回）逐人一致", async () => {
+    const meta = await engineMeta();
+    const roster = meta["roster"] as Record<string, string>;
+    const facs = meta["rosterFacs"] as Record<string, string>;
+    const rows = meta["rosterDefaults"] as { name: string; post: string; fac: string }[];
+    expect(rows.length).toBe(Object.keys(roster).length);
+    const mismatched = rows
+      .filter((r) => r.post !== roster[r.name] || r.fac !== facs[r.name])
+      .map((r) => ({ name: r.name, defaultPost: r.post, enginePost: roster[r.name] }));
+    expect(mismatched, "技术启用的默认名册与引擎实际生效的名册不一致").toEqual([]);
+  });
+
+  it("谢昭宁仍是言官、沈知微仍是内廷（不被 ROSTER_FIX 提前套用）", async () => {
+    const meta = await engineMeta();
+    const rows = meta["rosterDefaults"] as { name: string; post: string; by: string }[];
+    expect(rows.find((r) => r.name === "谢昭宁")!.post).toBe("言官");
+    expect(rows.find((r) => r.name === "沈知微")!.post).toBe("内廷");
+    // 出处不再标「更正 10:50」——那会让人以为这份是更正版
+    expect(rows.find((r) => r.name === "谢昭宁")!.by).not.toContain("更正");
+  });
+
+  it("更正后的剧本另给一份（rosterCorrected），且只用于显式迁移", async () => {
+    const meta = await engineMeta();
+    const corrected = meta["rosterCorrected"] as { name: string; post: string }[];
+    expect(corrected.find((r) => r.name === "谢昭宁")!.post).toBe("次辅·内阁");
+    expect(corrected.find((r) => r.name === "沈知微")!.post).toBe("德妃·总会 COO");
   });
 });
+

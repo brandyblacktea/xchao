@@ -85,6 +85,17 @@ export interface SettleFormalInput {
   value?: unknown;
   level?: string | null;
   note?: string;
+  /**
+   * 同批的**微调项**（不掷骰的那些）。
+   *
+   * 为什么必须交给结算一起去写（审阅 R3）：一个批次允许「一个判定项 + 若干微调」，
+   * 而判定只有一次。若微调留到 TS 侧在结算**之后**写，就会写到另一份 world 上
+   * （结算返回的是新 world），或者干脆漏掉——接口返回 applied=true，参数却没变。
+   *
+   * 所以微调跟着结算走：成行才写、封驳一个都不写。顺序由
+   * `orderAuthorityOps` 决定（先建路由 lead，再改其 co/lvl/up）。
+   */
+  tweaks?: { field: string; value: unknown }[];
 }
 
 /** 正式动作：真实 `cmd_act`（成行或封驳都推进一旬）。 */
