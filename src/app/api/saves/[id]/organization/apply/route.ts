@@ -1,24 +1,39 @@
 import { fetchEngineMeta } from "@/ai/meta";
+import { appendEventLogTx } from "@/ai/edict";
 import { getDb } from "@/db";
-import { loadDir } from "@/engine-client/dir";
+import { dirToPayload, loadDir, payloadToDir, writeDir } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
-import { IdempotencyConflict, IdempotencyPending, withIdempotency } from "@/engine-client/run";
+import {
+  IdempotencyConflict,
+  IdempotencyPending,
+  mergeBackups,
+  scopedIdempotencyKey,
+  trimForTransport,
+  withIdempotencyTx,
+} from "@/engine-client/run";
 import { ChangeRejected, VersionConflict, applyEnable } from "@/lib/org/changes/enable";
-import { classifyBatch, classifyOp, CONTEXT_DEPENDENT_OPS, type ChangeOp } from "@/lib/org/changes/classify";
+import { classifyBatch, CONTEXT_DEPENDENT_OPS, type ChangeOp } from "@/lib/org/changes/classify";
 import {
   ChangeError,
   applyChanges,
+  orderAuthorityOps,
   snapshotAuthority,
   writeAuthorityField,
   type Verdict,
 } from "@/lib/org/changes/apply";
-import { judgeAndApply, judgeAndApplyRenmian } from "@/lib/org/changes/judge";
+import {
+  applyRequestSchema,
+  ChangeValidationError,
+  parseOrThrow,
+  validateChangeOps,
+} from "@/lib/org/changes/validate";
+import { deriveAuthoritySeed } from "@/lib/org/changes/authority-seed";
+import { commitNoAdvance, settleFormal } from "@/lib/org/changes/settle";
 import { planHandover } from "@/lib/org/changes/plan";
-import { transferTasks, type ActiveItemRow } from "@/lib/org/changes/handover";
+import { transferTasks, vacateTasks, type ActiveItemRow } from "@/lib/org/changes/handover";
 import { projectToLegacyRoster } from "@/lib/org/projection";
 import { readOrgExt } from "@/lib/org/schema";
 import { save as saveTable } from "@/db/schema";
-import { writeDir } from "@/engine-client/dir";
 import { and, eq, sql } from "drizzle-orm";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 
@@ -50,43 +65,22 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const key = idempotencyKey(request);
   if (!key) return fail(2, "写接口必须带 Idempotency-Key", 400);
 
-  let body: {
-    ops?: unknown;
-    expectedSaveVersion?: unknown;
-    expectedOrgRevision?: unknown;
-    /** 实质变更/任免的主办（Python 判定要用） */
-    actor?: unknown;
-    /** 判定种子（可复现用；不给则由 Python 按回合推导） */
-    seed?: unknown;
-  };
+  let parsed: unknown;
   try {
-    body = (await request.json()) as typeof body;
+    parsed = await request.json();
   } catch {
     return fail(2, "请求体不是合法 JSON", 400);
   }
-  if (!Array.isArray(body.ops)) return fail(2, "ops 必须是数组", 400);
-  if (typeof body.expectedSaveVersion !== "number") {
-    return fail(2, "须给 expectedSaveVersion（防止基于过期方案执行）", 400);
+  let body: { ops: ChangeOp[]; expectedSaveVersion: number; expectedOrgRevision: number | null; actor?: string };
+  try {
+    // 顶层也 strict：`seed`、`verdict`、`dice`、`approved` 等结果控制字段一律拒绝。
+    body = parseOrThrow(applyRequestSchema, parsed);
+  } catch (err) {
+    if (err instanceof ChangeValidationError) return fail(2, err.message, 400);
+    throw err;
   }
-  const expectedOrgRevision =
-    body.expectedOrgRevision === null || body.expectedOrgRevision === undefined
-      ? null
-      : Number(body.expectedOrgRevision);
-
-  const ops: ChangeOp[] = [];
-  for (const raw of body.ops) {
-    if (!raw || typeof raw !== "object" || typeof (raw as { op?: unknown }).op !== "string") {
-      return fail(2, "每条操作必须是带 op 字符串的对象", 400);
-    }
-    try {
-      // 先只查「op 名字认不认识」。带现状的分类要等读到 ext 才做——
-      // 在这里用无上下文分类，`assign`/`unassign` 会一律落到「未定」，反而误拒合法方案。
-      classifyOp(raw as ChangeOp);
-    } catch (err) {
-      return fail(2, err instanceof Error ? err.message : String(err), 400);
-    }
-    ops.push(raw as ChangeOp);
-  }
+  const expectedOrgRevision = body.expectedOrgRevision;
+  const ops: ChangeOp[] = body.ops;
 
   // 两条互斥路径：
   // ① 首次技术启用（只保全旧语义）
@@ -115,18 +109,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   try {
     // 同键同载荷返回原结果；同键**异载荷**拒绝（工单 §8），不拿旧结果冒充新方案。
     const fingerprint = payloadFingerprint({
+      saveId: id,
+      domain: "apply",
       ops,
       expectedSaveVersion: body.expectedSaveVersion,
       expectedOrgRevision,
       actor: body.actor ?? null,
-      seed: body.seed ?? null,
     });
-    const { replayed, value } = await withIdempotency(
-      key,
+    // 幂等记录与业务写入同一个事务：崩溃则一起回滚，不留下 pending/半次执行。
+    const { replayed, value } = await getDb().transaction(async (tx) => withIdempotencyTx(
+      tx,
+      scopedIdempotencyKey("apply", auth.user.id, id, key),
       auth.user.id,
       async () => {
-      const d = getDb();
-      return d.transaction(async (tx) => {
         // 行锁 + 版本校验（与 runInSave 同口径）
         const [current] = await tx
           .select()
@@ -140,6 +135,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         const rawWorld = files["world.json"];
         if (!rawWorld) throw new ChangeRejected("该存档还没有 world.json");
         const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, any>;
+        // 引擎只读它真正会读的东西；旧 backups 不整包传来传去。
+        const payloadFiles = dirToPayload(trimForTransport(files));
 
         const meta = await fetchEngineMeta();
         const facets = new Map<string, string>(Object.entries(meta.rosterFacs ?? {}));
@@ -149,13 +146,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
         // ── 路径 ①：首次技术启用 ──
         if (enableOps.length > 0) {
+          validateChangeOps(ops, { ext: null, world, meta, turn: Number(world["turn"] ?? 0) });
           const applied = applyEnable(
             world,
             id,
             current.version,
-            body.expectedSaveVersion as number,
+            body.expectedSaveVersion,
             expectedOrgRevision,
             (n) => facets.get(n),
+            meta.rosterDefaults,
           );
 
           const nextWorld = {
@@ -171,15 +170,33 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
               by: r.by,
             })),
           };
+          const logLine = orgLogLine(
+            Number(world["turn"] ?? 0),
+            String(world["date"] ?? ""),
+            `组织扩展启用（${applied.ext.characters.length}人/${applied.ext.positions.length}岗）`,
+            null,
+          );
+          // 技术启用不推进，但要留恢复点与起居注。
+          const committed = await commitNoAdvance({ files: payloadFiles, world: nextWorld, logLine });
+          if (committed.code !== 0) throw new ChangeError(committed.stderr || "启用落库失败", committed.code);
+          if (!committed.files) throw new ChangeError("启用结算没有返回目录");
+          const afterDir = mergeBackups(files, payloadToDir(committed.files));
+          afterDir["world.json"] = Buffer.from(JSON.stringify(committed.world ?? nextWorld, null, 1), "utf8");
 
-          await writeDir(tx, id, {
-            ...files,
-            "world.json": Buffer.from(JSON.stringify(nextWorld, null, 1), "utf8"),
+          await writeDir(tx, id, afterDir);
+          await appendEventLogTx(tx, {
+            saveId: id,
+            line: committed.logLine ?? logLine,
+            res: null,
+            kind: "行政",
+            turn: Number(world["turn"] ?? 0),
+            actor: body.actor ?? null,
+            edictText: undefined,
           });
           await tx
             .update(saveTable)
             .set({ version: sql`${saveTable.version} + 1`, lastKind: "admin", updatedAt: sql`now()` })
-            .where(eq(saveTable.id, id));
+            .where(and(eq(saveTable.id, id), eq(saveTable.userId, auth.user.id)));
 
           return {
             code: 0,
@@ -187,11 +204,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             enabled: true,
             orgRevision: applied.ext.revision,
             version: current.version + 1,
+            turn: Number(world["turn"] ?? 0),
             characters: applied.ext.characters.length,
             positions: applied.ext.positions.length,
             units: applied.ext.units.length,
             appointments: applied.ext.appointments.length,
             classification: applied.classification.counts,
+            logLine,
           };
         }
 
@@ -200,7 +219,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (!ext) throw new ChangeRejected("该存档尚未启用组织扩展，请先执行首次技术启用");
         const turn = Number(world["turn"] ?? 0);
         const active = (world["active"] as ActiveItemRow[] | undefined) ?? [];
-
+        // 核对与正式应用同一套校验：值/范围/引用/在任，任何一项不成立都零副作用拒绝。
+        validateChangeOps(ops, { ext, world, meta, turn });
         // 双版本校验（工单 §8）：save 版本 + org revision
         if ((ext.revision ?? null) !== expectedOrgRevision) {
           throw new VersionConflict(
@@ -230,47 +250,75 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         const plan = planHandover(ext, ops, active, turn);
         if (plan.blockers.length > 0) throw new ChangeRejected(plan.blockers.join("；"));
 
-        const actor = typeof body.actor === "string" && body.actor ? body.actor : "沈清漪";
-        /** 判定种子：只接受字符串（客户端不许提交骰点结果，只可指定可复现种子） */
-        const seed = typeof body.seed === "string" && body.seed ? body.seed : null;
+        const actor = body.actor ?? "沈清漪";
+        /** 判定种子：只由服务端按存档/回合/规范化动作派生（F08），客户端不能覆盖。 */
+        const seed = deriveAuthoritySeed({ saveId: id, worldSeed: world["seed"], turn, ops });
 
         // ── 判定（有则一次，且只有一次） ──
         let verdict: Verdict | null = null;
         let verdictEffects: string[] = [];
         /** 变更前的 cfg/route，随结果一起返回，供撤销用 */
         let authorityBefore: { cfg: Record<string, unknown>; route: Record<string, unknown> } | null = null;
+        let afterWorld: Record<string, any> = world;
+        let settlementFiles: Record<string, string> | null = null;
+        let settlementRes: Record<string, any> | null = null;
+        let settlementKind: "人事" | "旨意" | null = null;
+        let logLine: string | null = null;
 
         if (diceOps.length === 1) {
           const only = diceOps[0]!;
           if (only.cls === "authority-substantive" && only.op.op === "set-authority") {
-            // 实质职权：DC14，判定与后果都在 Python（TS 不重写 eff）
+            // 实质职权：完整结算由引擎 cmd_act 做（DC14、后果、推进、随机事件、日志、备份）
             authorityBefore = snapshotAuthority(world);
-            const applied = await judgeAndApply(world, only.op.field, actor, seed);
-            verdict = applied.verdict;
-            verdictEffects = applied.outcome.效果 ?? [];
-            // 成行才写职权字段；封驳时职权不动，后果已由 Python 落进 world
-            if (verdict.结果 === "成" || verdict.结果 === "大成") {
-              for (const op of ops) {
-                if (op.op !== "set-authority") continue;
-                writeAuthorityField(applied.world, op.field, op.value);
-              }
-            }
-            Object.assign(world, applied.world);
+            const settled = await settleFormal({
+              files: payloadFiles,
+              kind: "authority",
+              seed,
+              actor,
+              field: only.op.field,
+              value: only.op.value,
+            });
+            if (settled.code !== 0) throw new ChangeError(settled.stderr || "职权结算失败", settled.code);
+            if (!settled.world || !settled.files) throw new ChangeError("职权结算没有返回目录");
+            afterWorld = settled.world;
+            settlementFiles = settled.files;
+            settlementRes = settled.res ?? null;
+            settlementKind = "旨意";
+            logLine = settled.logLine ?? null;
           } else {
-            // 任免（新任/去职）：接引擎 `do_renmian`，效果一字不改
+            // 任免（新任/去职）：接引擎 `do_renmian`，由 cmd_act 推进一旬并备份
             const target = renmianTarget(ext, only.op);
             if (!target) throw new ChangeRejected("找不到任免对象，无法判定");
-            const applied = await judgeAndApplyRenmian(world, target.name, target.mode, actor, seed);
-            verdict = applied.verdict;
-            verdictEffects = applied.outcome.效果 ?? [];
-            // `do_renmian` 会顺手写 `posts`；已删（org_ext 才是组织权威）
-            Object.assign(world, applied.world);
+            const settled = await settleFormal({
+              files: payloadFiles,
+              kind: "renmian",
+              seed,
+              actor,
+              target: target.name,
+              mode: target.mode,
+            });
+            if (settled.code !== 0) throw new ChangeError(settled.stderr || "任免结算失败", settled.code);
+            if (!settled.world || !settled.files) throw new ChangeError("任免结算没有返回目录");
+            afterWorld = settled.world;
+            settlementFiles = settled.files;
+            settlementRes = settled.res ?? null;
+            settlementKind = "人事";
+            logLine = settled.logLine ?? null;
           }
+
+          const j = settlementRes?.["判定"] as Record<string, any> | undefined;
+          if (!j || typeof j["结果"] !== "string") throw new ChangeError("结算结果缺少判定");
+          verdict = {
+            结果: j["结果"] as Verdict["结果"],
+            判定: j as Verdict["判定"],
+            魏芷凝: settlementRes?.["魏芷凝"] as Verdict["魏芷凝"],
+          };
+          verdictEffects = (settlementRes?.["注"] as string[] | undefined) ?? [];
         } else {
-          // 微调：不掷骰，但仍要记快照以便撤销
+          // 微调：不掷骰、不推进；改完再统一走 commit_no_advance 记快照与日志
           const tweaks = ops.filter((o) => o.op === "set-authority");
           if (tweaks.length > 0) authorityBefore = snapshotAuthority(world);
-          for (const op of tweaks) {
+          for (const op of orderAuthorityOps(tweaks)) {
             if (op.op !== "set-authority") continue;
             writeAuthorityField(world, op.field, op.value);
           }
@@ -282,17 +330,26 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           throw new ChangeRejected(outcome.rejected.map((r) => r.reason).join("；"));
         }
 
-        // 在办事项随交接转移（只有真的生效才转；封驳不转）
+        const nextTurn = Number(afterWorld["turn"] ?? turn);
+        const activeAfter = (afterWorld["active"] as ActiveItemRow[] | undefined) ?? active;
+
+        // 在办事项随交接转移（只有真的生效才动；封驳不动）。
+        // 没指定接班就按引擎规矩挂待圣裁/去掉合办里的自己——**去向在核对阶段已写明**。
         let movedTasks: string[] = [];
-        if (outcome.applied && plan.handoverTo) {
+        let vacatedTasks: string[] = [];
+        if (outcome.applied && plan.leaving.length > 0) {
           for (const l of plan.leaving) {
-            movedTasks = movedTasks.concat(transferTasks(active, l.engineName, plan.handoverTo, turn).moved);
+            if (plan.handoverTo) {
+              movedTasks = movedTasks.concat(transferTasks(activeAfter, l.engineName, plan.handoverTo, nextTurn).moved);
+            } else {
+              vacatedTasks = vacatedTasks.concat(vacateTasks(activeAfter, l.engineName, nextTurn).vacated);
+            }
           }
         }
 
         // 兼容投影随扩展重算（工单 §7：旧字段由统一适配器生成）
-        const projection = projectToLegacyRoster(outcome.ext, turn, (n: string) => facets.get(n));
-        const nextWorld: Record<string, any> = { ...world, org_ext: outcome.ext, active };
+        const projection = projectToLegacyRoster(outcome.ext, nextTurn, (n: string) => facets.get(n));
+        const nextWorld: Record<string, any> = { ...afterWorld, org_ext: outcome.ext, active: activeAfter };
         if (projection.pending.length === 0) {
           nextWorld.roster = projection.roster.map((r) => ({
             name: r.name,
@@ -305,42 +362,75 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           }));
         }
 
-        await writeDir(tx, id, {
-          ...files,
-          "world.json": Buffer.from(JSON.stringify(nextWorld, null, 1), "utf8"),
+        let afterDir: Record<string, Buffer>;
+        if (settlementFiles) {
+          // 正式动作：目录（含新 backup 与引擎起居注）已由 cmd_act 写好。
+          afterDir = mergeBackups(files, payloadToDir(settlementFiles));
+        } else {
+          // 微调/换主职：不推进，但备份 + 起居注必须落。
+          const tweakLog = logLine ?? orgLogLine(
+            turn,
+            String(world["date"] ?? ""),
+            `组织变更：${opsLabel(ops)}`,
+            actor,
+          );
+          const committed = await commitNoAdvance({ files: payloadFiles, world: nextWorld, logLine: tweakLog });
+          if (committed.code !== 0) throw new ChangeError(committed.stderr || "组织变更落库失败", committed.code);
+          if (!committed.files) throw new ChangeError("组织变更结算没有返回目录");
+          afterDir = mergeBackups(files, payloadToDir(committed.files));
+          logLine = committed.logLine ?? tweakLog;
+        }
+        afterDir["world.json"] = Buffer.from(JSON.stringify(nextWorld, null, 1), "utf8");
+
+        await writeDir(tx, id, afterDir);
+        await appendEventLogTx(tx, {
+          saveId: id,
+          line: logLine,
+          res: settlementRes,
+          kind: settlementKind ?? "行政",
+          turn: nextTurn,
+          actor: settlementRes ? actor : null,
+          edictText: undefined,
         });
         await tx
           .update(saveTable)
           .set({ version: sql`${saveTable.version} + 1`, lastKind: "admin", updatedAt: sql`now()` })
-          .where(eq(saveTable.id, id));
+          .where(and(eq(saveTable.id, id), eq(saveTable.userId, auth.user.id)));
 
         return {
           code: 0,
           kind: "change",
           applied: outcome.applied,
+          turn: nextTurn,
           verdict: verdict ? { 结果: verdict.结果, 判定: verdict.判定 } : null,
           verdictEffects,
           orgRevision: outcome.ext.revision,
           version: current.version + 1,
           notes: outcome.notes,
           authorityBefore,
+          logLine,
           handover: {
             leaving: plan.leaving,
+            affected: plan.affected,
             handoverTo: plan.handoverTo,
             movedTasks,
-            /** 未执行的事项清单（核对阶段已看过，这里回执一份） */
+            /** 无人接、按规则挂待圣裁的事项 */
+            vacatedTasks,
+            /** 核对阶段已展示过的去向清单 */
+            taskPlan: plan.taskPlan,
             tasks: plan.tasks,
+            /** 减兼/撤权后仍需按原职权重验的事项（不是空影响） */
+            requiresReview: plan.tasks.filter((t) => t.requiresReview),
           },
           projectionPending: projection.pending,
         };
-      });
       },
-      getDb(),
       fingerprint,
-    );
+    ));
 
     return ok({ ...value, replayed });
   } catch (err) {
+    if (err instanceof ChangeValidationError) return fail(2, err.message, 400);
     if (err instanceof VersionConflict) return fail(409, err.message, 409);
     if (err instanceof BlockedPlan) return fail(3, err.message, 400);
     if (err instanceof ChangeRejected) return fail(3, err.message, 200);
@@ -349,6 +439,22 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     return fail(1, err instanceof Error ? err.message : String(err));
   }
+}
+
+/** 起居注行：与引擎同一形状（`- R<turn> <date>｜<说明>`）。 */
+function orgLogLine(turn: number, date: string, detail: string, actor: string | null): string {
+  return `- R${turn} ${date}｜${detail}${actor ? `（据：${actor}）` : ""}`;
+}
+
+function opsLabel(ops: ChangeOp[]): string {
+  const parts = ops.map((op) => {
+    if (op.op === "set-authority") return `职权 ${op.field}`;
+    if (op.op === "change-primary") return "主职变更";
+    if (op.op === "unassign") return `免任职 ${op.appointmentId}`;
+    if (op.op === "assign") return `任 ${op.positionId}`;
+    return op.op;
+  });
+  return [...new Set(parts)].join("、") || "无变更";
 }
 
 /**

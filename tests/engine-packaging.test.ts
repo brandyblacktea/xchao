@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -146,5 +147,28 @@ describe("api/org/dispatch.py 的打包", () => {
 
   it("该文件确实存在", () => {
     expect(() => readFileSync(path.join(ROOT, ENTRY), "utf8")).not.toThrow();
+  });
+});
+
+/**
+ * F01：两个组织 Python 模块必须有 Vercel 认的 HTTP 入口。
+ *
+ * 文件存在、includeFiles 齐，只能证明「打包带上了」，不能证明「能收请求」。
+ * 这里直接 import 模块检查 `handler`；真实请求/子进程对拍在
+ * `org-http-transport.integration.test.ts`。
+ */
+describe("api/org 的 Python 模块导出生产入口", () => {
+  it("authority_change 与 dispatch 都有 handler", () => {
+    const code = [
+      "import importlib.util,json",
+      "result={}",
+      "for name in ['authority_change','dispatch']:",
+      " spec=importlib.util.spec_from_file_location(name,'api/org/'+name+'.py')",
+      " module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)",
+      " result[name]=hasattr(module,'handler')",
+      "print(json.dumps(result))",
+    ].join("\n");
+    const result = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3", ["-c", code], { encoding: "utf8" }));
+    expect(result).toEqual({ authority_change: true, dispatch: true });
   });
 });

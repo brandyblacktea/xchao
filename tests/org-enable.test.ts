@@ -164,3 +164,78 @@ describe("未定操作只能留草稿", () => {
     expect(r.executory).toBe(false);
   });
 });
+
+/**
+ * 缺名册的旧档（没有 `roster` 键）必须用引擎默认名册启用，不能变成空朝廷。
+ *
+ * 审阅复现 F02：`roster ?? []` 把「缺字段」与「显式空名册」混成一件事。
+ * 这里逐条区分三种输入：缺字段、显式 []、非数组。
+ */
+describe("缺名册与显式空名册必须分开", () => {
+  const defaults = [
+    { name: "谢昭宁", post: "次辅·内阁", fac: "neige", org: "朝廷", fen: "次辅·内阁", since: 0, by: "ROSTER 常量" },
+    { name: "沈知微", post: "德妃·总会 COO", fac: "neiwan", org: "总会", fen: "COO", since: 0, by: "ROSTER 常量" },
+  ];
+  const facet = (name: string): string | undefined =>
+    ({ 谢昭宁: "neige", 沈知微: "neiwan" })[name as "谢昭宁" | "沈知微"];
+
+  it("缺 roster 字段 → 保全引擎默认人物与归属", () => {
+    const r = previewPlan({ turn: 3 }, "save-old", [{ op: "enable-org-ext" }], 1, facet, defaults);
+    expect(r.executory).toBe(true);
+    expect(r.techMapping!.characters).toBe(2);
+    expect(r.techMapping!.rows.map((x) => x.character).sort()).toEqual(["沈知微", "谢昭宁"]);
+
+    const a = applyEnable({ turn: 3 }, "save-old", 1, 1, null, facet, defaults);
+    const posts = new Map(a.ext.characters.map((c) => [c.engineName, a.ext.positions.find((p) => p.id === a.ext.appointments.find((x) => x.characterId === c.id)!.positionId)!.name]));
+    expect(posts.get("谢昭宁")).toBe("次辅·内阁");
+    expect(posts.get("沈知微")).toBe("德妃·总会 COO");
+    expect(a.roster.pending).toEqual([]);
+  });
+
+  it("显式空名册仍然为空（不补默认人物）", () => {
+    const r = previewPlan({ turn: 3, roster: [] }, "save-empty", [{ op: "enable-org-ext" }], 1, facet, defaults);
+    expect(r.executory).toBe(true);
+    expect(r.techMapping!.characters).toBe(0);
+    expect(r.techMapping!.rows).toEqual([]);
+    expect(applyEnable({ turn: 3, roster: [] }, "save-empty", 1, 1, null, facet, defaults).ext.characters).toEqual([]);
+  });
+
+  it("缺字段又拿不到默认名册 → 拒绝启用，不写空朝廷", () => {
+    const r = previewPlan({ turn: 3 }, "save-old", [{ op: "enable-org-ext" }], 1, facet);
+    expect(r.executory).toBe(false);
+    expect(r.blockers.join("")).toContain("无法取得引擎默认名册");
+    expect(() => applyEnable({ turn: 3 }, "save-old", 1, 1, null, facet)).toThrow(ChangeRejected);
+  });
+
+  it("名册不是数组 → 拒绝，不猜", () => {
+    const r = previewPlan({ turn: 3, roster: "坏数据" }, "save-bad", [{ op: "enable-org-ext" }], 1, facet, defaults);
+    expect(r.executory).toBe(false);
+    expect(r.blockers.join("")).toContain("名册字段不是数组");
+    expect(() => applyEnable({ turn: 3, roster: "坏数据" }, "save-bad", 1, 1, null, facet, defaults)).toThrow(ChangeRejected);
+  });
+});
+
+describe("引擎默认名册与 zonghui.materialize 同源", () => {
+  it("谢昭宁/沈知微的职务、所属、分管、出处都按 ROSTER_FIX/ROSTER_META", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const code = [
+      "import importlib.util,json,os",
+      "p=os.path.join('api','engine','index.py')",
+      "spec=importlib.util.spec_from_file_location('eng',p)",
+      "m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)",
+      "print(json.dumps(m.run({'meta_op':True})['meta']['rosterDefaults'],ensure_ascii=False))",
+    ].join("\n");
+    const rows = JSON.parse(execFileSync("python3", ["-c", code], { encoding: "utf8" })) as {
+      name: string; post: string; org: string; fen: string; since: number; by: string;
+    }[];
+    const xie = rows.find((r) => r.name === "谢昭宁")!;
+    const shen = rows.find((r) => r.name === "沈知微")!;
+    expect(xie.post).toBe("次辅·内阁");
+    expect(xie.org).toBe("朝廷");
+    expect(shen.post).toBe("德妃·总会 COO");
+    expect(shen.org).toBe("总会");
+    expect(shen.fen).toBe("COO");
+    expect(xie.since).toBe(0);
+    expect(xie.by).toContain("ROSTER 常量");
+  });
+});
