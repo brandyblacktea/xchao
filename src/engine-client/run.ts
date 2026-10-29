@@ -5,6 +5,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { getDb, type Db } from "@/db";
 import { idempotency, save } from "@/db/schema";
 
+import { markUndone, recordAction } from "@/lib/org/changes/undo-ledger";
+import { worldDigest } from "@/lib/org/changes/receipt";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver";
 
@@ -110,6 +112,30 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
           updatedAt: sql`now()`,
         })
         .where(eq(save.id, opts.saveId));
+
+      // ── 操作台账（审阅 A-1）──
+      // 撤销要能**持久**认出「被撤的是哪一次写」。摘要/回合只能识别「恰好停在原状态」
+      // 的窗口，撤销后再做别的事就会让旧回执复活。所以每次落库都记一笔，
+      // 撤销时按版本号精确标作废。与写世界同一个事务，崩溃一起回滚。
+      if (isUndo) {
+        // 撤掉的是**上一次**落库（引擎用最新备份换回 world）
+        await markUndone(tx, opts.saveId, row.version, row.version + 1);
+      } else {
+        const afterWorld = JSON.parse(after["world.json"]!.toString("utf8")) as Record<string, any>;
+        const beforeWorld = before["world.json"]
+          ? (JSON.parse(before["world.json"]!.toString("utf8")) as Record<string, any>)
+          : null;
+        await recordAction(tx, row.userId, {
+          saveId: opts.saveId,
+          versionAfter: row.version + 1,
+          actionKind: opts.kind,
+          idempotencyKey: null,
+          preDigest: worldDigest(beforeWorld),
+          postDigest: worldDigest(afterWorld),
+          turnBefore: Number(beforeWorld?.["turn"] ?? 0),
+          turnAfter: Number(afterWorld["turn"] ?? 0),
+        });
+      }
     } else if (result.files) {
       // 报错却改了档：记下来（不影响返回，落库仍然不做）
       dirtyOnError = digestChanged(before, payloadToDir(result.files));

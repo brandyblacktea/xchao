@@ -418,6 +418,134 @@ describe("B2 撤销后的原键重试只作历史回执", () => {
   });
 });
 
+describe("A-1 撤销必须持久关联到具体操作（不靠当前摘要猜）", () => {
+  it("派单撤销后**另做一次派单**，旧回执仍须永久失效", async () => {
+    // 审阅实测的失败形态：撤销后新事件一提交，世界就不再等于旧快照，
+    // 旧回执又被当成有效（replayed=true、persisted=true、缺 voided）。
+    const auto = JSON.parse(execFileSync("python3", ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    const f = await fixture({ auto });
+    const key = crypto.randomUUID();
+    const makeReq = () =>
+      new Request(`http://local/dispatch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ mode: "event", seed: 4 }),
+      });
+
+    const first = (await (await dispatch(makeReq(), params(f.id))).json()) as Record<string, any>;
+    expect(first.ok, JSON.stringify(first)).toBe(true);
+    expect(first.data.voided ?? false).toBe(false);
+
+    const undone = await doUndo(f.id);
+    expect(undone.body.ok, JSON.stringify(undone.body)).toBe(true);
+
+    // 撤销之后再做一次**不同的**派单（新键、新种子）
+    const other = (await (await dispatch(
+      new Request(`http://local/dispatch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify({ mode: "event", seed: 20 }),
+      }),
+      params(f.id),
+    )).json()) as Record<string, any>;
+    expect(other.ok, JSON.stringify(other)).toBe(true);
+
+    // 原键原载荷重试：旧回执必须仍然是失效的
+    const replay = (await (await dispatch(makeReq(), params(f.id))).json()) as Record<string, any>;
+    expect(replay.ok).toBe(true);
+    expect(replay.data.replayed).toBe(true);
+    expect(replay.data.voided, "撤销后另做事件不许让旧回执复活").toBe(true);
+    expect(replay.data.voidedReasonKind).toBe("ledger");
+
+    // 也不许重新派单/重掷
+    const final = await readWorld(f.id);
+    const otherEvn = other.data.version;
+    expect(final.world.evn).toBeGreaterThan(0);
+    expect(final.world.turn).toBe(other.data.turn);
+    void otherEvn;
+  }, 40_000);
+
+  it("先读到失效回执、再继续操作，失效状态不翻转", async () => {
+    const auto = JSON.parse(execFileSync("python3", ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    const f = await fixture({ auto });
+    const key = crypto.randomUUID();
+    const makeReq = () =>
+      new Request(`http://local/dispatch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ mode: "event", seed: 4 }),
+      });
+    await (await dispatch(makeReq(), params(f.id))).json();
+    expect((await doUndo(f.id)).body.ok).toBe(true);
+
+    const first = (await (await dispatch(makeReq(), params(f.id))).json()) as Record<string, any>;
+    expect(first.data.voided).toBe(true);
+
+    // 再做一个完全无关的动作
+    await (await dispatch(
+      new Request(`http://local/dispatch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify({ mode: "event", seed: 31 }),
+      }),
+      params(f.id),
+    )).json();
+
+    const again = (await (await dispatch(makeReq(), params(f.id))).json()) as Record<string, any>;
+    expect(again.data.voided, "失效一旦成立，不应因后续动作翻转回有效").toBe(true);
+  }, 40_000);
+
+  it("未撤销的普通回放仍有效（台账不许把所有回放都判成失效）", async () => {
+    const auto = JSON.parse(execFileSync("python3", ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    const f = await fixture({ auto });
+    const key = crypto.randomUUID();
+    const makeReq = () =>
+      new Request(`http://local/dispatch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ mode: "event", seed: 7 }),
+      });
+    const first = (await (await dispatch(makeReq(), params(f.id))).json()) as Record<string, any>;
+    expect(first.data.persisted).toBe(true);
+    const replay = (await (await dispatch(makeReq(), params(f.id))).json()) as Record<string, any>;
+    expect(replay.data.replayed).toBe(true);
+    expect(replay.data.voided ?? false).toBe(false);
+  }, 30_000);
+
+  it("台账按存档版本一一对应；撤销只作废被撤的那一笔", async () => {
+    const auto = JSON.parse(execFileSync("python3", ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    const f = await fixture({ auto });
+    // 连续两次派单，再撤销一次 → 只应有第二次被作废
+    const a = (await (await dispatch(
+      new Request(`http://local/dispatch`, { method: "POST", headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() }, body: JSON.stringify({ mode: "event", seed: 3 }) }),
+      params(f.id))).json()) as Record<string, any>;
+    const b = (await (await dispatch(
+      new Request(`http://local/dispatch`, { method: "POST", headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() }, body: JSON.stringify({ mode: "event", seed: 5 }) }),
+      params(f.id))).json()) as Record<string, any>;
+
+    const { readAction } = await import("@/lib/org/changes/undo-ledger");
+    expect((await readAction(db, f.id, a.data.ledgerVersion))?.voided).toBe(false);
+    expect((await readAction(db, f.id, b.data.ledgerVersion))?.voided).toBe(false);
+
+    expect((await doUndo(f.id)).body.ok).toBe(true);
+
+    // 撤掉的是最后一次落库（b）
+    expect((await readAction(db, f.id, b.data.ledgerVersion))?.voided, "被撤的那一笔要标作废").toBe(true);
+    const aRec = await readAction(db, f.id, a.data.ledgerVersion);
+    expect(aRec?.voided, "更早的那一笔不属于这次撤销，不该被标").toBe(false);
+  }, 40_000);
+
+  it("回执解释：ledger 判据的失效也保留方案、不宣称生效", () => {
+    const view = interpretApplyReceipt({
+      ok: true,
+      data: { applied: true, replayed: true, voided: true, voidedReason: "这次动作已被撤销（撤销记录与它按存档版本一一对应）。" },
+    }, 200);
+    expect(view.phase).toBe("voided");
+    expect(view.keepPlan).toBe(true);
+    expect(view.historical).toBe(true);
+  });
+});
+
 describe("B3 派单撤销后的幂等判断", () => {
   it("派单 → undo（org_ext 完全没变）→ 原键重试：voided，不再宣称已投递", async () => {
     const auto = JSON.parse(execFileSync("python3", ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));

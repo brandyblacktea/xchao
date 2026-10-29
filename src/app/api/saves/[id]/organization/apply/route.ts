@@ -236,6 +236,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
               turnBefore,
               turnAfter: Number(world["turn"] ?? 0),
             }),
+            /** 台账主键里的版本号：回放靠它查「这一笔是否已被撤销」（审阅 A-1） */
+            ledgerVersion: current.version + 1,
           };
         }
 
@@ -475,6 +477,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             turnBefore,
             turnAfter: nextTurn,
           }),
+          /** 台账主键里的版本号（审阅 A-1） */
+          ledgerVersion: current.version + 1,
         };
       },
       fingerprint,

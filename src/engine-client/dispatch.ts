@@ -31,7 +31,8 @@ import { extractEvents, routeOf } from "@/lib/org/engine-events";
 import { deliverEvent, type DeliveryRecord, type EngineEvent } from "@/lib/org/deliver";
 import { appendInbox } from "@/lib/org/inbox";
 import { orgAnchor } from "@/lib/org/changes/anchor";
-import { buildReceipt } from "@/lib/org/changes/receipt";
+import { buildReceipt, worldDigest } from "@/lib/org/changes/receipt";
+import { recordAction } from "@/lib/org/changes/undo-ledger";
 import { eventOwner, redeliverEngineEvents } from "@/lib/org/redeliver";
 import { readOrgExt } from "@/lib/org/schema";
 import type { OrgExt } from "@/lib/org/schema";
@@ -48,6 +49,8 @@ export interface DispatchOptions {
   expectedVersion?: number;
   /** 所属用户；给了就与 saveId 一起过滤（写接口必须带）。 */
   userId?: string;
+  /** 触发它的幂等键（作用域化后），只记进台账便于把回执对上；不参与业务判断。 */
+  idempotencyKey?: string | null;
   timeout?: number;
 }
 
@@ -79,6 +82,11 @@ export interface DispatchResult {
    * 与回合，见 `src/lib/org/changes/receipt.ts`。
    */
   receipt?: import("@/lib/org/changes/receipt").ActionReceipt;
+  /**
+   * 这次派单落库后的存档版本。回放时按它去台账里查「这一笔是否已被撤销」——
+   * 这是审阅 A-1 要求的**持久关联**，不再靠当前世界摘要猜。
+   */
+  ledgerVersion?: number;
 }
 
 const PERSIST_CODES = new Set([0, 5]);
@@ -199,6 +207,19 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       .set({ version: sql`${save.version} + 1`, lastKind: opts.mode === "tick" ? "tick" : "admin", updatedAt: sql`now()` })
       .where(owner);
 
+    // 操作台账（审阅 A-1）：派单也要能被撤销持久识别。
+    // 派单**不改 org_ext**，所以只能靠「这一次落库被撤」来判定，不能靠组织摘要。
+    await recordAction(tx, row.userId, {
+      saveId: opts.saveId,
+      versionAfter: row.version + 1,
+      actionKind: opts.mode === "tick" ? "tick" : "dispatch",
+      idempotencyKey: opts.idempotencyKey ?? null,
+      preDigest: worldDigest(worldBefore),
+      postDigest: worldDigest(world),
+      turnBefore: Number(worldBefore?.["turn"] ?? 0),
+      turnAfter: Number(world["turn"] ?? 0),
+    });
+
     return {
       code: result.code,
       stdout: result.stdout,
@@ -221,6 +242,8 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         turnBefore: Number(worldBefore?.["turn"] ?? 0),
         turnAfter: Number(world["turn"] ?? 0),
       }),
+      /** 台账主键里的版本号（审阅 A-1） */
+      ledgerVersion: row.version + 1,
     };
 }
 
