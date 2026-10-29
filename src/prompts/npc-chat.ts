@@ -72,7 +72,7 @@ const SOURCE_CN: Record<NpcChatPower["source"], string> = {
 };
 
 /** 把一条权力压成一行人话；不在这里补充额度或范围。 */
-function powerLine(power: NpcChatPower): string {
+export function formatNpcPower(power: NpcChatPower): string {
   const scopes: string[] = [];
   if (power.unitScope?.length) {
     scopes.push(`组织范围 ${power.unitScope.join("／")}`);
@@ -140,7 +140,7 @@ export function npcChatUser(ctx: NpcChatContext): string {
   if (ctx.powers.length === 0) {
     lines.push("- 现有权限派生没有给出已确认可用的授权；不得自行声称有权办事。");
   } else {
-    for (const power of ctx.powers) lines.push(powerLine(power));
+    for (const power of ctx.powers) lines.push(formatNpcPower(power));
   }
 
   const caveats = [...(ctx.unconfigured ?? []), ...(ctx.conflicts ?? [])];

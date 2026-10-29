@@ -63,6 +63,7 @@ const TASK_LABEL: Record<string, string> = {
   open_parse: "开放旨意拆解",
   npc_chat: "角色对话（玩家找角色聊天）",
   npc_reply: "角色回奏（剧情中的应答）",
+  meeting_summary: "会议纪要（发言整理与决议候选）",
 };
 
 export function LlmSettings() {
@@ -456,7 +457,7 @@ export function LlmSettings() {
       <section>
         <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">任务路由</h2>
         <p className="mt-1 text-xs text-[var(--color-ink-soft)]">
-          解析、旬报、开放旨意、角色对话和角色回奏分别选模。对话与回奏的实际使用随对应功能接通。
+          解析、旬报、开放旨意、角色对话、角色回奏和会议纪要分别选模；对话、回奏与会议纪要走各自的主/备用模型。
         </p>
         <table className="mt-3 w-full table-fixed text-sm">
           <tbody className="divide-y divide-[var(--color-gold)]/20">

@@ -379,10 +379,17 @@ export const conversation = pgTable(
       .references(() => save.id, { onDelete: "cascade" }),
     /** direct=单聊；meeting=会议（预留，本期不创建） */
     kind: text("kind").notNull().default("direct"),
-    /** 稳定人物 ID；旧档兼容键为 `legacy:<姓名>` */
-    characterId: text("character_id").notNull(),
-    /** 会话建立时的姓名快照；人物改名不影响会话 ID */
-    characterName: text("character_name").notNull(),
+    /** 单聊：稳定人物 ID 或旧档 `legacy:<姓名>`；会议为 null */
+    characterId: text("character_id"),
+    /** 单聊：会话建立时的姓名快照；会议为 null */
+    characterName: text("character_name"),
+    /** 会议主题；单聊为 null */
+    title: text("title"),
+    /** 会议议题；可空 */
+    agenda: text("agenda"),
+    /** 会议创建时的组织版本；旧档无 org_ext 时为 null */
+    orgRevision: integer("org_revision"),
+    /** active=进行中；paused=暂停；ended=结束；canceled=取消；closed=旧兼容值 */
     status: text("status").notNull().default("active"),
     /**
      * 当前召见段（从 1 开始）。同一会话内连续 6 轮后，玩家显式「再次召见」才 +1。
@@ -402,8 +409,16 @@ export const conversation = pgTable(
       .where(sql`${t.kind} = 'direct'`),
     index("conversation_user_idx").on(t.userId, t.saveId, t.kind),
     check("conversation_kind_check", sql`${t.kind} in ('direct','meeting')`),
-    check("conversation_status_check", sql`${t.status} in ('active','closed')`),
+    check(
+      "conversation_status_check",
+      sql`${t.status} in ('active','paused','ended','canceled','closed')`,
+    ),
     check("conversation_summon_check", sql`${t.summonNo} >= 1`),
+    // 单聊必须有稳定人物键/姓名；会议必须有主题。两种用途不能混成半截记录。
+    check(
+      "conversation_identity_check",
+      sql`(${t.kind} = 'direct' and ${t.characterId} is not null and ${t.characterName} is not null) or (${t.kind} = 'meeting' and ${t.title} is not null)`,
+    ),
   ],
 );
 
@@ -466,6 +481,161 @@ export const message = pgTable(
     check("message_seq_check", sql`${t.seq} >= 1`),
     check("message_summon_check", sql`${t.summonNo} >= 1 and ${t.roundNo} >= 1`),
     check("message_generation_attempt_check", sql`${t.generationAttempt} >= 0`),
+  ],
+);
+
+// ── 会议（P2-2，SPEC §4.13）──────────────────────────────────────
+//
+// 会议复用 `conversation` / `message`：conversation.kind='meeting'，message 仍是
+// 角色发言。参会关系、轮次、纪要与决议草稿单独成表。决议本期只到「待办理」，
+// 不执行、不掷骰、不调用引擎。
+
+export const meetingParticipant = pgTable(
+  "meeting_participant",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    meetingId: uuid("meeting_id")
+      .notNull()
+      .references(() => conversation.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** 稳定人物 ID；旧档为 `legacy:<姓名>` */
+    characterId: text("character_id").notNull(),
+    characterName: text("character_name").notNull(),
+    /** 入会时的任职/身份快照（jsonb 数组，不改历史） */
+    posts: jsonb("posts").notNull().default(sql`'[]'::jsonb`),
+    /** 入会时的组织版本；旧档无 org_ext 为 null */
+    orgRevision: integer("org_revision"),
+    status: text("status").notNull().default("joined"),
+    joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow(),
+    leftAt: timestamp("left_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    // 同一人物兼多职也只入会一次
+    unique("meeting_participant_meeting_character_key").on(t.meetingId, t.characterId),
+    index("meeting_participant_user_idx").on(t.userId, t.saveId),
+    check("meeting_participant_status_check", sql`${t.status} in ('joined','left')`),
+  ],
+);
+
+export const meetingRound = pgTable(
+  "meeting_round",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    meetingId: uuid("meeting_id")
+      .notNull()
+      .references(() => conversation.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    roundNo: integer("round_no").notNull(),
+    /** running=待点名/待下一位；generating=正在生成；paused/done/failed/canceled */
+    status: text("status").notNull().default("running"),
+    /** 本轮发言人队列（稳定人物 ID，已去重） */
+    queue: jsonb("queue").notNull().default(sql`'[]'::jsonb`),
+    /** 下一位在 queue 中的下标；生成前先推进，保证刷新不重放 */
+    cursor: integer("cursor").notNull().default(0),
+    /** 本轮最多几次模型调用（=队列长度，开始前返回给界面） */
+    maxCalls: integer("max_calls").notNull().default(0),
+    /**
+     * 生成失效版本：每次生成/重试 +1；暂停/结束/取消也 +1 并清空 token。
+     * 收尾必须同时匹配 token + messageId，否则只丢弃自己那条。
+     */
+    generationEpoch: integer("generation_epoch").notNull().default(0),
+    /** 本次生成持有权令牌 */
+    generationToken: text("generation_token"),
+    /** 本次生成对应的发言 message.id；用于区分「同一轮的下一条」 */
+    generationMessageId: uuid("generation_message_id"),
+    /** 生成租约；过期 generating 视为断线，可回收 */
+    leaseUntil: timestamp("lease_until", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("meeting_round_meeting_round_key").on(t.meetingId, t.roundNo),
+    index("meeting_round_user_idx").on(t.userId, t.saveId),
+    check(
+      "meeting_round_status_check",
+      sql`${t.status} in ('running','generating','paused','done','failed','canceled')`,
+    ),
+    check("meeting_round_cursor_check", sql`${t.cursor} >= 0 and ${t.maxCalls} >= 0`),
+    check("meeting_round_round_check", sql`${t.roundNo} >= 1`),
+    check("meeting_round_generation_epoch_check", sql`${t.generationEpoch} >= 0`),
+  ],
+);
+
+export const meetingSummary = pgTable(
+  "meeting_summary",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    meetingId: uuid("meeting_id")
+      .notNull()
+      .references(() => conversation.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** 纪要引用的发言 ID；生成时锁定，不随后续发言漂移 */
+    sourceMessageIds: jsonb("source_message_ids").notNull().default(sql`'[]'::jsonb`),
+    /** 生成时最大的消息 seq，判断纪要是否已落后 */
+    sourceSeq: integer("source_seq").notNull().default(0),
+    /** 意见、分歧、待办、决议候选分开存，不把建议混成已执行 */
+    opinions: jsonb("opinions").notNull().default(sql`'[]'::jsonb`),
+    disagreements: jsonb("disagreements").notNull().default(sql`'[]'::jsonb`),
+    todos: jsonb("todos").notNull().default(sql`'[]'::jsonb`),
+    candidates: jsonb("candidates").notNull().default(sql`'[]'::jsonb`),
+    /** 实际使用的模型 ID（只做审计，不参与路由） */
+    model: text("model"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("meeting_summary_meeting_key").on(t.meetingId),
+    index("meeting_summary_user_idx").on(t.userId, t.saveId),
+  ],
+);
+
+export const resolutionDraft = pgTable(
+  "resolution_draft",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    meetingId: uuid("meeting_id")
+      .notNull()
+      .references(() => conversation.id, { onDelete: "cascade" }),
+    summaryId: uuid("summary_id")
+      .notNull()
+      .references(() => meetingSummary.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** 纪要里的候选 ID；同一会议同一候选只创建一份草稿 */
+    candidateId: text("candidate_id").notNull(),
+    title: text("title").notNull(),
+    body: text("body").notNull(),
+    sourceMessageIds: jsonb("source_message_ids").notNull().default(sql`'[]'::jsonb`),
+    /** 确认时的会议版本；本期只是版本绑定，不是执行结果 */
+    version: bigint("version", { mode: "number" }).notNull(),
+    /** 本期固定「待办理」；正式执行属 W5c/P3 */
+    status: text("status").notNull().default("pending"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("resolution_draft_meeting_candidate_key").on(t.meetingId, t.candidateId),
+    index("resolution_draft_user_idx").on(t.userId, t.saveId),
+    check("resolution_draft_status_check", sql`${t.status} = 'pending'`),
   ],
 );
 
