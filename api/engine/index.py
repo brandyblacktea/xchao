@@ -140,8 +140,9 @@ def meta_op(payload: dict) -> dict:
     sys.path.insert(0, APP_DIR)
     try:
         import sim  # noqa: PLC0415
+        import auto as auto_engine  # noqa: PLC0415  只读规则表
     except Exception as exc:  # noqa: BLE001
-        return {"code": 1, "stderr": "导入 sim.py 失败：%r" % (exc,), "meta": None, "ms": 0}
+        return {"code": 1, "stderr": "导入 sim.py/auto.py 失败：%r" % (exc,), "meta": None, "ms": 0}
 
     act_args = []
     for flags, kw, used in sim.ACT_ARGS:
@@ -162,11 +163,36 @@ def meta_op(payload: dict) -> dict:
     roster_pairs = sim.roster_map(None)
     roster = {n: v[0] for n, v in roster_pairs.items()}
     roster_facs = {n: v[1] for n, v in roster_pairs.items()}
+    # 与 `zonghui.materialize`（旧档首次物化名册）同源：
+    # ROSTER_FIX 覆盖职务/派系，ROSTER_META 给所属与分管，since=0，by 记出处。
+    # 缺名册的旧档启用组织扩展时必须用这份完整默认名册，不能退成空朝廷。
     roster_defaults = [
         {"name": n, "post": p, "fac": f,
          "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
-         "fen": sim.ROSTER_META.get(n, ("朝廷", p))[1]}
-        for n, (p, f) in roster_pairs.items()
+         "fen": sim.ROSTER_META.get(n, (None, p))[1],
+         "since": 0,
+         "by": "ROSTER 常量" + ("（更正 10:50）" if n in sim.ROSTER_FIX else "")}
+        for n, (p, f) in ((n, sim.ROSTER_FIX.get(n, pf)) for n, pf in sim.ROSTER.items())
+    ]
+    # 流程参数的默认值/上下限也由引擎吐，TS 不抄一份——F04 的越界校验要用。
+    def _cfg_type(value):
+        # JSON 会把 10.0 与 10 都写成数字；显式带类型，TS 才知道该不该要求整数。
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, int):
+            return "int"
+        if isinstance(value, float):
+            return "float"
+        if isinstance(value, list):
+            return "list"
+        if isinstance(value, dict):
+            return "dict"
+        return "str"
+
+    cfg_spec = [
+        {"name": k, "default": v[0], "min": v[1], "max": v[2], "doc": v[3],
+         "type": _cfg_type(v[0])}
+        for k, v in auto_engine.CFG_SPEC.items()
     ]
     return {
         "code": 0,
@@ -180,6 +206,10 @@ def meta_op(payload: dict) -> dict:
             # 新增：派系。旧档没有存档名册时，网页端靠它兜底组织视图的派系显示。
             "rosterFacs": roster_facs,
             "rosterDefaults": roster_defaults,
+            # 事件路由初值：TS 校验新类目是否已存在时用（不在 TS 抄 ROUTE0）。
+            "route0": auto_engine.ROUTE0,
+            # 流程参数表：键、默认值、上下限、说明（F04 越界校验的唯一来源）。
+            "cfgSpec": cfg_spec,
             "policies": policies,
         },
         "ms": int((time.time() - started) * 1000),

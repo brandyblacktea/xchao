@@ -455,6 +455,15 @@ export const message = pgTable(
     status: text("status").notNull().default("pending"),
     /** 失败原因（只给人看的短句，不含密钥） */
     error: text("error"),
+    /**
+     * 生成尝试序号。每次发送/重试 +1；收尾必须带同一个 token/attempt，
+     * 迟到的旧请求不能覆盖新尝试。
+     */
+    generationAttempt: integer("generation_attempt").notNull().default(0),
+    /** 本次生成持有权令牌；旧 attempt 的收尾条件更新会因 token 不符而 0 行 */
+    generationToken: text("generation_token"),
+    /** 租约到期时间；过期的 pending 视为进程中断，可回收为 failed */
+    leaseUntil: timestamp("lease_until", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -471,6 +480,7 @@ export const message = pgTable(
     check("message_status_check", sql`${t.status} in ('pending','done','failed')`),
     check("message_seq_check", sql`${t.seq} >= 1`),
     check("message_summon_check", sql`${t.summonNo} >= 1 and ${t.roundNo} >= 1`),
+    check("message_generation_attempt_check", sql`${t.generationAttempt} >= 0`),
   ],
 );
 

@@ -1,6 +1,12 @@
 import { getSave } from "@/engine-client/saves";
-import { IdempotencyConflict, IdempotencyPending, withIdempotency } from "@/engine-client/run";
-import { dispatchInSave } from "@/engine-client/dispatch";
+import { getDb } from "@/db";
+import {
+  IdempotencyConflict,
+  IdempotencyPending,
+  scopedIdempotencyKey,
+  withIdempotencyTx,
+} from "@/engine-client/run";
+import { dispatchInSaveTx } from "@/engine-client/dispatch";
 import { readOrg } from "@/lib/org/load";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 
@@ -49,20 +55,31 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   if (!org?.ext) return fail(3, "该存档尚未启用组织扩展，派单需要组织权威", 200);
 
   try {
-    const fingerprint = payloadFingerprint({ mode, slot: slot ?? null, seed: seed ?? null });
-    const { replayed, value } = await withIdempotency(
-      key,
-      auth.user.id,
-      async () =>
-        dispatchInSave({
-          saveId: id,
-          mode,
-          slot,
-          seed,
-          expectedVersion: row.version,
-        }),
-      undefined,
-      fingerprint,
+    const fingerprint = payloadFingerprint({
+      saveId: id,
+      domain: "dispatch",
+      mode,
+      slot: slot ?? null,
+      seed: seed ?? null,
+      expectedVersion: row.version,
+    });
+    // 幂等记录与派单写档同一事务：崩溃一起回滚，不留 pending/半份。
+    const { replayed, value } = await getDb().transaction(async (tx) =>
+      withIdempotencyTx(
+        tx,
+        scopedIdempotencyKey("dispatch", auth.user.id, id, key),
+        auth.user.id,
+        async () =>
+          dispatchInSaveTx(tx, {
+            saveId: id,
+            userId: auth.user.id,
+            mode,
+            slot,
+            seed,
+            expectedVersion: row.version,
+          }),
+        fingerprint,
+      ),
     );
 
     const payload = { ...value, replayed };
