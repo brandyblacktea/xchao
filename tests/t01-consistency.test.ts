@@ -367,6 +367,27 @@ describe("B2 撤销后的原键重试只作历史回执", () => {
     expect(replay.body.data.voided ?? false, "无关动作不该把正常回放误报成失效").toBe(false);
   }, 30_000);
 
+  it("微调之后**未撤销**的正常回放必须判有效（证据不能被就地写入污染）", async () => {
+    // 这条是给一个自己改出来的缺陷加的回归：apply 路由的微调分支会就地
+    // `writeAuthorityField(world, …)`，若 `worldBefore` 与 `world` 是同一引用，
+    // 回执的「之前」就变成了「之后」，于是**每一次正常回放**都被误报成
+    // 「世界正好退回动作之前」→ voided。用非 roster.fen 的微调复现最直接。
+    const f = await fixture();
+    const ops = [{ op: "set-authority", field: "liuzhong_turns", value: 5 }];
+    const key = crypto.randomUUID();
+    const first = await applyOps(f.id, ops, f.ext.revision, key);
+    expect(first.body.ok, JSON.stringify(first.body)).toBe(true);
+    expect(first.body.data.applied).toBe(true);
+    const r = readReceipt(first.body.data.receipt);
+    expect(r, "回执必须带世界状态证据").toBeTruthy();
+    expect(r!.preDigest, "「之前」不能被就地改写污染").not.toBe(r!.postDigest);
+
+    const replay = await applyOps(f.id, ops, f.ext.revision, key);
+    expect(replay.body.ok).toBe(true);
+    expect(replay.body.data.replayed).toBe(true);
+    expect(replay.body.data.voided ?? false, "没撤销就不许判失效").toBe(false);
+  }, 30_000);
+
   it("回执解释：voided 时保留方案、刷新版本、不宣称生效", () => {
     const receiptRes: ApplyReceipt = {
       ok: true,

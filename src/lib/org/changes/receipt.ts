@@ -40,7 +40,15 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
-/** 世界状态的规范化摘要。只反映内容，不反映书写顺序。 */
+/**
+ * 世界状态的规范化摘要。只反映内容，不反映书写顺序。
+ *
+ * 取**整份** world，刻意不做裁剪：`undo` 的语义就是「用备份把整份 world 换回去」，
+ * 所以「当前世界字节上等于动作之前」是最忠实的判据。
+ *
+ * 调用方必须保证 `preDigest` 取自**动作开始前**的独立副本（见 apply 路由里的
+ * 深拷贝注释）——否则就地写入会让「之前」变成「之后」，摘要失去意义。
+ */
 export function worldDigest(world: Record<string, any> | null | undefined): string {
   if (world === null || world === undefined) return "none";
   return createHash("sha256").update(JSON.stringify(canonical(world))).digest("hex").slice(0, 32);

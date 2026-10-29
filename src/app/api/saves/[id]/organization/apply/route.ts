@@ -140,8 +140,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (!rawWorld) throw new ChangeRejected("该存档还没有 world.json");
         const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, any>;        // 引擎只读它真正会读的东西；旧 backups 不整包传来传去。
         const payloadFiles = dirToPayload(trimForTransport(files));
-        /** 动作开始前的世界（回执证据要用，必须取写在任何改动之前的那一份） */
-        const worldBefore = world;
+        /**
+         * 动作开始前的世界（回执证据要用）。
+         *
+         * **必须深拷贝**：下面的微调分支会 `writeAuthorityField(world, …)` 就地改
+         * `auto.cfg/route`。若 `worldBefore` 只是同一引用，`buildReceipt` 取到的
+         * 「之前」其实是「之后」——`preDigest === postDigest`，于是任何一次正常回放
+         * 都会被判成「世界正好退回动作之前」，把有效回执误报成已撤销。
+         *
+         * 摘要取整份 world（不裁剪）：`undo` 的语义就是整份换回去，
+         * 所以「字节上等于动作之前」才是最忠实的判据。
+         */
+        const worldBefore = JSON.parse(JSON.stringify(world)) as Record<string, any>;
         const turnBefore = Number(world["turn"] ?? 0);
 
         const meta = await fetchEngineMeta();
