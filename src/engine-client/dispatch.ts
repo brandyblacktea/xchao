@@ -31,6 +31,7 @@ import { extractEvents, routeOf } from "@/lib/org/engine-events";
 import { deliverEvent, type DeliveryRecord, type EngineEvent } from "@/lib/org/deliver";
 import { appendInbox } from "@/lib/org/inbox";
 import { orgAnchor } from "@/lib/org/changes/anchor";
+import { buildReceipt } from "@/lib/org/changes/receipt";
 import { eventOwner, redeliverEngineEvents } from "@/lib/org/redeliver";
 import { readOrgExt } from "@/lib/org/schema";
 import type { OrgExt } from "@/lib/org/schema";
@@ -72,6 +73,12 @@ export interface DispatchResult {
    * 撤销后回放时用它判断「当时的组织状态是否还在」，不靠 save.version。
    */
   org_anchor?: { orgRevision: number | null; digest: string };
+  /**
+   * 世界状态证据（复验 B3）：派单**不改 org_ext**，所以撤销之后组织摘要一字不变，
+   * 单靠 `org_anchor` 判断不出「这次派单已撤回」。回执改记动作前后的 world 摘要
+   * 与回合，见 `src/lib/org/changes/receipt.ts`。
+   */
+  receipt?: import("@/lib/org/changes/receipt").ActionReceipt;
 }
 
 const PERSIST_CODES = new Set([0, 5]);
@@ -103,8 +110,12 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     const payload = dirToPayload(trimForTransport(before));
 
     const beforeWorld = before["world.json"]
-      ? JSON.parse(before["world.json"].toString("utf8")) as { org_ext?: unknown }
+      ? JSON.parse(before["world.json"].toString("utf8")) as { org_ext?: unknown; turn?: number }
       : {};
+    /** 派单前的世界：回执证据要在写入任何东西之前取（复验 B3） */
+    const worldBefore = before["world.json"]
+      ? JSON.parse(before["world.json"].toString("utf8")) as Record<string, any>
+      : null;
     const argv =
       opts.mode === "event"
         ? ["event", ...(opts.seed !== undefined ? ["--seed", String(opts.seed)] : [])]
@@ -203,6 +214,13 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       orgRevision: ext?.revision ?? null,
       /** R4：撤销后回放要能判断「当时的组织状态是否还在」 */
       org_anchor: orgAnchor(world),
+      /** 复验 B3：派单不改 org_ext，必须用世界状态证据判断它是否已被撤销 */
+      receipt: buildReceipt({
+        worldBefore,
+        worldAfter: world,
+        turnBefore: Number(worldBefore?.["turn"] ?? 0),
+        turnAfter: Number(world["turn"] ?? 0),
+      }),
     };
 }
 

@@ -1,7 +1,5 @@
 import { getSave } from "@/engine-client/saves";
 import { getDb } from "@/db";
-import { save as saveTable } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
 import {
   IdempotencyConflict,
   IdempotencyPending,
@@ -10,8 +8,7 @@ import {
 } from "@/engine-client/run";
 import { dispatchInSaveTx } from "@/engine-client/dispatch";
 import { readOrg } from "@/lib/org/load";
-import { sameAnchor, orgAnchor } from "@/lib/org/changes/anchor";
-import { loadDir } from "@/engine-client/dir";
+import { replayVerdict } from "@/lib/org/changes/replay-guard";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 
 export const runtime = "nodejs";
@@ -93,32 +90,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       return fail(value.code, (value.stdout || value.stderr).trim().split("\n")[0] ?? "引擎拒绝", 200);
     }
 
-    // ── R4：撤销后的回放不能宣称「仍投出去了」 ──
-    // 判据是组织锚点（`org_ext` 摘要 + 版本），不是 save.version——
-    // 后者会被任何无关动作推进，只比它会把正常回放误报成失效。
-    // 与 apply 路由同一条纪律：**不重新派单**，只把回执标为历史。
-    const replay = value as unknown as { org_anchor?: { orgRevision: number | null; digest: string } } & Record<string, unknown>;
-    if (replayed && replay.org_anchor) {
-      const [now] = await getDb()
-        .select()
-        .from(saveTable)
-        .where(and(eq(saveTable.id, id), eq(saveTable.userId, auth.user.id)))
-        .limit(1);
-      const dir = await loadDir(getDb(), id);
-      const currentWorld = dir["world.json"]
-        ? (JSON.parse(dir["world.json"].toString("utf8")) as Record<string, any>)
-        : null;
-      const nowAnchor = orgAnchor(currentWorld);
-      if (!sameAnchor(replay.org_anchor, nowAnchor)) {
-        return ok({
-          ...payload,
-          voided: true,
-          voidedReason:
-            "这次派单时的组织状态已被撤销或取代；该回执只作历史记录，不代表当前组织仍能收到同样的单。请重新核对后再提交（换新幂等键）。",
-          currentOrgRevision: nowAnchor.orgRevision,
-          currentSaveVersion: now?.version ?? null,
-        });
-      }
+    // ── 撤销后的回放不能宣称「仍投出去了」（复验 B3） ──
+    // 判据见 `receipt.ts`：世界状态前后摘要 + 回合 + 组织锚点。
+    // 单看组织锚点不够——派单**不改 org_ext**，撤销之后摘要一字不变，
+    // 原实现因此照样回 `persisted=true`。
+    // 与 apply 同一条纪律：**不重新派单**（不重掷、不重复投递、不重复扣款），
+    // 只把回执标为历史，让调用方知道要重新核对。
+    if (replayed) {
+      const voided = await replayVerdict(id, auth.user.id, value as never);
+      if (voided) return ok(voided);
     }
 
     return ok(payload);

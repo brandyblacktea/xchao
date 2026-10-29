@@ -15,6 +15,7 @@
  */
 
 import { classifyOp, type ChangeOp } from "./classify";
+import { writeFenToAppointment } from "./fen";
 import type {
   AppointmentRow,
   CharacterRow,
@@ -115,12 +116,29 @@ export function applyChanges(
     const cls = classifyOp(op, cls0);
     switch (op.op) {
       case "set-authority": {
-        // 实质/微调都只改配置值；实质的「是否生效」已由上面的判定决定。
-        // 这里不写进 org_ext（那只存组织/岗位/任职），交回调用方写 world.auto。
+        // 分管（`roster.fen`）的权威是**任职**，不是投影出来的旧名册字段。
+        // 这里写 `next.appointments[].fen`，投影随后自然带出新值；写 `roster.fen`
+        // 会在同一批的投影里被覆盖（复验 B1）。
+        //
+        // 其余字段（cfg/route）仍交回调用方写 `world.auto`：它们不在 `org_ext` 里，
+        // 混进来会让「封驳时组织不动、职权也不动」这条纪律难验。
+        if (op.field === "roster.fen") {
+          const v = op.value as { name?: unknown; value?: unknown };
+          if (typeof v?.name !== "string" || typeof v?.value !== "string") {
+            rejected.push({ op, reason: "roster.fen 的改动须给 {name, value}" });
+            break;
+          }
+          const w = writeFenToAppointment(next, v.name, v.value, turn);
+          if (!w.ok) {
+            rejected.push({ op, reason: w.reason });
+            break;
+          }
+          notes.push(`分管「${v.name}」写入任职 ${w.binding.appointmentId}：${w.binding.before ?? "（未记载）"} → ${v.value}`);
+          break;
+        }
         notes.push(`${cls.note}`);
         break;
       }
-
       case "change-primary": {
         const list = next.appointments.filter(
           (a) => a.characterId === op.characterId && a.status === "active" && isActive(a, turn),
@@ -403,6 +421,9 @@ export function characterExists(ext: OrgExt, characterId: string): boolean {
  * 为什么不在 `applyChanges` 里做：`applyChanges` 只算 `org_ext`（组织/岗位/任职），
  * 职权在 `world.auto`，两者落在不同的地方，混在一起会让「封驳时组织不动、
  * 职权也不动」这条纪律难验。调用方只在判定成行时才调本函数。
+ *
+ * `roster.fen` 是有 `org_ext` 时的**特例**：权威在任职，本函数只替旧档（无扩展）
+ * 保留原行为，否则就会重新引入「写投影、再被投影覆盖」的 B1。
  */
 export function writeAuthorityField(
   world: Record<string, any>,
@@ -414,6 +435,11 @@ export function writeAuthorityField(
       || typeof (value as { name?: unknown }).name !== "string"
       || typeof (value as { value?: unknown }).value !== "string") {
       throw new ChangeError("roster.fen 的改动须给 {name, value}");
+    }
+    if (world["org_ext"] != null) {
+      throw new ChangeError(
+        "该存档已启用组织扩展：分管须写任职（org_ext.appointments[].fen），不能改投影出来的旧名册字段",
+      );
     }
     const { name } = value as { name: string };
     const row = ((world["roster"] as { name: string; fen?: string }[] | undefined) ?? []).find((r) => r.name === name);
