@@ -6,6 +6,7 @@ import { loadDir, type Tx } from "@/engine-client/dir";
 import { runInSave } from "@/engine-client/run";
 import { getSave } from "@/engine-client/saves";
 import { PARSE_SYS, REPORT_SYS, parsePrompt, reportPrompt, type EngineMeta } from "@/prompts";
+import { ambientSecrets, redactLog } from "@/lib/redact";
 import { digest, templateReport } from "@/text/digest";
 import { parseJsonWithRaw } from "@/text/jsonraw";
 import {
@@ -624,7 +625,7 @@ export async function appendEventLog(input: AppendEventLogInput): Promise<void> 
     // 同档写入必须先排队，避免靠有限次数的唯一冲突重试仍然丢掉旬报。
     await db.transaction((tx) => appendEventLogTx(tx, input));
   } catch (err) {
-    console.error("[event_log] 写入失败：", err instanceof Error ? err.message : String(err));
+    console.error("[event_log] 写入失败：", redactLog(err, ambientSecrets()));
   }
 }
 

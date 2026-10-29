@@ -21,15 +21,21 @@ export type ChangeOp =
       op: "set-authority";
       field: AuthorityField;
       /**
-       * `route.*` 字段用 `{kind, value}` 指明改哪一类事；
-       * 其余字段直接给值。**不接受任意 JSON 路径**（工单 §4）。
+       * 值形状按**字段**走（审阅 R2）：
+       * - `route.*` 用 `{kind, value}` 指明改哪一类事；
+       * - `roster.fen` 用 `{name, value}`；
+       * - `unit_heads` / `duty_allow` 是**映射**（`{组织: 首长岗}` / `{衙门: [类别…]}`）；
+       * - 其余是标量/列表。
+       *
+       * **不接受任意 JSON 路径**（工单 §4）；具体语义由 `validate.ts` 按引擎元数据验。
        */
       value:
         | string
         | string[]
         | number
         | { kind: string; value: string | string[] | number }
-        | { name: string; value: string };
+        | { name: string; value: string }
+        | Record<string, string | string[]>;
     }
   | { op: "change-primary"; characterId: string; appointmentId: string }
   | { op: "assign"; characterId: string; positionId: string; startTurn?: number }

@@ -453,15 +453,29 @@ def op_settle(payload: dict) -> dict:
             res = json.loads(text) if text.startswith("{") else None
         except ValueError:
             res = None
-        # 职权字段在 cmd_act 完整结算后才写入：成功才生效，且不会在
-        # post_advance 之前制造半个 auto 结构。
-        if kind == "authority" and res and res.get("判定", {}).get("结果") in ("成", "大成"):
-            w2 = st.load()
-            try:
-                write_substantive_field(w2, ns.field, ns.value)
-            except AuthorityChangeError as exc:
-                return {"code": 3, "stderr": str(exc), "files": None}
-            st.save(w2, backup=False)
+        # 成行后才写职权字段（实质那一项 + 同批的微调项）。
+        #
+        # **为什么要一起写**（审阅 R3）：一批方案允许「一个判定项 + 若干微调」，
+        # 而结算只把判定项交给引擎。若微调只在「没有判定项」的分支里写，
+        # 同批的微调就被静默丢掉——接口返回 applied=true，参数却没变。
+        # 封驳时整批都不写（不能半应用）。
+        passed = bool(res) and res.get("判定", {}).get("结果") in ("成", "大成")
+        if passed:
+            pending = []
+            if kind == "authority":
+                pending.append((ns.field, ns.value))
+            for tw in payload.get("tweaks") or []:
+                if not isinstance(tw, dict):
+                    return {"code": 2, "stderr": "tweaks 每项必须是 {field, value}", "files": None}
+                pending.append((tw.get("field"), tw.get("value")))
+            if pending:
+                w2 = st.load()
+                for field, value in pending:
+                    try:
+                        write_substantive_field(w2, field, value)
+                    except AuthorityChangeError as exc:
+                        return {"code": 3, "stderr": str(exc), "files": None}
+                st.save(w2, backup=False)
         return {
             "code": 0,
             "stderr": "",

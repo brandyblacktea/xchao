@@ -465,6 +465,19 @@ export function orderAuthorityOps(ops: ChangeOp[]): ChangeOp[] {
 }
 
 /**
+ * 只保留 `set-authority` 的排序版本。
+ *
+ * `settleFormal` 的 `tweaks` 只认职权项（字段 + 值），而 `ops` 里还混着任免、
+ * 改名之类的结构操作。单独给一个窄类型的入口，调用方就不必自己写类型守卫。
+ */
+export function orderAuthorityTweaks(
+  ops: ChangeOp[],
+): Extract<ChangeOp, { op: "set-authority" }>[] {
+  const only = ops.filter((o): o is Extract<ChangeOp, { op: "set-authority" }> => o.op === "set-authority");
+  return orderAuthorityOps(only) as Extract<ChangeOp, { op: "set-authority" }>[];
+}
+
+/**
  * 记一份可撤销的 `cfg`/`route` 快照，与 Python `snapshot_cfg` 同形。
  *
  * 撤销要恢复到「变更前」，所以快照必须在写入**之前**取。

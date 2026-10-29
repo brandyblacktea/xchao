@@ -163,15 +163,32 @@ def meta_op(payload: dict) -> dict:
     roster_pairs = sim.roster_map(None)
     roster = {n: v[0] for n, v in roster_pairs.items()}
     roster_facs = {n: v[1] for n, v in roster_pairs.items()}
-    # 与 `zonghui.materialize`（旧档首次物化名册）同源：
-    # ROSTER_FIX 覆盖职务/派系，ROSTER_META 给所属与分管，since=0，by 记出处。
-    # 缺名册的旧档启用组织扩展时必须用这份完整默认名册，不能退成空朝廷。
+    # 缺名册的旧档启用组织扩展时用什么？
+    #
+    # **必须用「当前世界实际生效的那份」**，也就是 `sim.roster_map(w)` 在缺字段时
+    # 返回的 `sim.ROSTER`。不能套 `ROSTER_FIX`：那是 `zonghui.materialize` 在
+    # 「首次物化名册」这个显式动作里做的更正（谢昭宁 言官→次辅·内阁、
+    # 沈知微 内廷→德妃·总会 COO）。技术启用只该保全旧语义，**不顺带做另一次更正**——
+    # 否则启用这一步就静默改了两个人的官职，人数没变也照样是语义变了。
+    #
+    # `org` / `fen`（所属与分管）仍从 `ROSTER_META` 补：那是「归属」不是「官职」，
+    # 旧档本来就没有这两个字段，不补则无法建组织。
     roster_defaults = [
         {"name": n, "post": p, "fac": f,
          "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
          "fen": sim.ROSTER_META.get(n, (None, p))[1],
          "since": 0,
-         "by": "ROSTER 常量" + ("（更正 10:50）" if n in sim.ROSTER_FIX else "")}
+         "by": "ROSTER 常量"}
+        for n, (p, f) in sim.ROSTER.items()
+    ]
+    # 若要用「更正后的新局剧本」（`roster init` 物化的那份），单独给出来。
+    # 技术启用**不用**它；要采用必须先列出业务差异与依据（审阅 R1 的要求）。
+    roster_corrected = [
+        {"name": n, "post": p, "fac": f,
+         "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
+         "fen": sim.ROSTER_META.get(n, (None, p))[1],
+         "since": 0,
+         "by": "ROSTER 常量（更正 10:50）"}
         for n, (p, f) in ((n, sim.ROSTER_FIX.get(n, pf)) for n, pf in sim.ROSTER.items())
     ]
     # 流程参数的默认值/上下限也由引擎吐，TS 不抄一份——F04 的越界校验要用。
@@ -206,6 +223,8 @@ def meta_op(payload: dict) -> dict:
             # 新增：派系。旧档没有存档名册时，网页端靠它兜底组织视图的派系显示。
             "rosterFacs": roster_facs,
             "rosterDefaults": roster_defaults,
+            # 「更正后的新局剧本」：技术启用不采用，只作对照。要采用须单列业务差异。
+            "rosterCorrected": roster_corrected,
             # 事件路由初值：TS 校验新类目是否已存在时用（不在 TS 抄 ROUTE0）。
             "route0": auto_engine.ROUTE0,
             # 流程参数表：键、默认值、上下限、说明（F04 越界校验的唯一来源）。

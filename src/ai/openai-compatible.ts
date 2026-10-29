@@ -14,6 +14,8 @@
  * - 超时 40s、重试 1 次（§5.7「调用约定」）。
  */
 
+import { redactLog } from "@/lib/redact";
+
 const TIMEOUT_MS = 40_000;
 const RETRIES = 1;
 
@@ -73,13 +75,17 @@ export function apiUrl(baseUrl: string, path: string): string {
   return `${prefix}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
-/** 错误正文里抹掉 key（服务商常回显末四位）。 */
+/**
+ * 错误正文里抹掉 key（服务商常回显末四位）。
+ *
+ * 现在委托给共享的 `redactLog`（`src/lib/redact.ts`）：本模块原先自己实现了一份
+ * 「整串替换 + 抹末四位」，只覆盖 sk- 形态；而服务商 401 正文里还可能带
+ * `Bearer …`、连接串口令等其他凭证形状。留两份实现迟早漂。
+ *
+ * 保留这个导出名是因为调用方与测试都按它写的，签名不变。
+ */
 export function redact(text: string, apiKey: string): string {
-  if (!apiKey) return text;
-  let out = text.split(apiKey).join("***");
-  const tail = apiKey.slice(-4);
-  if (tail.length === 4) out = out.split(tail).join("***");
-  return out.slice(0, 400);
+  return redactLog(text, [apiKey]);
 }
 
 /** 列该商当前报告的模型 ID（引导流程第二步）。 */
