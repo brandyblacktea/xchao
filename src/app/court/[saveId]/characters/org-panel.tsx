@@ -3,6 +3,7 @@
 import { useCallback, useMemo, useState } from "react";
 
 import { interpretApplyReceipt, type ApplyReceipt } from "@/lib/org/changes/receipt-view";
+import { ReceiptBlock } from "@/lib/org/changes/receipt-block";
 
 /**
  * 组织管理面板（P1b-2 工单 §9）。
@@ -390,39 +391,7 @@ export function OrgPanel(props: OrgPanelProps) {
 
       <BlockerList blockers={preview?.blockers ?? []} />
 
-      {result && (
-        <div className="mt-3 border border-[var(--color-gold)]/40 p-3 text-sm">
-          <p>
-            {result.voided
-              ? "该回执已失效：这次动作已被撤销，下面只是历史记录，不代表当前已生效。"
-              : result.applied === false
-                ? `判定「${result.verdict?.结果 ?? ""}」封驳：本职未行，党争与人物影响已入账。`
-                : `已生效${result.verdict ? `（判定「${result.verdict.结果}」）` : ""}。`}
-          </p>
-          {result.voided && (
-            <p className="mt-1 text-xs">
-              {result.voidedReason ?? "这次动作已被撤销。"}
-              待执行方案已保留：按最新版本重新核对后，再决定是否重新提交。
-            </p>
-          )}
-          {result.handover && !result.voided && result.handover.movedTasks.length > 0 && (
-            <p className="text-xs">在办已转给 {result.handover.handoverTo}：{result.handover.movedTasks.join("、")}</p>
-          )}
-          {result.handover && !result.voided && (result.handover.vacatedTasks?.length ?? 0) > 0 && (
-            <p className="text-xs">
-              无人接的在办已挂待圣裁：{result.handover.vacatedTasks!.join("、")}（可在起居注与待圣裁里看到）
-            </p>
-          )}
-          {result.notes && result.notes.length > 0 && (
-            <ul className="mt-1 list-disc pl-5 text-xs text-[var(--color-ink-soft)]">
-              {result.notes.map((n) => <li key={n}>{n}</li>)}
-            </ul>
-          )}
-          <p className="mt-1 text-xs text-[var(--color-ink-soft)]">
-            {result.voided ? "当前状态与版本已刷新；请重新核对后再执行。" : "刷新页面可看到最新任职与权限。"}
-          </p>
-        </div>
-      )}
+      {result && <ReceiptBlock result={result} />}
     </section>
   );
 }
