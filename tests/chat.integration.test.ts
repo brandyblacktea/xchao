@@ -1,5 +1,5 @@
 import { PGlite } from "@electric-sql/pglite";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +23,7 @@ import * as schema from "@/db/schema";
 import { loadDir, writeDir } from "@/engine-client/dir";
 import {
   ChatIdempotencyConflict,
+  ChatPendingError,
   ChatRoundLimitError,
   getOrCreateConversation,
   retryFailedReply,
@@ -140,6 +141,20 @@ function fakeAnswer(text: string) {
     fallback: false,
     providerName: "fake",
   };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+async function messagesOf(saveId: string) {
+  return db
+    .select()
+    .from(message)
+    .where(eq(message.saveId, saveId))
+    .orderBy(message.seq);
 }
 
 describe("会话归属与唯一性", () => {
@@ -405,5 +420,159 @@ describe("失败与重试", () => {
       key: a.characterId,
       messageId: first.send.replyMessageId,
     })).rejects.toThrow();
+  });
+});
+
+/**
+ * F09：生成准备/模型失败/进程中断都不能留下永久 pending。
+ *
+ * 复现的根因是 `hasRoute` 在 generateReply 的 try 之外：配置查询一抛错，
+ * 玩家消息与回复占位就永远停在 pending。这里同时钉住租约回收与
+ * attempt/token 的迟到写入保护。
+ */
+describe("F09：生成中断、租约与迟到尝试", () => {
+  it("配置读取失败：不留 pending，玩家原文保留，可单独重试回复", async () => {
+    const a = await makeSave("配置读失败");
+    state.hasRoute.mockRejectedValueOnce(new Error("配置查询瞬断"));
+
+    const out = await sendPlayerMessage({
+      saveId: a.id, userId: owner, key: a.characterId, text: "请回话", idempotencyKey: "cfg-fail",
+    });
+    expect(out.send.status).toBe("failed");
+    const rows = await messagesOf(a.id);
+    expect(rows).toHaveLength(2);
+    expect(rows.some((m) => m.status === "pending")).toBe(false);
+    expect(rows.find((m) => m.role === "player")!.body).toBe("请回话");
+    expect(rows.find((m) => m.role === "player")!.status).toBe("failed");
+    expect(rows.find((m) => m.role === "character")!.status).toBe("failed");
+
+    // 同一回复可以单独重试，不重新插入玩家消息。
+    state.runTask.mockResolvedValueOnce(fakeAnswer("臣在。"));
+    const retried = await retryFailedReply({
+      saveId: a.id, userId: owner, key: a.characterId, messageId: out.send.replyMessageId,
+    });
+    expect(retried.retry.status).toBe("done");
+    expect((await messagesOf(a.id))).toHaveLength(2);
+  });
+
+  it("模型失败：不留 pending，玩家原文与失败原因都在", async () => {
+    const a = await makeSave("模型失败无pending");
+    state.runTask.mockRejectedValueOnce(new ModelUnavailableError("模型不可用：测试故障"));
+    const out = await sendPlayerMessage({
+      saveId: a.id, userId: owner, key: a.characterId, text: "在吗", idempotencyKey: "model-fail",
+    });
+    expect(out.send.status).toBe("failed");
+    const rows = await messagesOf(a.id);
+    expect(rows.some((m) => m.status === "pending")).toBe(false);
+    expect(rows.find((m) => m.role === "player")!.body).toBe("在吗");
+    expect(rows.find((m) => m.role === "character")!.error).toContain("模型不可用");
+  });
+
+  it("过期 pending 被读取/重发时回收为 failed，玩家原文保留", async () => {
+    const a = await makeSave("过期pending");
+    const pending = deferred<ReturnType<typeof fakeAnswer>>();
+    const entered = deferred<void>();
+    state.runTask.mockImplementationOnce(() => { entered.resolve(); return pending.promise; });
+    const sending = sendPlayerMessage({
+      saveId: a.id, userId: owner, key: a.characterId, text: "断线前的话", idempotencyKey: "stale-1",
+    });
+    await entered.promise;
+
+    await db
+      .update(message)
+      .set({ leaseUntil: new Date(Date.now() - 1000) })
+      .where(and(eq(message.saveId, a.id), eq(message.status, "pending")));
+
+    const view = await getOrCreateConversation(a.id, owner, a.characterId);
+    expect(view!.messages.every((m) => m.status === "failed")).toBe(true);
+    expect(view!.messages.find((m) => m.role === "player")!.body).toBe("断线前的话");
+
+    // 同键重发不再报「处理中」，而是回放失败结果，提示去重试回复。
+    const replay = await sendPlayerMessage({
+      saveId: a.id, userId: owner, key: a.characterId, text: "断线前的话", idempotencyKey: "stale-1",
+    });
+    expect(replay.send.replayed).toBe(true);
+    expect(replay.send.status).toBe("failed");
+
+    // 旧请求晚到：token 相同但状态已不是 pending，条件收尾 0 行，不覆盖回收结果。
+    pending.resolve(fakeAnswer("迟到的旧回复"));
+    await sending;
+    const rows = await messagesOf(a.id);
+    expect(rows.find((m) => m.role === "character")!.body).toBe("");
+    expect(rows.every((m) => m.status === "failed")).toBe(true);
+  });
+
+  it("并发重试只允许一次调用模型", async () => {
+    const a = await makeSave("并发重试");
+    state.runTask.mockRejectedValueOnce(new ModelUnavailableError("首次失败"));
+    const first = await sendPlayerMessage({
+      saveId: a.id, userId: owner, key: a.characterId, text: "重试一次", idempotencyKey: "concurrent-1",
+    });
+    expect(first.send.status).toBe("failed");
+
+    const pending = deferred<ReturnType<typeof fakeAnswer>>();
+    const entered = deferred<void>();
+    state.runTask.mockImplementationOnce(() => { entered.resolve(); return pending.promise; });
+    const retryA = retryFailedReply({
+      saveId: a.id, userId: owner, key: a.characterId, messageId: first.send.replyMessageId,
+    });
+    await entered.promise;
+    await expect(retryFailedReply({
+      saveId: a.id, userId: owner, key: a.characterId, messageId: first.send.replyMessageId,
+    })).rejects.toBeInstanceOf(ChatPendingError);
+    expect(state.runTask).toHaveBeenCalledTimes(2); // 首次失败 + 唯一一次重试
+
+    pending.resolve(fakeAnswer("唯一回复"));
+    const done = await retryA;
+    expect(done.retry.status).toBe("done");
+    expect((await messagesOf(a.id)).find((m) => m.role === "character")!.body).toBe("唯一回复");
+  });
+
+  it("旧 attempt 晚到不覆盖新尝试", async () => {
+    const a = await makeSave("旧尝试晚到");
+    const oldAttempt = deferred<ReturnType<typeof fakeAnswer>>();
+    const newAttempt = deferred<ReturnType<typeof fakeAnswer>>();
+    const enteredOld = deferred<void>();
+    const enteredNew = deferred<void>();
+    state.runTask
+      .mockImplementationOnce(() => { enteredOld.resolve(); return oldAttempt.promise; })
+      .mockImplementationOnce(() => { enteredNew.resolve(); return newAttempt.promise; });
+
+    const sending = sendPlayerMessage({
+      saveId: a.id, userId: owner, key: a.characterId, text: "先说一句", idempotencyKey: "late-1",
+    });
+    await enteredOld.promise;
+    const [playerRow] = (await messagesOf(a.id)).filter((m) => m.role === "player");
+    const [replyRow] = (await messagesOf(a.id)).filter((m) => m.role === "character");
+
+    // 模拟第一次生成超时：只把租约改到过去，让 retry 的回收逻辑接管。
+    await db
+      .update(message)
+      .set({ leaseUntil: new Date(Date.now() - 1000) })
+      .where(and(eq(message.saveId, a.id), eq(message.status, "pending")));
+
+    const retry = retryFailedReply({
+      saveId: a.id, userId: owner, key: a.characterId, messageId: replyRow!.id,
+    });
+    await enteredNew.promise;
+
+    // 旧请求先返回：token/attempt 已不是当前持有者，不能写回。
+    oldAttempt.resolve(fakeAnswer("旧回复"));
+    const oldResult = await sending;
+    expect(oldResult.send.status).toBe("failed");
+
+    // 新请求返回：只有它能把回复改成 done。
+    newAttempt.resolve(fakeAnswer("新回复"));
+    const newResult = await retry;
+    expect(newResult.retry.status).toBe("done");
+
+    const rows = await messagesOf(a.id);
+    const finalReply = rows.find((m) => m.id === replyRow!.id)!;
+    const finalPlayer = rows.find((m) => m.id === playerRow!.id)!;
+    expect(finalReply.body).toBe("新回复");
+    expect(finalReply.status).toBe("done");
+    expect(finalPlayer.status).toBe("done");
+    expect(finalReply.generationAttempt).toBe(2);
+    expect(finalReply.generationToken).not.toBe(replyRow!.generationToken);
   });
 });

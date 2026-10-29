@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, lt, or, sql } from "drizzle-orm";
 
 import { getDb, type Db } from "@/db";
 import { conversation, message, npcCard } from "@/db/schema";
@@ -38,6 +38,22 @@ import {
  */
 
 export const SETTINGS_PATH = "/settings/llm";
+
+/**
+ * 一次生成持有的租约时长。
+ *
+ * 超过租约仍是 pending，说明进程中断/请求丢失；下一次读取、发送或重试会把它
+ * 回收为 failed（保留玩家原文），而不是永久「处理中」。租约只用于回收，
+ * 真正的并发互斥仍是 token + attempt 的条件更新。
+ */
+export const GENERATION_LEASE_MS = 5 * 60 * 1000;
+
+/** 生成中断的统一失败文案；玩家原文不删。 */
+export const STALE_GENERATION_ERROR = "生成中断，可重试；玩家原文已保留";
+
+function leaseFromNow(now = Date.now()): Date {
+  return new Date(now + GENERATION_LEASE_MS);
+}
 
 export interface ChatDeps {
   runTask: typeof realRunTask;
@@ -189,6 +205,32 @@ type ConversationRow = typeof conversation.$inferSelect;
 type MessageRow = typeof message.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
+/**
+ * 回收过期 pending（进程中断、请求丢失）。
+ *
+ * 只按存档 + 用户过滤，跨用户/跨存档不会互相回收。玩家消息已写入 body，
+ * 这里只改状态与 error，**不删原文**。
+ */
+export async function recoverStaleGenerations(
+  saveId: string,
+  userId: string,
+  now: Date = new Date(),
+): Promise<number> {
+  const rows = await getDb()
+    .update(message)
+    .set({ status: "failed", error: STALE_GENERATION_ERROR, updatedAt: sql`now()` })
+    .where(
+      and(
+        eq(message.saveId, saveId),
+        eq(message.userId, userId),
+        eq(message.status, "pending"),
+        or(isNull(message.leaseUntil), lt(message.leaseUntil, now)),
+      ),
+    )
+    .returning();
+  return rows.length;
+}
+
 /** 从现有组织读取／权限派生得到聊天所需的身份资料。 */
 export async function loadChatCharacter(
   saveId: string,
@@ -339,6 +381,9 @@ export async function loadConversationView(
     .limit(1);
   if (!conv) return null;
 
+  // 页面/接口每次读取先回收过期 pending；否则进程中断会永久显示「处理中」。
+  await recoverStaleGenerations(conv.saveId, userId);
+
   const messages = await db
     .select()
     .from(message)
@@ -383,9 +428,13 @@ export async function sendPlayerMessage(
   const text = normalizeChatText(input.text);
   if (!text) throw new ChatError("消息不能为空，且不超过 4000 字", 2, 400);
 
+  // 同键重试/刷新时，先把过期 pending 标失败；活跃的 pending 仍由下面的 409 拦住。
+  await recoverStaleGenerations(input.saveId, input.userId);
   const fingerprint = chatFingerprint(text);
   const conv = await ensureDirectConversation(profile);
   const db = getDb();
+  const generationToken = randomUUID();
+  const generationLease = leaseFromNow();
 
   const prepared = await db.transaction(async (tx) => {
     const [row] = await tx
@@ -476,6 +525,9 @@ export async function sendPlayerMessage(
         idempotencyKey: input.idempotencyKey,
         requestFingerprint: fingerprint,
         status: "pending",
+        generationAttempt: 1,
+        generationToken,
+        leaseUntil: generationLease,
       })
       .returning();
     const [reply] = await tx
@@ -493,6 +545,9 @@ export async function sendPlayerMessage(
         idempotencyKey: `reply:${input.idempotencyKey}`,
         requestFingerprint: null,
         status: "pending",
+        generationAttempt: 1,
+        generationToken,
+        leaseUntil: generationLease,
       })
       .returning();
     if (!player || !reply) throw new ChatError("消息写入失败");
@@ -534,64 +589,32 @@ export async function sendPlayerMessage(
 
   const generation = await generateReply(profile, prepared.history, deps);
 
-  await db.transaction(async (tx) => {
-    if (generation.ok) {
-      await tx
-        .update(message)
-        .set({ body: generation.text, status: "done", error: null, updatedAt: sql`now()` })
-        .where(
-          and(
-            eq(message.id, reply.id),
-            eq(message.userId, input.userId),
-            eq(message.saveId, input.saveId),
-          ),
-        );
-      await tx
-        .update(message)
-        .set({ status: "done", error: null, updatedAt: sql`now()` })
-        .where(
-          and(
-            eq(message.id, prepared.player.id),
-            eq(message.userId, input.userId),
-            eq(message.saveId, input.saveId),
-          ),
-        );
-    } else {
-      await tx
-        .update(message)
-        .set({ body: "", status: "failed", error: generation.error, updatedAt: sql`now()` })
-        .where(
-          and(
-            eq(message.id, reply.id),
-            eq(message.userId, input.userId),
-            eq(message.saveId, input.saveId),
-          ),
-        );
-      await tx
-        .update(message)
-        .set({ status: "failed", error: generation.error, updatedAt: sql`now()` })
-        .where(
-          and(
-            eq(message.id, prepared.player.id),
-            eq(message.userId, input.userId),
-            eq(message.saveId, input.saveId),
-          ),
-        );
-    }
+  const finalized = await finalizeGeneration({
+    replyId: reply.id,
+    playerId: prepared.player.id,
+    userId: input.userId,
+    saveId: input.saveId,
+    token: generationToken,
+    attempt: 1,
+    generation,
   });
 
   const view = await loadConversationView(prepared.row.id, input.userId, deps, profile);
   if (!view) throw new ChatNotFoundError("会话不存在");
+  const currentReply = view.messages.find((m) => m.id === reply.id);
+  const status = finalized
+    ? generation.ok ? "done" as const : "failed" as const
+    : currentReply?.status === "done" ? "done" as const : "failed" as const;
   return {
     ...view,
     send: {
       playerMessageId: prepared.player.id,
       replyMessageId: reply.id,
-      status: generation.ok ? "done" : "failed",
+      status,
       replayed: false,
       modelConfigured: generation.modelConfigured,
-      error: generation.ok ? null : generation.error,
-      notice: generation.ok ? null : generation.notice,
+      error: status === "done" ? null : (currentReply?.error ?? generation.error),
+      notice: status === "done" ? null : generation.notice,
       settingsPath: SETTINGS_PATH,
     },
   };
@@ -614,6 +637,7 @@ export async function retryFailedReply(
 ): Promise<ChatRetryResult> {
   const profile = await loadChatCharacter(input.saveId, input.userId, input.key);
   if (!profile) throw new ChatNotFoundError("找不到该人物");
+  await recoverStaleGenerations(input.saveId, input.userId);
   const conv = await ensureDirectConversation(profile);
   const db = getDb();
 
@@ -651,9 +675,19 @@ export async function retryFailedReply(
       return { row, reply, player: null as MessageRow | null, history: [] as MessageRow[], already: true };
     }
 
+    const generationToken = randomUUID();
+    const generationAttempt = reply.generationAttempt + 1;
+    const generationLease = leaseFromNow();
     const [next] = await tx
       .update(message)
-      .set({ status: "pending", error: null, updatedAt: sql`now()` })
+      .set({
+        status: "pending",
+        error: null,
+        generationAttempt,
+        generationToken,
+        leaseUntil: generationLease,
+        updatedAt: sql`now()`,
+      })
       .where(and(eq(message.id, reply.id), eq(message.status, "failed")))
       .returning();
     if (!next) throw new ChatPendingError();
@@ -673,8 +707,21 @@ export async function retryFailedReply(
     if (player) {
       await tx
         .update(message)
-        .set({ status: "pending", error: null, updatedAt: sql`now()` })
-        .where(eq(message.id, player.id));
+        .set({
+          status: "pending",
+          error: null,
+          generationAttempt,
+          generationToken,
+          leaseUntil: generationLease,
+          updatedAt: sql`now()`,
+        })
+        .where(
+          and(
+            eq(message.id, player.id),
+            eq(message.userId, input.userId),
+            eq(message.saveId, input.saveId),
+          ),
+        );
     }
 
     const history = await loadHistory(tx, row.id, input.userId, reply.seq);
@@ -699,49 +746,30 @@ export async function retryFailedReply(
 
   const generation = await generateReply(profile, claimed.history, deps);
 
-  await db.transaction(async (tx) => {
-    await tx
-      .update(message)
-      .set(
-        generation.ok
-          ? { body: generation.text, status: "done", error: null, updatedAt: sql`now()` }
-          : { body: "", status: "failed", error: generation.error, updatedAt: sql`now()` },
-      )
-      .where(
-        and(
-          eq(message.id, claimed.reply.id),
-          eq(message.userId, input.userId),
-          eq(message.saveId, input.saveId),
-        ),
-      );
-    if (claimed.player) {
-      await tx
-        .update(message)
-        .set(
-          generation.ok
-            ? { status: "done", error: null, updatedAt: sql`now()` }
-            : { status: "failed", error: generation.error, updatedAt: sql`now()` },
-        )
-        .where(
-          and(
-            eq(message.id, claimed.player.id),
-            eq(message.userId, input.userId),
-            eq(message.saveId, input.saveId),
-          ),
-        );
-    }
+  const finalized = await finalizeGeneration({
+    replyId: claimed.reply.id,
+    playerId: claimed.player?.id ?? null,
+    userId: input.userId,
+    saveId: input.saveId,
+    token: claimed.reply.generationToken ?? "",
+    attempt: claimed.reply.generationAttempt,
+    generation,
   });
 
   const view = await loadConversationView(claimed.row.id, input.userId, deps, profile);
   if (!view) throw new ChatNotFoundError("会话不存在");
+  const currentReply = view.messages.find((m) => m.id === claimed.reply.id);
+  const status = finalized
+    ? generation.ok ? "done" as const : "failed" as const
+    : currentReply?.status === "done" ? "done" as const : "failed" as const;
   return {
     ...view,
     retry: {
       replyMessageId: claimed.reply.id,
-      status: generation.ok ? "done" : "failed",
+      status,
       modelConfigured: generation.modelConfigured,
-      error: generation.ok ? null : generation.error,
-      notice: generation.ok ? null : generation.notice,
+      error: status === "done" ? null : (currentReply?.error ?? generation.error),
+      notice: status === "done" ? null : generation.notice,
       settingsPath: SETTINGS_PATH,
     },
   };
@@ -797,6 +825,63 @@ export async function startNewSummon(
   const view = await loadConversationView(updated.id, input.userId, deps, profile);
   if (!view) throw new ChatNotFoundError("会话不存在");
   return view;
+}
+
+/**
+ * 用 token + attempt 条件收尾。旧 attempt 晚到时条件不成立（0 行），
+ * 既不覆盖新回复，也不把玩家消息标成旧结果。
+ */
+async function finalizeGeneration(input: {
+  replyId: string;
+  playerId: string | null;
+  userId: string;
+  saveId: string;
+  token: string;
+  attempt: number;
+  generation: Generation;
+}): Promise<boolean> {
+  if (!input.token) return false;
+  const db = getDb();
+  return db.transaction(async (tx) => {
+    const replyPatch = input.generation.ok
+      ? { body: input.generation.text, status: "done" as const, error: null }
+      : { body: "", status: "failed" as const, error: input.generation.error };
+    const [reply] = await tx
+      .update(message)
+      .set({ ...replyPatch, updatedAt: sql`now()` })
+      .where(
+        and(
+          eq(message.id, input.replyId),
+          eq(message.userId, input.userId),
+          eq(message.saveId, input.saveId),
+          eq(message.status, "pending"),
+          eq(message.generationToken, input.token),
+          eq(message.generationAttempt, input.attempt),
+        ),
+      )
+      .returning();
+    if (!reply) return false;
+
+    if (input.playerId) {
+      const playerPatch = input.generation.ok
+        ? { status: "done" as const, error: null }
+        : { status: "failed" as const, error: input.generation.error };
+      await tx
+        .update(message)
+        .set({ ...playerPatch, updatedAt: sql`now()` })
+        .where(
+          and(
+            eq(message.id, input.playerId),
+            eq(message.userId, input.userId),
+            eq(message.saveId, input.saveId),
+            eq(message.status, "pending"),
+            eq(message.generationToken, input.token),
+            eq(message.generationAttempt, input.attempt),
+          ),
+        );
+    }
+    return true;
+  });
 }
 
 // ── 内部：视图、历史与生成 ─────────────────────────────────────
@@ -935,17 +1020,7 @@ async function generateReply(
   historyRows: MessageRow[],
   deps: ChatDeps,
 ): Promise<Generation> {
-  const configured = await deps.hasRoute("npc_chat");
-  if (!configured) {
-    return {
-      ok: false,
-      text: null,
-      modelConfigured: false,
-      error: "未配置「角色对话」模型",
-      notice: `未配置「角色对话」模型：玩家消息已保留为草稿。请到 ${SETTINGS_PATH} 为 npc_chat 选择主模型或备用模型。`,
-    };
-  }
-
+  let modelConfigured = false;
   const history: NpcChatHistoryItem[] = historyRows.map((row) => ({
     role: row.role === "character" ? "character" : "player",
     body: row.body,
@@ -953,6 +1028,18 @@ async function generateReply(
   }));
 
   try {
+    // 配置读取也必须在 try 内：它抛错时同样要把回复标 failed，不能留下 pending。
+    modelConfigured = await deps.hasRoute("npc_chat");
+    if (!modelConfigured) {
+      return {
+        ok: false,
+        text: null,
+        modelConfigured: false,
+        error: "未配置「角色对话」模型",
+        notice: `未配置「角色对话」模型：玩家消息已保留为草稿。请到 ${SETTINGS_PATH} 为 npc_chat 选择主模型或备用模型。`,
+      };
+    }
+
     const persona = await loadPersona(getDb(), profile.saveId, profile.name);
     const ctx: NpcChatContext = {
       persona,
@@ -982,7 +1069,7 @@ async function generateReply(
         notice: `角色回复为空：玩家消息已保留。请检查 ${SETTINGS_PATH} 的模型配置后重试这条回复。`,
       };
     }
-    return { ok: true, text, modelConfigured: true, error: null, notice: null };
+    return { ok: true, text, modelConfigured, error: null, notice: null };
   } catch (error) {
     const detail = error instanceof ModelUnavailableError
       ? error.message
@@ -992,7 +1079,7 @@ async function generateReply(
     return {
       ok: false,
       text: null,
-      modelConfigured: true,
+      modelConfigured,
       error: detail,
       notice: `角色回复生成失败：玩家消息已保留。请检查 ${SETTINGS_PATH} 的模型配置后重试这条回复。`,
     };

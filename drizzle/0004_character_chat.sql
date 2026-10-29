@@ -30,13 +30,17 @@ CREATE TABLE "message" (
 	"request_fingerprint" text,
 	"status" text DEFAULT 'pending' NOT NULL,
 	"error" text,
+	"generation_attempt" integer DEFAULT 0 NOT NULL,
+	"generation_token" text,
+	"lease_until" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "message_conversation_seq_key" UNIQUE("conversation_id","seq"),
 	CONSTRAINT "message_role_check" CHECK ("message"."role" in ('player','character')),
 	CONSTRAINT "message_status_check" CHECK ("message"."status" in ('pending','done','failed')),
 	CONSTRAINT "message_seq_check" CHECK ("message"."seq" >= 1),
-	CONSTRAINT "message_summon_check" CHECK ("message"."summon_no" >= 1 and "message"."round_no" >= 1)
+	CONSTRAINT "message_summon_check" CHECK ("message"."summon_no" >= 1 and "message"."round_no" >= 1),
+	CONSTRAINT "message_generation_attempt_check" CHECK ("message"."generation_attempt" >= 0)
 );
 --> statement-breakpoint
 ALTER TABLE "conversation" ADD CONSTRAINT "conversation_user_id_app_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."app_user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
