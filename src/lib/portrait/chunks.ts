@@ -1,77 +1,68 @@
 /**
- * 归档导入的分片协议（审阅 R17-1）。
+ * 归档分片导入协议（审阅 R17-1 / R17-4）。
  *
- * ## 问题
+ * ## 为什么必须分片
  *
- * 归档是「world 原始字节 + 全部立绘字节」的**单个 JSON**。两张合法立绘
- * （各约 1.6 MB，都低于单张 3 MB 上限）导出的归档就有约 4.3 MB，超过导入入口
- * 4 MB 的上限 → HTTP 400。图库再大时，**导出响应**本身也会撞平台上限。
- *
- * 这不是「上限调大点」能解决的：平台（Vercel Functions）的请求/响应体上限是硬的
- * （4.5 MB）。加图只会更大，所以必须改传输方式，而不是改数字。
+ * 归档是「world 原始字节 + 全部立绘字节」的单个 JSON。两张合法立绘
+ * （各约 1.6 MB，都低于单张上限）就有 4.3 MB，超过导入入口 4 MB —— 而平台
+ * （Vercel Functions）的请求体上限 4.5 MB 是硬的。加图只会更大，所以必须改
+ * 传输方式，而不是改数字。
  *
  * ## 协议
  *
- * 分三步，每步都远小于平台上限：
+ * 1. `begin` 建批次，记录 totalChunks / totalBytes / archiveSha256 / 每片 hash；
+ * 2. `chunk` 按 index 上传，服务端逐片校验 hash、追加 payload；
+ * 3. `commit` 在**一个事务**里锁批次、校验整包、正式建档、写完成回执；
+ * 4. `cancel` 放弃；`status` 查询进度。
  *
- * 1. `POST /api/saves/import` `{ phase: "begin", totalChunks, name }`
- *    → `{ importId }`（在 `import_batch` 建一行空壳）
- * 2. `POST /api/saves/import` `multipart`：`phase=chunk`、`importId`、`index`、`file`
- *    → `{ received: n, totalChunks }`（第 `index` 片追加到 payload）
- * 3. `POST /api/saves/import` `{ phase: "commit", importId }`
- *    → 与一次性导入相同的回执（`id`/`turn`/`portraits`/`unmapped`）
+ * ## 一次性边界（R17-4）
  *
- * ## 为什么分片能保证「完整恢复」
- *
- * 分片拼回的**就是原始归档字节**——不重打包、不重新序列化。所以：
- * - world 的 sha256 与导出时逐字节一致（既有契约没破）；
- * - 立绘字节、标签、人物关联、当前选择都走**同一条** `importArchive` 路径，
- *   与一次性导入的结果完全相同。
- *
- * 换句话说：分片只改「怎么传」，不改「传的是什么」。
- *
- * ## 顺序与完整性
- *
- * - 分片**必须按 index 顺序**到达。乱序会让 `payload` 拼错——那比拒绝更坏
- *   （拼错的字节仍然「能解析」，只是内容已经不是原文）。所以：
- *   - `index` 必须等于「已收到的片数」（严格顺序，缺一片就等，插不进乱序）；
- *   - 重复片被明确拒绝，不当成幂等。
- * - `commit` 时校验片数齐全，否则拒绝并保留已收分片（可以继续传）。
- * - 暂存有 TTL（`IMPORT_BATCH_TTL_MS`），过期行在下次 `begin` 时清掉，
- *   避免半截归档永久占库。
+ * `commit` 的事务同时持有批次行锁和正式建档。两个并发 commit 只有一个能进入
+ * 建档分支；另一个等锁后看到 `status='committed'`，直接返回同一 `result`。
+ * 成功后**不删除批次行**：payload 清空，但 `result` 与 `committed_save_id`
+ * 保留，所以响应丢失后的重试不会建出第二档。清理失败也只影响存储，不影响回执。
  */
 
 import { and, eq, lt, sql } from "drizzle-orm";
 
 import { getDb, type Db } from "@/db";
 import { importBatch } from "@/db/schema";
+import { sha256, type Tx } from "@/engine-client/dir";
+import { importBytesInTx, type ImportBytesResult } from "@/lib/portrait/import";
 
-/** 单片大小上限（字节）。取 2 MB：base64 后约 2.7 MB，加 multipart 开销仍远低于 4.5 MB。 */
+/** 单片大小上限（字节）。取 2 MB：multipart 原始 bytes + 边界仍远低于 4.5 MB。 */
 export const MAX_CHUNK_BYTES = 2 * 1024 * 1024;
 
-/** 一次导入的总分片数上限。防止有人用海量空片把库塞满。 */
+/** 一次导入的总分片数上限。 */
 export const MAX_CHUNKS = 128;
 
-/**
- * 暂存行的存活时长。超时未 commit 的批次在下次 `begin` 时清掉。
- *
- * 为什么不更短：玩家可能分几次传（网络中断后继续）。一小时足够一个人把
- * 十几片传完，又不会让废弃的批次长期占着库。
- */
+/** 服务端单归档预算；超过明确拒绝，不把函数内存打爆。 */
+export const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+
+/** 暂存行存活时长；超时未 commit 的批次在下次 begin 时清掉。 */
 export const IMPORT_BATCH_TTL_MS = 60 * 60 * 1000;
 
 export class ChunkError extends Error {
   readonly code: number;
-  constructor(message: string, code = 2) {
+  readonly httpStatus: number;
+  constructor(message: string, code = 2, httpStatus?: number) {
     super(message);
     this.name = "ChunkError";
     this.code = code;
+    this.httpStatus = httpStatus ?? (code === 404 ? 404 : code === 410 ? 410 : code === 409 ? 409 : 400);
   }
+}
+
+export interface BeginOptions {
+  totalBytes?: number | null;
+  archiveSha256?: string | null;
+  chunkHashes?: string[] | null;
 }
 
 export interface BeginResult {
   importId: string;
   totalChunks: number;
+  status: "open";
 }
 
 /** 开一个分片批次。 */
@@ -79,58 +70,134 @@ export async function beginImport(
   userId: string,
   totalChunks: number,
   name: string | null,
+  options: BeginOptions = {},
   db: Db = getDb(),
 ): Promise<BeginResult> {
   if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_CHUNKS) {
     throw new ChunkError(`分片数须为 1–${MAX_CHUNKS} 的整数`);
   }
-  // 顺手清过期批次（不额外开定时任务：这条请求本来就要写库）
+  if (options.totalBytes != null) {
+    if (!Number.isInteger(options.totalBytes) || options.totalBytes < 0 || options.totalBytes > MAX_ARCHIVE_BYTES) {
+      throw new ChunkError(`归档总长须为 0–${MAX_ARCHIVE_BYTES} 的整数`);
+    }
+  }
+  if (options.archiveSha256 != null && !/^[0-9a-f]{64}$/i.test(options.archiveSha256)) {
+    throw new ChunkError("archiveSha256 须为 64 位十六进制");
+  }
+  if (options.chunkHashes != null) {
+    if (options.chunkHashes.length !== totalChunks) throw new ChunkError("chunkHashes 数量须等于 totalChunks");
+    for (const h of options.chunkHashes) {
+      if (!/^[0-9a-f]{64}$/i.test(h)) throw new ChunkError("chunkHashes 里有非法 sha256");
+    }
+  }
+
+  // 顺手清过期未完成批次（不额外开定时任务：这条请求本来就要写库）。
   await db
     .delete(importBatch)
     .where(and(
       eq(importBatch.userId, userId),
       lt(importBatch.updatedAt, new Date(Date.now() - IMPORT_BATCH_TTL_MS)),
+      sql`${importBatch.status} <> 'committed'`,
     ));
 
   const [row] = await db
     .insert(importBatch)
-    .values({ userId, totalChunks, payload: Buffer.alloc(0), received: [], name })
+    .values({
+      userId,
+      totalChunks,
+      payload: Buffer.alloc(0),
+      received: [],
+      name,
+      status: "open",
+      totalBytes: options.totalBytes ?? null,
+      archiveSha256: options.archiveSha256 ?? null,
+      chunkHashes: options.chunkHashes ?? [],
+    })
     .returning();
   if (!row) throw new ChunkError("建立分片批次失败", 1);
-  return { importId: row.id, totalChunks };
+  return { importId: row.id, totalChunks, status: "open" };
+}
+
+interface BatchRow {
+  id: string;
+  userId: string;
+  name: string | null;
+  status: string;
+  totalChunks: number;
+  totalBytes: number | null;
+  archiveSha256: string | null;
+  payload: Buffer;
+  received: number[];
+  chunkHashes: string[];
+  result: ImportBytesResult | null;
+}
+
+async function lockBatch(tx: Tx, userId: string, importId: string): Promise<BatchRow> {
+  const [row] = await tx
+    .select()
+    .from(importBatch)
+    .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)))
+    .for("update")
+    .limit(1);
+  if (!row) throw new ChunkError("分片批次不存在（可能已过期）", 404);
+  return {
+    id: row.id,
+    userId: row.userId,
+    name: row.name,
+    status: row.status,
+    totalChunks: row.totalChunks,
+    totalBytes: row.totalBytes,
+    archiveSha256: row.archiveSha256,
+    payload: Buffer.from(row.payload),
+    received: (row.received as number[] | null) ?? [],
+    chunkHashes: (row.chunkHashes as string[] | null) ?? [],
+    result: (row.result as ImportBytesResult | null) ?? null,
+  };
 }
 
 /**
  * 收一片。
  *
- * **严格按序**：`index` 必须等于已收到的片数。乱序会让 payload 拼错，
- * 而拼错的归档仍然「能解析」——那种错误比直接拒绝难查得多。
+ * **严格按序**：`index` 必须等于已收到的片数。乱序会让 payload 拼错，而拼错的
+ * 归档仍然「能解析」——那种错误比直接拒绝难查得多。
+ *
+ * **同片重试幂等**：已收到同一 index 且 sha256 相同 → 返回成功，不重复追加。
+ * 这样「服务端已写入、客户端没收到响应」的重传不会失败。
  */
 export async function appendChunk(
   userId: string,
   importId: string,
   index: number,
   bytes: Buffer,
+  declaredSha256?: string | null,
   db: Db = getDb(),
-): Promise<{ received: number; totalChunks: number }> {
+): Promise<{ received: number; totalChunks: number; replayed: boolean }> {
   if (bytes.length === 0) throw new ChunkError("分片是空的");
   if (bytes.length > MAX_CHUNK_BYTES) {
     throw new ChunkError(`单片太大（${(bytes.length / 1024 / 1024).toFixed(1)} MB，上限 ${MAX_CHUNK_BYTES / 1024 / 1024} MB）`);
   }
+  const actual = sha256(bytes);
+  if (declaredSha256 && declaredSha256.toLowerCase() !== actual) {
+    throw new ChunkError("分片 sha256 与服务端计算不符，拒绝写入");
+  }
 
   return db.transaction(async (tx) => {
-    // 行锁：并发传同一 index 时，第二个会等第一个提交后再判，从而看到 updated received
-    const [row] = await tx
-      .select()
-      .from(importBatch)
-      .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)))
-      .for("update")
-      .limit(1);
-    if (!row) throw new ChunkError("分片批次不存在（可能已过期）", 404);
+    const row = await lockBatch(tx, userId, importId);
+    if (row.status === "committed") throw new ChunkError("批次已提交，不能再收片", 409);
+    if (row.status === "cancelled" || row.status === "expired") {
+      throw new ChunkError("批次已取消或过期", 410);
+    }
+    if (row.status !== "open" && row.status !== "ready") {
+      throw new ChunkError(`批次状态 ${row.status} 不能收片`, 409);
+    }
 
-    const received = (row.received as number[] | null) ?? [];
+    const received = [...row.received];
     if (received.includes(index)) {
-      throw new ChunkError(`第 ${index} 片已经收过了；重复上传不当作幂等（可能传错批）`);
+      const oldHash = row.chunkHashes[index];
+      if (oldHash && oldHash === actual) {
+        return { received: received.length, totalChunks: row.totalChunks, replayed: true };
+      }
+      throw new ChunkError(`第 ${index} 片已经收过了，但 hash 不同；重复上传不当作新片`, 409);
     }
     if (index !== received.length) {
       throw new ChunkError(`分片须按序上传：期望第 ${received.length} 片，收到第 ${index} 片`);
@@ -138,49 +205,152 @@ export async function appendChunk(
     if (received.length >= row.totalChunks) {
       throw new ChunkError(`这个批次已收满 ${row.totalChunks} 片，请直接 commit`);
     }
+    if (row.payload.length + bytes.length > MAX_ARCHIVE_BYTES) {
+      throw new ChunkError(`归档超过服务端预算 ${MAX_ARCHIVE_BYTES} 字节，拒绝继续追加`, 413, 413);
+    }
 
+    const chunkHashes = [...row.chunkHashes];
+    chunkHashes[index] = actual;
+    const nextReceived = [...received, index];
     await tx
       .update(importBatch)
       .set({
-        // 追加：分片边界由 index 决定，所以「按到达顺序拼接」就是正确顺序
         payload: sql`${importBatch.payload} || ${bytes}`,
-        received: [...received, index],
+        received: nextReceived,
+        chunkHashes,
+        status: nextReceived.length === row.totalChunks ? "ready" : "open",
         updatedAt: sql`now()`,
       })
       .where(eq(importBatch.id, importId));
 
-    return { received: received.length + 1, totalChunks: row.totalChunks };
+    return {
+      received: nextReceived.length,
+      totalChunks: row.totalChunks,
+      replayed: false,
+    };
   });
 }
 
-/** 取回已经拼好的完整字节；`commit` 前校验片数齐全。 */
-export async function assembleImport(
+export interface ImportStatus {
+  status: "open" | "ready" | "committed" | "cancelled" | "expired";
+  received: number[];
+  totalChunks: number;
+  committed?: ImportBytesResult;
+}
+
+/** 查询批次状态（客户端重连先查这个，再决定续传/重试 commit）。 */
+export async function getImportStatus(
   userId: string,
   importId: string,
   db: Db = getDb(),
-): Promise<{ bytes: Buffer; name: string | null }> {
+): Promise<ImportStatus> {
   const [row] = await db
     .select()
     .from(importBatch)
     .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)))
-    .for("update")
     .limit(1);
   if (!row) throw new ChunkError("分片批次不存在（可能已过期）", 404);
-
-  const received = (row.received as number[] | null) ?? [];
-  if (received.length !== row.totalChunks) {
-    throw new ChunkError(
-      `分片不齐（已收 ${received.length}/${row.totalChunks} 片），请继续上传缺片后再 commit`,
-    );
-  }
-  return { bytes: Buffer.from(row.payload), name: row.name };
+  const status = row.status as ImportStatus["status"];
+  return {
+    status,
+    received: (row.received as number[] | null) ?? [],
+    totalChunks: row.totalChunks,
+    ...(status === "committed" && row.result ? { committed: row.result as ImportBytesResult } : {}),
+  };
 }
 
-/** 导入成功后清掉暂存行。 */
+/**
+ * 提交：**单事务一次性边界**。
+ *
+ * 锁批次 → 校验 → 建档/写媒体/写立绘 → 写 committed 回执；全部在同一个 tx。
+ * 成功后 payload 清空、行保留，所以重试返回同一结果。
+ */
+export async function commitImport(
+  userId: string,
+  importId: string,
+  rulesVersion: string,
+  db: Db = getDb(),
+): Promise<ImportBytesResult & { replayed: boolean }> {
+  return db.transaction(async (tx) => {
+    const row = await lockBatch(tx, userId, importId);
+
+    if (row.status === "committed") {
+      if (!row.result) throw new ChunkError("批次已提交但缺少持久回执，拒绝重复建档", 1);
+      return { ...row.result, replayed: true };
+    }
+    if (row.status === "cancelled") throw new ChunkError("批次已取消", 410);
+    if (row.status === "expired") throw new ChunkError("批次已过期", 410);
+
+    const received = row.received;
+    if (received.length !== row.totalChunks || received.some((v, i) => v !== i)) {
+      throw new ChunkError(
+        `分片不齐（已收 ${received.length}/${row.totalChunks} 片），请继续上传缺片后再 commit`,
+      );
+    }
+    const bytes = row.payload;
+    if (bytes.length > MAX_ARCHIVE_BYTES) {
+      throw new ChunkError(`归档超过服务端预算 ${MAX_ARCHIVE_BYTES} 字节`, 413, 413);
+    }
+    if (row.totalBytes != null && bytes.length !== row.totalBytes) {
+      throw new ChunkError(`整包长度不符：声明 ${row.totalBytes}，实际 ${bytes.length}`);
+    }
+    if (row.archiveSha256 && sha256(bytes) !== row.archiveSha256) {
+      throw new ChunkError("整包 sha256 与清单不符，拒绝建档");
+    }
+
+    const imported = await importBytesInTx(tx, {
+      userId,
+      name: row.name ?? "导入档",
+      bytes,
+      rulesVersion,
+    });
+
+    await tx
+      .update(importBatch)
+      .set({
+        status: "committed",
+        result: imported,
+        committedSaveId: imported.id,
+        archiveSha256: row.archiveSha256 ?? sha256(bytes),
+        payload: Buffer.alloc(0),
+        committedAt: new Date(),
+        lastError: null,
+        updatedAt: sql`now()`,
+      })
+      .where(eq(importBatch.id, importId));
+
+    return { ...imported, replayed: false };
+  });
+}
+
+/** 取消未提交批次；已提交的批次不取消，返回原回执。 */
+export async function cancelImport(
+  userId: string,
+  importId: string,
+  db: Db = getDb(),
+): Promise<{ status: "cancelled" | "committed"; result?: ImportBytesResult }> {
+  return db.transaction(async (tx) => {
+    const row = await lockBatch(tx, userId, importId);
+    if (row.status === "committed") {
+      return { status: "committed" as const, ...(row.result ? { result: row.result } : {}) };
+    }
+    await tx
+      .update(importBatch)
+      .set({ status: "cancelled", payload: Buffer.alloc(0), updatedAt: sql`now()` })
+      .where(eq(importBatch.id, importId));
+    return { status: "cancelled" as const };
+  });
+}
+
+/** 清理一个未提交批次（不影响 committed 回执）。 */
 export async function dropImport(userId: string, importId: string, db: Db = getDb()): Promise<void> {
   await db
     .delete(importBatch)
-    .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)));
+    .where(and(
+      eq(importBatch.id, importId),
+      eq(importBatch.userId, userId),
+      sql`${importBatch.status} <> 'committed'`,
+    ));
 }
 
 /** 客户端用：把一份归档切成若干片（与服务端的片上限定一致）。 */

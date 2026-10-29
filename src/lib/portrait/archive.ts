@@ -35,7 +35,7 @@
 
 import { and, eq, inArray } from "drizzle-orm";
 
-import { getDb } from "@/db";
+import { getDb, type Db } from "@/db";
 import { portrait, save, saveFile } from "@/db/schema";
 import { loadDir, sha256, writeDir, type Tx } from "@/engine-client/dir";
 import { readOrgExt, type OrgExt } from "@/lib/org/schema";
@@ -47,6 +47,8 @@ export const ARCHIVE_FORMAT = "archive-v1";
 const MEDIA_PREFIX = "portraits/";
 
 export interface ArchivePortrait {
+  /** 源行 id；导入时用来重绑 duplicate_of */
+  id?: string;
   /** 归档时的人物键（可能是旧档的稳定 ID 或姓名） */
   key: string;
   /** 归档时的人物名——导入时用它重新绑定到新档的稳定 ID */
@@ -58,6 +60,13 @@ export interface ArchivePortrait {
   height: number;
   selected: boolean;
   source: string;
+  /** active / duplicate；旧归档没有这个字段时按 active 处理 */
+  status?: "active" | "duplicate";
+  /** 重复行指向的源行 id（归档内 id） */
+  duplicateOf?: string | null;
+  duplicateReason?: string | null;
+  /** 图片字节 sha256，导入时逐张校验 */
+  sha256?: string;
   /** 在 `files` 里的路径 */
   file: string;
 }
@@ -76,6 +85,8 @@ export interface Archive {
   worldBytes: string;
   portraits: ArchivePortrait[];
   files: Record<string, string>; // base64
+  /** 导出时发现但未写入归档的坏引用；不静默假装完整 */
+  warnings?: string[];
 }
 
 /** 判断一段字节是不是完整归档（否则按旧 JSON 存档处理）。 */
@@ -90,8 +101,12 @@ export function isArchive(parsed: unknown): parsed is Archive {
  *
  * 只读，不改库。媒体从 `save_file` 取（与引擎目录同一份），所以导出的是**真实字节**。
  */
-export async function exportArchive(saveId: string, userId: string): Promise<Archive> {
-  const db = getDb();
+export async function exportArchive(
+  saveId: string,
+  userId: string,
+  db: Db | Tx = getDb(),
+): Promise<Archive> {
+  void userId;
   const dir = await loadDir(db, saveId);
   const rawWorld = dir["world.json"];
   if (!rawWorld) throw new Error("该存档还没有 world.json");
@@ -108,11 +123,16 @@ export async function exportArchive(saveId: string, userId: string): Promise<Arc
 
   const files: Record<string, string> = {};
   const portraits: ArchivePortrait[] = [];
+  const warnings: string[] = [];
   for (const r of rows) {
     const bytes = dir[r.path];
-    if (!bytes) continue; // 行在、字节不在：不把坏引用写进归档
+    if (!bytes) {
+      warnings.push(`立绘 ${r.id} 的字节缺失（${r.path}），未写入归档`);
+      continue; // 行在、字节不在：不把坏引用写进归档，但用 warnings 明示
+    }
     files[r.path] = bytes.toString("base64");
     portraits.push({
+      id: r.id,
       // 用**规范化身份**导出：导入侧按它（或 engineName）重绑，两种写法都能对上
       key: r.characterId,
       engineName: nameOf.get(r.characterId)
@@ -124,17 +144,29 @@ export async function exportArchive(saveId: string, userId: string): Promise<Arc
       height: r.height,
       selected: r.selected,
       source: r.source,
+      status: (r.status as "active" | "duplicate") ?? "active",
+      duplicateOf: r.duplicateOf,
+      duplicateReason: r.duplicateReason,
+      sha256: sha256(bytes),
       file: r.path,
     });
   }
 
-  return { format: ARCHIVE_FORMAT, worldBytes: rawWorld.toString("base64"), portraits, files };
+  return {
+    format: ARCHIVE_FORMAT,
+    worldBytes: rawWorld.toString("base64"),
+    portraits,
+    files,
+    ...(warnings.length ? { warnings } : {}),
+  };
 }
 
 export interface ImportArchiveResult {
   /** 归档里有、但新档找不到对应人物的条目（明确报出，不静默丢） */
   unmapped: { key: string; engineName: string | null; outfit: string }[];
   portraits: number;
+  /** 非人物映射类的告警（坏引用、duplicate_of 绑不上等），不静默吞掉 */
+  warnings?: string[];
 }
 
 /**
@@ -178,7 +210,10 @@ export async function importArchiveMedia(
   };
 
   const unmapped: ImportArchiveResult["unmapped"] = [];
+  const warnings: string[] = [];
   const seenCombo = new Set<string>();
+  const sourceToNew = new Map<string, string>();
+  const duplicateLinks: { newId: string; sourceDuplicateOf: string }[] = [];
   let imported = 0;
 
   for (const p of archive.portraits) {
@@ -188,8 +223,15 @@ export async function importArchiveMedia(
       continue;
     }
     const bytesB64 = archive.files[p.file];
-    if (!bytesB64) continue;
+    if (!bytesB64) {
+      warnings.push(`归档条目 ${p.id ?? p.file} 缺少图片字节，未导入`);
+      continue;
+    }
     const bytes = Buffer.from(bytesB64, "base64");
+    const actualHash = sha256(bytes);
+    if (p.sha256 && p.sha256 !== actualHash) {
+      throw new Error(`归档图片 ${p.file} 的 sha256 不符（声明 ${p.sha256}，实际 ${actualHash}）`);
+    }
 
     // 新档里媒体路径用新 ID 重命名，避免与归档里的旧路径混在一起
     const ext2 = p.file.split(".").pop() ?? "png";
@@ -197,18 +239,21 @@ export async function importArchiveMedia(
 
     await tx
       .insert(saveFile)
-      .values({ saveId: newSaveId, path: newPath, content: bytes, size: bytes.length, sha256: sha256(bytes) })
+      .values({ saveId: newSaveId, path: newPath, content: bytes, size: bytes.length, sha256: actualHash })
       .onConflictDoUpdate({
         target: [saveFile.saveId, saveFile.path],
-        set: { content: bytes, size: bytes.length, sha256: sha256(bytes) },
+        set: { content: bytes, size: bytes.length, sha256: actualHash },
       });
 
-    // 同一角色同组合只留一张（归档可能含重叠写法，例如姓名行 + 稳定 ID 行）
+    // 同一角色同组合只能有一条 active；归档里的重复写法不丢字节，降级为 duplicate。
     const combo = `${key}|${p.outfit}|${p.expression}|${p.state}`;
-    if (seenCombo.has(combo)) continue;
-    seenCombo.add(combo);
+    const forceDuplicate = p.status === "duplicate" || seenCombo.has(combo);
+    if (!forceDuplicate) seenCombo.add(combo);
+    const duplicateReason = forceDuplicate
+      ? (p.duplicateReason ?? (p.status === "duplicate" ? "R17-5:same_combo" : "archive:same_combo"))
+      : null;
 
-    await tx
+    const [created] = await tx
       .insert(portrait)
       .values({
         saveId: newSaveId,
@@ -223,15 +268,34 @@ export async function importArchiveMedia(
         height: p.height,
         selected: false, // 先全 false，下面按 selected 挑一条真的选中
         source: p.source,
+        status: forceDuplicate ? "duplicate" : "active",
+        duplicateReason,
+        duplicateOf: null,
       })
-      .onConflictDoNothing();
+      .returning();
+    if (!created) throw new Error("写入形象记录失败");
     imported += 1;
+    if (p.id) sourceToNew.set(p.id, created.id);
+    if (p.duplicateOf) duplicateLinks.push({ newId: created.id, sourceDuplicateOf: p.duplicateOf });
   }
 
-  // 每个角色只让一条 selected（归档里理论上已经如此，但合并写法可能破例）
+  // 把 duplicate_of 从归档里的源行 id 重绑到新档行 id；绑不上保留 null 并报告。
+  for (const link of duplicateLinks) {
+    const mapped = sourceToNew.get(link.sourceDuplicateOf);
+    if (!mapped) {
+      warnings.push(`重复行 ${link.newId} 的 duplicate_of 源行 ${link.sourceDuplicateOf} 不在归档里，保留 null`);
+      continue;
+    }
+    await tx
+      .update(portrait)
+      .set({ duplicateOf: mapped })
+      .where(and(eq(portrait.id, link.newId), eq(portrait.saveId, newSaveId)));
+  }
+
+  // 每个角色只让一条 active 且 selected（归档里理论上已经如此，但合并写法可能破例）
   const picked = new Map<string, ArchivePortrait>();
   for (const p of archive.portraits) {
-    if (!p.selected) continue;
+    if (!p.selected || p.status === "duplicate") continue;
     const key = bind(p);
     if (!key) continue;
     if (!picked.has(key)) picked.set(key, p);
@@ -240,7 +304,11 @@ export async function importArchiveMedia(
     const rows = await tx
       .select({ id: portrait.id, outfit: portrait.outfit, expression: portrait.expression, state: portrait.state })
       .from(portrait)
-      .where(and(eq(portrait.saveId, newSaveId), eq(portrait.characterId, key)));
+      .where(and(
+        eq(portrait.saveId, newSaveId),
+        eq(portrait.characterId, key),
+        eq(portrait.status, "active"),
+      ));
     const hit = rows.find((r) => r.outfit === p.outfit && r.expression === p.expression && r.state === p.state);
     if (!hit) continue;
     await tx
@@ -250,21 +318,34 @@ export async function importArchiveMedia(
     await tx.update(portrait).set({ selected: true, source: p.source }).where(eq(portrait.id, hit.id));
   }
 
-  return { unmapped, portraits: imported };
+  return { unmapped, portraits: imported, ...(warnings.length ? { warnings } : {}) };
 }
 
 /**
- * 一次性把归档导入成新档。
+ * 一次性把归档导入成新档（单事务）。
  *
- * 与 `importWorld` 分开写，是为了让「旧 JSON 导入」那条路保持原样
- * （`importWorld` 一个字节都不改），归档这条路额外带媒体。
+ * 旧调用方仍可用；新的分片 commit 直接调用 `importArchiveInTx`，把“正式建档 +
+ * 媒体 + 立绘 + 完成回执”放在同一个事务里（审阅 R17-4）。
  */
 export async function importArchive(
   userId: string,
   name: string,
   bytes: Buffer,
   rulesVersionOf: () => Promise<string>,
-): Promise<{ id: string; name: string; turn: number; portraits: number; unmapped: ImportArchiveResult["unmapped"] }> {
+): Promise<{ id: string; name: string; turn: number; portraits: number; unmapped: ImportArchiveResult["unmapped"]; warnings?: string[] }> {
+  const rulesVersionValue = await rulesVersionOf();
+  const db = getDb();
+  return db.transaction((tx) => importArchiveInTx(tx, userId, name, bytes, rulesVersionValue));
+}
+
+/** 在调用方事务内把归档导入成新档；不在此函数里开新连接。 */
+export async function importArchiveInTx(
+  tx: Tx,
+  userId: string,
+  name: string,
+  bytes: Buffer,
+  rulesVersionValue: string,
+): Promise<{ id: string; name: string; turn: number; portraits: number; unmapped: ImportArchiveResult["unmapped"]; warnings?: string[] }> {
   const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
   if (!isArchive(parsed)) throw new Error("不是完整归档（缺少 format 标识）");
 
@@ -274,21 +355,24 @@ export async function importArchive(
   const turn = Number((parsedWorld as { turn?: unknown }).turn ?? 0);
   if (!Number.isFinite(turn)) throw new Error("归档里的 world 缺少 turn 字段");
 
-  const db = getDb();
-  const [row] = await db
+  const [row] = await tx
     .insert(save)
-    .values({ userId, name, rulesVersion: await rulesVersionOf() })
+    .values({ userId, name, rulesVersion: rulesVersionValue })
     .returning();
   if (!row) throw new Error("建档失败：save 表没有返回行");
 
-  let result: ImportArchiveResult = { unmapped: [], portraits: 0 };
-  await db.transaction(async (tx) => {
-    await writeDir(tx, row.id, { "world.json": worldBytes });
-    await tx.update(save).set({ version: 1, lastKind: "import" }).where(eq(save.id, row.id));
-    result = await importArchiveMedia(tx, row.id, parsed, parsedWorld);
-  });
+  await writeDir(tx, row.id, { "world.json": worldBytes });
+  await tx.update(save).set({ version: 1, lastKind: "import" }).where(eq(save.id, row.id));
+  const result = await importArchiveMedia(tx, row.id, parsed, parsedWorld);
 
-  return { id: row.id, name, turn, portraits: result.portraits, unmapped: result.unmapped };
+  return {
+    id: row.id,
+    name,
+    turn,
+    portraits: result.portraits,
+    unmapped: result.unmapped,
+    ...(result.warnings?.length ? { warnings: result.warnings } : {}),
+  };
 }
 
 /** 归档里某个路径是不是媒体（导出/导入两边共用同一判定）。 */
