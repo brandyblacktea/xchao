@@ -508,7 +508,7 @@ export async function submitEdict(
   // 「最近一步是不是空旬」。RunOptions 的 kind 只有那六个值，故归入 admin。
   const head = argv[0] ?? "";
   const kind = head === "open" ? "open" : head === "tick" ? "tick" : head === "act" ? "act" : "admin";
-  const out = await runInSave({ saveId, argv, kind });
+  const out = await runInSave({ saveId, userId, argv, kind });
   const dir = await loadDir(getDb(), saveId);
   const logLine = lastLogLine(dir["log.md"]);
 

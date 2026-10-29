@@ -17,7 +17,7 @@
  *    也不能对旧数据谎报「仍生效」或「已撤销」。
  */
 
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { save as saveTable } from "@/db/schema";
@@ -47,7 +47,6 @@ export async function replayVerdict<T extends ReplayableValue>(
   userId: string,
   value: T,
 ): Promise<Record<string, unknown> | null> {
-  void userId;
   const receipt = readReceipt(value.receipt);
   const anchorBefore = value.org_anchor ?? null;
   const ledgerVersion = typeof value.ledgerVersion === "number" ? value.ledgerVersion : null;
@@ -57,8 +56,10 @@ export async function replayVerdict<T extends ReplayableValue>(
   const [now] = await getDb()
     .select()
     .from(saveTable)
-    .where(eq(saveTable.id, saveId))
+    .where(and(eq(saveTable.id, saveId), eq(saveTable.userId, userId)))
     .limit(1);
+  // 归属不一致时按“无从判断”处理：调用方已经做过 getSave，这里再兜一层。
+  if (!now) return null;
   const dir = await loadDir(getDb(), saveId);
   const currentWorld = dir["world.json"]
     ? (JSON.parse(dir["world.json"].toString("utf8")) as Record<string, any>)
@@ -67,7 +68,7 @@ export async function replayVerdict<T extends ReplayableValue>(
 
   // ① 持久台账：**权威判据**。查得到就以它为准，不再看内容。
   if (ledgerVersion !== null) {
-    const record = await readAction(getDb(), saveId, ledgerVersion);
+    const record = await readAction(getDb(), saveId, ledgerVersion, userId);
     if (record) {
       if (!record.voided) return null; // 台账在、且没被撤 → 仍有效
       return voidedPayload(value, {

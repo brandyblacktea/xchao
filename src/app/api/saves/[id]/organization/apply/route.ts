@@ -34,6 +34,14 @@ import { planHandover } from "@/lib/org/changes/plan";
 import { orgAnchor } from "@/lib/org/changes/anchor";
 import { buildReceipt } from "@/lib/org/changes/receipt";
 import { replayVerdict } from "@/lib/org/changes/replay-guard";
+import {
+  changedBackupPaths,
+  deleteBackupLinks,
+  recordAction,
+  recordBackupLinks,
+  removedBackupPaths,
+} from "@/lib/org/changes/undo-ledger";
+import { worldDigest } from "@/lib/org/changes/receipt";
 import { transferTasks, vacateTasks, type ActiveItemRow } from "@/lib/org/changes/handover";
 import { projectToLegacyRoster } from "@/lib/org/projection";
 import { readOrgExt } from "@/lib/org/schema";
@@ -197,7 +205,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           if (committed.code !== 0) throw new ChangeError(committed.stderr || "启用落库失败", committed.code);
           if (!committed.files) throw new ChangeError("启用结算没有返回目录");
           const afterDir = mergeBackups(files, payloadToDir(committed.files));
-          afterDir["world.json"] = Buffer.from(JSON.stringify(committed.world ?? nextWorld, null, 1), "utf8");
+          const postWorld = committed.world ?? nextWorld;
+          afterDir["world.json"] = Buffer.from(JSON.stringify(postWorld, null, 1), "utf8");
 
           await writeDir(tx, id, afterDir);
           await appendEventLogTx(tx, {
@@ -213,6 +222,24 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             .update(saveTable)
             .set({ version: sql`${saveTable.version} + 1`, lastKind: "admin", updatedAt: sql`now()` })
             .where(and(eq(saveTable.id, id), eq(saveTable.userId, auth.user.id)));
+
+          // 审阅 A-2：回执给了 ledgerVersion，就必须有对应持久台账；
+          // 同时把本批新生成的备份绑定到这次落库，供 undo 精确反查恢复来源。
+          const createdBackups = changedBackupPaths(files, afterDir);
+          const removedBackups = removedBackupPaths(files, afterDir);
+          await recordAction(tx, auth.user.id, {
+            saveId: id,
+            versionAfter: current.version + 1,
+            actionKind: "apply-enable",
+            idempotencyKey: null,
+            preDigest: worldDigest(worldBefore),
+            postDigest: worldDigest(postWorld),
+            turnBefore,
+            turnAfter: Number(world["turn"] ?? 0),
+            backupPaths: createdBackups,
+          });
+          await recordBackupLinks(tx, auth.user.id, id, current.version + 1, createdBackups, "apply-enable");
+          await deleteBackupLinks(tx, id, removedBackups);
 
           return {
             code: 0,
@@ -441,6 +468,23 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           .update(saveTable)
           .set({ version: sql`${saveTable.version} + 1`, lastKind: "admin", updatedAt: sql`now()` })
           .where(and(eq(saveTable.id, id), eq(saveTable.userId, auth.user.id)));
+
+        // 审阅 A-2：台账必须和世界同事务落；备份绑定供连续 undo 精确反查。
+        const createdBackups = changedBackupPaths(files, afterDir);
+        const removedBackups = removedBackupPaths(files, afterDir);
+        await recordAction(tx, auth.user.id, {
+          saveId: id,
+          versionAfter: current.version + 1,
+          actionKind: "apply",
+          idempotencyKey: null,
+          preDigest: worldDigest(worldBefore),
+          postDigest: worldDigest(nextWorld),
+          turnBefore,
+          turnAfter: nextTurn,
+          backupPaths: createdBackups,
+        });
+        await recordBackupLinks(tx, auth.user.id, id, current.version + 1, createdBackups, "apply");
+        await deleteBackupLinks(tx, id, removedBackups);
 
         return {
           code: 0,

@@ -1,6 +1,14 @@
+import { getDb } from "@/db";
 import { getSave } from "@/engine-client/saves";
-import { IdempotencyPending, runInSave, withIdempotency } from "@/engine-client/run";
-import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
+import {
+  IdempotencyConflict,
+  IdempotencyPending,
+  runInSaveTx,
+  scopedIdempotencyKey,
+  withIdempotencyTx,
+} from "@/engine-client/run";
+import { UndoSourceUnknown } from "@/lib/org/changes/undo-ledger";
+import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -32,26 +40,46 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     body = {};
   }
 
-  const argv = body.force && auth.user.role === "admin" ? ["undo", "--force"] : ["undo"];
+  const force = Boolean(body.force && auth.user.role === "admin");
+  const argv = force ? ["undo", "--force"] : ["undo"];
 
   try {
-    const { replayed, value } = await withIdempotency(key, auth.user.id, async () => {
-      const out = await runInSave({ saveId: id, argv, kind: "admin" });
-      return {
-        code: out.code,
-        stdout: out.stdout,
-        stderr: out.stderr,
-        version: out.version,
-        persisted: out.persisted,
-        ms: out.ms,
-      };
-    });
+    // 幂等记录、世界、台账、备份绑定在**同一个事务**：不能先提交世界再补幂等结果，
+    // 否则崩溃后重试会再撤一次。键按 undo 作用域隔离，避免与 edicts/apply 撞键。
+    const fingerprint = payloadFingerprint({ saveId: id, domain: "undo", force });
+    const { replayed, value } = await getDb().transaction((tx) =>
+      withIdempotencyTx(
+        tx,
+        scopedIdempotencyKey("undo", auth.user.id, id, key),
+        auth.user.id,
+        async () => {
+          const out = await runInSaveTx(tx, {
+            saveId: id,
+            userId: auth.user.id,
+            argv,
+            kind: "admin",
+          });
+          return {
+            code: out.code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            version: out.version,
+            persisted: out.persisted,
+            ms: out.ms,
+          };
+        },
+        fingerprint,
+      ),
+    );
 
     const payload = { ...value, replayed };
     if (value.code === 0) return ok(payload, 0);
     return fail(value.code, (value.stdout || value.stderr).trim().split("\n")[0] ?? "", 200);
   } catch (err) {
+    if (err instanceof UndoSourceUnknown) return fail(3, err.message, 200);
+    if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
+    if (err instanceof Error && err.name === "VersionConflict") return fail(3, err.message, 409);
     return fail(1, err instanceof Error ? err.message : String(err));
   }
 }

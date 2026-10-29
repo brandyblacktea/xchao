@@ -32,7 +32,13 @@ import { deliverEvent, type DeliveryRecord, type EngineEvent } from "@/lib/org/d
 import { appendInbox } from "@/lib/org/inbox";
 import { orgAnchor } from "@/lib/org/changes/anchor";
 import { buildReceipt, worldDigest } from "@/lib/org/changes/receipt";
-import { recordAction } from "@/lib/org/changes/undo-ledger";
+import {
+  changedBackupPaths,
+  deleteBackupLinks,
+  recordAction,
+  recordBackupLinks,
+  removedBackupPaths,
+} from "@/lib/org/changes/undo-ledger";
 import { eventOwner, redeliverEngineEvents } from "@/lib/org/redeliver";
 import { readOrgExt } from "@/lib/org/schema";
 import type { OrgExt } from "@/lib/org/schema";
@@ -207,18 +213,24 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       .set({ version: sql`${save.version} + 1`, lastKind: opts.mode === "tick" ? "tick" : "admin", updatedAt: sql`now()` })
       .where(owner);
 
-    // 操作台账（审阅 A-1）：派单也要能被撤销持久识别。
+    // 操作台账（审阅 A-1/A-2）：派单也要能被撤销持久识别。
     // 派单**不改 org_ext**，所以只能靠「这一次落库被撤」来判定，不能靠组织摘要。
+    const createdBackups = changedBackupPaths(before, dir);
+    const removedBackups = removedBackupPaths(before, dir);
+    const actionKind = opts.mode === "tick" ? "tick" : "dispatch";
     await recordAction(tx, row.userId, {
       saveId: opts.saveId,
       versionAfter: row.version + 1,
-      actionKind: opts.mode === "tick" ? "tick" : "dispatch",
+      actionKind,
       idempotencyKey: opts.idempotencyKey ?? null,
       preDigest: worldDigest(worldBefore),
       postDigest: worldDigest(world),
       turnBefore: Number(worldBefore?.["turn"] ?? 0),
       turnAfter: Number(world["turn"] ?? 0),
+      backupPaths: createdBackups,
     });
+    await recordBackupLinks(tx, row.userId, opts.saveId, row.version + 1, createdBackups, actionKind);
+    await deleteBackupLinks(tx, opts.saveId, removedBackups);
 
     return {
       code: result.code,

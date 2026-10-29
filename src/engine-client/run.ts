@@ -5,7 +5,21 @@ import { and, eq, sql } from "drizzle-orm";
 import { getDb, type Db } from "@/db";
 import { idempotency, save } from "@/db/schema";
 
-import { markUndone, recordAction } from "@/lib/org/changes/undo-ledger";
+import {
+  backupSortKey,
+  backupWorldDigest,
+  changedBackupPaths,
+  deleteBackupLinks,
+  findActionByBackupDigest,
+  hasLiveBusinessActions,
+  latestBackupPath,
+  markRestoredFrom,
+  recordAction,
+  recordBackupLinks,
+  removedBackupPaths,
+  UndoSourceUnknown,
+  readBackupLink,
+} from "@/lib/org/changes/undo-ledger";
 import { worldDigest } from "@/lib/org/changes/receipt";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver";
@@ -29,6 +43,8 @@ export type EngineKind = "act" | "open" | "tick" | "book" | "admin" | "import";
 
 export interface RunOptions {
   saveId: string;
+  /** 所属用户；给了就与 saveId 一起过滤（写接口必须带）。 */
+  userId?: string;
   argv: string[];
   kind: EngineKind;
   /** 乐观锁：客户端带上读到的 version，不匹配就是 409（防止基于旧状态的重复提交） */
@@ -54,9 +70,20 @@ const PERSIST_CODES = new Set([0, 5]);
 
 export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
   const db = getDb();
-  return db.transaction(async (tx) => {
+  return db.transaction((tx) => runInSaveTx(tx, opts));
+}
+
+/**
+ * 同事务版本：调用方已开事务（撤销路由的幂等记录必须与世界/台账一起提交）。
+ *
+ * 顺序仍是「行锁 → 取档 → 跑引擎 → 落库」；区别只是事务由调用方持有。
+ */
+export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome> {
     // 1) 行锁：同档请求在这里排队，不会双推
-    const [row] = await tx.select().from(save).where(eq(save.id, opts.saveId)).for("update").limit(1);
+    const owner = opts.userId
+      ? and(eq(save.id, opts.saveId), eq(save.userId, opts.userId))
+      : eq(save.id, opts.saveId);
+    const [row] = await tx.select().from(save).where(owner).for("update").limit(1);
     if (!row) throw new Error("存档不存在：" + opts.saveId);
     if (opts.expectedVersion !== undefined && row.version !== opts.expectedVersion) {
       const err = new Error(`版本不匹配：库中 ${row.version}，请求 ${opts.expectedVersion}`);
@@ -66,6 +93,12 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
 
     // 2) 取整份目录
     const before = await loadDir(tx, opts.saveId);
+    const isUndo = opts.argv[0] === "undo";
+    // **引擎 undo 前**先确定它要消费哪份备份、这份备份由哪次落库生成。
+    // 此时备份还在库里；调用之后引擎会删掉它。
+    const undoSource = isUndo
+      ? await resolveUndoSource(tx, opts.saveId, row.userId, before, row.version)
+      : null;
     const payload = dirToPayload(trimForTransport(before));
     const hasOrgExt = worldHasOrgExt(before["world.json"]);
     const redeliveryKind: RedeliveryKind | null = hasOrgExt && ["act", "open", "tick"].includes(opts.argv[0] ?? "")
@@ -96,13 +129,13 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
       }
       // `undo` 是唯一的“回退”入口：它把最近一次备份原样恢复（那份备份由受控
       // 流程写入，org_ext/roster 本身一致）。其余引擎写入仍须过只读闸。
-      const isUndo = opts.argv[0] === "undo";
       if (!isUndo && orgWriteBlocked(before["world.json"], after["world.json"])) {
         return { code: 3, stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，任职/职权变更须通过后续受控流程" }),
           stderr: "", ms: result.ms, version: row.version, persisted: false };
       }
       await writeDir(tx, opts.saveId, after);
       const autoOn = worldAutoOn(after["world.json"]);
+      const newVersion = row.version + 1;
       await tx
         .update(save)
         .set({
@@ -113,29 +146,49 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
         })
         .where(eq(save.id, opts.saveId));
 
-      // ── 操作台账（审阅 A-1）──
-      // 撤销要能**持久**认出「被撤的是哪一次写」。摘要/回合只能识别「恰好停在原状态」
-      // 的窗口，撤销后再做别的事就会让旧回执复活。所以每次落库都记一笔，
-      // 撤销时按版本号精确标作废。与写世界同一个事务，崩溃一起回滚。
+      const afterWorld = JSON.parse(after["world.json"]!.toString("utf8")) as Record<string, any>;
+      const beforeWorld = before["world.json"]
+        ? (JSON.parse(before["world.json"]!.toString("utf8")) as Record<string, any>)
+        : null;
+      const createdBackups = changedBackupPaths(before, after);
+      const removedBackups = removedBackupPaths(before, after);
+
+      // ── 操作台账（审阅 A-1/A-2）──
+      // 撤销按「实际恢复的备份来源」定位，不按撤销前 save.version 猜。
       if (isUndo) {
-        // 撤掉的是**上一次**落库（引擎用最新备份换回 world）
-        await markUndone(tx, opts.saveId, row.version, row.version + 1);
-      } else {
-        const afterWorld = JSON.parse(after["world.json"]!.toString("utf8")) as Record<string, any>;
-        const beforeWorld = before["world.json"]
-          ? (JSON.parse(before["world.json"]!.toString("utf8")) as Record<string, any>)
-          : null;
+        if (undoSource?.sourceVersion != null) {
+          await markRestoredFrom(tx, opts.saveId, undoSource.sourceVersion, newVersion, row.userId);
+        }
+        // 撤销自身也记审计行，但 actionKind="undo" 不参与业务回执与后续作废范围。
         await recordAction(tx, row.userId, {
           saveId: opts.saveId,
-          versionAfter: row.version + 1,
+          versionAfter: newVersion,
+          actionKind: "undo",
+          idempotencyKey: null,
+          preDigest: worldDigest(beforeWorld),
+          postDigest: worldDigest(afterWorld),
+          turnBefore: Number(beforeWorld?.["turn"] ?? 0),
+          turnAfter: Number(afterWorld["turn"] ?? 0),
+          backupPaths: [],
+          undoOfVersion: undoSource?.sourceVersion ?? null,
+          restoredFrom: undoSource?.restorePath ?? null,
+        });
+      } else {
+        await recordAction(tx, row.userId, {
+          saveId: opts.saveId,
+          versionAfter: newVersion,
           actionKind: opts.kind,
           idempotencyKey: null,
           preDigest: worldDigest(beforeWorld),
           postDigest: worldDigest(afterWorld),
           turnBefore: Number(beforeWorld?.["turn"] ?? 0),
           turnAfter: Number(afterWorld["turn"] ?? 0),
+          backupPaths: createdBackups,
         });
+        await recordBackupLinks(tx, row.userId, opts.saveId, newVersion, createdBackups, opts.kind);
       }
+      // 轮转或被 undo 消费掉的备份，绑定也一起清掉（同一事务）。
+      await deleteBackupLinks(tx, opts.saveId, removedBackups);
     } else if (result.files) {
       // 报错却改了档：记下来（不影响返回，落库仍然不做）
       dirtyOnError = digestChanged(before, payloadToDir(result.files));
@@ -150,7 +203,40 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
       persisted,
       dirtyOnError,
     };
-  });
+}
+
+/**
+ * 撤销前解析「实际恢复来源」：
+ * 1. 引擎顺序的最新备份 → `ledger-backup:` 绑定；
+ * 2. 旧备份没有绑定时，用**备份自身的 world 摘要**匹配动作的 `preDigest`；
+ * 3. 还有活台账却仍无法定位 → 引擎调用前拒办，绝不执行一笔记不上账的撤销；
+ * 4. 完全没有台账的旧档 → 按旧行为放行，不标任何记录。
+ */
+async function resolveUndoSource(
+  tx: Tx,
+  saveId: string,
+  userId: string,
+  before: Record<string, Buffer>,
+  currentVersion: number,
+): Promise<{ restorePath: string | null; sourceVersion: number | null }> {
+  const restorePath = latestBackupPath(before);
+  if (!restorePath) return { restorePath: null, sourceVersion: null };
+
+  const link = await readBackupLink(tx, saveId, restorePath, userId);
+  if (link) return { restorePath, sourceVersion: link.versionAfter };
+
+  const digest = backupWorldDigest(before[restorePath]);
+  if (digest) {
+    const match = await findActionByBackupDigest(tx, saveId, digest, currentVersion, userId);
+    if (match) return { restorePath, sourceVersion: match.versionAfter };
+  }
+
+  if (await hasLiveBusinessActions(tx, saveId, userId)) {
+    throw new UndoSourceUnknown(
+      `无法把最新备份 ${restorePath} 关联到操作台账；本次未撤销，世界、备份与台账均未改动`,
+    );
+  }
+  return { restorePath, sourceVersion: null };
 }
 
 /**
@@ -197,7 +283,7 @@ export function mergeBackups(before: Record<string, Buffer>, after: Record<strin
   // 只留 10 份最新（与引擎自己的轮转口径一致：按文件名排序即按时间先后）
   const jsons = Object.keys(merged)
     .filter((p) => p.startsWith(BACKUP_PREFIX) && p.endsWith(".json"))
-    .sort();
+    .sort((a, b) => latestBackupSort(a, b));
   for (const stale of jsons.slice(0, Math.max(0, jsons.length - 10))) {
     delete merged[stale];
     delete merged[stale.replace(/\.json$/, ".npz")];
@@ -205,13 +291,15 @@ export function mergeBackups(before: Record<string, Buffer>, after: Record<strin
   return merged;
 }
 
+/** 按引擎备份排序比较两个相对路径（旧/新命名都支持）。 */
+function latestBackupSort(a: string, b: string): number {
+  return backupSortKey(a).localeCompare(backupSortKey(b));
+}
+
 /** 送出去的那一对（json + 同名 npz）。裁剪与合并必须用同一套规则。 */
 export function sentBackupPaths(dir: Record<string, Buffer>): Set<string> {
   const out = new Set<string>();
-  const newestJson = Object.keys(dir)
-    .filter((p) => p.startsWith(BACKUP_PREFIX) && p.endsWith(".json"))
-    .sort()
-    .at(-1);
+  const newestJson = latestBackupPath(dir);
   if (!newestJson) return out;
   out.add(newestJson);
   const npz = newestJson.replace(/\.json$/, ".npz");
@@ -323,7 +411,7 @@ export async function withIdempotency<T>(
  * 互相回放。作用域化之后，同档同键才是同一个动作，跨档/跨用户自然隔离。
  */
 export function scopedIdempotencyKey(
-  domain: "apply" | "dispatch",
+  domain: "apply" | "dispatch" | "undo",
   userId: string,
   saveId: string,
   rawKey: string,
