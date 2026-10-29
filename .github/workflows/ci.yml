@@ -167,6 +167,16 @@ jobs:
       - name: 单元测试（会话四函数）
         run: npm test
 
+      # 凭证泄漏检查（SPEC §5.12；产品方 2026-10-29 第 1 项要求）。
+      # CI 只扫工作区（历史 blob 全扫要几分钟，留给本地与发布前）：
+      # 关键是要挡住「有人把 .env / 日志里的 key 提交进来」这件事。
+      # 正向断言是刻意的：脚本若异常退出而没输出结论，pipefail 与 grep 两道都会红。
+      - name: 凭证泄漏检查
+        run: |
+          set -eo pipefail
+          npx tsx scripts/check-secrets.ts --no-history | tee /tmp/secrets.txt
+          grep -q "干净" /tmp/secrets.txt
+
       # 落盘层验收：本地传输，跑幂等 / 行锁 / 导入导出往返 / 报错不写档四条。
       # 「直接跑 Python vs 经函数跑」那条必须连线上函数，CI 里没有 ENGINE_TOKEN，脚本会显式 SKIP。
       - name: 建本地库（PGlite）并跑 W1 落盘层验收

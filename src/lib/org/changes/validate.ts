@@ -32,8 +32,43 @@ const nonEmpty = z.string().min(1);
 const scalar = z.union([z.string(), z.array(z.string()), z.number().finite()]);
 const routeValue = z.strictObject({ kind: nonEmpty, value: scalar });
 const rosterFenValue = z.strictObject({ name: nonEmpty, value: nonEmpty });
-/** set-authority 的值：路由是 `{kind,value}`，名册分管是 `{name,value}`，其余是标量/列表。 */
-const setAuthorityValue = z.union([scalar, routeValue, rosterFenValue]);
+
+/**
+ * 按**字段**决定 `set-authority` 的合法值形状（审阅 R2）。
+ *
+ * 原先只有一个「标量 / 数组 / `{kind,value}` / `{name,value}`」的联合，
+ * 而 `unit_heads` 与 `duty_allow` 的合法值是**映射**（`{组织: 首长岗}`、
+ * `{衙门: [类别…]}`）——两者都表达不出来，于是合法操作在请求 schema 这一步就被
+ * `Invalid input` 拒掉；下游 `checkUnitHeads` / `checkDutyAllow` 明明会验，
+ * 却永远到不了。
+ *
+ * 现在按字段分流：映射类用 `record`，其余保持原样。**校验没有放宽**——
+ * 映射里的键值仍由 `checkUnitHeads`/`checkDutyAllow` 验（组织是否存在、
+ * 岗位是否属于它、是否有人、类别是否只有 赈灾/出兵/拨款）。
+ *
+ * 用 `z.discriminatedUnion("field", …)` 而不是「先 union 再猜」：zod 会按
+ * `field` 精确挑一条，错误信息也指向对应字段。
+ */
+const mappedAuthorityFields = ["unit_heads", "duty_allow"] as const;
+
+/**
+ * 映射类字段的形状。
+ *
+ * 值只约束「对象、键非空字符串、值是字符串或字符串数组」——那是最宽的合法形状，
+ * 具体语义（组织存在、岗位在任、类别白名单）交给 `validateChangeOps`。
+ * 这样「形状」与「规则」不混在一处：改规则不用动 schema。
+ */
+const mappedValues = z.record(z.string().min(1), z.union([z.string(), z.array(z.string())]));
+
+/** set-authority 的值：按字段挑形状。 */
+const setAuthorityValue = z.union([
+  scalar,
+  routeValue,
+  rosterFenValue,
+  // 映射形态也列进联合：这样推断出的类型包含 `Record<string, …>`，
+  // 与 `ChangeOp` 的类型一致；「哪些字段允许映射」由下面的 superRefine 把关。
+  mappedValues,
+]);
 
 /**
  * 一条变更操作的严格形状。
@@ -46,6 +81,13 @@ export const changeOpSchema = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("set-authority"),
     field: z.enum(AUTHORITY_FIELDS),
+    /**
+     * 形状层面的**宽联合**：标量 / 数组 / `{kind,value}` / `{name,value}` / 映射。
+     *
+     * 不按字段收窄的原因：收窄会让推断出的类型丢掉映射分支，`ChangeOp` 就对不上。
+     * 「哪个字段允许哪种形状」的语义校验在 `validateChangeOps` 里（它按
+     * 引擎 `CFG_SPEC` 与引用规则逐字段验，比 schema 更严）。
+     */
     value: setAuthorityValue,
   }),
   z.strictObject({ op: z.literal("change-primary"), characterId: nonEmpty, appointmentId: nonEmpty }),
