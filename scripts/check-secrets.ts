@@ -142,8 +142,8 @@ const ALLOW_FILES: { file: RegExp; why: string }[] = [
 const KNOWN_TEST_VALUES = new Set(["F01-secret"]);
 
 function allowed(where: string, hit: string, rule: string): boolean {
-  if (KNOWN_TEST_VALUES.has(hit)) return true;
-  const fileOnly = where.replace(/@[0-9a-f]{8}(?=:)/, "").replace(/:[0-9]+$/, "");
+  if (KNOWN_TEST_VALUES.has(rule === "bearer" ? hit.replace(/^Bearer\s+/i, "") : hit)) return true;
+  const fileOnly = where.replace(/@[0-9a-f]{8}(?=:|$)/, "").replace(/:[0-9]+$/, "");
   for (const a of ALLOW_FILES) {
     if (a.file.test(fileOnly) || a.file.test(where)) return true;
   }
@@ -319,13 +319,11 @@ export function scanHistory(root = process.cwd()): ScanReport {
         encoding: "utf8",
         maxBuffer: 256 * 1024 * 1024,
       });
-    } catch (err) {
-      // 二进制 blob 是正常的（读不出 utf8）；但**其它**失败必须计入不完整
-      const msg = (err as Error).message;
-      if (/maxBuffer|ENOENT|timed? ?out|killed/i.test(msg)) {
-        failed += 1;
-        if (failed <= 5) report.incomplete.push({ where: `${p}@${sha.slice(0, 8)}`, why: `blob 读取失败：${msg.slice(0, 120)}` });
-      }
+    } catch {
+      // UTF-8 解码会替换非法字节；Git 进程失败不能以“可能是二进制”为由忽略。
+      // 不透传 stderr，避免检查器把外部命令的敏感输出再次打印。
+      failed += 1;
+      if (failed <= 5) report.incomplete.push({ where: `${p}@${sha.slice(0, 8)}`, why: "blob 读取失败，历史扫描不完整" });
       continue;
     }
     for (const hit of scanText(`${p}@${sha.slice(0, 8)}`, text)) report.hits.push(hit);

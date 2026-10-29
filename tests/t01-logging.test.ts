@@ -1,12 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { engineChildEnv, neverPassedCheck, stripProxyPassword } from "@/engine-client/child-env";
-import { scanText, scanWorkspace } from "../scripts/check-secrets";
+import { scanHistory, scanText, scanWorkspace } from "../scripts/check-secrets";
 
 /**
  * T01 · PR B 的长期回归：写入前脱敏、扫描器边界、子进程环境。
@@ -311,6 +311,32 @@ describe("B4 pi_run.py：输出在持久化之前脱敏", () => {
 
 describe("B5 check-secrets：精确豁免、覆盖、失败不报干净", () => {
   const KEY = "sk-synthetic1234567890abcdefghij";
+
+  it("历史清单成功但对象读取失败时必须报告扫描不完整", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-history-failure-"));
+    const priorPath = process.env.PATH;
+    try {
+      // 替身只模拟 Git 协议：清单可读，cat-file 非零退出；不触碰实际仓库。
+      const executable = path.join(dir, "git");
+      writeFileSync(executable, '#!/bin/sh\nif [ "$1" = "rev-list" ]; then\n  printf "1234567890abcdef1234567890abcdef12345678 runtime.log\\n"\nelse\n  exit 1\nfi\n');
+      chmodSync(executable, 0o700);
+      process.env.PATH = `${dir}${path.delimiter}${priorPath ?? ""}`;
+      const report = scanHistory(dir);
+      expect(report.incomplete.some((entry) => entry.where === "runtime.log@12345678")).toBe(true);
+    } finally {
+      if (priorPath === undefined) delete process.env.PATH;
+      else process.env.PATH = priorPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("历史测试样例按原文件识别，普通历史文件仍报告命中", () => {
+    expect(scanText("tests/secret-redaction.test.ts@1234abcd", KEY)).toEqual([]);
+    expect(scanText("tests/secret-redaction.test.ts@1234abcd:20", KEY)).toEqual([]);
+    expect(scanText("runtime.log@1234abcd", KEY).map((hit) => hit.rule)).toContain("sk");
+    expect(scanText("tests/org-http-transport.integration.test.ts@1234abcd", "Bearer F01-secret")).toEqual([]);
+    expect(scanText("runtime.log@1234abcd", "Bearer F01-secret-other").map((hit) => hit.rule)).toContain("bearer");
+  });
 
   it("行内出现 example 字样不再豁免整行（同一行的真形态仍报出）", () => {
     const hits = scanText("runtime.log", `2026-10-29 category=example key=${KEY}\n`);
