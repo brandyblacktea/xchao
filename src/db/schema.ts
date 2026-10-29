@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   bigint,
   bigserial,
@@ -664,6 +665,187 @@ export const departmentOrder = pgTable(
   (t) => [
     primaryKey({ columns: [t.userId, t.saveId, t.parentKey] }),
     index("department_order_save_idx").on(t.saveId, t.userId),
+  ],
+);
+
+// ── 立绘（SPEC §3.9、R15）────────────────────────────────────────
+//
+// 一位角色多套形象，按「服装 × 表情 × 状态」组织；比例统一 2:3（见
+// `src/lib/portrait/core.ts`，比例只定义一处）。
+//
+// 图片字节存 `save_file`（与 world.json、inbox 同一个 blob 表），
+// 所以导出/复制/撤销沿用的是同一套目录机制，不需要第二套文件存储。
+// 这一行只存**元数据**：谁的、什么标签、尺寸、是否选中。
+//
+// ## 身份：`character_id` 是唯一权威，`character_key` 只是原始写法
+//
+// 审阅 R17-2：同一人物可能同时存在「姓名写法」的旧行（启用 `org_ext` 之前上传）
+// 与「稳定 ID 写法」的新行。唯一约束若建在 `character_key` 上，两种写法各占一份，
+// 于是同一「服装×表情×状态」能存两张——**换个写法就绕过了唯一性**。
+//
+// 现在：
+// - `character_id` 是**规范化后的身份**（有 `org_ext` 时是稳定 ID，旧档是姓名）；
+// - 唯一约束建在 `(save_id, character_id, outfit, expression, state)`；
+// - `character_key` 保留原样，只用于「这一行当初是哪种写法」的追溯，
+//   读取时仍按全部别名匹配（旧数据不丢）。
+//
+// 迁移 `0008` 会把已有行按当时的 `world.org_ext` 回填 `character_id`。
+
+export const portrait = pgTable(
+  "portrait",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    /** 规范化身份：有 org_ext 时是稳定人物 ID，旧档是引擎姓名。唯一性以它为准 */
+    characterId: text("character_id").notNull(),
+    /** 原始写法（可能是姓名，也可能是稳定 ID）。只作追溯，不参与唯一性 */
+    characterKey: text("character_key").notNull(),
+    /** 服装（自由标签，如「朝服」「常服」「甲胄」） */
+    outfit: text("outfit").notNull().default("常态"),
+    /** 表情（自由标签） */
+    expression: text("expression").notNull().default("平静"),
+    /** 状态（自由标签） */
+    state: text("state").notNull().default("常态"),
+    /** 图片在本应用 blob 表里的路径（`portraits/<id>.png`） */
+    path: text("path").notNull(),
+    width: integer("width").notNull(),
+    height: integer("height").notNull(),
+    /** 当前选中。同一身份至多一条为 true（应用层在事务里保证） */
+    selected: boolean("selected").notNull().default(false),
+    /** 来源：玩家上传 / 玩家手动选 / AI 建议。手动优先于 AI（§3.9） */
+    source: text("source").notNull().default("upload"),
+    /**
+     * `active`：当前可用行；`duplicate`：迁移 0008 发现的历史重复行。
+     *
+     * 不删任何一行、不删任何字节：重复行保留原标签、原路径、原 character_key 与
+     * 原 created_at，`duplicate_of` 指向同组保留行，便于审计与后续人工处理。
+     */
+    status: text("status").notNull().default("active"),
+    duplicateOf: uuid("duplicate_of").references((): AnyPgColumn => portrait.id, {
+      onDelete: "set null",
+    }),
+    duplicateReason: text("duplicate_reason"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("portrait_save_character_idx").on(t.saveId, t.characterId),
+    index("portrait_duplicate_idx").on(t.saveId, t.duplicateOf).where(sql`${t.duplicateOf} is not null`),
+    // 同一人物（规范化身份）同一「服装×表情×状态」只能有一张 **active**。
+    // 建在 character_id 上，所以「姓名行 + 稳定 ID 行」绕不过去（审阅 R17-2）；
+    // 重复行保留在表里但不参与这个唯一性，迁移不删图（审阅 R17-5）。
+    uniqueIndex("portrait_save_character_combo_active_key")
+      .on(t.saveId, t.characterId, t.outfit, t.expression, t.state)
+      .where(sql`${t.status} = 'active'`),
+  ],
+);
+
+/**
+ * 归档导入的分片暂存（审阅 R17-1）。
+ *
+ * ## 为什么需要它
+ *
+ * 归档是「world 原始字节 + 全部立绘字节」的单个 JSON。两张合法立绘
+ * （各约 1.6 MB）导出的归档就有 4.3 MB，超过导入入口 4 MB 的上限——
+ * 这不是「上限调大点」能解决的：图片越多，单包越大，**平台上限是硬的**。
+ *
+ * 所以导入改成**分片协议**：
+ *
+ * 1. 客户端 `POST /api/saves/import?phase=begin` 开一个 `import_id`；
+ * 2. 把归档切成多片，每片 `POST .../import?phase=chunk&import_id=…&index=k`
+ *    （每片远小于平台上限）；
+ * 3. `POST .../import?phase=commit&import_id=…` 校验分片齐全、按序拼回**原始字节**，
+ *    再走原有的一次性导入。
+ *
+ * 拼回的是**原始归档字节**，所以世界字节的 sha256、立绘字节、标签、
+ * 人物关联与当前选择都不受影响——分片只改「怎么传」，不改「传的是什么」。
+ *
+ * 这一行只有 `payload`（已收到的分片字节）与预期片数；`commit` 成功后连同
+ * 新建的存档一起删除。
+ */
+export const importBatch = pgTable(
+  "import_batch",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    /** 预期分片数；`commit` 时必须收齐 */
+    totalChunks: integer("total_chunks").notNull(),
+    /** 已收到的分片字节（按 index 拼接）。分片之间边界由 `index` 决定 */
+    payload: bytea("payload").notNull(),
+    /** 已经收到哪些 index（JSON 数组），用于发现缺片与重复片 */
+    received: jsonb("received").notNull().default(sql`'[]'::jsonb`),
+    /** 导入后要用的存档名 */
+    name: text("name"),
+    /**
+     * `open` 可收片 / `ready` 片齐可 commit / `committed` 已唯一建档 /
+     * `cancelled` 用户取消 / `expired` 过期。commit 的完成权与正式建档在同一个
+     * 事务里，成功后不删除本行：重试凭 `result` 返回同一结果（审阅 R17-4）。
+     */
+    status: text("status").notNull().default("open"),
+    /** 清单声明的整包字节数；旧客户端可不传 */
+    totalBytes: integer("total_bytes"),
+    /** 清单声明的整包 sha256；旧客户端可不传 */
+    archiveSha256: text("archive_sha256"),
+    /** 每片声明的 sha256 数组，与 received 对位；用于幂等重传与整包校验 */
+    chunkHashes: jsonb("chunk_hashes").notNull().default(sql`'[]'::jsonb`),
+    /** 成功后的最终回执（saveId/turn/portraits/unmapped/format/warnings） */
+    result: jsonb("result"),
+    /** 成功后指向唯一新建的存档；批次删除也不影响重试回执 */
+    committedSaveId: uuid("committed_save_id").references(() => save.id, { onDelete: "set null" }),
+    committedAt: timestamp("committed_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("import_batch_user_idx").on(t.userId, t.updatedAt),
+    check("import_batch_status_check", sql`${t.status} in ('open','ready','committed','cancelled','expired')`),
+  ],
+);
+
+/**
+ * 导出分片会话（审阅 R17-3）。
+ *
+ * 导出归档可能远大于平台单次响应上限（三张 1.6MB 图就是 6.5MB）。建会话时在
+ * 一个 REPEATABLE READ 事务里把 `archive-v1` 原始字节整包写入本表，之后按
+ * index 逐片返回；这样多片下载看到同一快照，不因中途上传/换图拼出混合包。
+ *
+ * 本表是**传输缓存**，不是世界权威：不参与 `loadDir`/引擎快照/撤销备份；
+ * 过期或取消后清空 payload。TTL 由创建时惰性清理。
+ */
+export const exportSession = pgTable(
+  "export_session",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    status: text("status").notNull().default("ready"),
+    archiveFormat: text("archive_format").notNull().default("archive-v1"),
+    /** 整包 archive-v1 原始 JSON 字节；逐片只读切片，不重新序列化 */
+    payload: bytea("payload").notNull(),
+    totalBytes: integer("total_bytes").notNull(),
+    chunkSize: integer("chunk_size").notNull(),
+    chunkCount: integer("chunk_count").notNull(),
+    archiveSha256: text("archive_sha256").notNull(),
+    worldSha256: text("world_sha256").notNull(),
+    /** 每片 sha256，客户端逐片校验 */
+    chunkHashes: jsonb("chunk_hashes").notNull().default(sql`'[]'::jsonb`),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("export_session_user_idx").on(t.userId, t.saveId, t.createdAt),
+    index("export_session_expiry_idx").on(t.expiresAt),
+    check("export_session_status_check", sql`${t.status} in ('ready','cancelled','expired')`),
   ],
 );
 
