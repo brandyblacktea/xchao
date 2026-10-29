@@ -50,6 +50,7 @@ const { seedOrgExt } = await import("../src/lib/org/seed");
 const { projectToLegacyRoster } = await import("../src/lib/org/projection");
 const { buildReceipt, judgeReplay, readReceipt } = await import("../src/lib/org/changes/receipt");
 const { orgAnchor, sameAnchor } = await import("../src/lib/org/changes/anchor");
+const { readAction } = await import("../src/lib/org/changes/undo-ledger");
 
 const db = getDb();
 const [user] = await db
@@ -202,6 +203,34 @@ try {
       nowWorld: after, nowOrgAnchor: orgAnchor(after), sameOrgAnchor: sameAnchor,
     });
     check("组织未变也判出派单已撤销", verdict.voided, verdict.reason ?? "");
+  }
+
+
+  // ── 1c. 连续两次撤销：按实际备份来源逐笔失效（A-2） ──
+  {
+    const f = await makeSave("T01 PG 连续撤销");
+    const { execFileSync } = await import("node:child_process");
+    const auto = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3",
+      ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    await db.transaction(async (tx) => {
+      const files = await loadDir(tx, f.id);
+      const w = JSON.parse(files["world.json"]!.toString("utf8")) as Record<string, any>;
+      w.auto = auto;
+      await writeDir(tx, f.id, { ...files, "world.json": Buffer.from(JSON.stringify(w)) });
+    });
+
+    const { dispatchInSave } = await import("../src/engine-client/dispatch");
+    const { runInSave } = await import("../src/engine-client/run");
+    const a = await dispatchInSave({ saveId: f.id, mode: "event", seed: 4, userId: user!.id });
+    const b = await dispatchInSave({ saveId: f.id, mode: "event", seed: 20, userId: user!.id });
+    check("连续撤销前置：两笔派单都落库", a.persisted && b.persisted, `a=${a.code} b=${b.code}`);
+
+    const undo1 = await runInSave({ saveId: f.id, userId: user!.id, argv: ["undo"], kind: "admin" });
+    const undo2 = await runInSave({ saveId: f.id, userId: user!.id, argv: ["undo"], kind: "admin" });
+    check("连续两次 undo 都成功", undo1.code === 0 && undo2.code === 0, `code=${undo1.code}/${undo2.code}`);
+    check("第二次 undo 不再误查第一次 undo 的版本",
+      (await readAction(db, f.id, a.ledgerVersion!, user!.id))?.voided === true
+      && (await readAction(db, f.id, b.ledgerVersion!, user!.id))?.voided === true);
   }
 
   // ── 2. 并发同键只结算一次（两条独立连接） ──
