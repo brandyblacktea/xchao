@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 
+import { engineChildEnv } from "./child-env";
+
 /**
  * 引擎传输层：把「一份目录 + 一串 argv」交给 Python 引擎，拿回「一份目录 + stdout + 退出码」。
  *
@@ -105,14 +107,8 @@ async function callLocal(call: EngineCall): Promise<EngineResult> {
     }
 
     const args = [path.join(appDir, "sim.py"), "--world", path.join(tmp, "world.json"), ...call.argv];
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      PYTHONHASHSEED: "0",
-      TZ: "Asia/Shanghai",
-      PYTHONIOENCODING: "utf-8",
-      PYTHONDONTWRITEBYTECODE: "1",
-    };
-    delete env.DATABASE_URL;
+    // 白名单造环境（复验 B5 第 3 条）：原实现整体继承再删一个键，其余凭证照样进子进程。
+    const env = engineChildEnv();
 
     const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(process.env.PYTHON_BIN ?? "python3", args, { cwd: tmp, env });

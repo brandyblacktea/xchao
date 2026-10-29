@@ -1,6 +1,7 @@
 import { getDb } from "@/db";
 import { openCache } from "@/db/schema";
 import { engineTransport } from "@/engine-client/client";
+import { engineChildEnv } from "@/engine-client/child-env";
 import { parseJsonWithRaw } from "@/text/jsonraw";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { runTask } from "@/ai/runTask";
@@ -78,10 +79,8 @@ async function engineOpen(payload: Record<string, unknown>): Promise<Record<stri
     "spec.loader.exec_module(m)",
     "print(json.dumps(m.run(json.loads(sys.stdin.read())), ensure_ascii=False))",
   ].join("\n");
-  const env: NodeJS.ProcessEnv = { ...process.env, PYTHONHASHSEED: "0", PYTHONIOENCODING: "utf-8" };
-  for (const k of ["DATABASE_URL", "DATABASE_URL_UNPOOLED", "APP_SECRET", "APP_PASSWORD", "ENGINE_TOKEN", "CRON_SECRET"]) {
-    delete env[k];
-  }
+  // 白名单环境（复验 B5 第 3 条）：不再整体继承后删几个键
+  const env = engineChildEnv();
   const out = await new Promise<string>((resolve, reject) => {
     const child = spawn(py, ["-c", code], { env });
     let stdout = "";

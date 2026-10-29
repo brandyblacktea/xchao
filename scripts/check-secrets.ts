@@ -4,170 +4,299 @@
  *
  * 扫两类地方：
  * 1. **Git 跟踪的文件**（含历史 blob）：仓库里任何时候都不许有凭证；
- * 2. **未跟踪但会留在工作区的日志**（`pi_logs/`、`pi_usage.jsonl`、终端回放）：
+ * 2. **未跟踪但会留在工作区的日志**（`pi_logs/`、`pi_usage.jsonl`、终端回放、dotenv）：
  *    这些是「同步去向」上的隐患，必须能扫出来。
  *
- * 为什么两处都要扫：只扫跟踪文件，漏掉「日志里已经有 key、只是还没 add」这种情形；
- * 只扫工作区，漏掉「历史上提交过」这种已经泄漏的事实。
- *
  * 用法：
- *   npx tsx scripts/check-secrets.ts            # 扫工作区 + 历史
- *   npx tsx scripts/check-secrets.ts --no-history  # 只扫工作区（CI 里省时间）
+ *   npx tsx scripts/check-secrets.ts                 # 扫工作区 + 历史
+ *   npx tsx scripts/check-secrets.ts --no-history    # 只扫工作区
+ *   npx tsx scripts/check-secrets.ts --json          # 机器可读结果
  *
- * 退出码：0 干净；1 有命中（CI 里就是红）。
+ * 退出码：0 干净；1 有命中；1 且结论为「未完整扫描」时同样非零——
+ * **扫描不完整不许报干净**（复验 B5）。
  *
- * **不打印命中的完整内容**：只打印文件与行号，以及命中串的前 12 个字符。
+ * ## 三条改了的设计（都是复验 B5 的成因）
+ *
+ * 1. **不做整行豁免**。原实现只要一行里出现 `example`/`fake`/`fixture` 就跳过整行，
+ *    于是「`category=example` + 另一个真形态凭证」被判干净。现在判断的是
+ *    **命中的那段凭证本身**是不是占位符（`sk-xxxx…`、`sk-<your-key>`、`***`），
+ *    行内其它文字不参与豁免。
+ * 2. **明确覆盖 dotenv**。`.env`、`.env.*`（除 `.env.example` 这个文档）都扫。
+ * 3. **失败不静默**。超大文件、读取失败、历史扫描失败、git 不可用——
+ *    都记进 `incomplete`，结论打印「未完整扫描」并以 1 退出。
+ *
+ * **不打印任何凭证片段**：只输出 `路径:行号` 与规则名。
  * 检查器自己不能成为第二个泄漏源。
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { openSync, readSync, closeSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 
-import { scrubShapes } from "../src/lib/redact";
+/** 形态规则。名称与 `src/lib/redact.ts` 的 `SHAPE_PATTERNS` 一一对应。 */
+const RULES: { name: string; re: RegExp }[] = [
+  { name: "sk", re: /\bsk-[A-Za-z0-9_-]{16,}/g },
+  { name: "sk-ant", re: /\bsk-ant-[A-Za-z0-9_-]{16,}/g },
+  { name: "xai", re: /\bxai-[A-Za-z0-9]{16,}/g },
+  { name: "google", re: /\bAIza[A-Za-z0-9_-]{30,}/g },
+  { name: "github", re: /\bgh[pousr]_[A-Za-z0-9]{20,}/g },
+  { name: "aws", re: /\bAKIA[0-9A-Z]{16}\b/g },
+  { name: "jwt", re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g },
+  { name: "bearer", re: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi },
+  { name: "pg-pass", re: /(\b(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?):\/\/[^:/@\s]+:)[^@\s]+(@)/g },
+];
 
-const ROOT = process.cwd();
+/** 单文件读取上限。超过它不再「跳过当干净」，而是记一条 `incomplete`。 */
+const MAX_FILE_BYTES = 40_000_000;
+/** 流式读的块大小。 */
+const CHUNK = 1 << 20;
 
 /**
- * 判定「这段文本是不是凭证」。
+ * 「这段命中的字符串本身就是占位符」——只有这种情况才豁免那**一处**命中。
  *
- * 复用 `redact.ts` 的形态表：**检查与脱敏用同一份规则**。
- * 如果检查器自己另写一套正则，就会出现「脱敏没脱干净但检查说干净」
- * 或反过来的假警报——这正是本项目反复吃亏的那类分叉。
+ * 判据是纯形状的：主体全是同一个字符（`xxxx`、`AAAA`）、尖括号/花括号包着
+ * （`<your-key>`、`${KEY}`）、或已经被抹过（`***`）。它不读行内其它文字，
+ * 所以「`category=example` 后面跟一个真 key」照样会被报出来。
  */
-function hasCredential(text: string): boolean {
-  return scrubShapes(text) !== text;
+function isPlaceholderHit(hit: string): boolean {
+  if (hit.includes("***")) return true;
+  // 去掉规则前缀再看主体
+  const body = hit
+    .replace(/^Bearer\s+/i, "")
+    .replace(/^(?:sk-ant-|sk-|xai-|AIza|gh[pousr]_|AKIA)/, "")
+    .replace(/^(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?):\/\/[^:/@\s]+:/, "")
+    .replace(/@$/, "");
+  if (!body) return true;
+  if (/^[<{[(][^>\]})]*[>\]})]$/.test(body)) return true;          // <your-key>、${KEY}
+  if (/^[*x*X•·.…_-]+$/.test(body)) return true;                     // xxxx / .... / ----
+  if (/^(?:your|my)?[-_]?(?:api[-_]?key|token|secret|password)$/i.test(body)) return true;
+  if (/^(?:pass|pwd|password|secret|token)$/i.test(body)) return true; // 文档里的示例口令
+  if (new Set(body.toLowerCase()).size <= 2 && body.length >= 4) return true; // AAAAAA / ababab
+  return false;
 }
 
-/** 明显的占位符/样例，不算泄漏。 */
-const PLACEHOLDER = /(xxxx|\*\*\*|<[a-z-]+>|your[-_]?key|example|placeholder|…|test\.invalid|dummy|fake|fixture)/i;
+/**
+ * 命中的**这一处**是否属于「文档指变量名/本机测试串」。
+ *
+ * 这是复验 B5 要的「精确、有明确范围」：只看命中串本身，不看整行。
+ *
+ * | 判据 | 为什么安全 |
+ * |---|---|
+ * | `Bearer` + 全大写标识符（`Bearer CRON_SECRET`） | 文档里指「这个位置放哪个变量」，不是值 |
+ * | 连接串主机是本机回环（`@127.0.0.1` / `@localhost` / `@[::1]`） | 只可能连本机测试库；CI 里现建现删，凭据是固定的 `xchao:xchao` |
+ *
+ * 连接串那条要读「命中之后紧跟的主机名」——`pg-pass` 规则只匹配到口令与 `@`，
+ * 主机不在命中里。这里**只读紧跟的那一段主机 token**（到 `/`、空白或引号为止），
+ * 不读行内别的文字：换成真实主机名立刻不再豁免。
+ */
+function isDocumentedOrLocal(hit: string, rule: string, line: string, index: number): boolean {
+  if (rule === "bearer" && /^Bearer\s+[A-Z][A-Z0-9_]{4,}$/.test(hit)) return true;
+  if (rule === "pg-pass") {
+    const rest = line.slice(index + hit.length);
+    const m = /^([^\s/,;)"']+)/.exec(rest);
+    const host = m?.[1] ?? "";
+    return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(host);
+  }
+  return false;
+}
+
+export interface Hit {
+  where: string;
+  line: number;
+  rule: string;
+}
+
+export interface Incomplete {
+  where: string;
+  why: string;
+}
+
+export interface ScanReport {
+  hits: Hit[];
+  incomplete: Incomplete[];
+  scannedFiles: number;
+}
 
 /**
- * 白名单：**形状像凭证、但按定义不是秘密**的东西。每一条都要能说清为什么安全，
- * 否则就是在给自己开后门。
+ * 白名单：**整文件**放行的特例。只给「必须含假凭证才能验脱敏」的测试样例文件，
+ * 以及检查器自己的规则字面量。每条都要能说清为什么安全。
  *
- * | 规则 | 为什么安全 |
- * |---|---|
- * | 本机回环地址上的连接串（`@127.0.0.1` / `@localhost` / `@[::1]`） | 只可能连本机测试库；CI 里现建现删，凭据是固定的 `xchao:xchao` |
- * | `Bearer` 后面跟的是**大写标识符**（如 `Bearer CRON_SECRET`） | 文档里指「这个位置放哪个变量」，不是值 |
- * | 本文件的测试样例文件（`tests/secret-redaction.test.ts` / `tests/crypto.test.ts`） | 它们**必须**含样例凭证才能验脱敏；样例都是现造的假串 |
+ * 与旧实现的区别：不再有「整行包含某词就放行」这一档（那是 B5 的直接成因）；
+ * 「文档指变量名」「本机回环串」这两类走 `isDocumentedOrLocal`，按**命中串**精确判断。
  */
-const ALLOW: { pattern: RegExp; why: string }[] = [
-  { pattern: /:\/\/[^/\s@]+@(?:127\.0\.0\.1|localhost|\[::1\]):\d+\//, why: "本机测试库连接串" },
-  { pattern: /Bearer\s+[A-Z][A-Z0-9_]{4,}\b/, why: "文档指变量名，不是值" },
-  { pattern: /^tests\/(?:secret-redaction|crypto)\.test\.ts/, why: "脱敏测试自带的假凭证样例" },
+const ALLOW_FILES: { file: RegExp; why: string }[] = [
+  { file: /^tests\/(?:secret-redaction|crypto|t01-logging)\.test\.ts$/, why: "脱敏测试自带的假凭证样例（必须含样例才能验脱敏）" },
+  { file: /^tools\/golden\/review-batch-13-16\.repro\.ts$/, why: "复现脚本只用合成样本" },
+  { file: /^scripts\/check-secrets\.ts$/, why: "检查器自身的规则字面量" },
 ];
 
 /**
  * 这些是**已知的历史测试常量**，不是真凭证。Git 历史无法在不改写历史的前提下清除，
- * 所以按值白名单记下来，并要求「每个值都能说清来源」。
+ * 所以按值白名单记下来，并要求每个值都能说清来源。
  *
  * `F01-secret`：F01 补修时写在 `tests/org-http-transport.integration.test.ts`
  * 里的固定 ENGINE_TOKEN，只用于本机 127.0.0.1 起的临时服务；该测试现已改为
- * 每次随机生成（见同一文件的当前版本）。它从未用于任何真实部署。
+ * 每次随机生成。它从未用于任何真实部署。
+ * 注意：这条也只在**命中的字符串恰好等于它**时生效，不做整行包含判断。
  */
-const KNOWN_TEST_VALUES = ["F01-secret"];
+const KNOWN_TEST_VALUES = new Set(["F01-secret"]);
 
-function allowed(where: string, line: string): boolean {
-  // 历史扫描的 where 形如 `tests/crypto.test.ts@26926e00:137`——把 `@sha` 去掉再比
-  const fileOnly = where.replace(/@[0-9a-f]{8}(?=:)/, "").replace(/:[0-9]+$/, "");
-  if (ALLOW.some((a) => a.pattern.test(fileOnly) || a.pattern.test(where) || a.pattern.test(line))) return true;
-  return KNOWN_TEST_VALUES.some((v) => line.includes(v));
+function allowed(where: string, hit: string, rule: string): boolean {
+  if (KNOWN_TEST_VALUES.has(rule === "bearer" ? hit.replace(/^Bearer\s+/i, "") : hit)) return true;
+  const fileOnly = where.replace(/@[0-9a-f]{8}(?=:|$)/, "").replace(/:[0-9]+$/, "");
+  for (const a of ALLOW_FILES) {
+    if (a.file.test(fileOnly) || a.file.test(where)) return true;
+  }
+  return false;
 }
 
-function lines(text: string): string[] {
-  return text.split("\n");
-}
-
-interface Hit {
-  where: string;
-  detail: string;
-}
-
-/** 扫一个文件内容。 */
-function scanText(where: string, text: string): Hit[] {
+/** 扫一段文本。返回命中与「被豁免的占位符数」（后者只用于报告，不算通过）。 */
+export function scanText(where: string, text: string): Hit[] {
   const hits: Hit[] = [];
-  lines(text).forEach((line, i) => {
-    if (!hasCredential(line)) return;
-    if (PLACEHOLDER.test(line)) return;
-    if (allowed(where, line)) return;
-    // 用 scrubShapes 抹一遍再比对，取出命中位置附近的一小段（前 12 字符）
-    const idx = findFirstCredentialIndex(line);
-    const snippet = idx >= 0 ? line.slice(idx, idx + 12) : "";
-    hits.push({ where: `${where}:${i + 1}`, detail: snippet });
+  const lines = text.split("\n");
+  lines.forEach((line, i) => {
+    for (const { name, re } of RULES) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(line)) !== null) {
+        const hit = m[0];
+        if (isPlaceholderHit(hit)) continue;
+        if (isDocumentedOrLocal(hit, name, line, m.index)) continue;
+        if (allowed(where, hit, name)) continue;
+        hits.push({ where: `${where}:${i + 1}`, line: i + 1, rule: name });
+        break; // 一行同一规则只报一次
+      }
+    }
   });
   return hits;
 }
 
-/** 找到第一个被抹掉的位置（`scrubShapes` 之后与原文第一次不同的位置）。 */
-function findFirstCredentialIndex(line: string): number {
-  const masked = scrubShapes(line);
-  if (masked === line) return -1;
-  for (let i = 0; i < Math.min(line.length, masked.length); i += 1) {
-    if (line[i] !== masked[i]) return i;
-  }
-  return 0;
-}
-
 /** 递归列文件，跳过依赖、构建产物与二进制。 */
-function walk(dir: string, skip: Set<string>, out: string[] = []): string[] {
+function walk(dir: string, skip: Set<string>, out: string[] = [], incomplete: Incomplete[] = []): string[] {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    incomplete.push({ where: path.relative(process.cwd(), dir) || dir, why: `目录读取失败：${(err as Error).message}` });
     return out;
   }
   for (const entry of entries) {
     if (skip.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) walk(full, skip, out);
-    else if (/\.(ts|tsx|js|mjs|cjs|json|jsonl|md|py|yml|yaml|sh|txt|log|err|sql|example)$/.test(entry.name)
-      || entry.name === ".env.example") {
-      out.push(full);
-    }
+    if (entry.isDirectory()) walk(full, skip, out, incomplete);
+    else if (isScannable(entry.name)) out.push(full);
   }
   return out;
 }
 
-const SKIP_DIRS = new Set(["node_modules", ".next", ".git", "__pycache__", "_golden", "_regress", ".pglite"]);
+/**
+ * 哪些文件要扫。
+ *
+ * dotenv 必须在内（复验 B5）：`.env`、`.env.local`、`.env.production` … 都是
+ * 「本机真实凭证最可能出现的地方」，原实现只认 `.env.example`，于是把同一样本
+ * 写进 `.env` 会返回干净。`.env.example` 仍扫，它是文档，命中也该看。
+ */
+function isScannable(name: string): boolean {
+  if (/\.(ts|tsx|js|mjs|cjs|json|jsonl|md|py|yml|yaml|sh|txt|log|err|sql|example)$/.test(name)) return true;
+  if (name === ".env") return true;
+  if (/^\.env\.[\w.-]+$/.test(name) && name !== ".env.example") return true;
+  return false;
+}
 
-/** 扫工作区（跟踪 + 未跟踪的日志）。 */
-function scanWorkspace(): Hit[] {
-  const hits: Hit[] = [];
-  for (const file of walk(ROOT, SKIP_DIRS)) {
-    let text: string;
-    try {
-      if (statSync(file).size > 40_000_000) continue; // 超大文件跳过，另行人工看
-      text = readFileSync(file, "utf8");
-    } catch {
-      continue;
-    }
-    hits.push(...scanText(path.relative(ROOT, file), text));
+const SKIP_DIRS = new Set([
+  "node_modules", ".next", ".git", "__pycache__", "_golden", "_regress", ".pglite",
+  // 本地库与构建产物的后缀形式（repo-hygiene 已挡住入库，这里不让它们拖慢扫描）
+  ".turbo", "coverage",
+]);
+
+/**
+ * 流式扫一个文件：超大文件也扫，只是分块；读失败记 `incomplete`。
+ *
+ * `root` 只用于报告里的相对路径（`scanWorkspace` 可以指向任意目录，
+ * 测试里就指向临时目录）；不给时退回 `process.cwd()`。
+ */
+function scanFile(file: string, report: ScanReport, root = process.cwd()): void {
+  const rel = path.relative(root, file).split(path.sep).join("/");
+  let size: number;
+  try {
+    size = statSync(file).size;
+  } catch (err) {
+    report.incomplete.push({ where: rel, why: `取不到文件大小：${(err as Error).message}` });
+    return;
   }
-  return hits;
+  if (size === 0) return;
+
+  let fd: number;
+  try {
+    fd = openSync(file, "r");
+  } catch (err) {
+    report.incomplete.push({ where: rel, why: `无法打开：${(err as Error).message}` });
+    return;
+  }
+
+  // 超大文件不再「静默跳过」：分块扫完。只有扫描过程中出错才记 incomplete。
+  let carry = "";
+  let lineBase = 0;
+  const buf = Buffer.alloc(CHUNK);
+  try {
+    for (;;) {
+      const n = readSync(fd, buf, 0, CHUNK, null);
+      if (n <= 0) break;
+      const chunk = carry + buf.subarray(0, n).toString("utf8");
+      const cut = chunk.lastIndexOf("\n");
+      if (cut < 0) {
+        carry = chunk;
+        continue;
+      }
+      const body = chunk.slice(0, cut + 1);
+      const hits = scanText(rel, body);
+      for (const h of hits) report.hits.push({ ...h, where: `${rel}:${lineBase + h.line}`, line: lineBase + h.line });
+      lineBase += body.split("\n").length - 1;
+      carry = chunk.slice(cut + 1);
+    }
+    if (carry) {
+      const hits = scanText(rel, carry);
+      for (const h of hits) report.hits.push({ ...h, where: `${rel}:${lineBase + h.line}`, line: lineBase + h.line });
+    }
+  } catch (err) {
+    // 读一半失败：已经扫到的命中保留，但结论必须是「未完整扫描」
+    report.incomplete.push({ where: rel, why: `读取中断：${(err as Error).message}（已扫部分已计入）` });
+  } finally {
+    closeSync(fd);
+  }
+  report.scannedFiles += 1;
+}
+
+/** 扫工作区（跟踪 + 未跟踪的日志 + dotenv）。 */
+export function scanWorkspace(root = process.cwd()): ScanReport {
+  const report: ScanReport = { hits: [], incomplete: [], scannedFiles: 0 };
+  const files = walk(root, SKIP_DIRS, [], report.incomplete);
+  for (const file of files) scanFile(file, report, root);
+  return report;
 }
 
 /**
  * 扫 Git 历史（每条 blob 只扫一次）。
  *
  * 为什么要拿到 blob → 路径的映射：白名单是按**文件**定的（测试样例文件可以有假凭证），
- * 而 `cat-file --batch-all-objects` 只给 sha。没有路径，历史扫描就会把
- * `tests/crypto.test.ts` 里的历史版本一律报成泄漏，红灯一多就没人看了。
+ * 而 `cat-file --batch-all-objects` 只给 sha。
  *
- * 用 `git rev-list --objects --all`：它输出 `<sha> <path>`，blob 那条的 path 就是文件路径。
- * 同一 blob 被多次改名时取第一个路径即可。
+ * 与旧实现的关键差别：**git 读不出来时不再返回「空命中」**，而是记 `incomplete`。
+ * 原先 `catch { return hits; }` 会让「不是 git 仓库」「maxBuffer 被撑爆」「git 缺失」
+ * 全部变成「历史干净」——这正是 B5 说的「失败静默跳过后宣称全部通过」。
  */
-function scanHistory(): Hit[] {
-  const hits: Hit[] = [];
+export function scanHistory(root = process.cwd()): ScanReport {
+  const report: ScanReport = { hits: [], incomplete: [], scannedFiles: 0 };
   let listing: string;
   try {
     listing = execFileSync("git", ["rev-list", "--objects", "--all"], {
-      cwd: ROOT,
+      cwd: root,
       encoding: "utf8",
-      maxBuffer: 128 * 1024 * 1024,
+      maxBuffer: 512 * 1024 * 1024,
     });
-  } catch {
-    return hits; // 不是 git 仓库就跳过（不报错，工作区扫描仍然有效）
+  } catch (err) {
+    report.incomplete.push({ where: "git:rev-list", why: `历史清单读取失败：${(err as Error).message}` });
+    return report;
   }
 
   const pathOf = new Map<string, string>();
@@ -179,42 +308,77 @@ function scanHistory(): Hit[] {
     if (p && !pathOf.has(sha)) pathOf.set(sha, p);
   }
 
+  let failed = 0;
   for (const [sha, p] of pathOf) {
-    // 与工作区同一套跳过规则：依赖、构建产物、二进制、超大日志
     if (/(^|\/)(node_modules|\.next|__pycache__|_golden|_regress|\.pglite)\//.test(p)) continue;
-    if (!/\.(ts|tsx|js|mjs|cjs|json|jsonl|md|py|yml|yaml|sh|txt|log|err|sql|example)$/.test(p)) continue;
+    if (!isScannable(p)) continue;
     let text: string;
     try {
       text = execFileSync("git", ["cat-file", "blob", sha], {
-        cwd: ROOT,
+        cwd: root,
         encoding: "utf8",
-        maxBuffer: 64 * 1024 * 1024,
+        maxBuffer: 256 * 1024 * 1024,
       });
     } catch {
-      continue; // 二进制 blob
+      // UTF-8 解码会替换非法字节；Git 进程失败不能以“可能是二进制”为由忽略。
+      // 不透传 stderr，避免检查器把外部命令的敏感输出再次打印。
+      failed += 1;
+      if (failed <= 5) report.incomplete.push({ where: `${p}@${sha.slice(0, 8)}`, why: "blob 读取失败，历史扫描不完整" });
+      continue;
     }
-    for (const hit of scanText(`${p}@${sha.slice(0, 8)}`, text)) hits.push(hit);
+    for (const hit of scanText(`${p}@${sha.slice(0, 8)}`, text)) report.hits.push(hit);
+    report.scannedFiles += 1;
   }
-  return hits;
+  if (failed > 5) report.incomplete.push({ where: "git:cat-file", why: `另有 ${failed - 5} 个 blob 读取失败` });
+  return report;
 }
 
 function main(): void {
   const noHistory = process.argv.includes("--no-history");
+  const asJson = process.argv.includes("--json");
   const ws = scanWorkspace();
-  const hist = noHistory ? [] : scanHistory();
+  const hist = noHistory ? { hits: [], incomplete: [], scannedFiles: 0 } : scanHistory();
 
-  const all = [...ws, ...hist];
-  if (all.length === 0) {
-    console.log(`凭证泄漏检查：干净（工作区 ${walk(ROOT, SKIP_DIRS).length} 个文件${noHistory ? "" : "；历史 blob 全扫"}）`);
-    process.exit(0);
+  const hits = [...ws.hits, ...hist.hits];
+  const incomplete = [...ws.incomplete, ...hist.incomplete];
+  const scannedFiles = ws.scannedFiles + hist.scannedFiles;
+
+  if (asJson) {
+    // 只给结构化事实，不含任何凭证片段
+    console.log(JSON.stringify({
+      clean: hits.length === 0 && incomplete.length === 0,
+      scannedFiles,
+      hits: hits.map((h) => ({ where: h.where, rule: h.rule })),
+      incomplete,
+    }, null, 1));
+  } else if (hits.length === 0 && incomplete.length === 0) {
+    console.log(
+      `凭证泄漏检查：干净（工作区 ${ws.scannedFiles} 个文件${noHistory ? "" : `；历史 ${hist.scannedFiles} 个 blob`}）`,
+    );
+  } else if (hits.length === 0 && incomplete.length > 0) {
+    // 关键：没扫完 ≠ 干净
+    console.log(`凭证泄漏检查：未完整扫描（已扫 ${scannedFiles} 个文件，无命中）\n`);
+    for (const i of incomplete.slice(0, 20)) console.log(`  ${i.where}  ${i.why}`);
+    if (incomplete.length > 20) console.log(`  …另有 ${incomplete.length - 20} 处未扫`);
+    console.log("\n未扫到的部分不能当作「干净」；修掉上面的原因后重跑。");
+  } else {
+    console.log(`凭证泄漏检查：发现 ${hits.length} 处命中\n`);
+    for (const hit of hits.slice(0, 40)) {
+      // 只输出位置与规则名：不打印任何凭证片段（检查器自己不能成为泄漏源）
+      console.log(`  ${hit.where}  规则=${hit.rule}`);
+    }
+    if (hits.length > 40) console.log(`  …另有 ${hits.length - 40} 处`);
+    if (incomplete.length > 0) {
+      console.log(`\n另有 ${incomplete.length} 处未能扫描（同样需要处理）：`);
+      for (const i of incomplete.slice(0, 10)) console.log(`  ${i.where}  ${i.why}`);
+    }
+    console.log("\n命中位置与规则已列出，不打印凭证内容。");
   }
-  console.log(`凭证泄漏检查：发现 ${all.length} 处命中\n`);
-  for (const hit of all.slice(0, 40)) {
-    console.log(`  ${hit.where}  ${hit.detail}…`);
-  }
-  if (all.length > 40) console.log(`  …另有 ${all.length - 40} 处`);
-  console.log("\n命中内容不完整打印（检查器自己不能成为泄漏源）。");
-  process.exit(1);
+
+  if (hits.length > 0 || incomplete.length > 0) process.exit(1);
 }
 
-main();
+// 只在作为脚本直接跑时执行；被测试 import 时不跑（否则 vitest 里会 process.exit）
+if (process.argv[1] && /check-secrets\.(?:ts|js|mjs)$/.test(path.resolve(process.argv[1]))) {
+  main();
+}

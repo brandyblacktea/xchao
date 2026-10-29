@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 
 import { engineTransport } from "@/engine-client/client";
+import { engineChildEnv } from "@/engine-client/child-env";
 import type { Verdict } from "./apply";
 
 /**
@@ -101,16 +102,8 @@ async function callEngine<T>(payload: Record<string, unknown>): Promise<T> {
     "print(json.dumps(m.op(json.loads(sys.stdin.read())), ensure_ascii=False))",
   ].join("\n");
 
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    PYTHONHASHSEED: "0",
-    PYTHONIOENCODING: "utf-8",
-    PYTHONDONTWRITEBYTECODE: "1",
-  };
-  // 凭据不进子进程（与 `_engine_env` 同一条纪律）
-  for (const k of ["DATABASE_URL", "DATABASE_URL_UNPOOLED", "APP_SECRET", "APP_PASSWORD", "ENGINE_TOKEN", "CRON_SECRET"]) {
-    delete env[k];
-  }
+  // 白名单环境（复验 B5 第 3 条）：删键式的黑名单删不完，改成只放运行必需项
+  const env = engineChildEnv();
   void script;
 
   const out = await new Promise<string>((resolve, reject) => {

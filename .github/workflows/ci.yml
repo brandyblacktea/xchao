@@ -4,14 +4,70 @@ on:
   pull_request:
   push:
     branches:
-      - "feat/**"
-      - "claude/**"
       - "master"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 仅同一 PR 的新提交取消旧运行；master 和手动运行各自保留。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
 
 # 引擎对拍是合并的硬门槛：没有 IDENTICAL 就不许合（工单 §6）
 
 jobs:
+  scope:
+    name: 改动范围与文档检查
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 验证分流边界
+        run: python3 -m unittest discover -s tools/golden -p ci_scope_test.py -v
+      - name: 识别纯文档改动
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tools/golden/ci_scope.py
+      - name: 文档差分检查
+        if: steps.scope.outputs.docs_only == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git diff --check "$BASE_SHA...$HEAD_SHA"
+
+  docs:
+    name: 文档凭证检查
+    needs: scope
+    if: needs.scope.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: 凭证泄漏检查
+        run: |
+          set -eo pipefail
+          npx tsx scripts/check-secrets.ts --no-history | tee /tmp/secrets.txt
+          grep -q "干净" /tmp/secrets.txt
+
   engine:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     name: 引擎对拍（Python）
     runs-on: ubuntu-latest
     steps:
@@ -112,6 +168,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   suites:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     name: 模块套件（有底本就跑，没底本明确跳过）
     runs-on: ubuntu-latest
     # 底本副本还没拿到（产品方已确认不阻塞 W2）。这一步的意义是：底本一旦到位，
@@ -148,6 +206,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   web:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     name: 应用（类型 / 单测 / 构建）
     runs-on: ubuntu-latest
     steps:
