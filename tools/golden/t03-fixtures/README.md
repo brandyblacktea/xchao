@@ -10,9 +10,9 @@
 | 文件 | 职责与交付形式 |
 | :--- | :--- |
 | [`generate.py`](./generate.py) | **一键生成脚本**：原生调用仓库内冻结引擎生成隔离测试档，按规范精准派生负例。**仅写指定临时输出目录，不向 Git 提交大体积生成二进制**。 |
-| [`verify.py`](./verify.py) | **独立核验脚本**：在独立临时沙盒中一键生成全部底本，并严格对照清单逐一复验文件存在性、大小、sha256 指纹、NPZ 数组键/形状/dtype 及负例缺陷特征。 |
-| [`manifest.json`](./manifest.json) | **元数据清单**：固化记录 26 份样本的来源命令、运行时环境、世界回合、文件指纹、全部 42 个 NPZ 数组规格及 T03 四维预期分类。 |
-| [`README.md`](./README.md) | **本说明文档**：定义底本清单、目录约定、真实数组规范、派生负例规则及 v1 历史边界。 |
+| [`verify.py`](./verify.py) | **独立核验脚本**：在独立临时沙盒中一键生成全部底本，并严格对照清单逐一复验文件存在性、大小、sha256 指纹、NPZ 数组键/形状/dtype、数组整体数值载荷哈希（`arrayPayloadDigest`）及负例缺陷特征。 |
+| [`manifest.json`](./manifest.json) | **元数据清单**：固化记录 26 份样本的来源命令、运行时环境、冻结引擎指纹、世界回合、文件指纹、数值载荷哈希、全部 42 个 NPZ 数组规格及 T03 四维预期分类。 |
+| [`README.md`](./README.md) | **本说明文档**：定义底本清单、目录约定、真实数组规范、派生负例规则、双层核验机制及 v1 历史边界。 |
 
 ---
 
@@ -73,34 +73,36 @@
 
 ## 3. 26 份底本清单与预期分类矩阵
 
-| 编号 (ID) | 类别 | 回合 | 规则模式 (`ruleMode`) | 组织状态 (`orgMode`) | 社会模拟 (`abmMode`) | 结构兼容性 | 来源凭据 | 预期裁定 (`verdict`) | 说明与突变依据 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `pos_01_legacy_r0` | 正例 | 0 | `legacy` | `none` | `none` | `compatible` | `untracked_legacy` | `COMPATIBLE` | `sim.py init --legacy` 经典规则开局档 |
-| `pos_02_bal_r0` | 正例 | 0 | `bal` | `none` | `none` | `compatible` | `untracked_legacy` | `COMPATIBLE` | `sim.py init` 平衡规则开局档 |
-| `pos_03_bal_org_r0` | 正例 | 0 | `bal` | `valid` | `none` | `compatible` | `untracked_legacy` | `COMPATIBLE` | 播种完好 `org_ext` 结构，通过 `readOrgExt()` |
-| `pos_04_abm_v2_small_r0` | 正例 | 0 | `bal` | `none` | `active_v2` | `compatible` | `untracked_legacy` | `COMPATIBLE` | `sim.py abm on --n 300` 小规模代表户初始档 |
-| `pos_05_abm_v2_small_r1` | 正例 | 1 | `bal` | `none` | `active_v2` | `compatible` | `untracked_legacy` | `COMPATIBLE` | `sim.py act` 推进 1 回合，带运行期 `lpop` 字段 |
-| `pos_06_abm_v2_default_r0`| 正例 | 0 | `bal` | `none` | `active_v2` | `compatible` | `untracked_legacy` | `COMPATIBLE` | 默认 30,000 户全规模初始档（约 712KB npz） |
-| `pos_07_full_composite_r1`| 正例 | 1 | `bal` | `valid` | `active_v2` | `compatible` | `untracked_legacy` | `COMPATIBLE` | 四维全开复合状态档（bal + org + abm 推进） |
-| `neg_01_abm_file_missing` | 负例 | 0 | `bal` | `none` | `file_missing` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：删除 `abm_state.npz` |
-| `neg_02_abm_orphan_file` | 负例 | 0 | `bal` | `none` | `orphan_file` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：移除 `world.abm`，残留孤儿 npz |
-| `neg_03_abm_turn_mismatched`| 负例 | 2 | `bal` | `none` | `turn_mismatched` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：修改 `world.turn=2`，npz 中 `g_turn=0` |
-| `neg_04_abm_schema_missing_column`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：从 npz 剔除必需列 `c_mstock` |
-| `neg_05_abm_schema_shape_mismatch`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：`h_kou` 长度 150 !== `n=300` |
-| `neg_06_abm_schema_dtype_mismatch`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：`h_prov` 类型为 `<f4` 而非 `\|i1` |
-| `neg_07_abm_future_version`| 负例 | 0 | `bal` | `none` | `unsupported_version` | `unsupported_future` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：`world.abm.v=3` 且 `g_version=3` |
-| `neg_08_abm_corrupted_zip` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：破坏 npz 压缩包为截断字节 |
-| `neg_09_abm_corrupted_npy_magic`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：`g_turn.npy` 魔数替换为零字节 |
-| `neg_10_abm_object_dtype` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：注入 `descr: "\|O"` 禁止条目 |
-| `neg_11_abm_duplicate_zip_entries`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：zip 目录写入重复名称条目 |
-| `neg_12_abm_resource_entry_count`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：条目数超限（65 项 > 上限 64） |
-| `neg_13_abm_resource_header_len`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：NPY Header 长度超限（4150 > 4096） |
-| `neg_14_abm_resource_uncompressed_bytes`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：解压总字节数超限 (~69.9MiB > 64MiB) |
-| `neg_15_world_bal_invalid`| 负例 | 0 | `invalid` | `none` | `none` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_02：设置 `world.bal = 2` |
-| `neg_16_world_org_corrupted_empty_dict`| 负例 | 0 | `bal` | `corrupted` | `none` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_03：设置 `world.org_ext = {}` |
-| `neg_17_world_org_corrupted_bad_string`| 负例 | 0 | `bal` | `corrupted` | `none` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_03：设置 `world.org_ext = "bad"` |
-| `neg_18_world_abm_corrupted_scalar_1`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `BLOCKED` | 派生自 pos_04：设置 `world.abm = 1` 历史错误格式 |
-| `unv_01_abm_v1_synthetic` | 合成历史 | 0 | `bal` | `none` | `active_v1_legacy` | `needs_migration` | `untracked_legacy` | `UPGRADE_REQUIRED` | 按 `socsim.py` v1 规范合成（**明确未验证**） |
+根据 T03 设计规范（切片一），底本未传入 `declaredRef` 时，制品解析状态统一为 `unmapped_ref`（切片一尚未建立制品注册表）：
+
+| 编号 (ID) | 类别 | 回合 | 规则模式 (`ruleMode`) | 组织状态 (`orgMode`) | 社会模拟 (`abmMode`) | 结构兼容性 | 来源凭据 | 制品解析性 | 预期裁定 (`verdict`) | 说明与突变依据 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `pos_01_legacy_r0` | 正例 | 0 | `legacy` | `none` | `none` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | `sim.py init --legacy` 经典规则开局档 |
+| `pos_02_bal_r0` | 正例 | 0 | `bal` | `none` | `none` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | `sim.py init` 平衡规则开局档 |
+| `pos_03_bal_org_r0` | 正例 | 0 | `bal` | `valid` | `none` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | Python 原生合成符合 `orgSchema` 完好组织架构 |
+| `pos_04_abm_v2_small_r0` | 正例 | 0 | `bal` | `none` | `active_v2` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | `sim.py abm on --n 300` 小规模代表户初始档 |
+| `pos_05_abm_v2_small_r1` | 正例 | 1 | `bal` | `none` | `active_v2` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | `sim.py act` 推进 1 回合，带运行期 `lpop` 字段 |
+| `pos_06_abm_v2_default_r0`| 正例 | 0 | `bal` | `none` | `active_v2` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | 默认 30,000 户全规模初始档（约 712KB npz） |
+| `pos_07_full_composite_r1`| 正例 | 1 | `bal` | `valid` | `active_v2` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | 四维全开复合状态档（bal + Python org + abm 推进） |
+| `neg_01_abm_file_missing` | 负例 | 0 | `bal` | `none` | `file_missing` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：删除 `abm_state.npz` |
+| `neg_02_abm_orphan_file` | 负例 | 0 | `bal` | `none` | `orphan_file` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：移除 `world.abm`，残留孤儿 npz |
+| `neg_03_abm_turn_mismatched`| 负例 | 2 | `bal` | `none` | `turn_mismatched` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：修改 `world.turn=2`，npz 中 `g_turn=0` |
+| `neg_04_abm_schema_missing_column`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：从 npz 剔除必需列 `c_mstock` |
+| `neg_05_abm_schema_shape_mismatch`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`h_kou` 长度 150 !== `n=300` |
+| `neg_06_abm_schema_dtype_mismatch`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`h_prov` 类型为 `<f4` 而非 `\|i1` |
+| `neg_07_abm_future_version`| 负例 | 0 | `bal` | `none` | `unsupported_version` | `unsupported_future` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`world.abm.v=3` 且 `g_version=3` |
+| `neg_08_abm_corrupted_zip` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：破坏 npz 压缩包为截断字节 |
+| `neg_09_abm_corrupted_npy_magic`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`g_turn.npy` 魔数替换为零字节 |
+| `neg_10_abm_object_dtype` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：注入 `descr: "\|O"` 禁止条目 |
+| `neg_11_abm_duplicate_zip_entries`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：zip 目录写入重复名称条目 |
+| `neg_12_abm_resource_entry_count`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：条目数超限（65 项 > 上限 64） |
+| `neg_13_abm_resource_header_len`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：NPY Header 长度超限（4150 > 4096） |
+| `neg_14_abm_resource_uncompressed_bytes`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：解压总字节数超限 (~69.9MiB > 64MiB) |
+| `neg_15_world_bal_invalid`| 负例 | 0 | `invalid` | `none` | `none` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_02：设置 `world.bal = 2` |
+| `neg_16_world_org_corrupted_empty_dict`| 负例 | 0 | `bal` | `corrupted` | `none` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_03：设置 `world.org_ext = {}` |
+| `neg_17_world_org_corrupted_bad_string`| 负例 | 0 | `bal` | `corrupted` | `none` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_03：设置 `world.org_ext = "bad"` |
+| `neg_18_world_abm_corrupted_scalar_1`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：设置 `world.abm = 1` 历史错误格式 |
+| `unv_01_abm_v1_synthetic` | 合成历史 | 0 | `bal` | `none` | `active_v1_legacy` | `needs_migration` | `untracked_legacy` | `unmapped_ref` | `UPGRADE_REQUIRED` | 按 `socsim.py` v1 规范合成（**明确未验证**，标记为 `UNVERIFIED_SYNTHETIC`） |
 
 ---
 
@@ -145,28 +147,57 @@
 
 ---
 
-## 6. v1 历史样本合规声明（执行要求 4）
+## 6. 跨运行时基线与双层核验机制（B1 问题解决规范）
 
-在交付的底本中，包含 `unv_01_abm_v1_synthetic` 样本：
-- **事实记录**：线上与仓库均无留存经密码学签署的真实历史生产 v1 存档；
-- **构造依据**：严格按照 `socsim.py` 代码中保留的 v1 分支逻辑与字段结构合成（`v: 1`，剔除 v2 的 3 项县级与 6 项全局新增数组）；
-- **明确边界**：本底本在清单中明确标注为 `provenance: "UNVERIFIED_SYNTHETIC"`，**绝不声称、不伪造、不追认为真实历史存档**，其唯一用途是供任务一的只读分析器检验 `abmMode === "active_v1_legacy"` 的分支判定能力。
+### 6.1 运行时基线差异成因分析
+在 Linux 与 macOS 交叉审阅复验中，出现 14/26 通过、12/26 容器哈希不一致现象。其根本原因为：
+- `socsim.py:185` 冻结引擎调用原生 `np.savez_compressed(f, **arrs)` 进行 NPZ 打包；
+- Python 的 `zipfile` 模块底层依赖操作系统的 `zlib` 库（如 macOS 的 Apple libz vs Linux 的 GNU zlib）；不同版本的 Deflate 动态 Huffman 编码与分块策略存在细微差异；
+- **核心事实**：解压后的 42 个 `.npy` 数组展开二进制数据（`arr.tobytes()`）、标量值、数组形状、dtype 在两个平台间**100% 逐位一致**，差异仅存在于容器压缩流打包层面。
+
+### 6.2 双层核验架构
+为了严谨区分**业务数据一致性**与**打包容器哈希**，本交付在 `manifest.json` 与 `verify.py` 中建立双层核验机制：
+1. **数组数值载荷层（Payload Digest）**：
+   - 提取全部数组按键名升序排列，计算 `hashlib.sha256(f"{k}:{arr.dtype.str}:{arr.shape}:{arr.tobytes()}".encode())`；
+   - 记录各数组的 `dataSha256` 以及整个 NPZ 的 `arrayPayloadDigest`；
+   - 保证无论在任何操作系统、Python 或 numpy 版本下，数值载荷均具备绝对确定性。
+2. **容器归档字节层（Container Byte SHA-256）**：
+   - 记录基线环境（macOS Darwin, Python 3.9.6, numpy 2.0.2）下生成的 `abm_state.npz` 文件 SHA-256；
+   - 在基准环境下执行 100% 逐位强校验；在异构环境（如 Linux Python 3.12, numpy 2.3）下如实报告 `UNVERIFIED_RUNTIME`，不隐瞒、不掩盖、不重写清单。
+
+### 6.3 入口前置断言
+`verify.py` 启动时强制执行两项入口前置检查：
+1. **`engineFingerprint`**：计算并核对 `sim.py`、`socsim.py` 等十个冻结引擎文件 SHA-256，任何一处变动即刻报错退出，确保底本绝非被篡改引擎生成；
+2. **`runtimeEnvironment`**：核验当前 OS、Python 与 numpy 版本，显式标明当前核验模式（基准强校验模式 vs 异构双层对照模式）。
 
 ---
 
-## 7. 一键运行与验收指令
+## 7. v1 历史样本合规声明（执行要求 4）
 
-### 7.1 生成底本至临时目录
+在交付的底本中，包含 `unv_01_abm_v1_synthetic` 样本：
+- **事实记录**：当前工作区与版本历史树中未包含经签名的历史生产 v1 存档；
+- **构造依据**：严格按照 `socsim.py` 代码中保留的 v1 分支逻辑与字段结构合成（`v: 1`，剔除 v2 的 3 项县级与 6 项全局新增数组）；
+- **明确边界**：本底本在清单中明确标注为 `provenance: "UNVERIFIED_SYNTHETIC"`，**绝不声称、不伪造、不追认为真实历史生产存档**，其唯一用途是供任务一的只读分析器检验 `abmMode === "active_v1_legacy"` 的分支判定能力。
+
+---
+
+## 8. 一键运行与验收指令
+
+### 8.1 生成底本至临时目录
 ```bash
 python3 tools/golden/t03-fixtures/generate.py --out-dir /tmp/t03-fixtures --emit-manifest tools/golden/t03-fixtures/manifest.json
 ```
 
-### 7.2 运行独立复验脚本
+### 8.2 运行独立复验脚本
 ```bash
+# 在基准环境下运行完整自验（或指定沙盒目录）：
 python3 tools/golden/t03-fixtures/verify.py
+
+# 在非基准环境（如 Linux CI）下放行数值一致的容器哈希漂移：
+python3 tools/golden/t03-fixtures/verify.py --allow-container-drift
 ```
 
-### 7.3 供任务一只读分析器引用的方式
+### 8.3 供任务一只读分析器引用的方式
 在任务一（切片一）的测试或预演逻辑中，可通过环境变量或调用参数直接指向生成的测试目录：
 ```ts
 const FIXTURE_DIR = process.env.T03_FIXTURE_DIR || "/tmp/t03-fixtures/fixtures";

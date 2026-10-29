@@ -135,11 +135,21 @@ def run_sim_cmd(argv: list[str], cwd: str) -> None:
         raise RuntimeError(f"sim.py 执行失败 ({' '.join(cmd)}):\n{proc.stderr}")
 
 
+def compute_array_payload_digest(arrays: dict[str, np.ndarray]) -> str:
+    parts = []
+    for k in sorted(arrays.keys()):
+        arr = arrays[k]
+        data_hash = hashlib.sha256(arr.tobytes()).hexdigest()
+        parts.append(f"{k}:{list(arr.shape)}:{arr.dtype.str}:{data_hash}")
+    return hashlib.sha256(";".join(parts).encode("utf-8")).hexdigest()
+
+
 def inspect_npz(npz_path: str) -> dict:
     if not os.path.exists(npz_path):
         return {}
 
     entries = {}
+    loaded_arrays = {}
     g_turn_val = None
     g_version_val = None
     uncompressed_total = 0
@@ -154,11 +164,15 @@ def inspect_npz(npz_path: str) -> dict:
                     with z.open(info.filename) as f:
                         try:
                             arr = np.load(f)
-                            entries[info.filename[:-4]] = {
+                            arr_key = info.filename[:-4]
+                            data_hash = hashlib.sha256(arr.tobytes()).hexdigest()
+                            entries[arr_key] = {
                                 "shape": list(arr.shape),
                                 "dtype": arr.dtype.str,
                                 "bytes": info.file_size,
+                                "dataSha256": data_hash,
                             }
+                            loaded_arrays[arr_key] = arr
                             if info.filename == "g_turn.npy":
                                 g_turn_val = int(arr)
                             elif info.filename == "g_version.npy":
@@ -166,10 +180,13 @@ def inspect_npz(npz_path: str) -> dict:
                         except Exception as err:
                             entries[info.filename[:-4]] = {"error": str(err)}
 
+        payload_digest = compute_array_payload_digest(loaded_arrays) if loaded_arrays else None
+
         return {
             "entryCount": entry_count,
             "compressedBytes": os.path.getsize(npz_path),
             "uncompressedBytes": uncompressed_total,
+            "arrayPayloadDigest": payload_digest,
             "arrays": entries,
             "gTurn": g_turn_val,
             "gVersion": g_version_val,
@@ -180,6 +197,7 @@ def inspect_npz(npz_path: str) -> dict:
             "error": str(err),
             "compressedBytes": os.path.getsize(npz_path),
             "uncompressedBytes": 0,
+            "arrayPayloadDigest": None,
             "arrays": {},
             "gTurn": None,
             "gVersion": None,
@@ -270,7 +288,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "compatible",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "COMPATIBLE",
                 "actionsRequired": [],
                 "warnings": [],
@@ -299,7 +317,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "compatible",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "COMPATIBLE",
                 "actionsRequired": [],
                 "warnings": [],
@@ -322,8 +340,8 @@ class FixtureGenerator:
             "id": fid,
             "kind": "positive",
             "name": "平衡模式+完好组织扩展初始档（回合0）",
-            "command": "python3 sim.py init + seedOrgExt(namespace, roster)",
-            "provenance": "FROZEN_ENGINE_BAL_WITH_VALID_ORG_EXT",
+            "command": "python3 sim.py init + build_valid_org_ext(namespace)",
+            "provenance": "PYTHON_SYNTHESIZED_VALID_ORG_EXT",
             "worldMeta": meta,
             "expectedClassification": {
                 "ruleMode": "bal",
@@ -332,12 +350,12 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "compatible",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "COMPATIBLE",
                 "actionsRequired": [],
                 "warnings": [],
             },
-            "description": "bal === 1 且带有完整通过 readOrgExt() 校验的组织架构扩展。"
+            "description": "bal === 1 且带有按 orgSchema 规范由 Python 脚本合成的有效组织扩展（包含朝廷、六部、人物与任职映射，通过 readOrgExt() 结构与引用闭合校验；此为测试叠加层，未实际调用 TS 播种运行时）。"
         }
 
     def gen_pos_04_abm_v2_small_r0(self) -> None:
@@ -361,7 +379,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "compatible",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "COMPATIBLE",
                 "actionsRequired": [],
                 "warnings": [],
@@ -390,7 +408,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "compatible",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "COMPATIBLE",
                 "actionsRequired": [],
                 "warnings": [],
@@ -419,7 +437,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "compatible",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "COMPATIBLE",
                 "actionsRequired": [],
                 "warnings": [],
@@ -439,8 +457,8 @@ class FixtureGenerator:
             "id": fid,
             "kind": "positive",
             "name": "四维全开复合状态档（bal+org+abm，回合1）",
-            "command": "bal + seedOrgExt + abm on --n 300 + act",
-            "provenance": "FROZEN_ENGINE_COMPOSITE_RUN",
+            "command": "bal + build_valid_org_ext + abm on --n 300 + act",
+            "provenance": "FROZEN_ENGINE_WITH_SYNTHESIZED_ORG_EXT",
             "worldMeta": meta,
             "expectedClassification": {
                 "ruleMode": "bal",
@@ -449,12 +467,12 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "compatible",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "COMPATIBLE",
                 "actionsRequired": [],
                 "warnings": [],
             },
-            "description": "四维同时开启状态：bal=1, orgMode=valid, abmMode=active_v2 (n=300, turn=1)。"
+            "description": "四维同时开启状态：bal=1, orgMode=valid (Python合成有效组织扩展), abmMode=active_v2 (n=300, turn=1)。"
         }
 
     # ── 2. 派生负例生成 ────────────────────────────────────────────────
@@ -481,7 +499,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["ABM_FILE_MISSING"],
@@ -515,7 +533,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["ABM_ORPHAN_FILE"],
@@ -548,7 +566,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["ABM_TURN_MISMATCHED"],
@@ -580,7 +598,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["SCHEMA_MISSING_COLUMN:c_mstock"],
@@ -614,7 +632,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["SCHEMA_SHAPE_MISMATCH:h_kou"],
@@ -648,7 +666,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["SCHEMA_DTYPE_MISMATCH:h_prov"],
@@ -688,7 +706,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "unsupported_future",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["UNSUPPORTED_ABM_VERSION:3"],
@@ -719,7 +737,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["CORRUPTED_ZIP_ARCHIVE"],
@@ -758,7 +776,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["CORRUPTED_NPY_MAGIC:g_turn.npy"],
@@ -801,7 +819,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["PROHIBITED_OBJECT_DTYPE:g_extra_obj.npy"],
@@ -842,7 +860,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["DUPLICATE_ZIP_ENTRY:g_turn.npy"],
@@ -885,7 +903,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["RESOURCE_ENTRY_COUNT_EXCEEDED:65>64"],
@@ -928,7 +946,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["RESOURCE_HEADER_LEN_EXCEEDED:4150>4096"],
@@ -973,7 +991,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["RESOURCE_UNCOMPRESSED_EXCEEDED"],
@@ -1006,7 +1024,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["INVALID_RULE_BAL:2"],
@@ -1039,7 +1057,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["ORG_EXT_CORRUPTED:EMPTY_OBJECT"],
@@ -1072,7 +1090,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["ORG_EXT_CORRUPTED:INVALID_TYPE"],
@@ -1105,7 +1123,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "corrupted",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["CORRUPTED_ABM_STRUCTURE:SCALAR_1"],
@@ -1152,7 +1170,7 @@ class FixtureGenerator:
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
                 "structuralCompatibility": "needs_migration",
-                "artifactResolvability": "resolvable_active",
+                "artifactResolvability": "unmapped_ref",
                 "verdict": "UPGRADE_REQUIRED",
                 "actionsRequired": [
                     {
@@ -1164,7 +1182,7 @@ class FixtureGenerator:
                 ],
                 "warnings": ["ABM_V1_LEGACY_MIGRATION_REQUIRED"],
             },
-            "description": "【明确未验证】此样本按 socsim.py 保留的 v1 规范合成，无真实生产历史签名，仅供迁移预演分析器分支逻辑验证。"
+            "description": "【明确未验证】此样本按 socsim.py 保留的 v1 规范合成（v:1，剔除 v2 新增列）。当前仓库未包含经密码学签名的真实历史生产样本，仅供迁移预演分析器分支逻辑验证。"
         }
 
     # ── 主流程 ────────────────────────────────────────────────────────
