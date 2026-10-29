@@ -16,6 +16,7 @@ import path from "node:path";
 
 import type { EngineFiles } from "@/engine-client/client";
 import { engineTransport } from "@/engine-client/client";
+import { engineChildEnv } from "@/engine-client/child-env";
 
 export interface SettlementResult {
   code: number;
@@ -49,17 +50,8 @@ async function call(payload: Record<string, unknown>): Promise<SettlementResult>
     "import authority_change as m",
     "print(json.dumps(m.op(json.loads(sys.stdin.read())), ensure_ascii=False))",
   ].join("\n");
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    PYTHONHASHSEED: "0",
-    TZ: "Asia/Shanghai",
-    PYTHONIOENCODING: "utf-8",
-    PYTHONDONTWRITEBYTECODE: "1",
-  };
-  // 凭据不进子进程（与 `_engine_env` 同一条纪律）
-  for (const k of ["DATABASE_URL", "DATABASE_URL_UNPOOLED", "APP_SECRET", "APP_PASSWORD", "ENGINE_TOKEN", "CRON_SECRET"]) {
-    delete env[k];
-  }
+  // 白名单环境（复验 B5 第 3 条）：只放运行必需项
+  const env = engineChildEnv();
 
   const out = await new Promise<string>((resolve, reject) => {
     const child = spawn(process.env.PYTHON_BIN ?? "python3", ["-c", code], { env });
