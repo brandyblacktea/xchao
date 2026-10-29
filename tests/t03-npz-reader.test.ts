@@ -1,0 +1,348 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { describe, expect, it } from "vitest";
+
+import {
+  getDtypeSize,
+  inspectNpzBuffer,
+  parseNpyHeaderString,
+  parseShape,
+  readScalarInt,
+} from "../src/lib/versioning/npz-reader";
+import { NPZ_RESOURCE_LIMITS } from "../src/lib/versioning/schema";
+
+/**
+ * 辅助工具：计算 CRC32
+ */
+function crc32(buf: Uint8Array): number {
+  let crc = ~0;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i]!;
+    for (let j = 0; j < 8; j++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (~crc) >>> 0;
+}
+
+/**
+ * 辅助工具：构建单文件或多文件的合成 ZIP 字节流（支持 Stored 与 Deflated）
+ */
+function buildSyntheticZip(
+  entries: Array<{
+    name: string;
+    data: Uint8Array;
+    compress?: boolean;
+    tamperLocalHeader?: boolean;
+  }>
+): Uint8Array {
+  const localHeaders: Buffer[] = [];
+  const cdHeaders: Buffer[] = [];
+  let currentOffset = 0;
+
+  for (const entry of entries) {
+    const filenameBuf = Buffer.from(entry.name, "utf-8");
+    const uncompressedSize = entry.data.length;
+    let compressedData = Buffer.from(entry.data);
+    let method = 0; // Stored
+
+    if (entry.compress) {
+      compressedData = zlib.deflateRawSync(Buffer.from(entry.data));
+      method = 8; // Deflated
+    }
+    const compressedSize = compressedData.length;
+    const crc = crc32(entry.data);
+
+    // Local Header (30 bytes + name)
+    const lh = Buffer.alloc(30 + filenameBuf.length);
+    lh.writeUInt32LE(entry.tamperLocalHeader ? 0x00000000 : 0x04034b50, 0); // Local header signature
+    lh.writeUInt16LE(20, 4); // Version needed
+    lh.writeUInt16LE(0, 6); // Flags
+    lh.writeUInt16LE(method, 8); // Method
+    lh.writeUInt16LE(0, 10); // Time
+    lh.writeUInt16LE(0, 12); // Date
+    lh.writeUInt32LE(crc, 14); // CRC32
+    lh.writeUInt32LE(compressedSize, 18); // Compressed size
+    lh.writeUInt32LE(uncompressedSize, 22); // Uncompressed size
+    lh.writeUInt16LE(filenameBuf.length, 26); // Filename length
+    lh.writeUInt16LE(0, 28); // Extra field length
+    filenameBuf.copy(lh, 30);
+
+    const localOffset = currentOffset;
+    localHeaders.push(lh, compressedData);
+    currentOffset += lh.length + compressedData.length;
+
+    // Central Directory Header (46 bytes + name)
+    const cdh = Buffer.alloc(46 + filenameBuf.length);
+    cdh.writeUInt32LE(0x02014b50, 0); // CD signature
+    cdh.writeUInt16LE(20, 4); // Version made by
+    cdh.writeUInt16LE(20, 6); // Version needed
+    cdh.writeUInt16LE(0, 8); // Flags
+    cdh.writeUInt16LE(method, 10); // Method
+    cdh.writeUInt16LE(0, 12); // Time
+    cdh.writeUInt16LE(0, 14); // Date
+    cdh.writeUInt32LE(crc, 16); // CRC32
+    cdh.writeUInt32LE(compressedSize, 20); // Compressed size
+    cdh.writeUInt32LE(uncompressedSize, 24); // Uncompressed size
+    cdh.writeUInt16LE(filenameBuf.length, 28); // Filename length
+    cdh.writeUInt16LE(0, 30); // Extra field length
+    cdh.writeUInt16LE(0, 32); // Comment length
+    cdh.writeUInt16LE(0, 34); // Disk start
+    cdh.writeUInt16LE(0, 36); // Internal attr
+    cdh.writeUInt32LE(0, 38); // External attr
+    cdh.writeUInt32LE(localOffset, 42); // Local header offset
+    filenameBuf.copy(cdh, 46);
+
+    cdHeaders.push(cdh);
+  }
+
+  const cdOffset = currentOffset;
+  const cdBuf = Buffer.concat(cdHeaders);
+  const cdSize = cdBuf.length;
+
+  // EOCD (22 bytes)
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); // EOCD signature
+  eocd.writeUInt16LE(0, 4); // Disk number
+  eocd.writeUInt16LE(0, 6); // Start disk
+  eocd.writeUInt16LE(entries.length, 8); // Entries on disk
+  eocd.writeUInt16LE(entries.length, 10); // Total entries
+  eocd.writeUInt32LE(cdSize, 12); // CD size
+  eocd.writeUInt32LE(cdOffset, 16); // CD offset
+  eocd.writeUInt16LE(0, 20); // Comment length
+
+  return Buffer.concat([...localHeaders, cdBuf, eocd]);
+}
+
+/**
+ * 辅助工具：生成合法的单数组 NPY 文件字节流
+ */
+function buildSyntheticNpy(
+  descr: string,
+  shape: number[],
+  dataBytes: Uint8Array,
+  fortranOrder: boolean = false,
+  customHeaderDict?: string
+): Uint8Array {
+  const shapeStr =
+    shape.length === 0
+      ? "()"
+      : shape.length === 1
+      ? `(${shape[0]},)`
+      : `(${shape.join(", ")})`;
+  let headerDict =
+    customHeaderDict ??
+    `{'descr': '${descr}', 'fortran_order': ${
+      fortranOrder ? "True" : "False"
+    }, 'shape': ${shapeStr}, }`;
+
+  // 必须按 64 字节对齐
+  const preambleLen = 10;
+  let padLen = 64 - ((preambleLen + headerDict.length + 1) % 64);
+  if (padLen === 64) padLen = 0;
+  headerDict += " ".repeat(padLen) + "\n";
+
+  const headerLen = headerDict.length;
+  const headerBuf = Buffer.alloc(preambleLen + headerLen);
+  headerBuf.set([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59], 0); // \x93NUMPY
+  headerBuf.writeUInt8(1, 6); // Major version 1
+  headerBuf.writeUInt8(0, 7); // Minor version 0
+  headerBuf.writeUInt16LE(headerLen, 8);
+  headerBuf.write(headerDict, 10, "latin1");
+
+  return Buffer.concat([headerBuf, Buffer.from(dataBytes)]);
+}
+
+describe("T03: NPY Header 安全解析与基础组件", () => {
+  it("parseShape: 正确解析标量、一维与二维维度，拒绝非法输入", () => {
+    expect(parseShape("()")).toEqual([]);
+    expect(parseShape("")).toEqual([]);
+    expect(parseShape("(100,)")).toEqual([100]);
+    expect(parseShape("(10, 20)")).toEqual([10, 20]);
+    expect(parseShape("(10, -5)")).toBeNull();
+    expect(parseShape("(abc)")).toBeNull();
+  });
+
+  it("parseNpyHeaderString: 安全解析标准字典字符串，拒绝非法注入", () => {
+    const validHeader = "{'descr': '<i8', 'fortran_order': False, 'shape': (100,), }";
+    const res = parseNpyHeaderString(validHeader);
+    expect(res).not.toBeNull();
+    expect(res?.descr).toBe("<i8");
+    expect(res?.fortranOrder).toBe(false);
+    expect(res?.shape).toEqual([100]);
+
+    // 恶意注入代码无法执行，若格式不符直接返回 null
+    const malicious = "{'descr': eval('bad'), 'fortran_order': False, 'shape': (1,)}";
+    expect(parseNpyHeaderString(malicious)).toBeNull();
+  });
+
+  it("getDtypeSize: 返回各数据类型单项字节尺寸", () => {
+    expect(getDtypeSize("<i8")).toBe(8);
+    expect(getDtypeSize("<u8")).toBe(8);
+    expect(getDtypeSize("<i4")).toBe(4);
+    expect(getDtypeSize("<f4")).toBe(4);
+    expect(getDtypeSize("<i2")).toBe(2);
+    expect(getDtypeSize("|i1")).toBe(1);
+    expect(getDtypeSize("|u1")).toBe(1);
+    expect(getDtypeSize("|O8")).toBeNull();
+  });
+
+  it("readScalarInt: 准确提取小端整数标量", () => {
+    const buf = Buffer.alloc(16);
+    buf.writeBigInt64LE(123456789n, 0);
+    buf.writeInt32LE(42, 8);
+    expect(readScalarInt(buf, 0, "<i8")).toBe(123456789);
+    expect(readScalarInt(buf, 8, "<i4")).toBe(42);
+    expect(readScalarInt(buf, 20, "<i4")).toBeNull(); // 越界保护
+  });
+});
+
+describe("T03: inspectNpzBuffer 有界资源防御与格式诊断", () => {
+  it("拒绝总压缩尺寸超过 16MiB 的 NPZ (resourceExceeded: true)", () => {
+    const fakeLargeZip = new Uint8Array(NPZ_RESOURCE_LIMITS.MAX_COMPRESSED_BYTES + 1024);
+    const report = inspectNpzBuffer(fakeLargeZip);
+    expect(report.ok).toBe(false);
+    expect(report.resourceExceeded).toBe(true);
+    expect(report.corrupted).toBe(false);
+    expect(report.error).toContain("压缩包大小超出上限");
+  });
+
+  it("拒绝 Central Directory 条目超过 64 个的 NPZ (resourceExceeded: true)", () => {
+    const dummyNpy = buildSyntheticNpy("<i4", [1], new Uint8Array(4));
+    const entries = [];
+    for (let i = 0; i < 65; i++) {
+      entries.push({ name: `arr_${i}.npy`, data: dummyNpy });
+    }
+    const zipBytes = buildSyntheticZip(entries);
+    const report = inspectNpzBuffer(zipBytes);
+    expect(report.ok).toBe(false);
+    expect(report.resourceExceeded).toBe(true);
+    expect(report.corrupted).toBe(false);
+    expect(report.error).toContain("条目总数超出上限");
+  });
+
+  it("拒绝单成员解压尺寸超过 16MiB (resourceExceeded: true)", () => {
+    const dummyNpy = buildSyntheticNpy("<i4", [1], new Uint8Array(4));
+    const zipBytes = buildSyntheticZip([{ name: "huge.npy", data: dummyNpy }]);
+    const cdOffset = Buffer.from(zipBytes).indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(cdOffset).toBeGreaterThan(0);
+    const tampered = new Uint8Array(zipBytes);
+    const view = new DataView(tampered.buffer, tampered.byteOffset, tampered.byteLength);
+    // 将 uncompressedSize (offset 24 in Central Directory) 篡改为 17 MiB
+    view.setUint32(cdOffset + 24, 17 * 1024 * 1024, true);
+
+    const report = inspectNpzBuffer(tampered);
+    expect(report.ok).toBe(false);
+    expect(report.resourceExceeded).toBe(true);
+    expect(report.corrupted).toBe(false);
+    expect(report.error).toContain("解压大小超出上限");
+  });
+
+  it("无 EOCD 或非 ZIP 文件判定为 corrupted (corrupted: true)", () => {
+    const junkBytes = Buffer.from("this is just arbitrary text not a zip file");
+    const report = inspectNpzBuffer(junkBytes);
+    expect(report.ok).toBe(false);
+    expect(report.corrupted).toBe(true);
+    expect(report.resourceExceeded).toBe(false);
+    expect(report.error).toContain("未找到 EOCD 记录");
+  });
+
+  it("拒绝包含非 .npy 扩展名的条目 (corrupted: true)", () => {
+    const zipBytes = buildSyntheticZip([
+      { name: "script.py", data: Buffer.from("print('hello')") },
+    ]);
+    const report = inspectNpzBuffer(zipBytes);
+    expect(report.ok).toBe(false);
+    expect(report.corrupted).toBe(true);
+    expect(report.error).toContain("非 NPY 条目");
+  });
+
+  it("拒绝带有 Object dtype (|O) 的条目以杜绝 pickle/eval 风险 (corrupted: true)", () => {
+    const dangerousNpy = buildSyntheticNpy("|O8", [1], new Uint8Array(8));
+    const zipBytes = buildSyntheticZip([{ name: "payload.npy", data: dangerousNpy }]);
+    const report = inspectNpzBuffer(zipBytes);
+    expect(report.ok).toBe(false);
+    expect(report.corrupted).toBe(true);
+    expect(report.error).toContain("Object dtype");
+  });
+
+  it("拒绝 fortran_order 为 True 的条目 (corrupted: true)", () => {
+    const fortranNpy = buildSyntheticNpy("<i4", [2, 2], new Uint8Array(16), true);
+    const zipBytes = buildSyntheticZip([{ name: "matrix.npy", data: fortranNpy }]);
+    const report = inspectNpzBuffer(zipBytes);
+    expect(report.ok).toBe(false);
+    expect(report.corrupted).toBe(true);
+    expect(report.error).toContain("fortran_order 为 True");
+  });
+
+  it("拒绝本地头损坏截断的条目 (corrupted: true)", () => {
+    const dummyNpy = buildSyntheticNpy("<i4", [1], new Uint8Array(4));
+    const zipBytes = buildSyntheticZip([
+      { name: "bad_header.npy", data: dummyNpy, tamperLocalHeader: true },
+    ]);
+    const report = inspectNpzBuffer(zipBytes);
+    expect(report.ok).toBe(false);
+    expect(report.corrupted).toBe(true);
+    expect(report.error).toContain("本地头无效或截断");
+  });
+
+  it("支持高压缩比全零数组正常解析（R2-01 验证：单项压缩比 500x+ 不被误杀）", () => {
+    // 模拟 10,000 个 0 的 <i8 数组（80,000 字节，压缩后约 150 字节，压缩比 > 500）
+    const zeroBytes = new Uint8Array(10000 * 8);
+    const zeroNpy = buildSyntheticNpy("<i8", [10000], zeroBytes);
+    const zipBytes = buildSyntheticZip([{ name: "h_debt.npy", data: zeroNpy, compress: true }]);
+
+    const report = inspectNpzBuffer(zipBytes);
+    expect(report.ok).toBe(true);
+    expect(report.entries.size).toBe(1);
+    const entry = report.entries.get("h_debt.npy")!;
+    expect(entry.header?.elementCount).toBe(10000);
+    expect(entry.header?.dataBytes).toBe(80000);
+    expect(entry.uncompressedSize).toBe(80128);
+  });
+});
+
+describe("T03: 真实 Python socsim 生成的 NPZ 端到端解析", () => {
+  it("解析真实 socsim 生成的 42 维 NPZ，提取 g_turn 与 g_version", () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "socsim-test-"));
+    const npzPath = path.join(tempDir, "abm_state.npz");
+    const worldPath = path.resolve(__dirname, "../world.json");
+
+    try {
+      // 运行 Python 初始化真实的 socsim 状态并保存
+      const pythonScript = `
+import json, socsim, os
+w = json.load(open('${worldPath}'))
+w['turn'] = 5
+S = socsim.init(w, n=200)
+socsim.save(S, '${npzPath}')
+`;
+      execFileSync("python3", ["-c", pythonScript], {
+        cwd: path.resolve(__dirname, ".."),
+      });
+
+      const npzBytes = readFileSync(npzPath);
+      expect(npzBytes.length).toBeGreaterThan(0);
+
+      // 运行只读检查
+      const report = inspectNpzBuffer(npzBytes);
+      expect(report.ok).toBe(true);
+      expect(report.resourceExceeded).toBe(false);
+      expect(report.corrupted).toBe(false);
+      expect(report.entryCount).toBe(42);
+      expect(report.entries.size).toBe(42);
+      expect(report.gTurn).toBe(5);
+      expect(report.gVersion).toBe(2);
+
+      // 验证代表户数量 n
+      const hDebt = report.entries.get("h_debt.npy")!;
+      expect(hDebt.header?.shape[0]).toBe(200);
+      expect(hDebt.header?.elementCount).toBe(200);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
