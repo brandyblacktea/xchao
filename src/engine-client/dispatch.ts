@@ -30,6 +30,7 @@ import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { extractEvents, routeOf } from "@/lib/org/engine-events";
 import { deliverEvent, type DeliveryRecord, type EngineEvent } from "@/lib/org/deliver";
 import { appendInbox } from "@/lib/org/inbox";
+import { orgAnchor } from "@/lib/org/changes/anchor";
 import { eventOwner, redeliverEngineEvents } from "@/lib/org/redeliver";
 import { readOrgExt } from "@/lib/org/schema";
 import type { OrgExt } from "@/lib/org/schema";
@@ -66,6 +67,11 @@ export interface DispatchResult {
   skipped: { kind: string; reason: string }[];
   turn: number;
   orgRevision: number | null;
+  /**
+   * R4：派单时的组织锚点（`org_ext` 规范化摘要 + 版本）。
+   * 撤销后回放时用它判断「当时的组织状态是否还在」，不靠 save.version。
+   */
+  org_anchor?: { orgRevision: number | null; digest: string };
 }
 
 const PERSIST_CODES = new Set([0, 5]);
@@ -195,6 +201,8 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       skipped: outcome.skipped,
       turn,
       orgRevision: ext?.revision ?? null,
+      /** R4：撤销后回放要能判断「当时的组织状态是否还在」 */
+      org_anchor: orgAnchor(world),
     };
 }
 

@@ -31,6 +31,7 @@ import {
 import { deriveAuthoritySeed } from "@/lib/org/changes/authority-seed";
 import { commitNoAdvance, settleFormal } from "@/lib/org/changes/settle";
 import { planHandover } from "@/lib/org/changes/plan";
+import { orgAnchor, sameAnchor, type OrgAnchor } from "@/lib/org/changes/anchor";
 import { transferTasks, vacateTasks, type ActiveItemRow } from "@/lib/org/changes/handover";
 import { projectToLegacyRoster } from "@/lib/org/projection";
 import { readOrgExt } from "@/lib/org/schema";
@@ -135,8 +136,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         const files = await loadDir(tx, id);
         const rawWorld = files["world.json"];
         if (!rawWorld) throw new ChangeRejected("该存档还没有 world.json");
-        const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, any>;
-        // 引擎只读它真正会读的东西；旧 backups 不整包传来传去。
+        const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, any>;        // 引擎只读它真正会读的东西；旧 backups 不整包传来传去。
         const payloadFiles = dirToPayload(trimForTransport(files));
 
         const meta = await fetchEngineMeta();
@@ -212,6 +212,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             appointments: applied.ext.appointments.length,
             classification: applied.classification.counts,
             logLine,
+            /** R4：撤销后回放要能判断「原来的组织状态是否还在」 */
+            org_anchor: orgAnchor(nextWorld),
           };
         }
 
@@ -420,6 +422,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           verdictEffects,
           orgRevision: outcome.ext.revision,
           version: current.version + 1,
+          /** R4：撤销后回放要能判断「原来的组织状态是否还在」 */
+          org_anchor: orgAnchor(nextWorld),
           notes: outcome.notes,
           authorityBefore,
           logLine,
@@ -441,6 +445,44 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       },
       fingerprint,
     ));
+
+    // ── R4：撤销后的回放不能宣称「仍生效」 ──
+    //
+    // 同键同载荷回放的是**当时的回执**。若这期间组织被撤销/替换过，
+    // 原回执里的 `enabled: true` / `applied: true` 已经与当前状态不符——
+    // 界面会因此宣称「已启用」，而实际上世界仍是旧样子。
+    //
+    // 判据是**组织锚点**（`org_ext` 的规范化摘要 + 版本），不是 save.version：
+    // 后者会被任何无关动作推进，只比它会把大量正常回放误报成失效。
+    //
+    // 注意分寸：**不重新执行**（那等于绕过「撤销」这个明确动作），
+    // 只是把回执标成 `voided: true` 并说明原因，让调用方知道要重新核对。
+    const replay = value as { org_anchor?: OrgAnchor } & Record<string, unknown>;
+    if (replayed && replay.org_anchor) {
+      const [now] = await getDb()
+        .select()
+        .from(saveTable)
+        .where(and(eq(saveTable.id, id), eq(saveTable.userId, auth.user.id)))
+        .limit(1);
+      const dir = await loadDir(getDb(), id);
+      const currentWorld = dir["world.json"]
+        ? (JSON.parse(dir["world.json"].toString("utf8")) as Record<string, any>)
+        : null;
+      const nowAnchor = orgAnchor(currentWorld);
+      if (!sameAnchor(replay.org_anchor, nowAnchor)) {
+        return ok({
+          ...value,
+          replayed: true,
+          /** 原动作的结果已不在当前世界里 */
+          voided: true,
+          voidedReason:
+            "这次动作已被撤销或组织状态已被后续变更取代；该回执只作历史记录，不代表当前已生效。请重新核对后再提交（换新幂等键）。",
+          currentOrgRevision: nowAnchor.orgRevision,
+          currentSaveVersion: now?.version ?? null,
+        });
+      }
+      void nowAnchor;
+    }
 
     return ok({ ...value, replayed });
   } catch (err) {

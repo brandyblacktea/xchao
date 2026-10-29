@@ -2,7 +2,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 
 /**
  * P1b-2 集成测试：启用、草稿、应用、派单（同进程 PGlite，不依赖 dev server）。
@@ -944,6 +944,89 @@ describe("应用（apply）：F03 完整结算与撤销", () => {
     expect(after.org_ext).toEqual(before.org_ext);
     expect(after.active.find((x: { id: string }) => x.id === "E01").who).toBe("秦惊鸿");
   });
+
+  /**
+   * R4（审阅复验）：撤销后的幂等回放不能冒充「当前已生效」。
+   *
+   * 复现路径：启用成功 → 存下 key → 真实 `/undo` 回到未启用 → 用**原 key + 原载荷**
+   * 重试 → 原先返回 `ok=true, enabled=true, replayed=true`，而世界仍未启用。
+   * 界面会据此宣称已启用。
+   *
+   * 现在回执带 `org_anchor`（`org_ext` 的规范化摘要 + 版本）。回放时若锚点不符，
+   * 明确标 `voided: true` 并说明原因；**既不重新执行，也不继续宣称生效**。
+   * 只比 `save.version` 不够：撤销后再下旨也会让版本变，但组织其实没变。
+   */
+  it("撤销启用后，原幂等请求回放标为 voided（不宣称仍生效）", async () => {
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec: [] });
+    const f = await makeSave(false);
+    // 先把它变成「未启用」：直接去掉 org_ext（模拟旧档）
+    const dir0 = await loadDir(db, f.id);
+    const w0 = JSON.parse(dir0["world.json"]!.toString("utf8"));
+    delete w0.org_ext;
+    await db.transaction((tx) => writeDir(tx, f.id, { ...dir0, "world.json": Buffer.from(JSON.stringify(w0)) }));
+    await db.update(save).set({ version: 1 }).where(eq(save.id, f.id));
+
+    const ops = [{ op: "enable-org-ext" }];
+    const k = `k-r4-${Date.now()}`;
+    const first = await applyPost(
+      reqFor(f.id, { ops, expectedSaveVersion: 1, expectedOrgRevision: null }, k),
+      paramsFor(f.id),
+    );
+    const firstBody = (await first.json()) as { ok: boolean; data: { enabled: boolean; org_anchor: unknown } };
+    expect(firstBody.ok).toBe(true);
+    expect(firstBody.data.enabled).toBe(true);
+    expect(firstBody.data.org_anchor).toBeTruthy();
+
+    // 真实 undo
+    const undo = await undoPost(reqFor(f.id, {}, `k-r4-undo-${Date.now()}`), paramsFor(f.id));
+    expect(((await undo.json()) as { ok: boolean }).ok).toBe(true);
+    const afterUndo = JSON.parse((await loadDir(db, f.id))["world.json"]!.toString("utf8"));
+    expect(afterUndo.org_ext).toBeUndefined();
+
+    // 原 key + 原载荷重试
+    const replay = await applyPost(
+      reqFor(f.id, { ops, expectedSaveVersion: 1, expectedOrgRevision: null }, k),
+      paramsFor(f.id),
+    );
+    const body = (await replay.json()) as {
+      ok: boolean;
+      data: { replayed: boolean; voided?: boolean; voidedReason?: string; enabled?: boolean };
+    };
+    expect(body.ok).toBe(true);
+    expect(body.data.replayed).toBe(true);
+    expect(body.data.voided, "撤销后的回放必须标 voided").toBe(true);
+    expect(body.data.voidedReason).toContain("撤销");
+    // 仍然没有偷偷重新执行
+    const final = JSON.parse((await loadDir(db, f.id))["world.json"]!.toString("utf8"));
+    expect(final.org_ext).toBeUndefined();
+  }, 30_000);
+
+  it("撤销后做了**无关动作**（组织没变）→ 回放不误报 voided", async () => {
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {}, cfgSpec: [] });
+    const f = await makeSave(false);
+    const dir0 = await loadDir(db, f.id);
+    const w0 = JSON.parse(dir0["world.json"]!.toString("utf8"));
+    delete w0.org_ext;
+    await db.transaction((tx) => writeDir(tx, f.id, { ...dir0, "world.json": Buffer.from(JSON.stringify(w0)) }));
+    await db.update(save).set({ version: 1 }).where(eq(save.id, f.id));
+
+    const ops = [{ op: "enable-org-ext" }];
+    const k = `k-r4b-${Date.now()}`;
+    await applyPost(reqFor(f.id, { ops, expectedSaveVersion: 1, expectedOrgRevision: null }, k), paramsFor(f.id));
+
+    // 只推进 save.version，不动 org_ext（模拟一次与组织无关的动作）
+    await db.update(save).set({ version: sql`${save.version} + 1` }).where(eq(save.id, f.id));
+
+    const replay = await applyPost(
+      reqFor(f.id, { ops, expectedSaveVersion: 1, expectedOrgRevision: null }, k),
+      paramsFor(f.id),
+    );
+    const body = (await replay.json()) as { ok: boolean; data: { replayed: boolean; voided?: boolean } };
+    expect(body.ok).toBe(true);
+    expect(body.data.replayed).toBe(true);
+    // 组织锚点没变 → 不该误报
+    expect(body.data.voided ?? false).toBe(false);
+  }, 30_000);
 
   it("校验拒绝不推进、不写日志、不留备份", async () => {
     await world();
