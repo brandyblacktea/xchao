@@ -29,13 +29,45 @@ import {
 } from "../src/ai/edict";
 import { encryptKey } from "../src/lib/crypto";
 
-const rows: { name: string; ok: boolean; detail: string }[] = [];
+export type AcceptanceStatus = "PASS" | "FAIL" | "SKIP";
+
+export interface AcceptanceRow {
+  name: string;
+  status: AcceptanceStatus;
+  detail: string;
+}
+
+export interface AcceptanceSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  exitCode: number;
+  passRatioText: string;
+  detailText: string;
+}
+
+export function tallyAcceptance(rows: AcceptanceRow[]): AcceptanceSummary {
+  const passed = rows.filter((r) => r.status === "PASS").length;
+  const failed = rows.filter((r) => r.status === "FAIL").length;
+  const skipped = rows.filter((r) => r.status === "SKIP").length;
+  const total = rows.length;
+  const exitCode = failed === 0 ? 0 : 1;
+
+  const passRatioText = `${passed}/${total} 通过${failed ? `，${failed} 未过` : ""}`;
+  const detailText = `明细：${passed} PASS / ${failed} FAIL / ${skipped} SKIP`;
+
+  return { total, passed, failed, skipped, exitCode, passRatioText, detailText };
+}
+
+const rows: AcceptanceRow[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
-  rows.push({ name, ok, detail });
-  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
+  const status: AcceptanceStatus = ok ? "PASS" : "FAIL";
+  rows.push({ name, status, detail });
+  console.log(`${status}  ${name}${detail ? "  — " + detail : ""}`);
 }
 function skip(name: string, why: string): void {
-  rows.push({ name, ok: true, detail: "SKIP" });
+  rows.push({ name, status: "SKIP", detail: why });
   console.log(`SKIP  ${name}  — ${why}`);
 }
 
@@ -192,10 +224,11 @@ async function main(): Promise<void> {
     skip("故意喂错数字的模型回复 → 被挡并走模板", "未加 --llm（本机已用 bad_numbers/misplaced 直接验过守门函数）");
   }
 
-  const failed = rows.filter((r) => !r.ok);
+  const summary = tallyAcceptance(rows);
   console.log("");
-  console.log(`${rows.length - failed.length}/${rows.length} 通过${failed.length ? `，${failed.length} 未过` : ""}`);
-  process.exit(failed.length === 0 ? 0 : 1);
+  console.log(summary.passRatioText);
+  console.log(summary.detailText);
+  process.exit(summary.exitCode);
 }
 
 function eqName(name: string) {
@@ -304,7 +337,11 @@ async function llmChecks(saveId: string): Promise<void> {
   check("含模型解析与旬报 <8s（单次，未计 P95）", sub.ms < 8000, `${sub.ms}ms`);
 }
 
-await main();
+const isDirectRun =
+  process.argv[1] !== undefined && /acceptance-w3\.(?:ts|js|mjs)$/.test(path.resolve(process.argv[1]));
+if (isDirectRun) {
+  await main();
+}
 
 // 让 TS 认为 fs/path 有用（脚本里只用于潜在调试输出）
 void fs;
