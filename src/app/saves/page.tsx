@@ -8,7 +8,9 @@ import { SaveList } from "./save-list";
 export const dynamic = "force-dynamic";
 
 export default async function SavesPage() {
-  await requireUser("/saves");
+  // 导入恢复记录按用户隔离（审阅 R17-6）：把当前用户 id 交给客户端，
+  // 不新增任何跨用户可见的接口。
+  const user = await requireUser("/saves");
 
   return (
     <main className="mx-auto min-h-dvh max-w-2xl px-5 py-8">
@@ -21,7 +23,7 @@ export default async function SavesPage() {
         </nav>
       </header>
       <div className="mt-6">
-        <SaveList />
+        <SaveList userId={user.id} />
       </div>
     </main>
   );

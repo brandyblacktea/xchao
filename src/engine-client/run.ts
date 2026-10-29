@@ -250,13 +250,33 @@ async function resolveUndoSource(
  * 依据是 `cmd_undo` 只读 `st.backups()[-1]`（`sim.py:1035`）——撤销一步只需要最新那份；
  * 撤第二步时，上一份早已在库里，下一次请求自然又成了「最新」。
  * 库里始终是完整目录，`/snapshots` 也照旧列全部。
+ *
+ * **媒体文件（`portraits/`）一律不送**（审阅 F2）：
+ * 引擎（`sim.py` 等十个文件）从不读图，图片进请求体只是白白占额度。三张 600×900
+ * 的普通 PNG 就能让 gzip 后的请求体到 4.89MB，超过 Vercel Functions 的 4.5MB 上限——
+ * 那会让「上传过几套形象」影响之后每一次下旨与推进。
+ *
+ * 不送 ≠ 丢：`mergeBackups` 会把没送出去的媒体原样合回库里的目录，
+ * 所以撤销、导出、页面读取都还能拿到完整的图。这条由
+ * `tests/portrait-transport.test.ts` 守着。
  */
 const BACKUP_PREFIX = "backups/";
+
+/** 媒体前缀：这些是**存进 `save_file` 但不是引擎输入**的东西。 */
+const MEDIA_PREFIXES = ["portraits/"] as const;
+
+/** 这个路径是媒体（不进引擎载荷）吗。 */
+export function isMediaPath(path: string): boolean {
+  return MEDIA_PREFIXES.some((p) => path.startsWith(p));
+}
 
 export function trimForTransport(dir: Record<string, Buffer>): Record<string, Buffer> {
   const out: Record<string, Buffer> = {};
   for (const [path, buf] of Object.entries(dir)) {
-    if (!path.startsWith(BACKUP_PREFIX)) out[path] = buf;
+    if (path.startsWith(BACKUP_PREFIX)) continue;
+    // 引擎不读媒体；送过去只会把请求体撑爆（见上面注释）
+    if (isMediaPath(path)) continue;
+    out[path] = buf;
   }
   for (const path of sentBackupPaths(dir)) out[path] = dir[path]!;
   return out;
@@ -275,7 +295,9 @@ export function mergeBackups(before: Record<string, Buffer>, after: Record<strin
   const sent = sentBackupPaths(before);
 
   for (const [path, buf] of Object.entries(before)) {
-    if (!path.startsWith(BACKUP_PREFIX)) continue;
+    // 没送出去的备份原样保留（否则撤第二步时会把历史备份删光）
+    // 没送出去的**媒体**也原样保留（引擎从不读图，它回传的目录里当然没有图）
+    if (!path.startsWith(BACKUP_PREFIX) && !isMediaPath(path)) continue;
     if (sent.has(path)) continue; // 送出去的以引擎回传为准（含被 undo 删掉）
     merged[path] = buf;
   }

@@ -9,6 +9,7 @@ import type {
   MeetingParticipantData,
   MeetingRoundData,
 } from "./meeting-types";
+import { MeetingParticipantStrip } from "./portrait-view";
 
 /**
  * 会议主区（P2-2）。
@@ -286,6 +287,18 @@ export function MeetingPanel({
 
       <section aria-label="参会人" className="border border-[var(--color-gold)]/25 p-3">
         <h3 className="text-sm font-medium tracking-widest">参会人（入会快照 · 当前身份）</h3>
+        {/* R15：对话框最上方横向排列参会者立绘缩略图，附姓名；同人兼任只显示一次，
+            人多时横向滚动、手机端不撑出页面（overflow-x-auto + min-w-0）。 */}
+        <div className="mt-2">
+          <MeetingParticipantStrip
+            saveId={saveId}
+            participants={data.participants.map((p) => ({
+              characterId: p.characterId,
+              characterName: p.characterName,
+              departed: p.departed,
+            }))}
+          />
+        </div>
         <ul className="mt-2 space-y-2 text-sm">
           {data.participants.map((participant) => (
             <ParticipantLine key={participant.id} participant={participant} />

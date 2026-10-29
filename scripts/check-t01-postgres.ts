@@ -18,6 +18,7 @@
  * 退出码：0 全过；1 有失败；没配 DATABASE_URL 时显式 SKIP 并说明原因。
  */
 import { eq } from "drizzle-orm";
+import postgres from "postgres";
 
 import { getDb } from "../src/db";
 import { appUser, idempotency, save } from "../src/db/schema";
@@ -419,12 +420,15 @@ try {
     let oldExecuted = 0;
     let releaseClaim!: () => void;
     const claimHeld = new Promise<void>((resolve) => { releaseClaim = resolve; });
+    let releaseNew!: () => void;
+    const oldIsWaiting = new Promise<void>((resolve) => { releaseNew = resolve; });
 
     const newerPromise = db.transaction(async (tx) => {
       const boundary = await claimLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey);
       releaseClaim();
       if (boundary.blocker) throw new Error(boundary.blocker.kind);
-      // 保持事务开着并跑真引擎（约 1s），让旧入口的 INSERT 在唯一索引上等待。
+      // 用真实数据库锁等待作屏障；引擎可能不到100ms，不能用其耗时推断旧入口阻塞。
+      await oldIsWaiting;
       const out = await withIdempotencyTx(tx, scopedKey, user!.id, async () => {
         const r = await runInSaveTx(tx, { saveId: f.id, userId: user!.id, argv: ["undo"], kind: "admin" });
         return { code: r.code, version: r.version, persisted: r.persisted };
@@ -438,6 +442,25 @@ try {
       oldExecuted += 1;
       throw new Error("旧入口不应执行");
     });
+    const observer = postgres(url, { max: 1, prepare: false });
+    let observedLock = false;
+    try {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const [stat] = await observer<{ waiting: boolean }[]>`
+          select exists(
+            select 1 from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'
+              and query ilike '%idempotency%' and cardinality(pg_blocking_pids(pid)) > 0
+          ) as waiting
+        `;
+        if (stat?.waiting) { observedLock = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    } finally {
+      releaseNew();
+      await observer.end();
+    }
     const [newer, older] = await Promise.all([newerPromise, olderPromise]);
     const oldWaitedMs = Date.now() - oldStart;
     const finalVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
@@ -451,7 +474,7 @@ try {
       finalVersion === beforeVersion + 1 && afterBackups === beforeBackups - 1,
       `version ${beforeVersion}→${finalVersion}，备份 ${beforeBackups}→${afterBackups}`);
     // 旧入口必须在 raw 唯一索引上等待新事务，而不是抢在前面/提交后才发语句。
-    check("旧入口确实在唯一索引上等待", oldWaitedMs >= 100, `等待 ${oldWaitedMs}ms`);
+    check("旧入口确实在唯一索引上等待", observedLock, `pg_stat_activity确认锁等待，历时 ${oldWaitedMs}ms`);
   }
 
   // ── 1j. B2：新事务在唯一索引上等待期间回滚，旧入口应恰好执行一次（真实 PG） ──
