@@ -2,10 +2,18 @@ import { getDb } from "@/db";
 import { loadDir } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import { exportArchive } from "@/lib/portrait/archive";
+import { sha256 } from "@/engine-client/dir";
 import { apiUser, fail } from "@/lib/api";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+/**
+ * 一次性响应的安全阈值。平台约 4.5 MB；这里取 3.5 MiB，给小档保留旧的
+ * “一个文件下载”体验。超过阈值不返回截断文件，而是返回一个小体积协议指针，
+ * 由客户端走 `POST /export/sessions` 分片下载（审阅 R17-3）。
+ */
+const ONE_SHOT_MAX_BYTES = 3.5 * 1024 * 1024;
 
 /**
  * GET /api/saves/:id/export
@@ -38,6 +46,16 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     try {
       const archive = await exportArchive(id, auth.user.id);
       const body = Buffer.from(JSON.stringify(archive), "utf8");
+      if (body.length > ONE_SHOT_MAX_BYTES) {
+        // 大档：不返回超平台载荷的单缓冲；新客户端直接 POST /export/sessions。
+        return fail(2, `归档 ${(body.length / 1024 / 1024).toFixed(1)} MB 超过一次性导出上限，请使用分片导出`, 413, {
+          format: "archive-export-v1",
+          beginUrl: `/api/saves/${id}/export/sessions`,
+          totalBytes: body.length,
+          archiveSha256: sha256(body),
+          worldSha256: sha256(Buffer.from(archive.worldBytes, "base64")),
+        });
+      }
       const filename = encodeURIComponent(`${row.name}-${row.id.slice(0, 8)}.xchao.json`);
       return new Response(new Uint8Array(body), {
         headers: {

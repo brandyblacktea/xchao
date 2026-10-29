@@ -16,8 +16,10 @@ vi.mock("@/ai/meta", () => ({ fetchEngineMeta: async () => state.meta }));
 
 import { appUser, save } from "@/db/schema";
 import * as schema from "@/db/schema";
-import { loadDir, writeDir } from "@/engine-client/dir";
+import { loadDir, sha256, writeDir } from "@/engine-client/dir";
 import { GET as exportRoute } from "@/app/api/saves/[id]/export/route";
+import { POST as exportSessionRoute } from "@/app/api/saves/[id]/export/sessions/route";
+import { GET as exportChunkRoute } from "@/app/api/saves/[id]/export/sessions/[sessionId]/chunks/[index]/route";
 import { POST as importRoute } from "@/app/api/saves/import/route";
 import { seedOrgExt } from "@/lib/org/seed";
 import { readOrgExt } from "@/lib/org/schema";
@@ -114,26 +116,62 @@ describe("R17-1：大归档经分片恢复", () => {
     // 两张 600×900 的真实 PNG（约 1.62 MB，均低于单张 3 MB 上限）
     const p1 = bigPng(17, `${tmp}/r17-a.png`);
     const p2 = bigPng(29, `${tmp}/r17-b.png`);
+    const p3 = bigPng(41, `${tmp}/r17-c.png`);
     expect(p1.length).toBeGreaterThan(1_500_000);
     expect(p1.length).toBeLessThan(3 * 1024 * 1024);
 
     const a = await uploadPortrait({ saveId: id, userId: owner, characterKey: stableId, bytes: p1, outfit: "朝服", expression: "平静", state: "常态" });
     const b = await uploadPortrait({ saveId: id, userId: owner, characterKey: stableId, bytes: p2, outfit: "常服", expression: "含笑", state: "常态", select: false });
+    const c = await uploadPortrait({ saveId: id, userId: owner, characterKey: stableId, bytes: p3, outfit: "甲胄", expression: "肃然", state: "常态", select: false });
 
     // 当前形象是「朝服」（先传的那套）
     const srcLib = await loadPortraitLibrary(id, owner, stableId);
     expect(srcLib.current?.id).toBe(a.id);
-    expect(srcLib.all).toHaveLength(2);
+    expect(srcLib.all).toHaveLength(3);
 
     const srcDir = await loadDir(db, id);
     const srcWorld = srcDir["world.json"]!;
 
-    // ── 导出 ──
-    const res = await exportRoute(new Request(`http://t/api/saves/${id}/export`), { params: Promise.resolve({ id }) });
-    const archiveBytes = Buffer.from(await res.arrayBuffer());
-    const ONE_SHOT_LIMIT = 4 * 1024 * 1024;
-    // 这就是审阅复现的那个数：> 一次性上限
-    expect(archiveBytes.length, `归档 ${archiveBytes.length} 字节，未超过一次性上限`).toBeGreaterThan(ONE_SHOT_LIMIT);
+    // ── 导出：默认 GET 对大档只给协议指针，不再返回超平台载荷 ──
+    const pointerRes = await exportRoute(new Request(`http://t/api/saves/${id}/export`), { params: Promise.resolve({ id }) });
+    const pointerBytes = Buffer.from(await pointerRes.arrayBuffer());
+    expect(pointerBytes.length).toBeLessThan(4500000);
+    const pointer = JSON.parse(pointerBytes.toString("utf8")) as { ok: boolean; data?: { beginUrl: string; totalBytes: number } };
+    expect(pointer.ok).toBe(false);
+    expect(pointer.data!.beginUrl).toContain("/export/sessions");
+    expect(pointer.data!.totalBytes).toBeGreaterThan(4 * 1024 * 1024);
+
+    // ── 建导出会话 → 逐片下载 → 组装并校验 ──
+    const sessionRes = await exportSessionRoute(new Request(`http://t/api/saves/${id}/export/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chunkSize: MAX_CHUNK_BYTES }),
+    }), { params: Promise.resolve({ id }) });
+    const sessionBody = (await sessionRes.json()) as {
+      ok: boolean;
+      data?: {
+        sessionId: string; totalBytes: number; archiveSha256: string; worldSha256: string;
+        chunks: { index: number; offset: number; length: number; sha256: string }[];
+      };
+      error?: string;
+    };
+    expect(sessionBody.ok, sessionBody.error ?? "").toBe(true);
+    const manifest = sessionBody.data!;
+
+    const parts: Buffer[] = [];
+    for (const c of manifest.chunks) {
+      const r = await exportChunkRoute(new Request(`http://t/api/saves/${id}/export/sessions/${manifest.sessionId}/chunks/${c.index}`), {
+        params: Promise.resolve({ id, sessionId: manifest.sessionId, index: String(c.index) }),
+      });
+      expect(r.status).toBe(200);
+      const bytes = Buffer.from(await r.arrayBuffer());
+      expect(bytes.length).toBe(c.length);
+      expect(sha256(bytes)).toBe(c.sha256);
+      parts.push(bytes);
+    }
+    const archiveBytes = Buffer.concat(parts);
+    expect(archiveBytes.length).toBe(manifest.totalBytes);
+    expect(sha256(archiveBytes)).toBe(manifest.archiveSha256);
 
     const parsed = JSON.parse(archiveBytes.toString("utf8")) as unknown;
     expect(isArchive(parsed)).toBe(true);
@@ -141,13 +179,19 @@ describe("R17-1：大归档经分片恢复", () => {
     // ── 分片导入：begin → chunk × N → commit ──
     const chunks = splitArchive(archiveBytes, MAX_CHUNK_BYTES);
     expect(chunks.length).toBeGreaterThan(1);
-    // 每片都在单片上限内（这才是分片的意义）
     for (const c of chunks) expect(c.length).toBeLessThanOrEqual(MAX_CHUNK_BYTES);
 
     const beginRes = await importRoute(new Request("http://t/api/saves/import", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ phase: "begin", totalChunks: chunks.length, name: "分片恢复" }),
+      body: JSON.stringify({
+        phase: "begin",
+        totalChunks: chunks.length,
+        totalBytes: archiveBytes.length,
+        archiveSha256: sha256(archiveBytes),
+        chunkHashes: chunks.map((c) => sha256(c)),
+        name: "分片恢复",
+      }),
     }));
     const begin = (await beginRes.json()) as { ok: boolean; data?: { importId: string }; error?: string };
     expect(begin.ok, begin.error ?? "").toBe(true);
@@ -158,6 +202,7 @@ describe("R17-1：大归档经分片恢复", () => {
       form.set("phase", "chunk");
       form.set("importId", importId);
       form.set("index", String(i));
+      form.set("sha256", sha256(chunks[i]!));
       form.set("file", new File([new Uint8Array(chunks[i]!)], `part-${i}`, { type: "application/octet-stream" }));
       const r = await importRoute(new Request("http://t/api/saves/import", { method: "POST", body: form }));
       const body = (await r.json()) as { ok: boolean; data?: { received: number; totalChunks: number }; error?: string };
@@ -177,7 +222,7 @@ describe("R17-1：大归档经分片恢复", () => {
     };
     expect(commit.ok, commit.error ?? "").toBe(true);
     expect(commit.data!.format).toBe("archive");
-    expect(commit.data!.portraits).toBe(2);
+    expect(commit.data!.portraits).toBe(3);
     expect(commit.data!.unmapped).toEqual([]);
 
     // ── 恢复后核对 ──
@@ -190,9 +235,9 @@ describe("R17-1：大归档经分片恢复", () => {
     const newStable = newExt.characters.find((c) => c.engineName === "苏婉诗")!.id;
     const newLib = await loadPortraitLibrary(newId, owner, newStable);
 
-    expect(newLib.all, "图库数量不对").toHaveLength(2);
+    expect(newLib.all, "图库数量不对").toHaveLength(3);
     expect(newLib.all.map((r) => `${r.outfit}|${r.expression}|${r.state}`).sort())
-      .toEqual(["常服|含笑|常态", "朝服|平静|常态"]);
+      .toEqual(["甲胄|肃然|常态", "常服|含笑|常态", "朝服|平静|常态"].sort());
     expect(newLib.current, "当前选择丢了").not.toBeNull();
     expect(newLib.current!.outfit).toBe("朝服");
     // 源档里这条是「上传后自动成为当前」，所以 source 是 upload；
@@ -206,8 +251,9 @@ describe("R17-1：大归档经分片恢复", () => {
       expect(bytes!.length).toBeGreaterThan(1_500_000);
     }
     const restored = newLib.all.map((r) => newDir[r.path]!.length).sort();
-    expect(restored).toEqual([p1.length, p2.length].sort());
+    expect(restored).toEqual([p1.length, p2.length, p3.length].sort());
     void b;
+    void c;
   }, 180_000);
 
   it("分片必须按序：乱序/重复/缺片都被明确拒绝（不会拼出错字节）", async () => {
@@ -250,10 +296,13 @@ describe("R17-1：大归档经分片恢复", () => {
     expect(earlyCommit.status).toBe(400);
     expect(((await earlyCommit.json()) as { error: string }).error).toContain("分片不齐");
 
-    // 正常传第 0 片，再重复传 → 拒绝
+    // 正常传第 0 片；同片同 hash 重传 → 幂等成功（网络重试用）；同 index 异 hash → 409
     expect((await send(0, archive.subarray(0, 5))).status).toBe(200);
     const dup = await send(0, archive.subarray(0, 5));
-    expect(dup.status).toBe(400);
-    expect(((await dup.json()) as { error: string }).error).toContain("已经收过");
+    expect(dup.status).toBe(200);
+    expect(((await dup.json()) as { data: { replayed: boolean } }).data.replayed).toBe(true);
+    const bad = await send(0, archive.subarray(0, 4));
+    expect(bad.status).toBe(409);
+    expect(((await bad.json()) as { error: string }).error).toContain("hash 不同");
   }, 120_000);
 });
