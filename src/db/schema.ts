@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   bigint,
   bigserial,
@@ -715,14 +716,29 @@ export const portrait = pgTable(
     selected: boolean("selected").notNull().default(false),
     /** 来源：玩家上传 / 玩家手动选 / AI 建议。手动优先于 AI（§3.9） */
     source: text("source").notNull().default("upload"),
+    /**
+     * `active`：当前可用行；`duplicate`：迁移 0008 发现的历史重复行。
+     *
+     * 不删任何一行、不删任何字节：重复行保留原标签、原路径、原 character_key 与
+     * 原 created_at，`duplicate_of` 指向同组保留行，便于审计与后续人工处理。
+     */
+    status: text("status").notNull().default("active"),
+    duplicateOf: uuid("duplicate_of").references((): AnyPgColumn => portrait.id, {
+      onDelete: "set null",
+    }),
+    duplicateReason: text("duplicate_reason"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     index("portrait_save_character_idx").on(t.saveId, t.characterId),
-    // 同一人物（规范化身份）同一「服装×表情×状态」只能有一张。
-    // 建在 character_id 上，所以「姓名行 + 稳定 ID 行」绕不过去（审阅 R17-2）。
-    unique("portrait_save_character_combo_key").on(t.saveId, t.characterId, t.outfit, t.expression, t.state),
+    index("portrait_duplicate_idx").on(t.saveId, t.duplicateOf).where(sql`${t.duplicateOf} is not null`),
+    // 同一人物（规范化身份）同一「服装×表情×状态」只能有一张 **active**。
+    // 建在 character_id 上，所以「姓名行 + 稳定 ID 行」绕不过去（审阅 R17-2）；
+    // 重复行保留在表里但不参与这个唯一性，迁移不删图（审阅 R17-5）。
+    uniqueIndex("portrait_save_character_combo_active_key")
+      .on(t.saveId, t.characterId, t.outfit, t.expression, t.state)
+      .where(sql`${t.status} = 'active'`),
   ],
 );
 
@@ -764,10 +780,73 @@ export const importBatch = pgTable(
     received: jsonb("received").notNull().default(sql`'[]'::jsonb`),
     /** 导入后要用的存档名 */
     name: text("name"),
+    /**
+     * `open` 可收片 / `ready` 片齐可 commit / `committed` 已唯一建档 /
+     * `cancelled` 用户取消 / `expired` 过期。commit 的完成权与正式建档在同一个
+     * 事务里，成功后不删除本行：重试凭 `result` 返回同一结果（审阅 R17-4）。
+     */
+    status: text("status").notNull().default("open"),
+    /** 清单声明的整包字节数；旧客户端可不传 */
+    totalBytes: integer("total_bytes"),
+    /** 清单声明的整包 sha256；旧客户端可不传 */
+    archiveSha256: text("archive_sha256"),
+    /** 每片声明的 sha256 数组，与 received 对位；用于幂等重传与整包校验 */
+    chunkHashes: jsonb("chunk_hashes").notNull().default(sql`'[]'::jsonb`),
+    /** 成功后的最终回执（saveId/turn/portraits/unmapped/format/warnings） */
+    result: jsonb("result"),
+    /** 成功后指向唯一新建的存档；批次删除也不影响重试回执 */
+    committedSaveId: uuid("committed_save_id").references(() => save.id, { onDelete: "set null" }),
+    committedAt: timestamp("committed_at", { withTimezone: true }),
+    lastError: text("last_error"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("import_batch_user_idx").on(t.userId, t.updatedAt)],
+  (t) => [
+    index("import_batch_user_idx").on(t.userId, t.updatedAt),
+    check("import_batch_status_check", sql`${t.status} in ('open','ready','committed','cancelled','expired')`),
+  ],
+);
+
+/**
+ * 导出分片会话（审阅 R17-3）。
+ *
+ * 导出归档可能远大于平台单次响应上限（三张 1.6MB 图就是 6.5MB）。建会话时在
+ * 一个 REPEATABLE READ 事务里把 `archive-v1` 原始字节整包写入本表，之后按
+ * index 逐片返回；这样多片下载看到同一快照，不因中途上传/换图拼出混合包。
+ *
+ * 本表是**传输缓存**，不是世界权威：不参与 `loadDir`/引擎快照/撤销备份；
+ * 过期或取消后清空 payload。TTL 由创建时惰性清理。
+ */
+export const exportSession = pgTable(
+  "export_session",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    status: text("status").notNull().default("ready"),
+    archiveFormat: text("archive_format").notNull().default("archive-v1"),
+    /** 整包 archive-v1 原始 JSON 字节；逐片只读切片，不重新序列化 */
+    payload: bytea("payload").notNull(),
+    totalBytes: integer("total_bytes").notNull(),
+    chunkSize: integer("chunk_size").notNull(),
+    chunkCount: integer("chunk_count").notNull(),
+    archiveSha256: text("archive_sha256").notNull(),
+    worldSha256: text("world_sha256").notNull(),
+    /** 每片 sha256，客户端逐片校验 */
+    chunkHashes: jsonb("chunk_hashes").notNull().default(sql`'[]'::jsonb`),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("export_session_user_idx").on(t.userId, t.saveId, t.createdAt),
+    index("export_session_expiry_idx").on(t.expiresAt),
+    check("export_session_status_check", sql`${t.status} in ('ready','cancelled','expired')`),
+  ],
 );
 
 // ── LLM 网关（SPEC §5.7）─────────────────────────────────────────

@@ -20,6 +20,7 @@ import { appUser, portrait, save, saveFile } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { loadDir, writeDir } from "@/engine-client/dir";
 import { seedOrgExt } from "@/lib/org/seed";
+import { listPortraits } from "@/lib/portrait/store";
 
 /**
  * 立绘存取（SPEC §3.9、R15）：同进程 PGlite，不依赖 dev server。
@@ -366,5 +367,34 @@ describe("删除：blob 一起删", () => {
     // save_file 里也不该留
     const files = await db.select().from(saveFile).where(eq(saveFile.saveId, saveId));
     expect(files.some((f) => f.path === path)).toBe(false);
+  });
+});
+
+describe("R17-5：历史重复行不混进玩家图库", () => {
+  it("默认只列 active；显式 includeDuplicates 才看得到 duplicate", async () => {
+    const up = await postPortraits(uploadReq({ character: "苏婉诗", outfit: "朝服" }, png(1024, 1536)), params());
+    const active = ((await up.json()) as { data: { portrait: { id: string; characterId: string } } }).data.portrait;
+    await db.insert(portrait).values({
+      saveId,
+      characterId: active.characterId,
+      characterKey: "苏婉诗",
+      outfit: "朝服",
+      expression: "平静",
+      state: "常态",
+      path: "portraits/history.png",
+      width: 600,
+      height: 900,
+      selected: false,
+      source: "upload",
+      status: "duplicate",
+      duplicateOf: active.id,
+      duplicateReason: "R17-5:same_combo",
+    });
+    const normal = await listPortraits(saveId, owner);
+    expect(normal).toHaveLength(1);
+    expect(normal[0]!.status).toBe("active");
+    const all = await listPortraits(saveId, owner, { includeDuplicates: true });
+    expect(all).toHaveLength(2);
+    expect(all.some((r) => r.status === "duplicate")).toBe(true);
   });
 });

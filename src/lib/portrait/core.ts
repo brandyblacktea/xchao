@@ -67,6 +67,11 @@ export interface PortraitRow {
   selected: boolean;
   /** 玩家手动选的优先于 AI 建议的（SPEC §3.9「手动切换具有优先权」） */
   source: "manual" | "ai" | "upload";
+  /** 迁移 0008 的冲突保全标记；旧数据/测试可缺省为 active */
+  status?: "active" | "duplicate";
+  /** 重复行指向同组保留行；active 行为 null */
+  duplicateOf?: string | null;
+  duplicateReason?: string | null;
   createdAt: string;
 }
 

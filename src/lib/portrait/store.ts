@@ -211,18 +211,33 @@ function toRow(r: typeof portrait.$inferSelect): PortraitRow {
     height: r.height,
     selected: r.selected,
     source: (r.source as PortraitRow["source"]) ?? "upload",
+    status: (r.status as PortraitRow["status"]) ?? "active",
+    duplicateOf: r.duplicateOf,
+    duplicateReason: r.duplicateReason,
     createdAt: r.createdAt.toISOString(),
   };
 }
 
-/** 某存档的全部形象（给界面分组用）。 */
-export async function listPortraits(saveId: string, userId: string): Promise<PortraitRow[]> {
+/**
+ * 某存档的形象（给界面分组用）。
+ *
+ * 默认只返回 `active`：迁移 0008 保留下来的历史重复行不应混进玩家图库。
+ * 审阅/审计需要看重复行时显式传 `includeDuplicates: true`（只读，不参与选择）。
+ */
+export async function listPortraits(
+  saveId: string,
+  userId: string,
+  options: { includeDuplicates?: boolean } = {},
+): Promise<PortraitRow[]> {
   await assertSaveOwner(saveId, userId);
   const db = getDb();
+  const where = options.includeDuplicates
+    ? eq(portrait.saveId, saveId)
+    : and(eq(portrait.saveId, saveId), eq(portrait.status, "active"));
   const rows = await db
     .select()
     .from(portrait)
-    .where(eq(portrait.saveId, saveId))
+    .where(where)
     .orderBy(asc(portrait.characterKey), asc(portrait.outfit), asc(portrait.expression));
   return rows.map(toRow);
 }
@@ -319,7 +334,11 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
     await tx
       .select({ id: portrait.id })
       .from(portrait)
-      .where(and(eq(portrait.saveId, input.saveId), inArray(portrait.characterId, keySet.keys)))
+      .where(and(
+        eq(portrait.saveId, input.saveId),
+        inArray(portrait.characterId, keySet.keys),
+        eq(portrait.status, "active"),
+      ))
       .for("update");
 
     /**
@@ -348,6 +367,7 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
       .where(and(
         eq(portrait.saveId, input.saveId),
         eq(portrait.characterId, characterId),
+        eq(portrait.status, "active"),
         eq(portrait.outfit, outfit),
         eq(portrait.expression, expression),
         eq(portrait.state, state),
@@ -407,7 +427,7 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
   }).catch((err: unknown) => {
     // 数据库唯一约束是最后一道：把它翻成人话，别让玩家看到约束名
     const msg = err instanceof Error ? err.message : String(err);
-    if (/portrait_save_character_combo_key|duplicate key/i.test(msg)) {
+    if (/portrait_save_character_combo_active_key|portrait_save_character_combo_key|duplicate key/i.test(msg)) {
       throw new PortraitError(
         `这个人物已经有「${portraitKey({ outfit, expression, state })}」这套形象了；`
         + "同一组合只能一张（并发下也只有一个能成功）。",
@@ -518,7 +538,11 @@ export async function selectPortrait(
     const rows = await tx
       .select()
       .from(portrait)
-      .where(and(eq(portrait.saveId, saveId), eq(portrait.characterId, keySet.stableKey)))
+      .where(and(
+        eq(portrait.saveId, saveId),
+        eq(portrait.characterId, keySet.stableKey),
+        eq(portrait.status, "active"),
+      ))
       .for("update");
     const row = rows.find((r) => r.id === portraitId);
     if (!row) return { error: "这套形象不存在", code: 404 } as const;
@@ -591,7 +615,11 @@ export async function suggestPortraitSwitch(
     const rows = await tx
       .select()
       .from(portrait)
-      .where(and(eq(portrait.saveId, saveId), eq(portrait.characterId, keySet.stableKey)))
+      .where(and(
+        eq(portrait.saveId, saveId),
+        eq(portrait.characterId, keySet.stableKey),
+        eq(portrait.status, "active"),
+      ))
       .for("update");
 
     const mine = rows.map(toRow);
