@@ -3,6 +3,8 @@ import { getSave } from "@/engine-client/saves";
 import {
   IdempotencyConflict,
   IdempotencyPending,
+  LegacyUndoKeyConflict,
+  legacyUndoKeyBlocker,
   runInSaveTx,
   scopedIdempotencyKey,
   withIdempotencyTx,
@@ -47,10 +49,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     // 幂等记录、世界、台账、备份绑定在**同一个事务**：不能先提交世界再补幂等结果，
     // 否则崩溃后重试会再撤一次。键按 undo 作用域隔离，避免与 edicts/apply 撞键。
     const fingerprint = payloadFingerprint({ saveId: id, domain: "undo", force });
-    const { replayed, value } = await getDb().transaction((tx) =>
-      withIdempotencyTx(
+    const scopedKey = scopedIdempotencyKey("undo", auth.user.id, id, key);
+    const { replayed, value } = await getDb().transaction(async (tx) => {
+      // A-3：旧版 undo 用原始键存库；升级后用同一个键重试不能再次撤销。
+      // 旧记录缺 saveId/domain，无法可靠证明属于本档，因此只在同一事务里做
+      // 只读预检：找到旧原始键就明确拒办，绝不调用引擎、不创建 scoped pending。
+      if (key !== scopedKey) {
+        const blocker = await legacyUndoKeyBlocker(tx, auth.user.id, key);
+        if (blocker) throw new LegacyUndoKeyConflict(blocker.kind, blocker.message);
+      }
+      return withIdempotencyTx(
         tx,
-        scopedIdempotencyKey("undo", auth.user.id, id, key),
+        scopedKey,
         auth.user.id,
         async () => {
           const out = await runInSaveTx(tx, {
@@ -69,14 +79,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           };
         },
         fingerprint,
-      ),
-    );
+      );
+    });
 
     const payload = { ...value, replayed };
     if (value.code === 0) return ok(payload, 0);
     return fail(value.code, (value.stdout || value.stderr).trim().split("\n")[0] ?? "", 200);
   } catch (err) {
     if (err instanceof UndoSourceUnknown) return fail(3, err.message, 200);
+    if (err instanceof LegacyUndoKeyConflict) return fail(3, err.message, 409);
     if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     if (err instanceof Error && err.name === "VersionConflict") return fail(3, err.message, 409);

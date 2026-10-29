@@ -483,6 +483,103 @@ export async function withIdempotencyTx<T>(
   return { replayed: false, value };
 }
 
+/**
+ * 旧版 undo 的原始键记录（A-3）。
+ *
+ * 旧生产入口用 `withIdempotency(rawKey, userId, …)`，response 只有
+ * `{code, stdout, stderr, version, persisted, ms}`，**没有 saveId/domain**。
+ * 新版作用域键与它不同主键，升级窗口里同一个原始键会落到两个键空间。
+ *
+ * 本函数只做**只读判定**：找到旧原始键时一律拒绝，不执行下一次 undo。
+ * 旧记录缺 saveId/domain，形状只能用于给用户准确的拒办原因，不能证明属于本档。
+ */
+export type LegacyUndoKeyKind = "foreign-user" | "pending" | "undo-unbound" | "other-entry";
+
+export interface LegacyUndoKeyBlocker {
+  kind: LegacyUndoKeyKind;
+  message: string;
+}
+
+/** 旧 undo response 的形状：stdout/stderr 字符串 + version/persisted/code。 */
+export function looksLikeLegacyUndoResult(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const body = value as Record<string, unknown>;
+  return (
+    typeof body.stdout === "string"
+    && typeof body.stderr === "string"
+    && typeof body.version === "number"
+    && typeof body.persisted === "boolean"
+    && typeof body.code === "number"
+  );
+}
+
+/**
+ * 在同一事务里检查旧原始键。
+ *
+ * @returns null 表示没有旧记录，可以走新版 scoped 路径；否则给出拒办分类与说明。
+ */
+export async function legacyUndoKeyBlocker(
+  tx: Tx,
+  userId: string,
+  rawKey: string,
+): Promise<LegacyUndoKeyBlocker | null> {
+  const [row] = await tx
+    .select()
+    .from(idempotency)
+    .where(eq(idempotency.key, rawKey))
+    .for("update")
+    .limit(1);
+  if (!row) return null;
+
+  if (row.userId !== userId) {
+    return {
+      kind: "foreign-user",
+      message:
+        "该 Idempotency-Key 已被其他用户使用；本次撤销未执行，世界、备份和版本均未改动。"
+        + "系统不会自动换键重做。",
+    };
+  }
+
+  const body = (row.response ?? null) as Record<string, unknown> | null;
+  if (body && body.pending === true) {
+    return {
+      kind: "pending",
+      message:
+        "检测到旧版撤销请求仍在处理或已中断；无法确认它是否已经生效。"
+        + "本次撤销未执行，世界、备份和版本均未改动。请刷新页面核对当前回执与版本后再决定。"
+        + "系统不会自动接管或换键重做。",
+    };
+  }
+
+  if (looksLikeLegacyUndoResult(body)) {
+    return {
+      kind: "undo-unbound",
+      message:
+        "检测到旧版 undo 的幂等记录，但旧记录没有存档标识，无法确认它属于本档；"
+        + "为避免重复撤销，本次未执行。世界、备份和版本均未改动。"
+        + "系统不会自动换键重做，请先核对当前回执与版本。",
+    };
+  }
+
+  return {
+    kind: "other-entry",
+    message:
+      "该 Idempotency-Key 属于旧版其他操作，不能作为本档撤销回执；本次撤销未执行，"
+      + "世界、备份和版本均未改动。系统不会自动换键重做。",
+  };
+}
+
+/** 旧原始键被安全拒绝：路由按 409 明确返回，不执行引擎。 */
+export class LegacyUndoKeyConflict extends Error {
+  constructor(
+    public readonly kind: LegacyUndoKeyKind,
+    message: string,
+  ) {
+    super(message);
+    this.name = "LegacyUndoKeyConflict";
+  }
+}
+
 /** 同一幂等键配了不同载荷（工单 §8）：拒绝，不覆盖原结果。 */
 export class IdempotencyConflict extends Error {
   constructor(message: string) {
