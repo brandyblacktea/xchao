@@ -1,10 +1,11 @@
 import { getDb } from "@/db";
 import { getSave } from "@/engine-client/saves";
 import {
+  claimLegacyUndoBoundary,
+  completeLegacyUndoBoundary,
   IdempotencyConflict,
   IdempotencyPending,
   LegacyUndoKeyConflict,
-  legacyUndoKeyBlocker,
   runInSaveTx,
   scopedIdempotencyKey,
   withIdempotencyTx,
@@ -51,14 +52,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const fingerprint = payloadFingerprint({ saveId: id, domain: "undo", force });
     const scopedKey = scopedIdempotencyKey("undo", auth.user.id, id, key);
     const { replayed, value } = await getDb().transaction(async (tx) => {
-      // A-3：旧版 undo 用原始键存库；升级后用同一个键重试不能再次撤销。
-      // 旧记录缺 saveId/domain，无法可靠证明属于本档，因此只在同一事务里做
-      // 只读预检：找到旧原始键就明确拒办，绝不调用引擎、不创建 scoped pending。
-      if (key !== scopedKey) {
-        const blocker = await legacyUndoKeyBlocker(tx, auth.user.id, key);
-        if (blocker) throw new LegacyUndoKeyConflict(blocker.kind, blocker.message);
+      // A-3/A-4：旧版 undo 用原始键存库；升级后用同一个键重试不能再次撤销。
+      // 新版先在同一事务里**占据 raw 键**（共享一次性边界），旧版本二进制恢复时
+      // 会在同一唯一索引上命中/等待这条镜像行，从而回放或拒办，绝不会两边都执行。
+      // 旧记录缺 saveId/domain，无法可靠证明属于本档：命中本用户的旧记录一律 409。
+      // 其他用户的 raw 记录不读、不阻断（A-5，CLAUDE 规则 4）。
+      const boundary = key === scopedKey
+        ? { claimed: false, blocker: null }
+        : await claimLegacyUndoBoundary(tx, auth.user.id, key, scopedKey);
+      if (boundary.blocker) {
+        throw new LegacyUndoKeyConflict(boundary.blocker.kind, boundary.blocker.message);
       }
-      return withIdempotencyTx(
+      const outcome = await withIdempotencyTx(
         tx,
         scopedKey,
         auth.user.id,
@@ -80,6 +85,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         },
         fingerprint,
       );
+      if (boundary.claimed) {
+        // 与 scoped 结果、世界、版本同一事务提交：旧版本二进制回放时读到完成结果。
+        await completeLegacyUndoBoundary(tx, auth.user.id, key, scopedKey, outcome.value);
+      }
+      return outcome;
     });
 
     const payload = { ...value, replayed };

@@ -484,20 +484,48 @@ export async function withIdempotencyTx<T>(
 }
 
 /**
- * 旧版 undo 的原始键记录（A-3）。
+ * 旧版 undo 的原始键记录（A-3）与跨版本发布交错边界（A-4）。
  *
- * 旧生产入口用 `withIdempotency(rawKey, userId, …)`，response 只有
- * `{code, stdout, stderr, version, persisted, ms}`，**没有 saveId/domain**。
- * 新版作用域键与它不同主键，升级窗口里同一个原始键会落到两个键空间。
+ * 旧生产入口用 `withIdempotency(rawKey, userId, …)`：先把**原始键**写进
+ * `idempotency`（pending），再在另一个事务里跑 undo，最后把结果写回同一行。
+ * 新版 undo 用 scoped 键（`org:undo:<hash>`），与旧键不同主键，升级窗口里同一个
+ * 原始键会落到两个键空间——只读预检（A-3）能挡住「旧键已存在」的重试，却挡不住
+ * 「旧请求停在 raw 键插入之前、新版先完成、旧请求随后继续」的交错（A-4）。
  *
- * 本函数只做**只读判定**：找到旧原始键时一律拒绝，不执行下一次 undo。
- * 旧记录缺 saveId/domain，形状只能用于给用户准确的拒办原因，不能证明属于本档。
+ * 因此新版在同一个事务里**先占据 raw 键**（写入 pending 镜像行），旧版本二进制
+ * 随后恢复时，它自己的 `INSERT … ON CONFLICT DO NOTHING` 会落在这条镜像行上：
+ * - 新版已提交 → 旧入口读到完成结果，直接回放，不再执行 undo；
+ * - 新版未提交 → 旧入口的 INSERT 在唯一索引上等待，等不到「两边都执行」；
+ * - 旧入口先插入 → 新版看到同一用户的 pending/旧记录，明确 409，不再执行。
+ *
+ * 这样 raw 主键（全局唯一）就是新旧入口共同的一次性边界，不再依赖对不存在的行做
+ * `SELECT … FOR UPDATE`（那锁不住还没插入的行）。
+ *
+ * 所有读取都按 `user_id` 过滤（CLAUDE 硬性规则 4）：如果 raw 主键恰好被**其他用户**
+ * 的旧记录占用，本条请求不读、不阻断、不回放、不泄露，只走自己的 scoped 键路径。
+ * 代价是「两个不同用户在同一时刻使用同一个原始 key」的交错窗口无法由新版单方面消除
+ * （旧二进制只认自己 userId 的行）；原始 key 由客户端按请求生成，正常不跨用户复用。
  */
-export type LegacyUndoKeyKind = "foreign-user" | "pending" | "undo-unbound" | "other-entry";
+export type LegacyUndoKeyKind =
+  | "pending"
+  | "undo-unbound"
+  | "other-entry"
+  | "key-reused"
+  | "state-inconsistent";
+
+/** 镜像行在 response 里记下它属于哪个 scoped undo 键；旧记录没有这个字段。 */
+const LEGACY_UNDO_ALIAS = "legacyUndoOf";
 
 export interface LegacyUndoKeyBlocker {
   kind: LegacyUndoKeyKind;
   message: string;
+}
+
+export interface LegacyUndoBoundaryClaim {
+  /** true：本事务成功占据 raw 键，提交前须用 completeLegacyUndoBoundary 写回结果。 */
+  claimed: boolean;
+  /** 非空：本用户的旧记录/其他请求占用该键，调用方应 409 且不执行。 */
+  blocker: LegacyUndoKeyBlocker | null;
 }
 
 /** 旧 undo response 的形状：stdout/stderr 字符串 + version/persisted/code。 */
@@ -514,59 +542,123 @@ export function looksLikeLegacyUndoResult(value: unknown): boolean {
 }
 
 /**
- * 在同一事务里检查旧原始键。
+ * A-4 共享边界：在同一事务里尝试占据 raw 键，并判定本用户是否已有旧记录。
  *
- * @returns null 表示没有旧记录，可以走新版 scoped 路径；否则给出拒办分类与说明。
+ * 顺序很重要：**必须先 INSERT**（唯一索引锁把新旧入口串行化），再按 userId 读取。
+ * 只 SELECT 旧键无法锁住「还不存在的行」，挡不住 A-4 的交错。
  */
-export async function legacyUndoKeyBlocker(
+export async function claimLegacyUndoBoundary(
   tx: Tx,
   userId: string,
   rawKey: string,
-): Promise<LegacyUndoKeyBlocker | null> {
+  scopedKey: string,
+): Promise<LegacyUndoBoundaryClaim> {
+  const claimed = await tx
+    .insert(idempotency)
+    .values({
+      key: rawKey,
+      userId,
+      response: { pending: true, [LEGACY_UNDO_ALIAS]: scopedKey } as never,
+    })
+    .onConflictDoNothing()
+    .returning();
+  if (claimed.length > 0) return { claimed: true, blocker: null };
+
+  // 已被占用：只查**当前用户**名下的记录。其他用户的记录不读、不判断、不泄露。
   const [row] = await tx
     .select()
     .from(idempotency)
-    .where(eq(idempotency.key, rawKey))
+    .where(and(eq(idempotency.key, rawKey), eq(idempotency.userId, userId)))
     .for("update")
     .limit(1);
-  if (!row) return null;
+  if (!row) return { claimed: false, blocker: null };
 
-  if (row.userId !== userId) {
+  const body = (row.response ?? null) as Record<string, unknown> | null;
+  const alias = body?.[LEGACY_UNDO_ALIAS];
+
+  if (alias === scopedKey) {
+    // 本请求自己的镜像（重试/并发同键）：交给 scoped 幂等判定回放或拒办。
+    if (body?.pending === true) return { claimed: false, blocker: null };
+    const [scoped] = await tx
+      .select({ key: idempotency.key })
+      .from(idempotency)
+      .where(eq(idempotency.key, scopedKey))
+      .limit(1);
+    if (!scoped) {
+      return {
+        claimed: false,
+        blocker: {
+          kind: "state-inconsistent",
+          message:
+            "该 Idempotency-Key 的撤销已执行但 scoped 幂等记录缺失；为避免重复撤销，本次未执行。"
+            + "世界、备份和版本均未改动。系统不会自动换键重做。",
+        },
+      };
+    }
+    return { claimed: false, blocker: null };
+  }
+
+  if (typeof alias === "string") {
     return {
-      kind: "foreign-user",
-      message:
-        "该 Idempotency-Key 已被其他用户使用；本次撤销未执行，世界、备份和版本均未改动。"
-        + "系统不会自动换键重做。",
+      claimed: false,
+      blocker: {
+        kind: "key-reused",
+        message:
+          "该 Idempotency-Key 已用于本用户的另一笔撤销请求；本次撤销未执行，世界、备份和版本均未改动。"
+          + "系统不会自动换键重做。",
+      },
     };
   }
 
-  const body = (row.response ?? null) as Record<string, unknown> | null;
   if (body && body.pending === true) {
     return {
-      kind: "pending",
-      message:
-        "检测到旧版撤销请求仍在处理或已中断；无法确认它是否已经生效。"
-        + "本次撤销未执行，世界、备份和版本均未改动。请刷新页面核对当前回执与版本后再决定。"
-        + "系统不会自动接管或换键重做。",
+      claimed: false,
+      blocker: {
+        kind: "pending",
+        message:
+          "检测到旧版撤销请求仍在处理或已中断；无法确认它是否已经生效。"
+          + "本次撤销未执行，世界、备份和版本均未改动。请刷新页面核对当前回执与版本后再决定。"
+          + "系统不会自动接管或换键重做。",
+      },
     };
   }
 
   if (looksLikeLegacyUndoResult(body)) {
     return {
-      kind: "undo-unbound",
-      message:
-        "检测到旧版 undo 的幂等记录，但旧记录没有存档标识，无法确认它属于本档；"
-        + "为避免重复撤销，本次未执行。世界、备份和版本均未改动。"
-        + "系统不会自动换键重做，请先核对当前回执与版本。",
+      claimed: false,
+      blocker: {
+        kind: "undo-unbound",
+        message:
+          "检测到旧版 undo 的幂等记录，但旧记录没有存档标识，无法确认它属于本档；"
+          + "为避免重复撤销，本次未执行。世界、备份和版本均未改动。"
+          + "系统不会自动换键重做，请先核对当前回执与版本。",
+      },
     };
   }
 
   return {
-    kind: "other-entry",
-    message:
-      "该 Idempotency-Key 属于旧版其他操作，不能作为本档撤销回执；本次撤销未执行，"
-      + "世界、备份和版本均未改动。系统不会自动换键重做。",
+    claimed: false,
+    blocker: {
+      kind: "other-entry",
+      message:
+        "该 Idempotency-Key 属于旧版其他操作，不能作为本档撤销回执；本次撤销未执行，"
+        + "世界、备份和版本均未改动。系统不会自动换键重做。",
+    },
   };
+}
+
+/** 新版撤销提交前，把完成结果写回 raw 镜像行；旧版本二进制回放时读到它就不再执行。 */
+export async function completeLegacyUndoBoundary(
+  tx: Tx,
+  userId: string,
+  rawKey: string,
+  scopedKey: string,
+  value: unknown,
+): Promise<void> {
+  await tx
+    .update(idempotency)
+    .set({ response: { ...(value as object), [LEGACY_UNDO_ALIAS]: scopedKey } as never })
+    .where(and(eq(idempotency.key, rawKey), eq(idempotency.userId, userId)));
 }
 
 /** 旧原始键被安全拒绝：路由按 409 明确返回，不执行引擎。 */
