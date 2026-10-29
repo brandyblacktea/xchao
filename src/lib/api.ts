@@ -21,8 +21,10 @@ export function ok<T>(data: T, code = 0): Response {
   return Response.json(body, { headers: { "cache-control": "no-store" } });
 }
 
-export function fail(code: number, error: string, status = 200): Response {
-  const body: Envelope = { ok: false, code, error };
+export function fail<T = unknown>(code: number, error: string, status = 200, data?: T): Response {
+  // 失败也允许带 data：聊天降级要把「已保存的玩家消息/可重试的回复」交回界面，
+  // 不能因为没配模型就只回一句错误、把已经落库的草稿丢掉。
+  const body: Envelope<T> = { ok: false, code, error, ...(data === undefined ? {} : { data }) };
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
 }
 

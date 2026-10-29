@@ -7,10 +7,11 @@ import {
 } from "@/lib/org/view";
 
 import type { CharacterAuthority } from "@/lib/org/authority";
+import { ChatPanel } from "./chat-panel";
 import { ROLE_GROUPS, isRoleGroup, roleGroup, type RoleGroup } from "@/lib/org/groups";
 
-/** P1a 只读浏览；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
-export function CharactersView({ view, initialGroup = "" }: { view: OrgView; initialGroup?: string }) {
+/** 组织浏览与单聊；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
+export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgView; initialGroup?: string; saveId: string }) {
   const [category, setCategory] = useState<RoleGroup>(isRoleGroup(initialGroup) ? initialGroup : "全部");
   const [query, setQuery] = useState(isRoleGroup(initialGroup) ? "" : initialGroup);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
@@ -77,8 +78,11 @@ export function CharactersView({ view, initialGroup = "" }: { view: OrgView; ini
         </ul>
       </aside>
       <section aria-label="角色详情" className="min-w-0">
-        {member ? <MemberCard member={member} allPosts={allPosts} authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} /> : (
-          <p className="text-sm text-[var(--color-ink-soft)]">请选择一位角色查看任职。当前仅提供浏览，对话与会议尚未开放。</p>
+        {member ? <>
+          <MemberCard member={member} allPosts={allPosts} authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} />
+          <ChatPanel saveId={saveId} characterId={member.characterId} name={member.name} post={member.post} />
+        </> : (
+          <p className="text-sm text-[var(--color-ink-soft)]">请选择一位角色查看任职并开始单聊。会议与立绘在后续阶段开放。</p>
         )}
       </section>
     </div>
@@ -146,7 +150,7 @@ function MemberCard({ member, allPosts, authority, unitNames }: { member: Member
     </div> : <p className="mt-2 border-l-2 border-[var(--color-gold)]/50 pl-3 text-sm text-[var(--color-ink-soft)]">
       职权与授权清单尚未接入，此页只读展示身份，不授予新的办事权限。
     </p>}
-    <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">形象与对话</h3>
-    <p className="mt-2 text-sm text-[var(--color-ink-soft)]">立绘、角色对话与会议将在后续开放。</p>
+    <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">单聊</h3>
+    <p className="mt-2 text-sm text-[var(--color-ink-soft)]">同一人物兼任多个部门仍进入同一个会话；立绘与会议在后续阶段开放。</p>
   </div>;
 }

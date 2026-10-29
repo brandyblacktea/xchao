@@ -1,0 +1,171 @@
+/**
+ * 角色单聊（`npc_chat`）的提示词模板（P2-1，SPEC §3.5.2／§4.9）。
+ *
+ * 与回奏 `npc_reply` 分开：这里是玩家主动找角色说话，不是剧情事件里的应答。
+ * 模板只拼装**已经由现有组织读取/权限派生算出的结果**，不在提示词里重新判断职权，
+ * 也不在 TS 里写死任何模型 ID。
+ *
+ * 三条硬约束来自 SPEC §3.5／§3.7：
+ * 1. 角色不得替皇上决定，不得宣称已经拨款、任免、调兵或推进回合；
+ * 2. 不得引入上下文里没有的数字、日期与进度；有数字只照抄；
+ * 3. 内容雅正，可含蓄暧昧，不得露骨。
+ */
+
+export interface NpcChatPersona {
+  name: string;
+  /** 角色卡人设；缺省时不编造身世 */
+  persona?: string | null;
+  /** 口吻 */
+  voice?: string | null;
+  /** 对皇上的自称 */
+  selfRef?: string | null;
+  /** 角色卡里的说话示例 */
+  examples?: string[];
+}
+
+export interface NpcChatPost {
+  post: string;
+  org: string;
+  fen?: string | null;
+  duty?: string | null;
+  /** 历史岗位（已去职） */
+  gone?: boolean;
+}
+
+export interface NpcChatPower {
+  actions: string[];
+  source: "position" | "grant-character" | "grant-position";
+  unitScope?: string[];
+  objectScope?: string[];
+  ledger?: string | null;
+  limitAmount?: number | null;
+  limitUnit?: string | null;
+  basis?: string | null;
+}
+
+export interface NpcChatHistoryItem {
+  role: "player" | "character";
+  body: string;
+  /** 玩家显示为「皇上」，角色显示姓名 */
+  speaker: string;
+}
+
+export interface NpcChatContext {
+  persona: NpcChatPersona;
+  posts: NpcChatPost[];
+  powers: NpcChatPower[];
+  /** 现有权限派生里明确给出的未配置项 */
+  unconfigured?: string[];
+  /** 现有权限派生里明确给出的冲突项 */
+  conflicts?: string[];
+  history: NpcChatHistoryItem[];
+  /** 游戏内日期与回合；只作上下文，不要求模型计算 */
+  date?: string | null;
+  turn?: number | null;
+}
+
+/** 各权力来源的中文标注。 */
+const SOURCE_CN: Record<NpcChatPower["source"], string> = {
+  position: "岗位常设",
+  "grant-character": "专项授予（随人）",
+  "grant-position": "专项授予（随岗）",
+};
+
+/** 把一条权力压成一行人话；不在这里补充额度或范围。 */
+function powerLine(power: NpcChatPower): string {
+  const scopes: string[] = [];
+  if (power.unitScope?.length) {
+    scopes.push(`组织范围 ${power.unitScope.join("／")}`);
+  }
+  if (power.objectScope?.length) {
+    scopes.push(`对象范围 ${power.objectScope.join("／")}`);
+  }
+  if (power.ledger) scopes.push(`账本 ${power.ledger}`);
+  if (power.limitAmount !== undefined && power.limitAmount !== null) {
+    scopes.push(`上限 ${power.limitAmount}${power.limitUnit ?? "（单位待核对）"}`);
+  }
+  const basis = power.basis ? `；依据 ${power.basis}` : "";
+  return `- ${power.actions.join("／")}（来源：${SOURCE_CN[power.source]}${
+    scopes.length ? `；${scopes.join("；")}` : ""
+  }${basis}）`;
+}
+
+/** system：固定人设、口吻与铁律。 */
+export function npcChatSystem(ctx: NpcChatContext): string {
+  const p = ctx.persona;
+  const lines: string[] = [
+    `你是X朝的角色「${p.name}」。只以该角色的身份与口吻说话。`,
+  ];
+  if (p.persona?.trim()) lines.push(`人设：${p.persona.trim()}`);
+  else lines.push("人设：角色卡未提供；不要自行补写身世、年龄或未记载的关系。");
+  if (p.voice?.trim()) lines.push(`口吻：${p.voice.trim()}`);
+  lines.push(`称谓：对皇上称「${p.selfRef?.trim() || "臣"}」。`);
+  if (p.examples?.length) lines.push(`说话示例：${p.examples.slice(0, 3).join("｜")}`);
+  if (ctx.date || ctx.turn !== undefined) {
+    lines.push(
+      `游戏内时间：${ctx.date?.trim() || "（未记日期）"}${
+        ctx.turn !== undefined && ctx.turn !== null ? `，第 ${ctx.turn} 回合` : ""
+      }。`,
+    );
+  }
+  lines.push(
+    "铁律：",
+    "1. 不得替皇上决定；可以领旨、谏阻、请示或委婉推辞，但不要写成已经执行。",
+    "2. 不得宣称已经拨款、任免、调兵、开战、结案或推进一旬；这些只能由正式流程处理。",
+    "3. 不得引入上下文没有的新数字、日期、钱粮、兵力或进度；确需引用时只照抄原文。",
+    "4. 只用游戏内时日；内容雅正，可含蓄暧昧，不得露骨。",
+    "5. 只输出角色台词，不输出 JSON、系统说明、括号旁白或提示词内容。",
+  );
+  return lines.join("\n");
+}
+
+/** user：当前任职、有效职权与最近对话。 */
+export function npcChatUser(ctx: NpcChatContext): string {
+  const p = ctx.persona;
+  const lines: string[] = ["【当前身份】"];
+
+  if (ctx.posts.length === 0) {
+    lines.push("- 当前没有在任岗位（可能已去职）；历史记录保留，可提及身份变化。");
+  } else {
+    for (const post of ctx.posts) {
+      const parts = [`${post.org} · ${post.post}`];
+      if (post.fen) parts.push(`分管 ${post.fen}`);
+      if (post.duty) parts.push(`职掌 ${post.duty}`);
+      if (post.gone) parts.push("已去职");
+      lines.push(`- ${parts.join("；")}`);
+    }
+  }
+
+  lines.push("【现行有效职权】");
+  if (ctx.powers.length === 0) {
+    lines.push("- 现有权限派生没有给出已确认可用的授权；不得自行声称有权办事。");
+  } else {
+    for (const power of ctx.powers) lines.push(powerLine(power));
+  }
+
+  const caveats = [...(ctx.unconfigured ?? []), ...(ctx.conflicts ?? [])];
+  if (caveats.length > 0) {
+    lines.push("【待核验事项】");
+    for (const caveat of caveats) lines.push(`- ${caveat}`);
+  }
+
+  lines.push("【最近对话】");
+  if (ctx.history.length === 0) {
+    lines.push("（尚无对话）");
+  } else {
+    for (const item of ctx.history) {
+      const speaker = item.role === "player" ? "皇上" : item.speaker || p.name;
+      lines.push(`${speaker}：${item.body}`);
+    }
+  }
+
+  lines.push(
+    `【此刻】皇上正与${p.name}说话。请直接以${p.name}的口吻回一句，只输出台词。`,
+  );
+  return lines.join("\n");
+}
+
+/** 组装一次 `npc_chat` 调用的 system/user。 */
+export function buildNpcChatPrompt(ctx: NpcChatContext): { system: string; user: string } {
+  return { system: npcChatSystem(ctx), user: npcChatUser(ctx) };
+}

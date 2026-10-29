@@ -83,7 +83,7 @@ export async function readOrg(saveId: string, userId: string): Promise<OrgReadRe
 }
 
 export interface CharacterReadResult {
-  saveId: string; turn: number; characterId: string | null; name: string;
+  saveId: string; turn: number; date: string; characterId: string | null; name: string;
   rows: RosterRow[]; authority: CharacterAuthority | null; actionChecks: ActionAuthority[];
 }
 export async function readCharacter(saveId: string, userId: string, key: string): Promise<CharacterReadResult | null> {
@@ -91,7 +91,7 @@ export async function readCharacter(saveId: string, userId: string, key: string)
   if (!org) return null;
   if (!org.ext) {
     const rows = org.view.members.get(key);
-    return rows ? { saveId, turn: org.turn, name: key, characterId: null, rows, authority: null, actionChecks: [] } : null;
+    return rows ? { saveId, turn: org.turn, date: org.save.date, name: key, characterId: null, rows, authority: null, actionChecks: [] } : null;
   }
   const hits = org.ext.characters.filter((c) => c.id === key || c.engineName === key);
   if (hits.length !== 1) return null;
@@ -100,5 +100,5 @@ export async function readCharacter(saveId: string, userId: string, key: string)
   const rows = (org.view.members.get(target.engineName) ?? []).filter((r) => !!r.appointmentId);
   const actionChecks = org.ext.requirements.map((requirement) => resolveActionAuthority({ ext: org.ext!,
     characterId: target.id, turn: org.turn, action: requirement.action, requirement }));
-  return { saveId, turn: org.turn, name: target.engineName, characterId: target.id, rows, authority, actionChecks };
+  return { saveId, turn: org.turn, date: org.save.date, name: target.engineName, characterId: target.id, rows, authority, actionChecks };
 }

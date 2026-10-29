@@ -18,6 +18,10 @@ export interface RosterRow {
   by?: string;
   duty?: string;
   boss?: string;
+  /** 只读投影带出的在职状态；旧名册行可以没有 */
+  gone?: boolean;
+  /** 仅为旧预设宫廷身份展示 */
+  displayOnly?: boolean;
 }
 
 export interface Office {

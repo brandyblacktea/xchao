@@ -8,8 +8,8 @@ import { TASK_KEYS } from "@/ai/runTask";
  * 需求对照 R04 的原话：「当前 `TASK_KEYS` 只有 `parse/report/open_parse`；
  * 自由聊天未接」→ 补「`npc_chat` 的选择、保存、加载和实际调用；与回奏区分」。
  *
- * 本期（P0）只做到**能选、能存、能读、`resolveRoute` 解析到它**。
- * 真实聊天调用是 P2／W5d 的事——这里不假装整条链通了。
+ * P0 只做到**能选、能存、能读、`resolveRoute` 解析到它**；
+ * 真实聊天调用已在 P2-1 接通（见 tests/chat.integration.test.ts）。
  */
 
 describe("TASK_KEYS", () => {
