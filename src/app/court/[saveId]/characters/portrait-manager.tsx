@@ -4,6 +4,7 @@ import { useCallback, useRef, useState } from "react";
 
 import {
   PORTRAIT_ASPECT_CSS,
+  isPortraitRatio,
   placeholderText,
   portraitKey,
   type PortraitRow,
@@ -43,15 +44,17 @@ export function PortraitManager({ saveId, characterKey, name, version = 0, onCha
 
   const upload = useCallback(async (file: File): Promise<void> => {
     setMessage(null);
-    // 前端预检：读得到宽高就先挡一次，省一趟往返
+    // 前端预检：读得到宽高就先挡一次，省一趟往返。
+    // 判据用 core 的 `isPortraitRatio`（与迁移/预检/服务端同一处，R17-7）。
     try {
       const bitmap = await createImageBitmap(file);
-      const ratio = bitmap.width / bitmap.height;
+      const size = { width: bitmap.width, height: bitmap.height };
       bitmap.close();
-      if (Math.abs(ratio - 2 / 3) / (2 / 3) > 0.02) {
+      if (!isPortraitRatio(size)) {
+        const ratio = size.width / size.height;
         setMessage({
           kind: "err",
-          text: `这张图是 ${Math.round(ratio * 100) / 100}:1，需要宽:高 = 2:3（竖向）。横图裁成 2:3 会切掉人物。`,
+          text: `这张图是 ${size.width}×${size.height}（宽:高≈${Math.round(ratio * 100) / 100}:1），需要宽:高 = 2:3（竖向）。横图裁成 2:3 会切掉人物。`,
         });
         return;
       }

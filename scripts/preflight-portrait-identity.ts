@@ -1,155 +1,120 @@
 /**
- * 0008 迁移前的只读预演：找出“同一人物同一标签组合”的既有重复行。
+ * 0008 迁移的只读预演：找出“同一人物同一标签组合”的既有重复行、以及旧 0008
+ * 已经错标成 duplicate 的可恢复行。
  *
  * 用法：
  *   DATABASE_URL=postgres://…/xchao_t02_xxx npx tsx scripts/preflight-portrait-identity.ts [--json]
  *
  * 只 SELECT，不建表、不写 portrait/save_file、不改迁移状态。退出码：
- *   0 = 无冲突；2 = 有冲突（报告已打印）；1 = 运行错误。
+ *   0 = 无需重算（迁移/重算不会改变任何行）；2 = 有需要重算的行（报告已打印）；1 = 运行错误。
  *
- * 规则与 0008 完全一致：能按当前 world.org_ext 映射到稳定 ID 就映射，
- * 映射不上保留 character_key；保留行按 2:3 → 手动选中 → 选中 → 最早 → id。
+ * 判据与 0008 完全一致：
+ * - 库还停在 0008 之前：能按当前 world.org_ext 映射到稳定 ID 就映射，映射不上保留
+ *   character_key（与 0008 回填表达式相同）；
+ * - 库已跑过 0008：按库里已回填的 character_id 分组（重算不会重新解析身份）；
+ * - 保留行排序：比例合法（core.ts:isPortraitRatio，2% 相对容差、边界含等号）
+ *   → 手动选中 → 选中 → created_at 最早 → id；
+ * - “旧错标行将恢复”：当前 status=duplicate 但按新判据应保留为 active 的行，
+ *   单独列在 restores 里。迁移/修复不删任何行、不动任何 save_file 字节。
  */
 
 import postgres from "postgres";
 
+import { isPortraitRatio } from "../src/lib/portrait/core";
+import {
+  PORTRAIT_IDENTITY_PRE_MIGRATION_SELECT,
+  PORTRAIT_IDENTITY_SELECT,
+  describePortraitIdentityChange,
+  mapPortraitIdentityRows,
+  planPortraitIdentity,
+  planPortraitIdentityReport,
+  type PortraitIdentityDbRow,
+  type PortraitIdentityRowPlan,
+} from "./repair-portrait-identity-lib";
+
 const url = process.env.DATABASE_URL;
 if (!url) {
-  console.error("SKIP: 未设置 DATABASE_URL");
-  process.exit(2);
-}
-
-interface Row {
-  id: string;
-  save_id: string;
-  character_key: string;
-  character_id: string;
-  outfit: string;
-  expression: string;
-  state: string;
-  path: string;
-  width: number;
-  height: number;
-  selected: boolean;
-  source: string;
-  created_at: string;
-  size: number | null;
-  sha256: string | null;
+  console.error("错误：未设置 DATABASE_URL。只读预演需要连接串（本脚本不打印连接串）。");
+  process.exit(1);
 }
 
 const sql = postgres(url, { max: 1, prepare: false });
 
-function validRatio(r: Row): boolean {
-  return r.width > 0 && r.height > 0 && Math.abs(r.width / r.height - 2 / 3) / (2 / 3) <= 0.02;
-}
-
-function canonicalRank(a: Row, b: Row): number {
-  const ar = validRatio(a) ? 1 : 0;
-  const br = validRatio(b) ? 1 : 0;
-  if (ar !== br) return br - ar;
-  const am = a.selected && a.source === "manual" ? 1 : 0;
-  const bm = b.selected && b.source === "manual" ? 1 : 0;
-  if (am !== bm) return bm - am;
-  if (a.selected !== b.selected) return a.selected ? -1 : 1;
-  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+function describeRow(planned: PortraitIdentityRowPlan): string {
+  const row = planned.row;
+  const size = `${row.width}×${row.height}`;
+  const ratio = planned.ratioOk ? "2:3合规" : "比例不合规";
+  const selection = row.selected ? ` selected(${row.source})` : "";
+  return `${row.id} ${row.path} (${size} ${ratio}${selection})`;
 }
 
 try {
-  const hasStatus = (await sql<{ exists: boolean }[]>`
-    select exists(
-      select 1 from information_schema.columns
-      where table_schema = 'public' and table_name = 'portrait' and column_name = 'status'
-    ) as exists
-  `)[0]?.exists === true;
-  const activeOnly = hasStatus ? sql`where p.status = 'active'` : sql``;
+  const hasColumn = async (column: string): Promise<boolean> =>
+    (await sql<{ exists: boolean }[]>`
+      SELECT exists(
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'portrait' AND column_name = ${column}
+      ) AS exists
+    `)[0]?.exists === true;
 
-  const rows = await sql<Row[]>`
-    select p.id, p.save_id, p.character_key,
-      coalesce((
-        select c ->> 'id'
-        from jsonb_array_elements((convert_from(sf_world.content, 'UTF8')::jsonb -> 'org_ext') -> 'characters') as c
-        where c ->> 'id' = p.character_key or c ->> 'engineName' = p.character_key
-        limit 1
-      ), p.character_key) as character_id,
-      p.outfit, p.expression, p.state, p.path, p.width, p.height,
-      p.selected, p.source, p.created_at::text,
-      sf.size, sf.sha256
-    from portrait p
-    left join save_file sf on sf.save_id = p.save_id and sf.path = p.path
-    left join lateral (
-      select content from save_file
-      where save_id = p.save_id and path = 'world.json'
-      limit 1
-    ) sf_world on true
-    ${activeOnly}
-    order by p.save_id, p.character_key, p.outfit, p.expression, p.state, p.path
-  `;
+  const hasCharacterId = await hasColumn("character_id");
+  const hasStatus = await hasColumn("status");
+  const hasDuplicateOf = await hasColumn("duplicate_of");
+  const postMigration = hasCharacterId && hasStatus && hasDuplicateOf;
 
-  const groups = new Map<string, Row[]>();
-  for (const r of rows) {
-    const key = `${r.save_id}|${r.character_id}|${r.outfit}|${r.expression}|${r.state}`;
-    const list = groups.get(key) ?? [];
-    list.push(r);
-    groups.set(key, list);
+  const mode = postMigration ? "post-migration" : "pre-migration";
+  const dbRows = postMigration
+    ? await sql.unsafe<PortraitIdentityDbRow[]>(PORTRAIT_IDENTITY_SELECT)
+    : await sql.unsafe<PortraitIdentityDbRow[]>(PORTRAIT_IDENTITY_PRE_MIGRATION_SELECT);
+  const plan = planPortraitIdentity(mapPortraitIdentityRows(dbRows), { mode });
+
+  // 比例判据只来自 core.ts（本文件不另写 2/3 或 0.02）；这里逐行核对预演结果，
+  // 防止以后有人在 lib 里另造一套判据而预演看起来还正常。
+  const ratioDrift = plan.groups
+    .flatMap((group) => group.rows)
+    .filter((planned) => planned.ratioOk !== isPortraitRatio(planned.row));
+  if (ratioDrift.length > 0) {
+    throw new Error(`比例判据自检失败：${ratioDrift.length} 行与 core.isPortraitRatio 不一致`);
   }
-
-  const conflicts = [...groups.entries()]
-    .filter(([, list]) => list.length > 1)
-    .map(([key, list]) => {
-      const sorted = [...list].sort(canonicalRank);
-      const canonical = sorted[0]!;
-      return {
-        key,
-        saveId: canonical.save_id,
-        characterId: canonical.character_id,
-        labels: { outfit: canonical.outfit, expression: canonical.expression, state: canonical.state },
-        canonical: {
-          id: canonical.id,
-          characterKey: canonical.character_key,
-          path: canonical.path,
-          size: canonical.size,
-          sha256: canonical.sha256,
-          selected: canonical.selected,
-          source: canonical.source,
-          reason: validRatio(canonical) ? "2:3" : "ratio-invalid",
-        },
-        duplicates: sorted.slice(1).map((r) => ({
-          id: r.id,
-          characterKey: r.character_key,
-          path: r.path,
-          size: r.size,
-          sha256: r.sha256,
-          selected: r.selected,
-          source: r.source,
-          reason: "same_combo",
-        })),
-        selectionPlan: sorted.some((r) => r.selected)
-          ? `selected -> ${canonical.id}（${sorted.some((r) => r.selected && r.source === "manual") ? "manual" : "已有选择"}）`
-          : "无选中，保持未选中",
-      };
-    });
 
   const report = {
     generatedAt: new Date().toISOString(),
-    conflictGroups: conflicts.length,
-    conflictRows: conflicts.reduce((n, g) => n + g.duplicates.length, 0),
-    groups: conflicts,
+    mode,
+    ...planPortraitIdentityReport(plan),
   };
 
   if (process.argv.includes("--json")) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`0008 预演：${conflicts.length} 组冲突，${report.conflictRows} 行重复`);
-    for (const g of conflicts) {
-      console.log(`\n[${g.saveId}] ${g.characterId} / ${g.labels.outfit}|${g.labels.expression}|${g.labels.state}`);
-      console.log(`  保留 ${g.canonical.id} ${g.canonical.path} (${g.canonical.reason})`);
-      for (const d of g.duplicates) console.log(`  标记 duplicate ${d.id} ${d.path} (${d.reason})`);
-      console.log(`  ${g.selectionPlan}`);
+    const dbState = postMigration ? "已跑过 0008" : "未跑过 0008（停在 0007）";
+    console.log(`0008 预演（库状态：${dbState}）：扫描 ${plan.totalRows} 行，${plan.duplicateGroups} 组同组合多行`);
+    console.log(
+      `需要重算：${plan.groups.length} 组 / ${plan.changeRows} 行（恢复 active ${plan.restoreRows} 行，`
+      + `标 duplicate ${plan.demoteRows} 行，选择转移 ${plan.selectionMoves} 组）`,
+    );
+    for (const group of plan.groups) {
+      console.log(`\n[${group.saveId}] ${group.characterId} / ${group.labels.outfit}|${group.labels.expression}|${group.labels.state}`);
+      console.log(`  保留 ${describeRow(group.canonical)}`);
+      for (const change of group.canonical.changes) console.log(`    保留行 ${describePortraitIdentityChange(change)}`);
+      for (const planned of group.rows) {
+        if (planned.row.id === group.canonical.row.id) continue;
+        const label = planned.willRestore ? "恢复为 active" : planned.willMarkDuplicate ? "标记 duplicate" : "保持 duplicate";
+        console.log(`  ${label} ${describeRow(planned)}`);
+        for (const change of planned.changes) console.log(`    ${describePortraitIdentityChange(change)}`);
+      }
+      console.log(`  ${group.canonical.targetSelected
+        ? `选择 -> ${group.canonical.row.id}${group.selectionTransferred ? "（从旧行转移）" : "（保持）"}`
+        : "无选中，保持未选中"}`);
     }
-    if (conflicts.length === 0) console.log("0008 预演：没有冲突组。");
+    if (plan.restoreRows > 0) {
+      console.log(
+        `\n旧 0008 错标/待恢复行：${plan.restoreRows} 行将在迁移/重算后变回 active`
+        + "（不删任何行、不动任何 save_file 字节）。",
+      );
+    }
+    if (plan.groups.length === 0) console.log("0008 预演：无需重算。");
   }
-  process.exitCode = conflicts.length > 0 ? 2 : 0;
+  process.exitCode = plan.groups.length > 0 ? 2 : 0;
 } catch (err) {
   console.error("0008 预演失败：", err instanceof Error ? err.message : String(err));
   process.exitCode = 1;

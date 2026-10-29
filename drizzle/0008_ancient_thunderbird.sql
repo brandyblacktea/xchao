@@ -1,12 +1,14 @@
--- 立绘身份规范化 + 归档分片/导出会话（审阅 R17-3 / R17-4 / R17-5）
+-- 立绘身份规范化 + 归档分片/导出会话（审阅 R17-3 / R17-4 / R17-5 / R17-7）
 --
 -- 本迁移**可以重复执行**：0008 尚未随 #17 进入 master/生产，但可能有副本已成功
--- 跑过旧版 0008（无冲突库），也可能停在 0007（含冲突库）。因此所有加列/加索引
--- 都写成 IF NOT EXISTS，回填只处理 character_id 仍为空的行。
+-- 跑过旧版 0008（无冲突库/冲突库），也可能停在 0007（含冲突库）。因此所有加列/
+-- 加索引都写成 IF NOT EXISTS，回填只处理 character_id 仍为空的行；冲突重算块
+-- 统计全部行并“先删/后建”部分唯一索引，所以重跑幂等，也能把旧 0008 按精确 2:3
+-- 错标成 duplicate 的合法图恢复为 active（见 R17-7 的 portrait_ratio_ok）。
 --
 -- 冲突保全：不删任何 portrait 行、不删任何 save_file 字节。同一
 -- (save_id, character_id, outfit, expression, state) 的多行里，按
---   2:3 合法 → 手动选中 → 选中 → created_at 最早 → id
+--   比例合法（2% 相对容差，边界含等号）→ 手动选中 → 选中 → created_at 最早 → id
 -- 选一行 active，其余标 duplicate 并写 duplicate_of / duplicate_reason；
 -- 当前选择转移到保留行。唯一性只约束 active 行（部分唯一索引）。
 
@@ -100,7 +102,34 @@ WHERE mapped.portrait_id = p."id" AND p."character_id" IS NULL;
 UPDATE "portrait" SET "character_id" = "character_key" WHERE "character_id" IS NULL;
 --> statement-breakpoint
 -- 冲突组内排序：一次完成“选保留行 + 转移选择 + 标记重复”。
--- 只在 duplicate_of IS NULL 的行上做，所以重复执行不会重复标记。
+-- 在重算块里统计**全部行**（先删/后建部分唯一索引），所以重复执行幂等，
+-- 并且能把旧 0008 错标成 duplicate 的合法图重新算回 active（审阅 R17-7）。
+
+-- portrait-identity:recompute:begin
+--
+-- 比例判据（审阅 R17-7）：迁移、应用、只读预演共用同一语义。
+-- 应用端是 src/lib/portrait/core.ts:isPortraitRatio：宽高为正，且
+--   |w/h − 2/3| / (2/3) ≤ 0.02（0.02 = 1/50，边界含等号）。
+-- 直接写 numeric 除法在恰好 2% 的边界上会因十进制截断偏向一侧
+-- （204×300 曾判 false、196×300 曾判 true，而应用端这两行都合规），所以这里用
+-- 代数等价的整数式：50·|3w − 2h| ≤ 2h ⇔ 25·|3w − 2h| ≤ h。
+-- 排序只用这个函数，不再写只认精确 2:3 的乘法等式（旧 0008 的写法）。
+CREATE OR REPLACE FUNCTION portrait_ratio_ok(width numeric, height numeric) RETURNS boolean
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+	SELECT CASE
+		WHEN $1 > 0 AND $2 > 0 THEN 25::numeric * abs(3::numeric * $1 - 2::numeric * $2) <= $2
+		ELSE false
+	END;
+$$;
+--> statement-breakpoint
+-- 同一 (save_id, character_id, outfit, expression, state) 组内重算：
+-- 比例合法 → 手动选中 → 选中 → 最早 → id，选一行 active，其余标 duplicate。
+-- 旧版只处理 duplicate_of IS NULL 的行，错标行永远回不来；现在统计本组全部行。
+-- 重算中间态会有 0 个/多个 active 行，所以先删部分唯一索引、算完再建回；
+-- 这段标记块被 scripts/repair-portrait-identity.ts 原样复用（--apply 时执行），
+-- 不允许在别处再手写一份排序 SQL。
+DROP INDEX IF EXISTS "portrait_save_character_combo_active_key";
+--> statement-breakpoint
 WITH ranked AS (
 	SELECT id, save_id, character_id, outfit, expression, state,
 		row_number() OVER w AS rn,
@@ -108,10 +137,9 @@ WITH ranked AS (
 		bool_or(selected) OVER w AS any_selected,
 		bool_or(selected AND source = 'manual') OVER w AS any_manual
 	FROM "portrait"
-	WHERE "duplicate_of" IS NULL
 	WINDOW w AS (
 		PARTITION BY save_id, character_id, outfit, expression, state
-		ORDER BY (width * 3 = height * 2) DESC,
+		ORDER BY portrait_ratio_ok(width, height) DESC,
 			(selected AND source = 'manual') DESC,
 			selected DESC, created_at ASC, id ASC
 		ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -127,6 +155,9 @@ UPDATE "portrait" p SET
 	"duplicate_reason" = CASE WHEN r.rn = 1 THEN NULL ELSE 'R17-5:same_combo' END
 FROM ranked r JOIN canon c ON c.canonical_id = r.canonical_id
 WHERE p.id = r.id;
+--> statement-breakpoint
+CREATE UNIQUE INDEX IF NOT EXISTS "portrait_save_character_combo_active_key" ON "portrait" USING btree ("save_id","character_id","outfit","expression","state") WHERE "portrait"."status" = 'active';
+-- portrait-identity:recompute:end
 --> statement-breakpoint
 ALTER TABLE "portrait" ALTER COLUMN "character_id" SET NOT NULL;
 --> statement-breakpoint
@@ -151,8 +182,7 @@ DROP INDEX IF EXISTS "portrait_save_character_idx";
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "portrait_save_character_idx" ON "portrait" USING btree ("save_id","character_id");
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS "portrait_save_character_combo_active_key" ON "portrait" USING btree ("save_id","character_id","outfit","expression","state") WHERE "portrait"."status" = 'active';
---> statement-breakpoint
+-- 部分唯一索引在重算块里随“先删/后建”一并创建，见 portrait-identity:recompute 标记块。
 CREATE INDEX IF NOT EXISTS "portrait_duplicate_idx" ON "portrait" USING btree ("save_id","duplicate_of") WHERE "portrait"."duplicate_of" is not null;
 --> statement-breakpoint
 DO $$ BEGIN

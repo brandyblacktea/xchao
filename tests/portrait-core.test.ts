@@ -76,6 +76,46 @@ describe("比例：宽:高 = 2:3", () => {
   });
 });
 
+describe("比例边界（R17-7：迁移/应用/预检同一判据）", () => {
+  it("2% 边界含等号：恰好 2% 的整数尺寸算合法", () => {
+    // h=300、|3w−2h|=12=300/25，即相对偏差恰好 0.02
+    expect(isPortraitRatio({ width: 204, height: 300 })).toBe(true);
+    expect(isPortraitRatio({ width: 196, height: 300 })).toBe(true);
+    // 换成放大 100 万倍的同一比例也一样（整数比较不丢精度）
+    expect(isPortraitRatio({ width: 204_000_000, height: 300_000_000 })).toBe(true);
+    expect(isPortraitRatio({ width: 196_000_000, height: 300_000_000 })).toBe(true);
+  });
+
+  it("越过 2% 边界一点点就不合法", () => {
+    expect(isPortraitRatio({ width: 205, height: 300 })).toBe(false);
+    expect(isPortraitRatio({ width: 195, height: 300 })).toBe(false);
+    expect(isPortraitRatio({ width: 205_000_000, height: 300_000_000 })).toBe(false);
+  });
+
+  it("审阅复现的尺寸：600×910 合法、600×1000 不合法", () => {
+    expect(isPortraitRatio({ width: 600, height: 910 })).toBe(true);
+    expect(isPortraitRatio({ width: 600, height: 1000 })).toBe(false);
+    // 1024×1537 只有 0.065% 偏差；1024×1613 差 5%
+    expect(isPortraitRatio({ width: 1024, height: 1537 })).toBe(true);
+    expect(isPortraitRatio({ width: 1024, height: 1613 })).toBe(false);
+  });
+
+  it("容差常量与整数判据同源（改常量必须同时改 SQL 函数与测试）", () => {
+    expect(ASPECT_TOLERANCE).toBe(0.02);
+    // 0.02 = 1/50，整数判据 25·|3w−2h| ≤ h 由它推导
+    expect(1 / ASPECT_TOLERANCE).toBe(50);
+    // BigInt 路径用的 scale = 1/(2·0.02) 必须恰好是整数 25（浮点不等就退回浮点判据）
+    expect(1 / (2 * ASPECT_TOLERANCE)).toBe(25);
+    expect(PORTRAIT_ASPECT).toEqual({ width: 2, height: 3 });
+  });
+
+  it("无穷大/非整数也按相对公式判，不因算不出来放行", () => {
+    expect(isPortraitRatio({ width: Infinity, height: 1536 })).toBe(false);
+    expect(isPortraitRatio({ width: 1024, height: Infinity })).toBe(false);
+    expect(isPortraitRatio({ width: 1024.5, height: 1536.75 })).toBe(true);
+  });
+});
+
 describe("读图片头拿宽高（不解码像素）", () => {
   /** 造一个最小 PNG 头：8 字节签名 + IHDR 长度/类型 + 宽高各 4 字节。 */
   function pngHeader(width: number, height: number): Buffer {

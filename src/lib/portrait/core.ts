@@ -22,6 +22,21 @@ export const PORTRAIT_ASPECT_CSS = `${PORTRAIT_ASPECT.width} / ${PORTRAIT_ASPECT
 /** 容差：像素尺寸与 2:3 的相对偏差在这个范围内即视为合规（换算是整数，必然有零头）。 */
 export const ASPECT_TOLERANCE = 0.02;
 
+/**
+ * 把 2% 相对容差换算成整数比较用的乘数（审阅 R17-7）。
+ *
+ * `|w/h − 2/3| / (2/3) ≤ 0.02`，其中 `0.02 = 1/50`，整理得
+ * `50·|3w − 2h| ≤ 2h`。尺寸是整数（PNG/JPEG/WebP 头里读出来就是整数），
+ * 所以两边都用这个等价的整数判据，边界（恰好 2%）含等号、也没有浮点误差。
+ *
+ * 0008 迁移里的 `portrait_ratio_ok(width, height)` 用同一判据；本文件与
+ * `tests/migration-portrait-ratio.test.ts` 逐点比对两者，防一边改了另一边没改。
+ */
+const EXACT_TOLERANCE_SCALE = 1 / (2 * ASPECT_TOLERANCE); // 0.02 → 25
+const EXACT_INTEGER_CHECK = Number.isInteger(EXACT_TOLERANCE_SCALE) && EXACT_TOLERANCE_SCALE > 0;
+const ASPECT_W = BigInt(PORTRAIT_ASPECT.width);
+const ASPECT_H = BigInt(PORTRAIT_ASPECT.height);
+
 export interface PortraitSize {
   width: number;
   height: number;
@@ -30,16 +45,29 @@ export interface PortraitSize {
 /**
  * 尺寸是否符合 2:3。
  *
- * 用途有两处，都是「挡住错图」：
+ * 用途有三处，都是同一判据：
  * - 上传时拒绝明显不是竖向的图（横图裁成 2:3 会把人脸切掉）；
- * - 渲染时给 `width/height` 属性，避免加载时跳版。
+ * - 渲染时给 `width/height` 属性，避免加载时跳版；
+ * - 0008 迁移的冲突组排序与只读预演/重算入口（见 `scripts/`）。
  *
- * 容忍 `ASPECT_TOLERANCE`：1920×2880 正好，而 1024×1536 也正好；
- * 但 1024×1024（方图）与 1536×1024（横图）必须被拒。
+ * 容忍 `ASPECT_TOLERANCE`（2%，边界含等号）：1920×2880 正好，1024×1536 也正好；
+ * 600×910 在容差内合法，600×1000（偏差 10%）必须被拒。
+ *
+ * 整形尺寸走精确的整数比较：`|B·w − A·h| / (A·h) ≤ 1/(2·scale)`
+ * ⇔ `2·scale·|B·w − A·h| ≤ A·h`（A=2、B=3、scale=25）。
+ * 204×300 与 196×300 都**恰好**落在 2% 边界上，浮点除法会把其中一侧判成越界，
+ * 整数比较不会。非整数/超大非安全整数退回浮点公式（图片尺寸实际到不了那里）。
  */
 export function isPortraitRatio(size: PortraitSize): boolean {
   if (!Number.isFinite(size.width) || !Number.isFinite(size.height)) return false;
   if (size.width <= 0 || size.height <= 0) return false;
+  if (EXACT_INTEGER_CHECK && Number.isSafeInteger(size.width) && Number.isSafeInteger(size.height)) {
+    const width = BigInt(size.width);
+    const height = BigInt(size.height);
+    const diff = ASPECT_H * width - ASPECT_W * height;
+    const magnitude = diff < 0n ? -diff : diff;
+    return 2n * BigInt(EXACT_TOLERANCE_SCALE) * magnitude <= ASPECT_W * height;
+  }
   const actual = size.width / size.height;
   const target = PORTRAIT_ASPECT.width / PORTRAIT_ASPECT.height;
   return Math.abs(actual - target) / target <= ASPECT_TOLERANCE;
