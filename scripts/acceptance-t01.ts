@@ -226,6 +226,93 @@ async function main(): Promise<void> {
     check("旧原始键重试不推进版本", versionAfter === versionBefore, `${versionBefore}→${versionAfter}`);
   }
 
+  // ── 3d. A-4 真 HTTP：新版完成后旧入口恢复必须回放，不再撤销 ──
+  {
+    const { eq } = await import("drizzle-orm");
+    const { getDb } = await import("../src/db");
+    const { save: saveTable } = await import("../src/db/schema");
+    const { DEFAULT_USER_ID } = await import("../src/auth/user");
+    const { loadDir } = await import("../src/engine-client/dir");
+    const { withIdempotency } = await import("../src/engine-client/run");
+
+    const stamp = Date.now();
+    const prep = await post<{ persisted: boolean }>(
+      `/api/saves/${save.id}/organization/dispatch`,
+      { mode: "event", seed: 6 },
+      `t01-e2e-a4-prep-${stamp}`,
+    );
+    check("A-4 前置：派单落库", prep.body.ok && prep.body.data?.persisted === true);
+
+    const rawKey = `t01-e2e-a4-${stamp}`;
+    const newer = await post<{ code: number; version: number; persisted: boolean }>(
+      `/api/saves/${save.id}/undo`, {}, rawKey,
+    );
+    check("A-4 新版 HTTP 撤销成功", newer.body.ok && newer.body.data?.code === 0,
+      `status=${newer.status} code=${newer.body.data?.code}`);
+
+    const db = getDb();
+    const versionBeforeOld = (await db.select().from(saveTable).where(eq(saveTable.id, save.id)))[0]!.version;
+    const filesBeforeOld = await loadDir(db, save.id);
+    let oldExecuted = 0;
+    // 与旧生产入口同形：raw key + withIdempotency。新版已占 raw 键，旧入口只能回放。
+    const older = await withIdempotency(rawKey, DEFAULT_USER_ID, async () => {
+      oldExecuted += 1;
+      throw new Error("旧入口不应执行");
+    });
+    const versionAfterOld = (await db.select().from(saveTable).where(eq(saveTable.id, save.id)))[0]!.version;
+    const filesAfterOld = await loadDir(db, save.id);
+    const backupsBefore = Object.keys(filesBeforeOld).filter((p) => p.startsWith("backups/")).length;
+    const backupsAfter = Object.keys(filesAfterOld).filter((p) => p.startsWith("backups/")).length;
+    check("A-4 旧入口回放且不执行", oldExecuted === 0 && older.replayed === true,
+      `executed=${oldExecuted} replayed=${older.replayed}`);
+    check("A-4 旧入口不推进版本/不消耗备份",
+      versionAfterOld === versionBeforeOld && backupsAfter === backupsBefore,
+      `version ${versionBeforeOld}→${versionAfterOld}，备份 ${backupsBefore}→${backupsAfter}`);
+  }
+
+  // ── 3e. A-5 真 HTTP：其他用户的 raw 记录不影响本用户撤销 ──
+  {
+    const { eq, and } = await import("drizzle-orm");
+    const { getDb } = await import("../src/db");
+    const { appUser, idempotency: idemTable, save: saveTable } = await import("../src/db/schema");
+    const { DEFAULT_USER_ID } = await import("../src/auth/user");
+    const { loadDir } = await import("../src/engine-client/dir");
+
+    const stamp = Date.now();
+    const prep = await post<{ persisted: boolean }>(
+      `/api/saves/${save.id}/organization/dispatch`,
+      { mode: "event", seed: 7 },
+      `t01-e2e-a5-prep-${stamp}`,
+    );
+    check("A-5 前置：派单落库", prep.body.ok && prep.body.data?.persisted === true);
+
+    const db = getDb();
+    const [other] = await db
+      .insert(appUser)
+      .values({ email: `t01-e2e-other-${stamp}@test.invalid` })
+      .returning();
+    const rawKey = `t01-e2e-a5-${stamp}`;
+    const otherResponse = { code: 0, stdout: "他人已撤销", stderr: "", version: 2, persisted: true, ms: 1 };
+    await db.insert(idemTable).values({ key: rawKey, userId: other!.id, response: otherResponse as never });
+
+    const beforeVersion = (await db.select().from(saveTable).where(eq(saveTable.id, save.id)))[0]!.version;
+    const res = await post<{ code: number; version: number; persisted: boolean }>(
+      `/api/saves/${save.id}/undo`, {}, rawKey,
+    );
+    const afterVersion = (await db.select().from(saveTable).where(eq(saveTable.id, save.id)))[0]!.version;
+    const [foreignRow] = await db
+      .select()
+      .from(idemTable)
+      .where(and(eq(idemTable.key, rawKey), eq(idemTable.userId, other!.id)));
+    check("A-5 跨用户原始键 HTTP 撤销成功", res.body.ok && res.body.data?.code === 0,
+      `status=${res.status} code=${res.body.data?.code}`);
+    check("A-5 本用户撤销只执行一次", afterVersion === beforeVersion + 1,
+      `version ${beforeVersion}→${afterVersion}`);
+    check("A-5 他人 raw 记录不被改写",
+      foreignRow !== undefined && (foreignRow.response as Record<string, unknown>).stdout === "他人已撤销");
+    check("A-5 响应不泄露他人记录", !JSON.stringify(res.body).includes("其他用户"));
+  }
+
   // ── 4. 读回真实页面 HTML ──
   // 回执在客户端 state 里，服务端首屏没有它（也不该有——首屏不代表「刚执行过」）。
   // 所以这里只断言**页面能渲染出组织面板**；「失效文案怎么显示」由

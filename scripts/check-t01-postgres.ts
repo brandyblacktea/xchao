@@ -250,7 +250,7 @@ try {
     await dispatchInSave({ saveId: f.id, mode: "event", seed: 20, userId: user!.id });
 
     const oldKey = `pg-legacy-undo-${Date.now()}`;
-    const { runInSave, withIdempotency, legacyUndoKeyBlocker, scopedIdempotencyKey } =
+    const { runInSave, withIdempotency, claimLegacyUndoBoundary, scopedIdempotencyKey } =
       await import("../src/engine-client/run");
     const old = await withIdempotency(oldKey, user!.id, async () => {
       const out = await runInSave({ saveId: f.id, argv: ["undo"], kind: "admin" });
@@ -265,8 +265,9 @@ try {
     const beforeVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
     let kind = "";
     await db.transaction(async (tx) => {
-      const blocker = await legacyUndoKeyBlocker(tx, user!.id, oldKey);
-      kind = blocker?.kind ?? "";
+      const scopedKey = scopedIdempotencyKey("undo", user!.id, f.id, oldKey);
+      const claim = await claimLegacyUndoBoundary(tx, user!.id, oldKey, scopedKey);
+      kind = claim.blocker?.kind ?? "";
     });
     const after = await loadDir(db, f.id);
     const afterVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
@@ -333,6 +334,248 @@ try {
     check("undo 失败世界/版本不变",
       after["world.json"]!.equals(before["world.json"]!) && afterVersion === beforeVersion,
       `version ${beforeVersion}→${afterVersion}`);
+  }
+
+  // ── 1g. A-4 发布交错：新版完成后旧入口恢复必须回放，不再撤销（真实 PG） ──
+  {
+    const f = await makeSave("T01 PG 发布交错回放");
+    const { execFileSync } = await import("node:child_process");
+    const auto = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3",
+      ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    await db.transaction(async (tx) => {
+      const files = await loadDir(tx, f.id);
+      const w = JSON.parse(files["world.json"]!.toString("utf8")) as Record<string, any>;
+      w.auto = auto;
+      await writeDir(tx, f.id, { ...files, "world.json": Buffer.from(JSON.stringify(w)) });
+    });
+    const { dispatchInSave } = await import("../src/engine-client/dispatch");
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 4, userId: user!.id });
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 20, userId: user!.id });
+    const {
+      claimLegacyUndoBoundary, completeLegacyUndoBoundary, scopedIdempotencyKey,
+      withIdempotencyTx, runInSaveTx, withIdempotency,
+    } = await import("../src/engine-client/run");
+
+    const rawKey = `pg-crossdeploy-${Date.now()}`;
+    const scopedKey = scopedIdempotencyKey("undo", user!.id, f.id, rawKey);
+    const beforeVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const beforeFiles = await loadDir(db, f.id);
+    const newer = await db.transaction(async (tx) => {
+      const boundary = await claimLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey);
+      if (boundary.blocker) throw new Error(boundary.blocker.kind);
+      const out = await withIdempotencyTx(tx, scopedKey, user!.id, async () => {
+        const r = await runInSaveTx(tx, { saveId: f.id, userId: user!.id, argv: ["undo"], kind: "admin" });
+        return { code: r.code, version: r.version, persisted: r.persisted };
+      });
+      if (boundary.claimed) await completeLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey, out.value);
+      return out;
+    });
+    const afterVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    check("交错前置：新版撤销成功且只推进一次",
+      newer.value.code === 0 && afterVersion === beforeVersion + 1,
+      `code=${newer.value.code}，version ${beforeVersion}→${afterVersion}`);
+
+    // 旧生产入口（withIdempotency(rawKey)）在新版提交之后才恢复：必须回放，不能执行。
+    let oldExecuted = 0;
+    const older = await withIdempotency(rawKey, user!.id, async () => {
+      oldExecuted += 1;
+      throw new Error("旧入口不应执行");
+    });
+    const finalVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const afterFiles = await loadDir(db, f.id);
+    const beforeBackups = Object.keys(beforeFiles).filter((p) => p.startsWith("backups/")).length;
+    const afterBackups = Object.keys(afterFiles).filter((p) => p.startsWith("backups/")).length;
+    check("旧入口回放镜像结果、不再执行", oldExecuted === 0 && older.replayed === true,
+      `executed=${oldExecuted} replayed=${older.replayed}`);
+    check("发布交错后版本/备份只变化一次",
+      afterVersion === finalVersion && afterBackups === beforeBackups - 1,
+      `version ${beforeVersion}→${finalVersion}，备份 ${beforeBackups}→${afterBackups}`);
+  }
+
+  // ── 1h. A-4 并发交错：新版占住 raw 键时旧入口在唯一索引上等待并回放（真实 PG） ──
+  {
+    const f = await makeSave("T01 PG 发布交错并发");
+    const { execFileSync } = await import("node:child_process");
+    const auto = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3",
+      ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    await db.transaction(async (tx) => {
+      const files = await loadDir(tx, f.id);
+      const w = JSON.parse(files["world.json"]!.toString("utf8")) as Record<string, any>;
+      w.auto = auto;
+      await writeDir(tx, f.id, { ...files, "world.json": Buffer.from(JSON.stringify(w)) });
+    });
+    const { dispatchInSave } = await import("../src/engine-client/dispatch");
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 4, userId: user!.id });
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 20, userId: user!.id });
+    const {
+      claimLegacyUndoBoundary, completeLegacyUndoBoundary, scopedIdempotencyKey,
+      withIdempotencyTx, runInSaveTx, withIdempotency,
+    } = await import("../src/engine-client/run");
+
+    const rawKey = `pg-crossdeploy-concurrent-${Date.now()}`;
+    const scopedKey = scopedIdempotencyKey("undo", user!.id, f.id, rawKey);
+    const beforeVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const beforeFiles = await loadDir(db, f.id);
+    let oldExecuted = 0;
+    let releaseClaim!: () => void;
+    const claimHeld = new Promise<void>((resolve) => { releaseClaim = resolve; });
+
+    const newerPromise = db.transaction(async (tx) => {
+      const boundary = await claimLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey);
+      releaseClaim();
+      if (boundary.blocker) throw new Error(boundary.blocker.kind);
+      // 保持事务开着并跑真引擎（约 1s），让旧入口的 INSERT 在唯一索引上等待。
+      const out = await withIdempotencyTx(tx, scopedKey, user!.id, async () => {
+        const r = await runInSaveTx(tx, { saveId: f.id, userId: user!.id, argv: ["undo"], kind: "admin" });
+        return { code: r.code, version: r.version, persisted: r.persisted };
+      });
+      if (boundary.claimed) await completeLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey, out.value);
+      return out;
+    });
+    await claimHeld;
+    const oldStart = Date.now();
+    const olderPromise = withIdempotency(rawKey, user!.id, async () => {
+      oldExecuted += 1;
+      throw new Error("旧入口不应执行");
+    });
+    const [newer, older] = await Promise.all([newerPromise, olderPromise]);
+    const oldWaitedMs = Date.now() - oldStart;
+    const finalVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const afterFiles = await loadDir(db, f.id);
+    const beforeBackups = Object.keys(beforeFiles).filter((p) => p.startsWith("backups/")).length;
+    const afterBackups = Object.keys(afterFiles).filter((p) => p.startsWith("backups/")).length;
+    check("并发交错：新版成功、旧入口回放且不执行",
+      newer.value.code === 0 && oldExecuted === 0 && older.replayed === true,
+      `code=${newer.value.code} executed=${oldExecuted} replayed=${older.replayed}`);
+    check("并发交错只撤一次",
+      finalVersion === beforeVersion + 1 && afterBackups === beforeBackups - 1,
+      `version ${beforeVersion}→${finalVersion}，备份 ${beforeBackups}→${afterBackups}`);
+    // 旧入口必须在 raw 唯一索引上等待新事务，而不是抢在前面/提交后才发语句。
+    check("旧入口确实在唯一索引上等待", oldWaitedMs >= 100, `等待 ${oldWaitedMs}ms`);
+  }
+
+  // ── 1j. B2：新事务在唯一索引上等待期间回滚，旧入口应恰好执行一次（真实 PG） ──
+  {
+    const f = await makeSave("T01 PG 新版回滚后旧入口执行");
+    const { execFileSync } = await import("node:child_process");
+    const auto = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3",
+      ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    await db.transaction(async (tx) => {
+      const files = await loadDir(tx, f.id);
+      const w = JSON.parse(files["world.json"]!.toString("utf8")) as Record<string, any>;
+      w.auto = auto;
+      await writeDir(tx, f.id, { ...files, "world.json": Buffer.from(JSON.stringify(w)) });
+    });
+    const { dispatchInSave } = await import("../src/engine-client/dispatch");
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 4, userId: user!.id });
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 20, userId: user!.id });
+    const { claimLegacyUndoBoundary, scopedIdempotencyKey, withIdempotency } =
+      await import("../src/engine-client/run");
+
+    const rawKey = `pg-rollback-${Date.now()}`;
+    const scopedKey = scopedIdempotencyKey("undo", user!.id, f.id, rawKey);
+    const beforeVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    let releaseClaim!: () => void;
+    const claimHeld = new Promise<void>((resolve) => { releaseClaim = resolve; });
+    const failingTx = db.transaction(async (tx) => {
+      const boundary = await claimLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey);
+      if (!boundary.claimed) throw new Error("未能占据 raw 键");
+      releaseClaim();
+      await new Promise((r) => setTimeout(r, 400));
+      throw new Error("模拟新版事务失败");
+    }).catch(() => "rolled-back");
+
+    await claimHeld;
+    let oldExecuted = 0;
+    const older = await withIdempotency(rawKey, user!.id, async () => {
+      oldExecuted += 1;
+      return { code: 0, version: -1 } as never;
+    });
+    await failingTx;
+    const afterVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const leftover = await db.select().from(idempotency).where(eq(idempotency.key, rawKey));
+    check("新版回滚后旧入口恰好执行一次", oldExecuted === 1 && older.replayed === false,
+      `executed=${oldExecuted} replayed=${older.replayed}`);
+    check("新版回滚不残留 pending 镜像", leftover.length === 1
+      && !(leftover[0]!.response as Record<string, unknown>).pending,
+      `raw 行数=${leftover.length}`);
+    check("新版回滚后版本不因新版推进", afterVersion === beforeVersion, `${beforeVersion}→${afterVersion}`);
+  }
+
+  // ── 1k. C1：两个新版请求同键并发占据 raw 边界，只能有一个 claimed ──
+  {
+    const { claimLegacyUndoBoundary, scopedIdempotencyKey } = await import("../src/engine-client/run");
+    const rawKey = `pg-claim-race-${Date.now()}`;
+    const scopedKey = scopedIdempotencyKey("undo", user!.id, "claim-race-save", rawKey);
+    const claimOnce = () => db.transaction(async (tx) => {
+      const boundary = await claimLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey);
+      await new Promise((r) => setTimeout(r, 300));
+      return boundary;
+    });
+    const results = await Promise.allSettled([claimOnce(), claimOnce()]);
+    const fulfilled = results.filter((r) => r.status === "fulfilled") as PromiseFulfilledResult<{
+      claimed: boolean; blocker: unknown;
+    }>[];
+    const claimedCount = fulfilled.filter((r) => r.value.claimed).length;
+    check("并发 claim 只有一个占据 raw 键", fulfilled.length === 2 && claimedCount === 1,
+      `fulfilled=${fulfilled.length} claimed=${claimedCount}`);
+  }
+
+  // ── 1m. 隔离级别前提：判定依赖 READ COMMITTED ──
+  {
+    const { sql } = await import("drizzle-orm");
+    const result = await db.execute(sql`SHOW transaction_isolation`);
+    const rows = Array.isArray(result) ? result : ((result as { rows?: unknown[] }).rows ?? []);
+    const iso = String((rows[0] as Record<string, unknown> | undefined)?.transaction_isolation ?? "");
+    check("数据库隔离级别为 read committed（A-4 判定的前提）", iso === "read committed", `isolation=${iso}`);
+  }
+
+  // ── 1i. A-5 跨用户原始键：不读、不阻断、不回放他人记录（真实 PG） ──
+  {
+    const f = await makeSave("T01 PG 跨用户旧键");
+    const { execFileSync } = await import("node:child_process");
+    const auto = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3",
+      ["-c", "import auto,json; print(json.dumps(auto.new_auto()))"], { encoding: "utf8" }));
+    await db.transaction(async (tx) => {
+      const files = await loadDir(tx, f.id);
+      const w = JSON.parse(files["world.json"]!.toString("utf8")) as Record<string, any>;
+      w.auto = auto;
+      await writeDir(tx, f.id, { ...files, "world.json": Buffer.from(JSON.stringify(w)) });
+    });
+    const { dispatchInSave } = await import("../src/engine-client/dispatch");
+    await dispatchInSave({ saveId: f.id, mode: "event", seed: 4, userId: user!.id });
+
+    const [other] = await db.insert(appUser).values({ email: `t01-pg-other-${Date.now()}@test.invalid` }).returning();
+    const rawKey = `pg-crossuser-${Date.now()}`;
+    const otherResponse = { code: 0, stdout: "他人已撤销", stderr: "", version: 2, persisted: true, ms: 1 };
+    await db.insert(idempotency).values({ key: rawKey, userId: other!.id, response: otherResponse as never });
+
+    const {
+      claimLegacyUndoBoundary, completeLegacyUndoBoundary, scopedIdempotencyKey,
+      withIdempotencyTx, runInSaveTx,
+    } = await import("../src/engine-client/run");
+    const scopedKey = scopedIdempotencyKey("undo", user!.id, f.id, rawKey);
+    const beforeVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    let claimBlocked: boolean = true;
+    const out = await db.transaction(async (tx) => {
+      const boundary = await claimLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey);
+      claimBlocked = boundary.blocker !== null;
+      const value = await withIdempotencyTx(tx, scopedKey, user!.id, async () => {
+        const r = await runInSaveTx(tx, { saveId: f.id, userId: user!.id, argv: ["undo"], kind: "admin" });
+        return { code: r.code, version: r.version, persisted: r.persisted };
+      });
+      if (boundary.claimed) await completeLegacyUndoBoundary(tx, user!.id, rawKey, scopedKey, value.value);
+      return value;
+    });
+    const afterVersion = (await db.select().from(save).where(eq(save.id, f.id)))[0]!.version;
+    const [foreignRow] = await db.select().from(idempotency).where(eq(idempotency.key, rawKey));
+    check("跨用户 raw 记录不阻断本用户", claimBlocked === false);
+    check("跨用户原始键下本用户撤销成功一次",
+      out.value.code === 0 && afterVersion === beforeVersion + 1,
+      `code=${out.value.code}，version ${beforeVersion}→${afterVersion}`);
+    check("他人 raw 记录不被改写/删除",
+      foreignRow!.userId === other!.id
+      && (foreignRow!.response as Record<string, unknown>).stdout === "他人已撤销");
   }
 
   // ── 2. 并发同键只结算一次（两条独立连接） ──
