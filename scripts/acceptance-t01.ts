@@ -178,6 +178,54 @@ async function main(): Promise<void> {
     check("B 原键回放标 voided（HTTP A-2）", replayB.body.data?.replayed === true && replayB.body.data?.voided === true);
   }
 
+  // ── 3c. 旧生产原始键升级重试：HTTP 409，不重复撤销 ──
+  {
+    const { eq } = await import("drizzle-orm");
+    const { getDb } = await import("../src/db");
+    const { save: saveTable } = await import("../src/db/schema");
+    const { DEFAULT_USER_ID } = await import("../src/auth/user");
+    const { loadDir } = await import("../src/engine-client/dir");
+    const { runInSave, withIdempotency } = await import("../src/engine-client/run");
+
+    const stamp = Date.now();
+    const oldKey = `t01-e2e-legacy-undo-${stamp}`;
+    const prep = await post<{ persisted: boolean }>(
+      `/api/saves/${save.id}/organization/dispatch`,
+      { mode: "event", seed: 5 },
+      `t01-e2e-legacy-prep-${stamp}`,
+    );
+    check("旧键升级前置：派单落库", prep.body.ok && prep.body.data?.persisted === true);
+
+    // 与旧生产入口完全同形：原始 key + withIdempotency，response 只有旧 undo 字段。
+    const old = await withIdempotency(oldKey, DEFAULT_USER_ID, async () => {
+      const out = await runInSave({ saveId: save.id, argv: ["undo"], kind: "admin" });
+      return {
+        code: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        version: out.version,
+        persisted: out.persisted,
+        ms: out.ms,
+      };
+    });
+    check("旧生产原始键 undo 成功", old.value.code === 0, `code=${old.value.code}`);
+
+    const db = getDb();
+    const versionBefore = (await db.select().from(saveTable).where(eq(saveTable.id, save.id)))[0]!.version;
+    const before = await loadDir(db, save.id);
+    const retry = await post<{ replayed?: boolean }>(`/api/saves/${save.id}/undo`, {}, oldKey);
+    const after = await loadDir(db, save.id);
+    const versionAfter = (await db.select().from(saveTable).where(eq(saveTable.id, save.id)))[0]!.version;
+    const backupsBefore = Object.keys(before).filter((p) => p.startsWith("backups/")).length;
+    const backupsAfter = Object.keys(after).filter((p) => p.startsWith("backups/")).length;
+
+    check("旧原始键 HTTP 重试明确 409", retry.status === 409 && retry.body.ok === false,
+      String(retry.body.error ?? "").slice(0, 50));
+    check("旧原始键重试不改世界", after["world.json"]!.equals(before["world.json"]!));
+    check("旧原始键重试不消耗备份", backupsAfter === backupsBefore, `${backupsBefore}→${backupsAfter}`);
+    check("旧原始键重试不推进版本", versionAfter === versionBefore, `${versionBefore}→${versionAfter}`);
+  }
+
   // ── 4. 读回真实页面 HTML ──
   // 回执在客户端 state 里，服务端首屏没有它（也不该有——首屏不代表「刚执行过」）。
   // 所以这里只断言**页面能渲染出组织面板**；「失效文案怎么显示」由
