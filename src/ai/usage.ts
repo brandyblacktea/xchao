@@ -1,5 +1,6 @@
 import { getDb } from "@/db";
 import { llmUsage } from "@/db/schema";
+import { ambientSecrets, redactLog } from "@/lib/redact";
 
 /**
  * 用量记录（SPEC §5.7 末条：每次调用记 `llm_usage`）。
@@ -37,7 +38,8 @@ export async function recordUsage(rec: UsageRecord): Promise<void> {
       ok: rec.ok,
     });
   } catch (err) {
-    console.error("[llm_usage] 写入失败：", err instanceof Error ? err.message : String(err));
+    // 日志脱敏（SPEC §5.12）：驱动报错里常带连接串口令，原样写进日志等于泄漏
+    console.error("[llm_usage] 写入失败：", redactLog(err, ambientSecrets()));
   }
 }
 

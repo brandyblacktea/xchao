@@ -46,8 +46,18 @@ export interface EngineMeta {
   roster: Record<string, string>;
   /** 名册派系（旧档组织视图兜底用；引擎常量自带，存档名册则以存档为准） */
   rosterFacs?: Record<string, string>;
-  /** 引擎默认名册的完整只读归属；不包含虚构的任职起回合。 */
-  rosterDefaults?: { name: string; post: string; fac: string; org: string; fen: string }[];
+  /**
+   * 缺名册旧档启用组织扩展时用的默认名册 = **当前世界实际生效的旧语义**
+   * （`sim.roster_map(w)` 缺字段时返回的 `sim.ROSTER`），只补所属/分管。
+   * 不含 `ROSTER_FIX` 那次「首事物化更正」（那是 `roster init` 的显式动作）。
+   */
+  rosterDefaults?: { name: string; post: string; fac: string; org: string; fen: string; since?: number; by?: string }[];
+  /** 「更正后的新局剧本」（含 `ROSTER_FIX`）：技术启用**不采用**，仅作对照与显式迁移用。 */
+  rosterCorrected?: { name: string; post: string; fac: string; org: string; fen: string; since?: number; by?: string }[];
+  /** 流程参数表（`auto.CFG_SPEC`）：默认值/上下限/说明。F04 越界校验的唯一来源。 */
+  cfgSpec?: { name: string; default: unknown; min: number | null; max: number | null; doc: string; type?: "int" | "float" | "list" | "dict" | "str" | "bool" }[];
+  /** 事件路由初值（`auto.ROUTE0`）：判断某个路由类目是否已存在。 */
+  route0?: Record<string, Record<string, unknown>>;
   /** 存档是否有 xiang 键 */
   hasXiang: boolean;
   /** 存档是否开了 ABM */

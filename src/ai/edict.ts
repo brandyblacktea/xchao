@@ -2,10 +2,11 @@ import { eq, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { eventLog, save } from "@/db/schema";
-import { loadDir } from "@/engine-client/dir";
+import { loadDir, type Tx } from "@/engine-client/dir";
 import { runInSave } from "@/engine-client/run";
 import { getSave } from "@/engine-client/saves";
 import { PARSE_SYS, REPORT_SYS, parsePrompt, reportPrompt, type EngineMeta } from "@/prompts";
+import { ambientSecrets, redactLog } from "@/lib/redact";
 import { digest, templateReport } from "@/text/digest";
 import { parseJsonWithRaw } from "@/text/jsonraw";
 import {
@@ -572,6 +573,43 @@ export function parseSettlement(stdout: string): Record<string, any> | null {
   }
 }
 
+export interface AppendEventLogInput {
+  saveId: string;
+  line: string | null;
+  res: Record<string, any> | null;
+  kind: string;
+  /** 无结算 JSON 时（微调/启用）仍要记正确回合 */
+  turn?: number;
+  edictText?: string;
+  actor?: string | null;
+  report?: string;
+  reportSrc?: string;
+}
+
+/**
+ * 同一事务版：调用方已经持有存档行锁/事务（F03 的组织 apply）。
+ *
+ * 与 `appendEventLog` 的区别是**不吞异常**：日志索引写失败要连同结算一起回滚，
+ * 不能出现「档已推进、起居注索引却少一行」。
+ */
+export async function appendEventLogTx(tx: Tx, input: AppendEventLogInput): Promise<void> {
+  if (!input.line) return;
+  const [owner] = await tx.select({ id: save.id }).from(save).where(eq(save.id, input.saveId)).for("update");
+  if (!owner) throw new Error("存档不存在，无法写入起居注");
+  await tx.insert(eventLog).values({
+    saveId: input.saveId,
+    seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${input.saveId}), 0) + 1`,
+    turn: Number(input.turn ?? input.res?.["回合"] ?? 0),
+    kind: input.kind,
+    line: input.line,
+    res: input.res ?? null,
+    edictText: input.edictText ?? null,
+    actor: input.actor ?? (input.res?.["主办"] as string | undefined) ?? null,
+    report: input.report ?? null,
+    reportSrc: input.reportSrc ?? null,
+  });
+}
+
 /**
  * 追加一条起居注索引（`event_log`）。
  *
@@ -579,40 +617,15 @@ export function parseSettlement(stdout: string): Record<string, any> | null {
  * 皇上原话。起居注页面的筛选、展开看结算、导出都靠它，而正文永远取 log.md。
  * 写失败不影响已提交的结算（同 `recordUsage` 的纪律）。
  */
-export async function appendEventLog(input: {
-  saveId: string;
-  line: string | null;
-  res: Record<string, any> | null;
-  kind: string;
-  edictText?: string;
-  actor?: string | null;
-  report?: string;
-  reportSrc?: string;
-}): Promise<void> {
+export async function appendEventLog(input: AppendEventLogInput): Promise<void> {
   if (!input.line) return;
-  const line = input.line;
   try {
     const db = getDb();
     // 与同档结算使用同一把存档行锁。max(seq)+1 与插入在一个事务内，
     // 同档写入必须先排队，避免靠有限次数的唯一冲突重试仍然丢掉旬报。
-    await db.transaction(async (tx) => {
-      const [owner] = await tx.select({ id: save.id }).from(save).where(eq(save.id, input.saveId)).for("update");
-      if (!owner) throw new Error("存档不存在，无法写入起居注");
-      await tx.insert(eventLog).values({
-        saveId: input.saveId,
-        seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${input.saveId}), 0) + 1`,
-        turn: Number(input.res?.["回合"] ?? 0),
-        kind: input.kind,
-        line,
-        res: input.res ?? null,
-        edictText: input.edictText ?? null,
-        actor: input.actor ?? (input.res?.["主办"] as string | undefined) ?? null,
-        report: input.report ?? null,
-        reportSrc: input.reportSrc ?? null,
-      });
-    });
+    await db.transaction((tx) => appendEventLogTx(tx, input));
   } catch (err) {
-    console.error("[event_log] 写入失败：", err instanceof Error ? err.message : String(err));
+    console.error("[event_log] 写入失败：", redactLog(err, ambientSecrets()));
   }
 }
 

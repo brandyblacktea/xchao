@@ -1,0 +1,272 @@
+/**
+ * 真实事件派单的执行（P1b-2 工单 §7）。
+ *
+ * 为什么单独一条路径，不复用 `runInSave`：
+ * `runInSave` 落库是「跑引擎 → 写目录 → 提交」，中间没有留出写收件箱的位置。
+ * 而本期的派单必须在**同一个事务**里同时落「世界 + 收件箱」，否则会出现
+ * 「回合推进了、单没派出去」或反过来（工单 §8 末条：不留半份）。
+ *
+ * 所以这里重做一遍那段编排，但每一处都与 `runInSave` 同口径：
+ * `SELECT … FOR UPDATE` 行锁（`runInSave` 第 1 步）、只落 0/5（`PERSIST_CODES`）、
+ * `mergeBackups`、`orgWriteBlocked`、`writeDir`、版本 +1。
+ *
+ * 派单用的是**引擎本来就会产生的事件**：
+ * - `event`：`sim.py event`——真掷一次随机事件（七类之一），有存档改动；
+ * - `tick`：`sim.py tick --slot`——真推一旬，事件由 `post_advance` 路由。
+ *
+ * 事件抽取在 Python（`api/org/dispatch.py:extract` → `auto.extract`），
+ * 收件人在 TS（`deliver.ts`，按组织 ID → 岗位 ID → 当前任职）。
+ * 这样「事件的种类与文本」只有引擎一个真相，「谁是收件人」只有 org_ext 一个真相。
+ */
+
+import { and, eq, sql } from "drizzle-orm";
+
+import { getDb } from "@/db";
+import { save } from "@/db/schema";
+import { callEngine, type EngineResult } from "@/engine-client/client";
+import { dirToPayload, loadDir, payloadToDir, writeDir, type DirMap, type Tx } from "@/engine-client/dir";
+import { mergeBackups, trimForTransport } from "@/engine-client/run";
+import { orgWriteBlocked } from "@/lib/org/write-guard";
+import { extractEvents, routeOf } from "@/lib/org/engine-events";
+import { deliverEvent, type DeliveryRecord, type EngineEvent } from "@/lib/org/deliver";
+import { appendInbox } from "@/lib/org/inbox";
+import { orgAnchor } from "@/lib/org/changes/anchor";
+import { eventOwner, redeliverEngineEvents } from "@/lib/org/redeliver";
+import { readOrgExt } from "@/lib/org/schema";
+import type { OrgExt } from "@/lib/org/schema";
+
+export interface DispatchOptions {
+  saveId: string;
+  /** `event` 只掷一次随机事件（不推进）；`tick` 推一旬 */
+  mode: "event" | "tick";
+  slot?: string;
+  /** 可复现种子（只对 `event` 有效；引擎 `--seed` 要整数） */
+  seed?: number;
+  /** 抄送（司礼监）；已解析成引擎人名 */
+  cc?: string[];
+  expectedVersion?: number;
+  /** 所属用户；给了就与 saveId 一起过滤（写接口必须带）。 */
+  userId?: string;
+  timeout?: number;
+}
+
+export interface DispatchResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  ms: number;
+  version: number;
+  persisted: boolean;
+  /** 引擎抽出来的事件（原始） */
+  events: EngineEvent[];
+  /** 实际投出的收件记录 */
+  records: DeliveryRecord[];
+  /** 解析失败（出缺/歧义）——没投给任何人 */
+  failures: { kind: string; subject: string; reason: string; message: string }[];
+  /** 没有路由配置而被跳过的事件类 */
+  skipped: { kind: string; reason: string }[];
+  turn: number;
+  orgRevision: number | null;
+  /**
+   * R4：派单时的组织锚点（`org_ext` 规范化摘要 + 版本）。
+   * 撤销后回放时用它判断「当时的组织状态是否还在」，不靠 save.version。
+   */
+  org_anchor?: { orgRevision: number | null; digest: string };
+}
+
+const PERSIST_CODES = new Set([0, 5]);
+
+export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchResult> {
+  const db = getDb();
+  return db.transaction((tx) => dispatchInSaveTx(tx, opts));
+}
+
+/** 同事务版本：调用方已开事务（幂等记录与派单结果必须一起提交）。 */
+export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<DispatchResult> {
+    const owner = opts.userId
+      ? and(eq(save.id, opts.saveId), eq(save.userId, opts.userId))
+      : eq(save.id, opts.saveId);
+    const [row] = await tx
+      .select()
+      .from(save)
+      .where(owner)
+      .for("update")
+      .limit(1);
+    if (!row) throw new Error("存档不存在：" + opts.saveId);
+    if (opts.expectedVersion !== undefined && row.version !== opts.expectedVersion) {
+      const err = new Error(`版本不匹配：库中 ${row.version}，请求 ${opts.expectedVersion}`);
+      err.name = "VersionConflict";
+      throw err;
+    }
+
+    const before = await loadDir(tx, opts.saveId);
+    const payload = dirToPayload(trimForTransport(before));
+
+    const beforeWorld = before["world.json"]
+      ? JSON.parse(before["world.json"].toString("utf8")) as { org_ext?: unknown }
+      : {};
+    const argv =
+      opts.mode === "event"
+        ? ["event", ...(opts.seed !== undefined ? ["--seed", String(opts.seed)] : [])]
+        : ["tick", ...(opts.slot ? ["--slot", opts.slot] : []), ...(beforeWorld.org_ext ? ["--json"] : [])];
+    const result: EngineResult = await callEngine({ argv, files: payload, timeout: opts.timeout });
+
+    const persisted = PERSIST_CODES.has(result.code) && result.files !== null;
+    if (!persisted) {
+      return {
+        code: result.code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        ms: result.ms,
+        version: row.version,
+        persisted: false,
+        events: [],
+        records: [],
+        failures: [],
+        skipped: [],
+        turn: 0,
+        orgRevision: null,
+      };
+    }
+
+    const dir = mergeBackups(before, payloadToDir(result.files!));
+    if (orgWriteBlocked(before["world.json"], dir["world.json"])) {
+      return {
+        code: 3,
+        stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，派单须通过受控流程" }),
+        stderr: "",
+        ms: result.ms,
+        version: row.version,
+        persisted: false,
+        events: [],
+        records: [],
+        failures: [],
+        skipped: [],
+        turn: 0,
+        orgRevision: null,
+      };
+    }
+
+    const world = JSON.parse(dir["world.json"]!.toString("utf8")) as Record<string, any>;
+    const ext = readOrgExt(world);
+    const turn = Number(world["turn"] ?? 0);
+    const date = String(world["date"] ?? "");
+
+    // ── 引擎事件 → 收件记录 ──
+    let outcome: {
+      events: EngineEvent[];
+      records: DeliveryRecord[];
+      failures: { kind: string; subject: string; reason: string; message: string }[];
+      skipped: { kind: string; reason: string }[];
+    };
+    let deliveredByRedelivery = false;
+    if (opts.mode === "tick" && ext) {
+      // tick 的普通文本没有逐旬 res；走与 runInSave 同一条重投：撤旧收件、按 org_ext 重投。
+      const redelivered = await redeliverEngineEvents({
+        before,
+        after: dir,
+        stdout: result.stdout,
+        kind: "tick",
+      });
+      deliveredByRedelivery = true;
+      outcome = {
+        events: redelivered.events,
+        records: redelivered.records,
+        failures: redelivered.failures,
+        skipped: redelivered.skipped,
+      };
+    } else {
+      outcome = await planDelivery({ ext, world, stdout: result.stdout, mode: opts.mode, turn, date, cc: opts.cc });
+    }
+    if (!deliveredByRedelivery && outcome.records.length > 0) {
+      appendInbox(dir, outcome.records);
+    }
+
+    await writeDir(tx, opts.saveId, dir);
+    await tx
+      .update(save)
+      .set({ version: sql`${save.version} + 1`, lastKind: opts.mode === "tick" ? "tick" : "admin", updatedAt: sql`now()` })
+      .where(owner);
+
+    return {
+      code: result.code,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      ms: result.ms,
+      version: row.version + 1,
+      persisted: true,
+      events: outcome.events,
+      records: outcome.records,
+      failures: outcome.failures,
+      skipped: outcome.skipped,
+      turn,
+      orgRevision: ext?.revision ?? null,
+      /** R4：撤销后回放要能判断「当时的组织状态是否还在」 */
+      org_anchor: orgAnchor(world),
+    };
+}
+
+/**
+ * 把引擎的事件解析成收件记录。
+ *
+ * 引擎两条路的事件形状不同：
+ * - `event` 的 stdout 是 `{"随机事件": {...}, "变化": {...}}`（`sim.py:1022`）
+ * - `tick` 的 stdout 是旬报**文本**；事件不在这份文本里（`--json` 才有）
+ *
+ * `tick` 在 `--json` 下会给出逐旬 res，由 `redeliverEngineEvents`（与 runInSave
+ * 共用）重投；本函数只处理手动 `event` 路径（stdout 就是一份结算 JSON）。
+ */
+async function planDelivery(input: {
+  ext: OrgExt | null;
+  world: Record<string, any>;
+  stdout: string;
+  mode: "event" | "tick";
+  turn: number;
+  date: string;
+  cc?: string[];
+}): Promise<{
+  events: EngineEvent[];
+  records: DeliveryRecord[];
+  failures: { kind: string; subject: string; reason: string; message: string }[];
+  skipped: { kind: string; reason: string }[];
+}> {
+  const empty = { events: [], records: [], failures: [], skipped: [] };
+  if (input.mode !== "event") return empty;
+  if (!input.ext) return empty;
+
+  let res: Record<string, unknown>;
+  try {
+    res = JSON.parse(input.stdout) as Record<string, unknown>;
+  } catch {
+    return empty; // 引擎若没给 JSON（不该发生），不猜
+  }
+  const events = await extractEvents(input.world, res);
+  const records: DeliveryRecord[] = [];
+  const failures: { kind: string; subject: string; reason: string; message: string }[] = [];
+  const skipped: { kind: string; reason: string }[] = [];
+
+  for (const ev of events) {
+    const route = await routeOf(input.world, ev.kind);
+    if (!route) {
+      skipped.push({ kind: ev.kind, reason: "该事件类在存档路由表与 ROUTE0 中都没有配置" });
+      continue;
+    }
+    const owner = eventOwner(input.world, ev);
+    const out = deliverEvent({
+      ext: input.ext,
+      event: ev,
+      route,
+      turn: input.turn,
+      date: input.date,
+      eventOwner: owner,
+      cc: input.cc,
+    });
+    records.push(...out.records);
+    failures.push(...out.failures);
+  }
+  return { events, records, failures, skipped };
+}
+
+export { appendInbox, readInbox } from "@/lib/org/inbox";
+
+export type { Tx };

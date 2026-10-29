@@ -1,12 +1,15 @@
+import { createHash } from "node:crypto";
+
 import { and, eq, sql } from "drizzle-orm";
 
 import { getDb, type Db } from "@/db";
 import { idempotency, save } from "@/db/schema";
 
 import { orgWriteBlocked } from "@/lib/org/write-guard";
+import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver";
 
 import { callEngine, type EngineResult } from "./client";
-import { dirToPayload, loadDir, payloadToDir, sha256, writeDir } from "./dir";
+import { dirToPayload, loadDir, payloadToDir, sha256, writeDir, type Tx } from "./dir";
 
 /**
  * 结算编排：**行锁 → 取档 → 跑引擎 → 落库**，全程一个事务。
@@ -62,10 +65,18 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
     // 2) 取整份目录
     const before = await loadDir(tx, opts.saveId);
     const payload = dirToPayload(trimForTransport(before));
+    const hasOrgExt = worldHasOrgExt(before["world.json"]);
+    const redeliveryKind: RedeliveryKind | null = hasOrgExt && ["act", "open", "tick"].includes(opts.argv[0] ?? "")
+      ? (opts.argv[0] as RedeliveryKind)
+      : null;
+    // tick 的普通文本没有逐旬 res；启用组织扩展时才强制 --json 取结算。
+    const argv = redeliveryKind === "tick" && !opts.argv.includes("--json")
+      ? [...opts.argv, "--json"]
+      : opts.argv;
 
     // 3) 跑引擎（网络/子进程调用；锁仍握着，这就是串行化）
     const result: EngineResult = await callEngine({
-      argv: opts.argv,
+      argv,
       files: payload,
       timeout: opts.timeout,
     });
@@ -76,7 +87,15 @@ export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
 
     if (persisted) {
       const after = mergeBackups(before, payloadToDir(result.files!));
-      if (orgWriteBlocked(before["world.json"], after["world.json"])) {
+      // 启用组织扩展的 act/open/tick：引擎按旧职务名写的收件行撤回，按 org_ext 重投。
+      // 无扩展时这个函数不碰目录（字节不变）。
+      if (redeliveryKind) {
+        await redeliverEngineEvents({ before, after, stdout: result.stdout, kind: redeliveryKind });
+      }
+      // `undo` 是唯一的“回退”入口：它把最近一次备份原样恢复（那份备份由受控
+      // 流程写入，org_ext/roster 本身一致）。其余引擎写入仍须过只读闸。
+      const isUndo = opts.argv[0] === "undo";
+      if (!isUndo && orgWriteBlocked(before["world.json"], after["world.json"])) {
         return { code: 3, stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，任职/职权变更须通过后续受控流程" }),
           stderr: "", ms: result.ms, version: row.version, persisted: false };
       }
@@ -174,6 +193,16 @@ export function sentBackupPaths(dir: Record<string, Buffer>): Set<string> {
   return out;
 }
 
+function worldHasOrgExt(raw: Buffer | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const w = JSON.parse(raw.toString("utf8")) as { org_ext?: unknown };
+    return w.org_ext !== undefined && w.org_ext !== null;
+  } catch {
+    return false;
+  }
+}
+
 function worldAutoOn(raw: Buffer | undefined): boolean {
   if (!raw) return false;
   try {
@@ -212,26 +241,42 @@ export async function withIdempotency<T>(
   userId: string,
   fn: () => Promise<T>,
   db: Db = getDb(),
+  /**
+   * 载荷指纹（可选）。给了就要求「同键同载荷」：同一个键换一份载荷必须拒绝，
+   * 而不是把上一次的结果当成这次的结果回放——那会让玩家以为新方案生效了
+   * （P1b-2 工单 §8：「同一键改载荷拒绝」）。
+   */
+  fingerprint?: string,
 ): Promise<{ replayed: boolean; value: T }> {
   if (!key) return { replayed: false, value: await fn() };
 
+  const record = { pending: true, ...(fingerprint ? { fp: fingerprint } : {}) };
   const claimed = await db
     .insert(idempotency)
-    .values({ key, userId, response: { pending: true } as never })
+    .values({ key, userId, response: record as never })
     .onConflictDoNothing()
     .returning();
 
   if (claimed.length === 0) {
-    const [existing] = await db.select().from(idempotency).where(eq(idempotency.key, key)).limit(1);
+    const [existing] = await db
+      .select()
+      .from(idempotency)
+      .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)))
+      .limit(1);
     if (!existing) return { replayed: false, value: await fn() };
 
-    const body = existing.response as { pending?: boolean } | null;
+    const body = existing.response as { pending?: boolean; fp?: string } | null;
+    if (fingerprint && body?.fp && body.fp !== fingerprint) {
+      throw new IdempotencyConflict(
+        "同一 Idempotency-Key 提交了不同载荷；请换一个键（旧结果不会被新载荷覆盖）",
+      );
+    }
     if (body?.pending) {
       const age = Date.now() - new Date(existing.createdAt).getTime();
       if (age < PENDING_TTL_MS) throw new IdempotencyPending();
       // 上一次没跑完就断了：接管这个 key
       await db.delete(idempotency).where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
-      return withIdempotency(key, userId, fn, db);
+      return withIdempotency(key, userId, fn, db, fingerprint);
     }
     return { replayed: true, value: existing.response as T };
   }
@@ -239,7 +284,95 @@ export async function withIdempotency<T>(
   const value = await fn();
   await db
     .update(idempotency)
-    .set({ response: value as never })
-    .where(eq(idempotency.key, key));
+    // 指纹要跟着结果一起存：否则重放时就无从判断「载荷是不是同一份」
+    .set({ response: { ...(value as object), ...(fingerprint ? { fp: fingerprint } : {}) } as never })
+    .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
   return { replayed: false, value };
+}
+
+/**
+ * 按「操作域 + 用户 + 存档 + 原始 key」派生幂等键（审阅 F05）。
+ *
+ * 底层表仍按 key 主键查；如果拿原始 key 直接写，两个存档用同一个 key 就会
+ * 互相回放。作用域化之后，同档同键才是同一个动作，跨档/跨用户自然隔离。
+ */
+export function scopedIdempotencyKey(
+  domain: "apply" | "dispatch",
+  userId: string,
+  saveId: string,
+  rawKey: string,
+): string {
+  const digest = createHash("sha256")
+    .update(JSON.stringify(["xchao-org-idem-v1", domain, userId, saveId, rawKey]))
+    .digest("hex");
+  return `org:${domain}:${digest}`;
+}
+
+/**
+ * 同事务幂等：领取记录、执行、写回结果都在调用方给的 `tx` 里。
+ *
+ * 为什么必须同事务：进程在「动作已写、幂等结果未写」之间崩溃时，整段回滚，
+ * 不会留下 pending，也不能出现「已执行一半」。并发同键请求在
+ * `INSERT … ON CONFLICT DO NOTHING` 上排队，等前者提交后读到完成结果。
+ */
+export async function withIdempotencyTx<T>(
+  tx: Tx,
+  key: string,
+  userId: string,
+  fn: () => Promise<T>,
+  fingerprint?: string,
+): Promise<{ replayed: boolean; value: T }> {
+  const record = { pending: true, ...(fingerprint ? { fp: fingerprint } : {}) };
+  const claimed = await tx
+    .insert(idempotency)
+    .values({ key, userId, response: record as never })
+    .onConflictDoNothing()
+    .returning();
+
+  if (claimed.length === 0) {
+    const [existing] = await tx
+      .select()
+      .from(idempotency)
+      .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)))
+      .for("update")
+      .limit(1);
+    if (!existing) {
+      throw new IdempotencyConflict("同一幂等键的归属校验失败；未执行本次动作");
+    }
+    const body = existing.response as { pending?: boolean; fp?: string } | null;
+    if (fingerprint && body?.fp && body.fp !== fingerprint) {
+      throw new IdempotencyConflict(
+        "同一 Idempotency-Key 提交了不同载荷；请换一个键（旧结果不会被新载荷覆盖）",
+      );
+    }
+    if (body?.pending) {
+      const age = Date.now() - new Date(existing.createdAt).getTime();
+      if (age < PENDING_TTL_MS) throw new IdempotencyPending();
+      // 旧版本/异常残留的 pending：同一事务里接管。新代码正常不会再留下它。
+      await tx.delete(idempotency).where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
+      const again = await tx
+        .insert(idempotency)
+        .values({ key, userId, response: record as never })
+        .onConflictDoNothing()
+        .returning();
+      if (again.length === 0) throw new IdempotencyConflict("同一幂等键正被另一请求接管，请稍后重试");
+    } else {
+      return { replayed: true, value: existing.response as T };
+    }
+  }
+
+  const value = await fn();
+  await tx
+    .update(idempotency)
+    .set({ response: { ...(value as object), ...(fingerprint ? { fp: fingerprint } : {}) } as never })
+    .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
+  return { replayed: false, value };
+}
+
+/** 同一幂等键配了不同载荷（工单 §8）：拒绝，不覆盖原结果。 */
+export class IdempotencyConflict extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IdempotencyConflict";
+  }
 }

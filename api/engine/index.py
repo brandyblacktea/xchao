@@ -140,8 +140,9 @@ def meta_op(payload: dict) -> dict:
     sys.path.insert(0, APP_DIR)
     try:
         import sim  # noqa: PLC0415
+        import auto as auto_engine  # noqa: PLC0415  只读规则表
     except Exception as exc:  # noqa: BLE001
-        return {"code": 1, "stderr": "导入 sim.py 失败：%r" % (exc,), "meta": None, "ms": 0}
+        return {"code": 1, "stderr": "导入 sim.py/auto.py 失败：%r" % (exc,), "meta": None, "ms": 0}
 
     act_args = []
     for flags, kw, used in sim.ACT_ARGS:
@@ -162,11 +163,53 @@ def meta_op(payload: dict) -> dict:
     roster_pairs = sim.roster_map(None)
     roster = {n: v[0] for n, v in roster_pairs.items()}
     roster_facs = {n: v[1] for n, v in roster_pairs.items()}
+    # 缺名册的旧档启用组织扩展时用什么？
+    #
+    # **必须用「当前世界实际生效的那份」**，也就是 `sim.roster_map(w)` 在缺字段时
+    # 返回的 `sim.ROSTER`。不能套 `ROSTER_FIX`：那是 `zonghui.materialize` 在
+    # 「首次物化名册」这个显式动作里做的更正（谢昭宁 言官→次辅·内阁、
+    # 沈知微 内廷→德妃·总会 COO）。技术启用只该保全旧语义，**不顺带做另一次更正**——
+    # 否则启用这一步就静默改了两个人的官职，人数没变也照样是语义变了。
+    #
+    # `org` / `fen`（所属与分管）仍从 `ROSTER_META` 补：那是「归属」不是「官职」，
+    # 旧档本来就没有这两个字段，不补则无法建组织。
     roster_defaults = [
         {"name": n, "post": p, "fac": f,
          "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
-         "fen": sim.ROSTER_META.get(n, ("朝廷", p))[1]}
-        for n, (p, f) in roster_pairs.items()
+         "fen": sim.ROSTER_META.get(n, (None, p))[1],
+         "since": 0,
+         "by": "ROSTER 常量"}
+        for n, (p, f) in sim.ROSTER.items()
+    ]
+    # 若要用「更正后的新局剧本」（`roster init` 物化的那份），单独给出来。
+    # 技术启用**不用**它；要采用必须先列出业务差异与依据（审阅 R1 的要求）。
+    roster_corrected = [
+        {"name": n, "post": p, "fac": f,
+         "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
+         "fen": sim.ROSTER_META.get(n, (None, p))[1],
+         "since": 0,
+         "by": "ROSTER 常量（更正 10:50）"}
+        for n, (p, f) in ((n, sim.ROSTER_FIX.get(n, pf)) for n, pf in sim.ROSTER.items())
+    ]
+    # 流程参数的默认值/上下限也由引擎吐，TS 不抄一份——F04 的越界校验要用。
+    def _cfg_type(value):
+        # JSON 会把 10.0 与 10 都写成数字；显式带类型，TS 才知道该不该要求整数。
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, int):
+            return "int"
+        if isinstance(value, float):
+            return "float"
+        if isinstance(value, list):
+            return "list"
+        if isinstance(value, dict):
+            return "dict"
+        return "str"
+
+    cfg_spec = [
+        {"name": k, "default": v[0], "min": v[1], "max": v[2], "doc": v[3],
+         "type": _cfg_type(v[0])}
+        for k, v in auto_engine.CFG_SPEC.items()
     ]
     return {
         "code": 0,
@@ -180,6 +223,12 @@ def meta_op(payload: dict) -> dict:
             # 新增：派系。旧档没有存档名册时，网页端靠它兜底组织视图的派系显示。
             "rosterFacs": roster_facs,
             "rosterDefaults": roster_defaults,
+            # 「更正后的新局剧本」：技术启用不采用，只作对照。要采用须单列业务差异。
+            "rosterCorrected": roster_corrected,
+            # 事件路由初值：TS 校验新类目是否已存在时用（不在 TS 抄 ROUTE0）。
+            "route0": auto_engine.ROUTE0,
+            # 流程参数表：键、默认值、上下限、说明（F04 越界校验的唯一来源）。
+            "cfgSpec": cfg_spec,
             "policies": policies,
         },
         "ms": int((time.time() - started) * 1000),

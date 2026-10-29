@@ -192,7 +192,36 @@ export async function loadCourt(saveId: string, userId: string): Promise<CourtDa
 export async function loadOrgView(saveId: string, userId: string): Promise<{
   view: OrgView;
   save: SaveBrief;
+  /**
+   * 本期新增：界面要判断「未启用 → 显示核对并启用」「已启用 → 显示管理交互」。
+   * 这两件事都需要扩展本身（版本、人物/岗位稳定 ID），只有视图拿不到。
+   */
+  enabled: boolean;
+  orgRevision: number | null;
+  /** 供界面把 appointmentId/positionId 翻成人名与岗位名 */
+  ext: import("@/lib/org/schema").OrgExt | null;
+  /** 草稿（未生效方案）：有则界面显示「有未完成方案」 */
+  draft: unknown;
+  /** 草稿是否已过期（版本变过） */
+  draftStale: boolean;
 } | null> {
   const org = await readOrg(saveId, userId);
-  return org ? { view: org.view, save: org.save } : null;
+  if (!org) return null;
+  const db = getDb();
+  const [row] = await db
+    .select({ draftPlan: save.draftPlan, version: save.version })
+    .from(save)
+    .where(and(eq(save.id, saveId), eq(save.userId, userId)))
+    .limit(1);
+  const draft = row?.draftPlan ?? null;
+  const basedOn = (draft as { basedOnSaveVersion?: number } | null)?.basedOnSaveVersion;
+  return {
+    view: org.view,
+    save: org.save,
+    enabled: org.ext !== null,
+    orgRevision: org.ext?.revision ?? null,
+    ext: org.ext,
+    draft,
+    draftStale: Boolean(draft) && basedOn !== undefined && basedOn !== row?.version,
+  };
 }
