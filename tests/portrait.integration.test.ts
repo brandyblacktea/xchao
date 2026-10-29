@@ -301,12 +301,15 @@ describe("键规范化：上传用姓名、详情页查稳定 ID（真事故回�
     expect(body.data.library.all).toHaveLength(1);
   });
 
-  it("落库时存的是稳定 ID（不是姓名）——改名不影响", async () => {
+  it("落库时归一化身份存稳定 ID（characterKey 保留原始写法作追溯）", async () => {
     await postPortraits(uploadReq({ character: "苏婉诗", outfit: "朝服" }, png(1024, 1536)), params());
     const rows = await db.select().from(portrait).where(eq(portrait.saveId, saveId));
     const id = await stableIdOf("苏婉诗");
-    expect(rows[0]!.characterKey).toBe(id);
-    expect(rows[0]!.characterKey).not.toBe("苏婉诗");
+    // 唯一性以 characterId 为准（改名、换写法都不影响）
+    expect(rows[0]!.characterId).toBe(id);
+    expect(rows[0]!.characterId).not.toBe("苏婉诗");
+    // characterKey 只是「这一行当初是哪种写法」，按原样留痕
+    expect(rows[0]!.characterKey).toBe("苏婉诗");
   });
 
   it("按稳定 ID 上传，按姓名也能查到（反方向同样成立）", async () => {

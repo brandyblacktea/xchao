@@ -246,7 +246,9 @@ describe("F6：姓名旧行与稳定 ID 新行并存时只选中一套", () => {
         saveId: f.id, path: `portraits/${oldId}.png`, content: png(256), size: png(256).length, sha256: "x",
       });
       await tx.insert(portrait).values({
-        id: oldId, saveId: f.id, characterKey: "苏婉诗", outfit: "旧形象",
+        id: oldId, saveId: f.id,
+        // 旧行只有姓名写法；character_id 是迁移回填后的规范化身份
+        characterId: f.stableId, characterKey: "苏婉诗", outfit: "旧形象",
         expression: "平静", state: "常态", path: `portraits/${oldId}.png`,
         width: 600, height: 900, selected: true, source: "upload",
       });
@@ -288,7 +290,9 @@ describe("F6：姓名旧行与稳定 ID 新行并存时只选中一套", () => {
         saveId: f.id, path: `portraits/${oldId}.png`, content: png(256), size: png(256).length, sha256: "y",
       });
       await tx.insert(portrait).values({
-        id: oldId, saveId: f.id, characterKey: "苏婉诗", outfit: "旧形象",
+        id: oldId, saveId: f.id,
+        // 旧行只有姓名写法；character_id 是迁移回填后的规范化身份
+        characterId: f.stableId, characterKey: "苏婉诗", outfit: "旧形象",
         expression: "平静", state: "常态", path: `portraits/${oldId}.png`,
         width: 600, height: 900, selected: true, source: "upload",
       });
@@ -310,7 +314,7 @@ describe("归档格式", () => {
     const f = await fixture("坏引用");
     const ghost = crypto.randomUUID();
     await db.insert(portrait).values({
-      id: ghost, saveId: f.id, characterKey: "苏婉诗", outfit: "没有字节",
+      id: ghost, saveId: f.id, characterId: f.stableId, characterKey: "苏婉诗", outfit: "没有字节",
       expression: "平静", state: "常态", path: `portraits/${ghost}.png`,
       width: 600, height: 900, selected: false, source: "upload",
     });

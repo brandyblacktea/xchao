@@ -26,6 +26,7 @@ function row(over: Partial<PortraitRow> = {}): PortraitRow {
   return {
     id: `p-${Math.random().toString(36).slice(2, 8)}`,
     saveId: "s1",
+    characterId: "c_su",
     characterKey: "c_su",
     outfit: "朝服",
     expression: "平静",

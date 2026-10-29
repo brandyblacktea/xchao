@@ -676,8 +676,19 @@ export const departmentOrder = pgTable(
 // 所以导出/复制/撤销沿用的是同一套目录机制，不需要第二套文件存储。
 // 这一行只存**元数据**：谁的、什么标签、尺寸、是否选中。
 //
-// 为什么 `characterKey` 同时允许稳定 ID 与引擎姓名：启用 `org_ext` 的存档有稳定
-// 人物 ID，旧档只有姓名。两者都不猜、不互相转换，界面按当前存档的形态用。
+// ## 身份：`character_id` 是唯一权威，`character_key` 只是原始写法
+//
+// 审阅 R17-2：同一人物可能同时存在「姓名写法」的旧行（启用 `org_ext` 之前上传）
+// 与「稳定 ID 写法」的新行。唯一约束若建在 `character_key` 上，两种写法各占一份，
+// 于是同一「服装×表情×状态」能存两张——**换个写法就绕过了唯一性**。
+//
+// 现在：
+// - `character_id` 是**规范化后的身份**（有 `org_ext` 时是稳定 ID，旧档是姓名）；
+// - 唯一约束建在 `(save_id, character_id, outfit, expression, state)`；
+// - `character_key` 保留原样，只用于「这一行当初是哪种写法」的追溯，
+//   读取时仍按全部别名匹配（旧数据不丢）。
+//
+// 迁移 `0008` 会把已有行按当时的 `world.org_ext` 回填 `character_id`。
 
 export const portrait = pgTable(
   "portrait",
@@ -686,7 +697,9 @@ export const portrait = pgTable(
     saveId: uuid("save_id")
       .notNull()
       .references(() => save.id, { onDelete: "cascade" }),
-    /** 稳定人物 ID（`org_ext.characters[].id`）或引擎姓名（旧档） */
+    /** 规范化身份：有 org_ext 时是稳定人物 ID，旧档是引擎姓名。唯一性以它为准 */
+    characterId: text("character_id").notNull(),
+    /** 原始写法（可能是姓名，也可能是稳定 ID）。只作追溯，不参与唯一性 */
     characterKey: text("character_key").notNull(),
     /** 服装（自由标签，如「朝服」「常服」「甲胄」） */
     outfit: text("outfit").notNull().default("常态"),
@@ -698,7 +711,7 @@ export const portrait = pgTable(
     path: text("path").notNull(),
     width: integer("width").notNull(),
     height: integer("height").notNull(),
-    /** 当前选中。同一角色至多一条为 true（应用层保证；DB 层不建部分唯一索引以免迁移变重） */
+    /** 当前选中。同一身份至多一条为 true（应用层在事务里保证） */
     selected: boolean("selected").notNull().default(false),
     /** 来源：玩家上传 / 玩家手动选 / AI 建议。手动优先于 AI（§3.9） */
     source: text("source").notNull().default("upload"),
@@ -706,10 +719,55 @@ export const portrait = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    index("portrait_save_character_idx").on(t.saveId, t.characterKey),
-    // 同一角色同一「服装×表情×状态」只能有一张，否则玩家分不清
-    unique("portrait_save_character_combo_key").on(t.saveId, t.characterKey, t.outfit, t.expression, t.state),
+    index("portrait_save_character_idx").on(t.saveId, t.characterId),
+    // 同一人物（规范化身份）同一「服装×表情×状态」只能有一张。
+    // 建在 character_id 上，所以「姓名行 + 稳定 ID 行」绕不过去（审阅 R17-2）。
+    unique("portrait_save_character_combo_key").on(t.saveId, t.characterId, t.outfit, t.expression, t.state),
   ],
+);
+
+/**
+ * 归档导入的分片暂存（审阅 R17-1）。
+ *
+ * ## 为什么需要它
+ *
+ * 归档是「world 原始字节 + 全部立绘字节」的单个 JSON。两张合法立绘
+ * （各约 1.6 MB）导出的归档就有 4.3 MB，超过导入入口 4 MB 的上限——
+ * 这不是「上限调大点」能解决的：图片越多，单包越大，**平台上限是硬的**。
+ *
+ * 所以导入改成**分片协议**：
+ *
+ * 1. 客户端 `POST /api/saves/import?phase=begin` 开一个 `import_id`；
+ * 2. 把归档切成多片，每片 `POST .../import?phase=chunk&import_id=…&index=k`
+ *    （每片远小于平台上限）；
+ * 3. `POST .../import?phase=commit&import_id=…` 校验分片齐全、按序拼回**原始字节**，
+ *    再走原有的一次性导入。
+ *
+ * 拼回的是**原始归档字节**，所以世界字节的 sha256、立绘字节、标签、
+ * 人物关联与当前选择都不受影响——分片只改「怎么传」，不改「传的是什么」。
+ *
+ * 这一行只有 `payload`（已收到的分片字节）与预期片数；`commit` 成功后连同
+ * 新建的存档一起删除。
+ */
+export const importBatch = pgTable(
+  "import_batch",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    /** 预期分片数；`commit` 时必须收齐 */
+    totalChunks: integer("total_chunks").notNull(),
+    /** 已收到的分片字节（按 index 拼接）。分片之间边界由 `index` 决定 */
+    payload: bytea("payload").notNull(),
+    /** 已经收到哪些 index（JSON 数组），用于发现缺片与重复片 */
+    received: jsonb("received").notNull().default(sql`'[]'::jsonb`),
+    /** 导入后要用的存档名 */
+    name: text("name"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("import_batch_user_idx").on(t.userId, t.updatedAt)],
 );
 
 // ── LLM 网关（SPEC §5.7）─────────────────────────────────────────

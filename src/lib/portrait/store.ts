@@ -15,7 +15,7 @@
  * 立绘常见 1–3 MB，解码只为拿宽高不值当；而格式头里就有。
  */
 
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { portrait, save, saveFile } from "@/db/schema";
@@ -148,8 +148,8 @@ export async function assertSaveOwner(saveId: string, userId: string): Promise<v
  * - 旧档没有扩展：用引擎姓名（没有稳定 ID 可用）；
  * - 传进来的既不是 ID 也不是名册姓名：原样返回，由上层报「没有这个人」。
  *
- * 返回 `{ key, alias }`：`alias` 是另一种写法，读取时两种都要匹配——
- * 已经写在库里的旧行不会被这次修正弄丢。
+ * 返回的 `key` 就是 **`portrait.character_id`**（唯一性以它为准），
+ * `aliases` 是同一人物的其它写法，读取时都要匹配——已经写在库里的旧行不会丢。
  *
  * **注意不能在事务里调用它**：它读 `save_file` 用的是 `getDb()` 的连接。
  * PGlite 是单连接，事务内再开一条查询会互相等待（实测 10 秒超时）。
@@ -180,10 +180,28 @@ export async function resolveCharacterKey(
   return { key: raw, aliases: [] };
 }
 
+/**
+ * 从一份已解析的 world 里建「任意写法 → 规范化身份」的映射（纯函数）。
+ *
+ * 迁移回填与导入重绑都用它，保证**同一套规则**：库里已经写进去的
+ * `character_key` 不会因为两处各写一份判断而分叉。
+ */
+export function identityResolver(world: Record<string, unknown> | null | undefined): (raw: string) => string {
+  const ext = world ? readOrgExt(world) : null;
+  if (!ext) return (raw: string) => (raw ?? "").trim();
+  const byId = new Map<string, string>();
+  for (const c of ext.characters) {
+    byId.set(c.id, c.id);
+    byId.set(c.engineName, c.id);
+  }
+  return (raw: string) => byId.get((raw ?? "").trim()) ?? (raw ?? "").trim();
+}
+
 function toRow(r: typeof portrait.$inferSelect): PortraitRow {
   return {
     id: r.id,
     saveId: r.saveId,
+    characterId: r.characterId,
     characterKey: r.characterKey,
     outfit: r.outfit,
     expression: r.expression,
@@ -260,13 +278,13 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
   await assertSaveOwner(input.saveId, input.userId);
   if (!input.characterKey.trim()) throw new PortraitError("须给人物（稳定 ID 或姓名）");
 
-  // 统一存**稳定 ID**（启用扩展的存档）：上传时传姓名、详情页查 ID，
+  // 统一存**规范化身份**（启用扩展的存档用稳定 ID）：上传时传姓名、详情页查 ID，
   // 不规范化就会出现「传上去了却显示不出来」——这已经真实发生过一次。
-  const { key: characterKey } = await resolveCharacterKey(input.saveId, input.characterKey);
+  const { key: characterId } = await resolveCharacterKey(input.saveId, input.characterKey);
 
   if (input.bytes.length === 0) throw new PortraitError("图片是空的");
   if (input.bytes.length > MAX_PORTRAIT_BYTES) {
-    throw new PortraitError(`图片太大（${(input.bytes.length / 1024 / 1024).toFixed(1)} MB，上限 ${MAX_PORTRAIT_BYTES / 1024 / 1024} MB)`);
+    throw new PortraitError(`图片太大（${(input.bytes.length / 1024 / 1024).toFixed(1)} MB，上限 ${MAX_PORTRAIT_BYTES / 1024 / 1024} MB）`);
   }
 
   const { size, mime } = readImageSize(input.bytes);
@@ -280,51 +298,90 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
   const outfit = (input.outfit ?? "常态").trim() || "常态";
   const expression = (input.expression ?? "平静").trim() || "平静";
   const state = (input.state ?? "常态").trim() || "常态";
-
-  const db = getDb();
-  const [dupe] = await db
-    .select({ id: portrait.id })
-    .from(portrait)
-    .where(and(
-      eq(portrait.saveId, input.saveId),
-      eq(portrait.characterKey, characterKey),
-      eq(portrait.outfit, outfit),
-      eq(portrait.expression, expression),
-      eq(portrait.state, state),
-    ))
-    .limit(1);
-  if (dupe) {
-    throw new PortraitError(
-      `这个人物已经有「${portraitKey({ outfit, expression, state })}」这套形象了；`
-      + "同一组合只能一张（否则分不清哪张是哪张）。要替换请先删掉旧的。",
-    );
-  }
-
-  const [row] = await db
-    .insert(portrait)
-    .values({
-      saveId: input.saveId,
-      characterKey,
-      outfit,
-      expression,
-      state,
-      // 路径先用占位（下面拿到 id 后回填），保证路径稳定且与 id 一致
-      path: "pending",
-      width: size.width,
-      height: size.height,
-      selected: false,
-      source: "upload",
-    })
-    .returning();
-  if (!row) throw new PortraitError("写入形象记录失败", 1);
-
   const ext = mime === "image/png" ? "png" : mime === "image/jpeg" ? "jpg" : "webp";
-  const filePath = `portraits/${row.id}.${ext}`;
+  const db = getDb();
+  // 先算出这个人的全部写法（姓名 + 稳定 ID + 库里历史写法），供事务内归一与清组
+  const keySet = await portraitKeySet(input.saveId, characterId);
 
-  // 开事务**之前**把「这个人的全部写法」解析好（事务内不能再开新连接）
-  const keySet = await portraitKeySet(input.saveId, characterKey);
+  /**
+   * **组合唯一性检查与写入在同一个事务里**（审阅 R17-2）。
+   *
+   * 为什么先占位再回填：媒体路径要用行 id，而路径又必须在插入时就给出。
+   * 占位行在事务内创建，事务失败则整行回滚——不会留下 `path='pending'` 的残骸。
+   *
+   * 并发下有两道闸：
+   * 1. 唯一约束 `(save_id, character_id, outfit, expression, state)`：两个人同时传
+   *    同一组合，第二个会被数据库直接挡住（不是「先查后写」的窗口）；
+   * 2. 同人物的形象行 `FOR UPDATE`：让同一人物的上传串行，避免 selected 互相踩。
+   */
+  const row = await db.transaction(async (tx) => {
+    // 先锁这个人的现有形象行（PGlite/Postgres 都生效；没有行时靠唯一约束兜底）
+    await tx
+      .select({ id: portrait.id })
+      .from(portrait)
+      .where(and(eq(portrait.saveId, input.saveId), inArray(portrait.characterId, keySet.keys)))
+      .for("update");
 
-  await db.transaction(async (tx) => {
+    /**
+     * **就地归一历史写法**（审阅 R17-2 的关键一步）。
+     *
+     * 库里可能还有「姓名写法」的行（`character_id = '苏婉诗'`，组织扩展启用前写入的）。
+     * 只把新行写成稳定 ID，两条行的 `character_id` 就不同——唯一约束看不见冲突，
+     * 同一「服装×表情×状态」于是能存两张。所以每次写之前先把同一个人的历史写法
+     * 统一到 `stableKey`，让唯一约束真正覆盖到它们。
+     *
+     * 归一本身可能撞唯一约束（历史数据里已经有两张重复），那种情况由下面的 catch
+     * 翻成「这个组合已经有了」，玩家知道要删旧的——而不是静默留下两份。
+     */
+    await tx
+      .update(portrait)
+      .set({ characterId: keySet.stableKey, updatedAt: sql`now()` })
+      .where(and(
+        eq(portrait.saveId, input.saveId),
+        inArray(portrait.characterId, keySet.keys),
+        ne(portrait.characterId, keySet.stableKey),
+      ));
+
+    const [dupe] = await tx
+      .select({ id: portrait.id })
+      .from(portrait)
+      .where(and(
+        eq(portrait.saveId, input.saveId),
+        eq(portrait.characterId, characterId),
+        eq(portrait.outfit, outfit),
+        eq(portrait.expression, expression),
+        eq(portrait.state, state),
+      ))
+      .limit(1);
+    if (dupe) {
+      throw new PortraitError(
+        `这个人物已经有「${portraitKey({ outfit, expression, state })}」这套形象了；`
+        + "同一组合只能一张（否则分不清哪张是哪张）。要替换请先删掉旧的。",
+      );
+    }
+
+    const [created] = await tx
+      .insert(portrait)
+      .values({
+        saveId: input.saveId,
+        characterId: keySet.stableKey,
+        // 原始写法留痕：日后排查「这行当初是姓名还是 ID 写的」用得上
+        characterKey: input.characterKey.trim(),
+        outfit,
+        expression,
+        state,
+        // 路径先用占位（下面拿到 id 后回填），保证路径稳定且与 id 一致
+        path: "pending",
+        width: size.width,
+        height: size.height,
+        selected: false,
+        source: "upload",
+      })
+      .returning();
+    if (!created) throw new PortraitError("写入形象记录失败", 1);
+
+    const filePath = `portraits/${created.id}.${ext}`;
+
     // 图片字节进 blob 表（与 world.json 同一套机制，导出/撤销才带得走）
     await tx
       .insert(saveFile)
@@ -342,11 +399,21 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
     await tx
       .update(portrait)
       .set({ path: filePath, updatedAt: sql`now()` })
-      .where(and(eq(portrait.id, row.id), eq(portrait.saveId, input.saveId)));
+      .where(and(eq(portrait.id, created.id), eq(portrait.saveId, input.saveId)));
     if (input.select !== false) {
-      // 清同组时覆盖这个人的**全部写法**（含启用扩展前上传的姓名旧行）
-      await selectPortraitTx(tx, input.saveId, keySet.keys, row.id, "upload");
+      await selectPortraitTx(tx, input.saveId, keySet.stableKey, created.id, "upload");
     }
+    return created;
+  }).catch((err: unknown) => {
+    // 数据库唯一约束是最后一道：把它翻成人话，别让玩家看到约束名
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/portrait_save_character_combo_key|duplicate key/i.test(msg)) {
+      throw new PortraitError(
+        `这个人物已经有「${portraitKey({ outfit, expression, state })}」这套形象了；`
+        + "同一组合只能一张（并发下也只有一个能成功）。",
+      );
+    }
+    throw err;
   });
 
   const [saved] = await db.select().from(portrait).where(eq(portrait.id, row.id)).limit(1);
@@ -366,14 +433,15 @@ export async function uploadPortrait(input: UploadPortraitInput): Promise<Portra
 async function selectPortraitTx(
   tx: Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0],
   saveId: string,
-  keys: string[],
+  characterId: string,
   portraitId: string,
   source: PortraitRow["source"],
 ): Promise<void> {
+  // 按**规范化身份**清，所以「姓名旧行 + 稳定 ID 新行」不会各留一条 selected
   await tx
     .update(portrait)
     .set({ selected: false, updatedAt: sql`now()` })
-    .where(and(eq(portrait.saveId, saveId), inArray(portrait.characterKey, [...new Set(keys)])));
+    .where(and(eq(portrait.saveId, saveId), eq(portrait.characterId, characterId)));
   await tx
     .update(portrait)
     .set({ selected: true, source, updatedAt: sql`now()` })
@@ -450,14 +518,14 @@ export async function selectPortrait(
     const rows = await tx
       .select()
       .from(portrait)
-      .where(and(eq(portrait.saveId, saveId), inArray(portrait.characterKey, keySet.keys)))
+      .where(and(eq(portrait.saveId, saveId), eq(portrait.characterId, keySet.stableKey)))
       .for("update");
     const row = rows.find((r) => r.id === portraitId);
     if (!row) return { error: "这套形象不存在", code: 404 } as const;
     if (!isPortraitRatio({ width: row.width, height: row.height })) {
       return { error: "这套形象尺寸不符合 2:3，不能作为当前形象", code: 2 } as const;
     }
-    await selectPortraitTx(tx, saveId, keySet.keys, portraitId, "manual");
+    await selectPortraitTx(tx, saveId, keySet.stableKey, portraitId, "manual");
     return { ok: true } as const;
   });
 
@@ -523,7 +591,7 @@ export async function suggestPortraitSwitch(
     const rows = await tx
       .select()
       .from(portrait)
-      .where(and(eq(portrait.saveId, saveId), inArray(portrait.characterKey, keySet.keys)))
+      .where(and(eq(portrait.saveId, saveId), eq(portrait.characterId, keySet.stableKey)))
       .for("update");
 
     const mine = rows.map(toRow);
@@ -539,7 +607,7 @@ export async function suggestPortraitSwitch(
     if (!match) {
       return { switched: false as const, reason: "图库里没有符合这个情景的形象，保留当前图（不假称已换装）" };
     }
-    await selectPortraitTx(tx, saveId, keySet.keys, match.id, "ai");
+    await selectPortraitTx(tx, saveId, keySet.stableKey, match.id, "ai");
     return { switched: true as const };
   });
 

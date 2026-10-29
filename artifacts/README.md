@@ -24,6 +24,29 @@
 | `C1-mobile.png` | 手机视口，无横向滚动 |
 | `C2-mobile-panel.png` | 手机视口下的管理面板 |
 
+## `p2-restore/` —— 归档分片恢复后的页面（审阅 R17-1 修复后）
+
+由 `scripts/check-portrait-restored-page.ts` 生成，**量的是 DOM 与图片自然尺寸**，
+不是印象：
+
+```
+PASS  恢复档：人物详情里是真实 <img>（不是占位块）
+PASS  图片真的加载了（naturalWidth/Height > 0 且 complete）  — 600×900 complete=true
+PASS  图片自身就是 2:3（600×900 那一类）  — 600×900 = 0.667
+PASS  渲染比例仍是 2:3（没被拉伸）  — aspect=0.667
+PASS  alt 里带人物名与标签  — 苏婉诗的立绘（朝服·平静·常态）
+PASS  形象管理区存在
+PASS  列出两套形象  — 常服|平静|常态删除 | 朝服|平静|常态（当前）删除
+PASS  两张缩略图都加载成功  — img=2 loaded=2
+PASS  恰好一套标着「当前」  — index=1
+PASS  当前标在「朝服」那套上（与源档一致）
+10/10 通过
+```
+
+> 测试图本身是随机像素，所以截图看起来像彩色噪点——那是**图的内容**，
+> 不是占位。判断依据是 `naturalWidth/Height = 600×900` 与 `complete=true`：
+> 占位块是 `<div>`，根本没有 natural 尺寸。
+
 ## `p2-layout/` —— 立绘布局（审阅 F1 修复后）
 
 由 `scripts/check-portrait-layout.ts` 生成，**量的是数字不是印象**：

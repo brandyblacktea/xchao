@@ -49,7 +49,9 @@ export function isPortraitRatio(size: PortraitSize): boolean {
 export interface PortraitRow {
   id: string;
   saveId: string;
-  /** 人物稳定 ID（`org_ext.characters[].id`）或引擎姓名（旧档无扩展时） */
+  /** 规范化身份（唯一性以它为准）：有 org_ext 时是稳定 ID，旧档是姓名 */
+  characterId: string;
+  /** 原始写法（姓名或稳定 ID），只作追溯，不参与唯一性 */
   characterKey: string;
   /** 服装：如「朝服」「常服」「甲胄」 */
   outfit: string;

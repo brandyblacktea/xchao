@@ -113,10 +113,10 @@ export async function exportArchive(saveId: string, userId: string): Promise<Arc
     if (!bytes) continue; // 行在、字节不在：不把坏引用写进归档
     files[r.path] = bytes.toString("base64");
     portraits.push({
-      key: r.characterKey,
-      engineName: nameOf.get(r.characterKey)
-        // 旧姓名写法：键本身就是引擎姓名
-        ?? (ext && ext.characters.some((c) => c.engineName === r.characterKey) ? r.characterKey : null),
+      // 用**规范化身份**导出：导入侧按它（或 engineName）重绑，两种写法都能对上
+      key: r.characterId,
+      engineName: nameOf.get(r.characterId)
+        ?? (ext && ext.characters.some((c) => c.engineName === r.characterId) ? r.characterId : null),
       outfit: r.outfit,
       expression: r.expression,
       state: r.state,
@@ -164,11 +164,15 @@ export async function importArchiveMedia(
     }
   }
 
+  /**
+   * 归档条目 → 新档的**规范化身份**（`portrait.character_id`）。
+   *
+   * 优先按 `engineName` 重绑（跨存档稳定 ID 不同）；没有姓名可依据时才沿用同 ID；
+   * 旧档（无 org_ext）键就是姓名。绑不上返回 null，由调用方报 `unmapped`。
+   */
   const bind = (p: ArchivePortrait): string | null => {
     if (p.engineName && byName.has(p.engineName)) return byName.get(p.engineName)!;
-    // 没有引擎姓名可依据时，只有「新档恰好存在同 ID」才沿用（新档里 ID 通常不同）
     if (byId.has(p.key)) return p.key;
-    // 旧档（无 org_ext）：键就是姓名
     if (!ext && p.key) return p.key;
     return null;
   };
@@ -208,7 +212,9 @@ export async function importArchiveMedia(
       .insert(portrait)
       .values({
         saveId: newSaveId,
-        characterKey: key,
+        // 规范化身份（唯一性以它为准）；原始写法留痕
+        characterId: key,
+        characterKey: p.key,
         outfit: p.outfit,
         expression: p.expression,
         state: p.state,
@@ -234,13 +240,13 @@ export async function importArchiveMedia(
     const rows = await tx
       .select({ id: portrait.id, outfit: portrait.outfit, expression: portrait.expression, state: portrait.state })
       .from(portrait)
-      .where(and(eq(portrait.saveId, newSaveId), eq(portrait.characterKey, key)));
+      .where(and(eq(portrait.saveId, newSaveId), eq(portrait.characterId, key)));
     const hit = rows.find((r) => r.outfit === p.outfit && r.expression === p.expression && r.state === p.state);
     if (!hit) continue;
     await tx
       .update(portrait)
       .set({ selected: false })
-      .where(and(eq(portrait.saveId, newSaveId), eq(portrait.characterKey, key)));
+      .where(and(eq(portrait.saveId, newSaveId), eq(portrait.characterId, key)));
     await tx.update(portrait).set({ selected: true, source: p.source }).where(eq(portrait.id, hit.id));
   }
 
