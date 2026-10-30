@@ -35,7 +35,7 @@ export async function createSave(userId: string, input: CreateSaveInput) {
 
   try {
     // `init` 会自己写 world.json / log.md；目录是空的，正好验证「引擎造档」这条路
-    const out = await runInSave({ saveId: row.id, argv: ["init"], kind: "admin" });
+    const out = await runInSave({ saveId: row.id, userId, argv: ["init"], kind: "admin" });
     if (out.code !== 0) throw new Error(`初始化失败（退出码 ${out.code}）：${out.stdout || out.stderr}`);
 
     if (input.diff && input.diff !== "常例") {
@@ -50,7 +50,7 @@ export async function createSave(userId: string, input: CreateSaveInput) {
 }
 
 /** 规则版本 = 引擎源码的 git 提交，冻结后才知道一档是按哪版规则跑的。 */
-async function rulesVersion(): Promise<string> {
+export async function rulesVersion(): Promise<string> {
   const fromEnv = process.env.XCHAO_RULES_VERSION;
   if (fromEnv) return fromEnv;
   return "dev";
@@ -73,10 +73,29 @@ export async function exportWorldText(saveId: string): Promise<string | null> {
   return dir["world.json"]?.toString("utf8") ?? null;
 }
 
-/** 导入：world.json 的字节原样入库，不解析、不美化。 */
+/**
+ * 导入：world.json 的字节原样入库，不解析、不美化。
+ *
+ * **也认完整归档**（`format: "archive-v1"`，审阅 F3）：归档里的 `worldBytes`
+ * 同样是原始字节，所以走的是同一条「不重新序列化」的路径；额外把立绘字节与
+ * 元数据一起恢复。这样无论调用方拿的是
+ * - 旧的纯 `world.json`，还是
+ * - `export` 的默认输出（完整归档），
+ * 都不会丢图库。
+ *
+ * 归档里若有新档没有的人物，回执带 `unmapped` 列出来（不静默丢）。
+ */
 export async function importWorld(userId: string, name: string, worldBytes: Buffer) {
   // 先确认是合法 JSON，免得把半截文件写进库；但**存的是原始字节**
-  const parsed = JSON.parse(worldBytes.toString("utf8")) as Record<string, unknown>;
+  const raw = JSON.parse(worldBytes.toString("utf8")) as Record<string, unknown>;
+
+  // 完整归档：取出 world 的原始字节与立绘部分，走归档那条路
+  if (raw["format"] === "archive-v1" && typeof raw["worldBytes"] === "string") {
+    const { importArchive } = await import("@/lib/portrait/archive");
+    return importArchive(userId, name, worldBytes, rulesVersion);
+  }
+
+  const parsed = raw;
   if (typeof parsed.turn !== "number") throw new Error("world.json 缺少 turn 字段，不像是存档");
 
   const db = getDb();
@@ -95,5 +114,5 @@ export async function importWorld(userId: string, name: string, worldBytes: Buff
       .where(eq(save.id, row.id));
   });
 
-  return { id: row.id, name, turn: parsed.turn as number };
+  return { id: row.id, name, turn: parsed.turn as number, portraits: 0, unmapped: [] };
 }

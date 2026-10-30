@@ -2,6 +2,9 @@
 
 import { useCallback, useMemo, useState } from "react";
 
+import { interpretApplyReceipt, type ApplyReceipt } from "@/lib/org/changes/receipt-view";
+import { ReceiptBlock } from "@/lib/org/changes/receipt-block";
+
 /**
  * 组织管理面板（P1b-2 工单 §9）。
  *
@@ -64,7 +67,7 @@ type Op =
   | { op: "set-authority"; field: string; value: string | string[] | number };
 
 /** 方案状态：只在前端区分，最终以服务端核对结果为准。 */
-type Phase = "idle" | "previewing" | "ready" | "blocked" | "applying" | "applied" | "rejected" | "error";
+type Phase = "idle" | "previewing" | "ready" | "blocked" | "applying" | "applied" | "rejected" | "voided" | "error";
 
 interface PreviewData {
   enabled: boolean;
@@ -92,6 +95,7 @@ const STATE_STYLE: Record<Phase, string> = {
   applying: "text-[var(--color-ink-soft)]",
   applied: "text-[var(--color-gold)]",
   rejected: "text-[var(--color-cinnabar)]",
+  voided: "text-[var(--color-cinnabar)]",
   error: "text-[var(--color-cinnabar)]",
 };
 
@@ -103,6 +107,7 @@ const PHASE_LABEL: Record<Phase, string> = {
   applying: "执行中…",
   applied: "已生效",
   rejected: "判定封驳（后果已入账）",
+  voided: "回执已失效（历史记录）",
   error: "请求失败",
 };
 
@@ -118,6 +123,9 @@ export function OrgPanel(props: OrgPanelProps) {
     applied?: boolean;
     verdict?: { 结果: string } | null;
     notes?: string[];
+    replayed?: boolean;
+    voided?: boolean;
+    voidedReason?: string;
     handover?: { leaving: { engineName: string }[]; handoverTo: string | null; movedTasks: string[]; vacatedTasks?: string[]; tasks?: { id: string; title: string }[] };
   } | null>(null);
 
@@ -175,21 +183,24 @@ export function OrgPanel(props: OrgPanelProps) {
           expectedOrgRevision: orgRevision,
         }),
       });
-      const body = (await res.json()) as {
-        ok: boolean;
-        data?: { applied?: boolean; verdict?: { 结果: string } | null; notes?: string[]; version?: number; orgRevision?: number; handover?: PreviewData["handover"]; replayed?: boolean };
-        error?: string;
-      };
-      if (!body.ok || !body.data) {
-        // 版本冲突要显式提示重新核对（工单 §8）
-        setPhase(res.status === 409 ? "blocked" : "error");
-        setMessage(body.error ?? "执行失败");
+      const body = (await res.json()) as ApplyReceipt;
+      // 回执的解释只在一处（`receipt-view.ts`）：服务端早已返回 `voided`，
+      // 原实现不读它，于是撤销之后照样显示「已生效」并把方案清空（复验 B2）。
+      const view = interpretApplyReceipt(body, res.status);
+      setResult((body.data ?? null) as never);
+      setMessage(view.reason);
+      setPhase(view.phase);
+
+      if (typeof view.saveVersion === "number") setSaveVersion(view.saveVersion);
+      if (typeof view.orgRevision === "number") setOrgRevision(view.orgRevision);
+
+      if (view.keepPlan) {
+        // 失效/失败：方案留着、核对结果作废——必须先按最新版本重新核对，
+        // **不自动换键重投已撤销的动作**（那等于绕过「撤销」这个明确动作）。
+        setPreview(null);
+        setIdemKey(newKey());
         return;
       }
-      setResult(body.data as never);
-      setPhase(body.data.applied === false ? "rejected" : "applied");
-      if (typeof body.data.version === "number") setSaveVersion(body.data.version);
-      if (typeof body.data.orgRevision === "number") setOrgRevision(body.data.orgRevision);
       setOps([]);
       setPreview(null);
       // 下一次操作换新键：同一键只对应一次动作
@@ -265,7 +276,17 @@ export function OrgPanel(props: OrgPanelProps) {
           </div>
         )}
         <BlockerList blockers={preview?.blockers ?? []} />
-        {result?.kind === "enable" && <p className="mt-2 text-sm text-[var(--color-gold)]">已启用。刷新后可在此页管理任职与职权。</p>}
+        {result?.kind === "enable" && (
+          result.voided
+            ? (
+              <p className="mt-2 text-sm text-[var(--color-cinnabar)]">
+                启用回执已失效：这次启用已被撤销，当前仍未启用。
+                {result.voidedReason ? `（${result.voidedReason}）` : ""}
+                按最新版本重新核对后可再次提交。
+              </p>
+            )
+            : <p className="mt-2 text-sm text-[var(--color-gold)]">已启用。刷新后可在此页管理任职与职权。</p>
+        )}
       </section>
     );
   }
@@ -370,29 +391,7 @@ export function OrgPanel(props: OrgPanelProps) {
 
       <BlockerList blockers={preview?.blockers ?? []} />
 
-      {result && (
-        <div className="mt-3 border border-[var(--color-gold)]/40 p-3 text-sm">
-          <p>
-            {result.applied === false
-              ? `判定「${result.verdict?.结果 ?? ""}」封驳：本职未行，党争与人物影响已入账。`
-              : `已生效${result.verdict ? `（判定「${result.verdict.结果}」）` : ""}。`}
-          </p>
-          {result.handover && result.handover.movedTasks.length > 0 && (
-            <p className="text-xs">在办已转给 {result.handover.handoverTo}：{result.handover.movedTasks.join("、")}</p>
-          )}
-          {result.handover && (result.handover.vacatedTasks?.length ?? 0) > 0 && (
-            <p className="text-xs">
-              无人接的在办已挂待圣裁：{result.handover.vacatedTasks!.join("、")}（可在起居注与待圣裁里看到）
-            </p>
-          )}
-          {result.notes && result.notes.length > 0 && (
-            <ul className="mt-1 list-disc pl-5 text-xs text-[var(--color-ink-soft)]">
-              {result.notes.map((n) => <li key={n}>{n}</li>)}
-            </ul>
-          )}
-          <p className="mt-1 text-xs text-[var(--color-ink-soft)]">刷新页面可看到最新任职与权限。</p>
-        </div>
-      )}
+      {result && <ReceiptBlock result={result} />}
     </section>
   );
 }

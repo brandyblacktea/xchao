@@ -30,6 +30,7 @@ import gzip
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,20 @@ ENGINE = os.path.join(APP_DIR, "sim.py")
 DEFAULT_TIMEOUT = 60.0
 MAX_TIMEOUT = 300.0
 
+# 子进程环境白名单（复验 B5 第 3 条）。与 `src/engine-client/child-env.ts` 同口径：
+# 只放「不给它 Python 就起不来」的项，其余一律不传。
+PASSTHROUGH_ENV = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL",
+    "TMPDIR", "TEMP", "TMP",
+    "LANG", "TZ", "TZDIR", "LOCPATH",
+    "VIRTUAL_ENV", "CONDA_PREFIX",
+    "PYTHON_BIN", "PYTHONHOME", "PYTHONEXECUTABLE", "PYTHONUSERBASE",
+})
+PROXY_ENV = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+})
+
 
 def _python_path() -> str:
     """把当前解释器的 sys.path 传给子进程。
@@ -63,17 +78,39 @@ def _python_path() -> str:
 
 
 def _engine_env() -> dict:
-    """引擎的运行环境：与本地直接跑 Python 时保持一致，才能逐字节对拍。"""
-    env = dict(os.environ)
-    env["PYTHONHASHSEED"] = "0"  # 哈希随机化会让 set 遍历次序漂移，对拍会假失败
-    env["TZ"] = "Asia/Shanghai"  # 备份文件名、叫醒计数都看本地时间；与线上一致
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"  # 函数目录只读，别试图写 __pycache__
-    env["PYTHONPATH"] = _python_path()
-    for key in ("DATABASE_URL", "DATABASE_URL_UNPOOLED", "APP_SECRET", "APP_PASSWORD",
-                "ENGINE_TOKEN", "CRON_SECRET"):
-        env.pop(key, None)  # 引擎不需要、也不该看见任何凭据（含本函数自己的 token）
-    return env
+    """引擎的运行环境：只放运行必需项（**白名单**，不是黑名单）。
+
+    原先是 `dict(os.environ)` 再 `pop` 六个凭据。删不完：玩家模型 Key、其它
+    `*_TOKEN`/`*_SECRET`/`*_PASSWORD` 都还在，而且新加一个凭证就要改一遍这里。
+    复验 B5 第 3 条要求「各本地/HTTP 子进程只继承所需环境」，所以改成按名放行。
+
+    保留哪些、为什么，见 `src/engine-client/child-env.ts` 的同名表（两份实现
+    必须同口径：一处放宽、另一处收紧，就会出现「本地干净、线上泄漏」）。
+    """
+    out = {}
+    for key in (PASSTHROUGH_ENV | set(k for k in os.environ if k.startswith(("LC_", "PYTHON")))):
+        value = os.environ.get(key)
+        if value is not None:
+            out[key] = value
+    for key in PROXY_ENV:
+        value = os.environ.get(key)
+        if value is not None:
+            out[key] = _strip_proxy_password(value)
+    out["PYTHONHASHSEED"] = "0"  # 哈希随机化会让 set 遍历次序漂移，对拍会假失败
+    out["TZ"] = "Asia/Shanghai"  # 备份文件名、叫醒计数都看本地时间；与线上一致
+    out["PYTHONIOENCODING"] = "utf-8"
+    out["PYTHONDONTWRITEBYTECODE"] = "1"  # 函数目录只读，别试图写 __pycache__
+    # 依赖加载必须能看见 _vendor：这是唯一需要从运行时现算的一项
+    out["PYTHONPATH"] = _python_path()
+    return out
+
+
+def _strip_proxy_password(value: str) -> str:
+    """代理 URL 里的口令抹掉，其它原样保留（与 TS 侧 `stripProxyPassword` 同口径）。"""
+    m = re.match(r"^([a-z+]+://)([^:/@]+):([^@]*)@(.*)$", value, re.I)
+    if m:
+        return "%s%s:***@%s" % (m.group(1), m.group(2), m.group(4))
+    return value
 
 
 def text_op(payload: dict) -> dict:

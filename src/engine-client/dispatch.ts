@@ -31,6 +31,14 @@ import { extractEvents, routeOf } from "@/lib/org/engine-events";
 import { deliverEvent, type DeliveryRecord, type EngineEvent } from "@/lib/org/deliver";
 import { appendInbox } from "@/lib/org/inbox";
 import { orgAnchor } from "@/lib/org/changes/anchor";
+import { buildReceipt, worldDigest } from "@/lib/org/changes/receipt";
+import {
+  changedBackupPaths,
+  deleteBackupLinks,
+  recordAction,
+  recordBackupLinks,
+  removedBackupPaths,
+} from "@/lib/org/changes/undo-ledger";
 import { eventOwner, redeliverEngineEvents } from "@/lib/org/redeliver";
 import { readOrgExt } from "@/lib/org/schema";
 import type { OrgExt } from "@/lib/org/schema";
@@ -47,6 +55,8 @@ export interface DispatchOptions {
   expectedVersion?: number;
   /** 所属用户；给了就与 saveId 一起过滤（写接口必须带）。 */
   userId?: string;
+  /** 触发它的幂等键（作用域化后），只记进台账便于把回执对上；不参与业务判断。 */
+  idempotencyKey?: string | null;
   timeout?: number;
 }
 
@@ -72,6 +82,17 @@ export interface DispatchResult {
    * 撤销后回放时用它判断「当时的组织状态是否还在」，不靠 save.version。
    */
   org_anchor?: { orgRevision: number | null; digest: string };
+  /**
+   * 世界状态证据（复验 B3）：派单**不改 org_ext**，所以撤销之后组织摘要一字不变，
+   * 单靠 `org_anchor` 判断不出「这次派单已撤回」。回执改记动作前后的 world 摘要
+   * 与回合，见 `src/lib/org/changes/receipt.ts`。
+   */
+  receipt?: import("@/lib/org/changes/receipt").ActionReceipt;
+  /**
+   * 这次派单落库后的存档版本。回放时按它去台账里查「这一笔是否已被撤销」——
+   * 这是审阅 A-1 要求的**持久关联**，不再靠当前世界摘要猜。
+   */
+  ledgerVersion?: number;
 }
 
 const PERSIST_CODES = new Set([0, 5]);
@@ -103,8 +124,12 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     const payload = dirToPayload(trimForTransport(before));
 
     const beforeWorld = before["world.json"]
-      ? JSON.parse(before["world.json"].toString("utf8")) as { org_ext?: unknown }
+      ? JSON.parse(before["world.json"].toString("utf8")) as { org_ext?: unknown; turn?: number }
       : {};
+    /** 派单前的世界：回执证据要在写入任何东西之前取（复验 B3） */
+    const worldBefore = before["world.json"]
+      ? JSON.parse(before["world.json"].toString("utf8")) as Record<string, any>
+      : null;
     const argv =
       opts.mode === "event"
         ? ["event", ...(opts.seed !== undefined ? ["--seed", String(opts.seed)] : [])]
@@ -188,6 +213,25 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       .set({ version: sql`${save.version} + 1`, lastKind: opts.mode === "tick" ? "tick" : "admin", updatedAt: sql`now()` })
       .where(owner);
 
+    // 操作台账（审阅 A-1/A-2）：派单也要能被撤销持久识别。
+    // 派单**不改 org_ext**，所以只能靠「这一次落库被撤」来判定，不能靠组织摘要。
+    const createdBackups = changedBackupPaths(before, dir);
+    const removedBackups = removedBackupPaths(before, dir);
+    const actionKind = opts.mode === "tick" ? "tick" : "dispatch";
+    await recordAction(tx, row.userId, {
+      saveId: opts.saveId,
+      versionAfter: row.version + 1,
+      actionKind,
+      idempotencyKey: opts.idempotencyKey ?? null,
+      preDigest: worldDigest(worldBefore),
+      postDigest: worldDigest(world),
+      turnBefore: Number(worldBefore?.["turn"] ?? 0),
+      turnAfter: Number(world["turn"] ?? 0),
+      backupPaths: createdBackups,
+    });
+    await recordBackupLinks(tx, row.userId, opts.saveId, row.version + 1, createdBackups, actionKind);
+    await deleteBackupLinks(tx, opts.saveId, removedBackups);
+
     return {
       code: result.code,
       stdout: result.stdout,
@@ -203,6 +247,15 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       orgRevision: ext?.revision ?? null,
       /** R4：撤销后回放要能判断「当时的组织状态是否还在」 */
       org_anchor: orgAnchor(world),
+      /** 复验 B3：派单不改 org_ext，必须用世界状态证据判断它是否已被撤销 */
+      receipt: buildReceipt({
+        worldBefore,
+        worldAfter: world,
+        turnBefore: Number(worldBefore?.["turn"] ?? 0),
+        turnAfter: Number(world["turn"] ?? 0),
+      }),
+      /** 台账主键里的版本号（审阅 A-1） */
+      ledgerVersion: row.version + 1,
     };
 }
 

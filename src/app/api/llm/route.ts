@@ -30,6 +30,20 @@ function secret(): string {
   return process.env.APP_SECRET ?? "";
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 从 Drizzle / PG 异常链中提取 SQLSTATE 错误码（如唯一约束冲突 23505）。 */
+function pgErrorCode(err: unknown): string | undefined {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 5 && cur && typeof cur === "object"; depth += 1) {
+    if ("code" in cur && typeof (cur as { code?: unknown }).code === "string") {
+      return (cur as { code: string }).code;
+    }
+    cur = "cause" in cur ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  return undefined;
+}
+
 export async function GET() {
   const auth = await apiUser();
   if ("response" in auth) return auth.response;
@@ -95,26 +109,44 @@ export async function POST(request: Request) {
         if (!/^https?:\/\//.test(baseUrl)) return fail(2, "base_url 要以 http(s):// 开头", 400);
 
         // 品牌标识（SPEC §5.7：品牌与协议分开记）。空串视为自定义，存 null。
+        const hasPreset = body.preset !== undefined;
         const preset = typeof body.preset === "string" && body.preset.trim() ? body.preset.trim() : null;
         if (preset && !presetByKey(preset)) return fail(2, `不认识的供应商预设：${preset}`, 400);
 
         const key = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-        const patch: Record<string, unknown> = { name, baseUrl, kind: "openai-compatible", preset };
+        const patch: Record<string, unknown> = { name, baseUrl, kind: "openai-compatible" };
+        if (hasPreset || !body.id) {
+          patch.preset = preset;
+        }
         if (key) {
           // 只有真正填了新 key 才覆盖；留空表示"不改"
           patch.apiKeyEncrypted = encryptKey(key, secret());
         }
         if (body.enabled !== undefined) patch.enabled = Boolean(body.enabled);
 
-        if (body.id) {
-          await db.update(providerTable).set(patch).where(eq(providerTable.id, String(body.id)));
-          return ok({ id: body.id });
+        try {
+          if (body.id !== undefined && body.id !== null && String(body.id) !== "") {
+            const id = String(body.id).trim();
+            if (!UUID_RE.test(id)) return fail(2, "服务商不存在", 404);
+            const [updated] = await db
+              .update(providerTable)
+              .set(patch)
+              .where(eq(providerTable.id, id))
+              .returning();
+            if (!updated) return fail(2, "服务商不存在", 404);
+            return ok({ id: updated.id });
+          }
+          const [row] = await db
+            .insert(providerTable)
+            .values({ ...(patch as any), apiKeyEncrypted: (patch.apiKeyEncrypted as string) ?? null })
+            .returning();
+          return ok({ id: row!.id });
+        } catch (err) {
+          if (pgErrorCode(err) === "23505") {
+            return fail(2, `已有同名服务商「${name}」`, 409);
+          }
+          throw err;
         }
-        const [row] = await db
-          .insert(providerTable)
-          .values({ ...(patch as any), apiKeyEncrypted: (patch.apiKeyEncrypted as string) ?? null })
-          .returning();
-        return ok({ id: row!.id });
       }
 
       case "probe": {
@@ -187,8 +219,14 @@ export async function POST(request: Request) {
       }
 
       case "delete_provider": {
-        await db.delete(providerTable).where(eq(providerTable.id, String(body.id)));
-        return ok({ deleted: body.id });
+        const id = String(body.id ?? "").trim();
+        if (!id || !UUID_RE.test(id)) return fail(2, "服务商不存在", 404);
+        const [deleted] = await db
+          .delete(providerTable)
+          .where(eq(providerTable.id, id))
+          .returning();
+        if (!deleted) return fail(2, "服务商不存在", 404);
+        return ok({ deleted: deleted.id });
       }
 
       case "delete_model": {
