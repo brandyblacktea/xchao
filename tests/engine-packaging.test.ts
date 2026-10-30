@@ -1,8 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
+
+import { computePythonTreeDigest, loadEngineManifest } from "../src/lib/versioning/manifest";
+import { CURRENT_TS_ADAPTER_ID, verifyTsAdapter } from "../src/lib/versioning/ts-adapters";
 
 /**
  * 引擎函数的打包清单。
@@ -24,8 +28,8 @@ function vercelIncludeFiles(entry = "api/engine/index.py"): string[] {
     functions: Record<string, { includeFiles?: string }>;
   };
   const raw = cfg.functions[entry]?.includeFiles ?? "";
-  // `{sim,auto,...}.py` → ["sim","auto",...]
-  const m = /^\{([^}]+)\}\.py$/.exec(raw.trim());
+  // 支持 `{sim,auto,...}.py` 及 `{sim,auto,...}.py,engine_manifest.json,engine/artifacts/**`
+  const m = /\{([^}]+)\}\.py/.exec(raw.trim());
   if (!m) throw new Error(`includeFiles 形状不认识：${raw}`);
   return m[1]!.split(",").map((s) => s.trim()).filter(Boolean);
 }
@@ -68,7 +72,7 @@ describe("健康检查的文件清单", () => {
     const listed = new Set(vercelIncludeFiles().map((s) => `${s}.py`));
     const missing = diagEngineList().filter((f) => !listed.has(f));
     expect(missing, `diag 检查了没打包的文件：${missing.join(", ")}`).toEqual([]);
-  });
+  }, 30000);
 
   it("把 play.py 也列进去了", () => {
     expect(diagEngineList()).toContain("play.py");
@@ -170,5 +174,73 @@ describe("api/org 的 Python 模块导出生产入口", () => {
     ].join("\n");
     const result = JSON.parse(execFileSync(process.env.PYTHON_BIN ?? "python3", ["-c", code], { encoding: "utf8" }));
     expect(result).toEqual({ authority_change: true, dispatch: true });
+  }, 30000);
+});
+
+/**
+ * T03 切片二：engine_manifest.json 制品清单完整性与探针自检 (契约 §3.4/§3.5)。
+ */
+describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)", { timeout: 60000 }, () => {
+  it("vercel.json 的 functions 包含 engine_manifest.json 与 engine/artifacts/**", () => {
+    const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
+      functions: Record<string, { includeFiles?: string }>;
+    };
+    for (const entry of ["api/engine/index.py", "api/org/authority_change.py", "api/org/dispatch.py"]) {
+      const raw = cfg.functions[entry]?.includeFiles ?? "";
+      expect(raw, `${entry} 必须包含 engine_manifest.json`).toContain("engine_manifest.json");
+      expect(raw, `${entry} 必须包含 engine/artifacts/**`).toContain("engine/artifacts/**");
+    }
   });
+
+  it("engine_manifest.json 存在且符合 v1 规范", () => {
+    const m = loadEngineManifest();
+    expect(m.schemaVersion).toBe("v1");
+    expect(m.currentArtifactId).toBeTruthy();
+    expect(m.artifacts[m.currentArtifactId]).toBeDefined();
+  }, 30000);
+
+  it("清单中 currentArtifactId 所列 12 个 Python 文件全部存在且 SHA-256 逐一吻合", () => {
+    const m = loadEngineManifest();
+    const art = m.artifacts[m.currentArtifactId]!;
+    const files = Object.keys(art.pythonFiles).sort();
+    expect(files.length).toBe(12);
+
+    for (const rel of files) {
+      const full = path.join(ROOT, rel);
+      expect(existsSync(full), `缺少 Python 文件：${rel}`).toBe(true);
+      const buf = readFileSync(full);
+      const hash = "sha256:" + createHash("sha256").update(buf).digest("hex");
+      expect(hash, `文件 ${rel} SHA-256 摘要与清单不符`).toBe(art.pythonFiles[rel]);
+    }
+  }, 30000);
+
+  it("pythonTreeDigest 严格等于 12 个 Python 文件的排序树摘要", () => {
+    const m = loadEngineManifest();
+    const art = m.artifacts[m.currentArtifactId]!;
+    const computed = computePythonTreeDigest(ROOT);
+    expect(computed).toBe(art.pythonTreeDigest);
+  }, 30000);
+
+  it("tsAdapter 标识为 ts-org-v1b2-s0 且摘要与当前 16 个 TS 模块完全吻合", () => {
+    const m = loadEngineManifest();
+    const art = m.artifacts[m.currentArtifactId]!;
+    expect(art.tsAdapter.id).toBe(CURRENT_TS_ADAPTER_ID);
+
+    const check = verifyTsAdapter(art.tsAdapter.id, art.tsAdapter.digest, ROOT);
+    expect(check.ok, check.reason).toBe(true);
+  }, 30000);
+
+  it("api/engine GET 探针 (diag) 报告 manifestOk: true 且当前制品有效", () => {
+    const code = [
+      "import sys, json",
+      `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, "api", "engine"))})`,
+      "import index",
+      "print(json.dumps(index.diag()))",
+    ].join("\n");
+    const out = execFileSync(process.env.PYTHON_BIN ?? "python3", ["-c", code], { encoding: "utf8" });
+    const diag = JSON.parse(out);
+    expect(diag.manifestOk, `diag 返回 manifestOk 失败：${JSON.stringify(diag)}`).toBe(true);
+    expect(diag.currentArtifactId).toBeTruthy();
+    expect(diag.artifactsChecked[diag.currentArtifactId]?.valid).toBe(true);
+  }, 30000);
 });

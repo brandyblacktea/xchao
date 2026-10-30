@@ -47,6 +47,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -666,13 +667,41 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801   Vercel 认这个类名
         except Exception as exc:  # noqa: BLE001
             self._send(400, {"error": "请求不是合法 JSON：%r" % (exc,)})
             return
+
+        artifact_id = payload.get("artifactId")
+        if artifact_id:
+            try:
+                import manifest as engine_manifest  # noqa: PLC0415
+                art, artifact_dir = engine_manifest.resolve_artifact_dir(artifact_id, _APP)
+                if artifact_dir != _APP:
+                    target_script = os.path.join(artifact_dir, "api", "org", "authority_change.py")
+                    proc = subprocess.run(
+                        [sys.executable, target_script],
+                        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        capture_output=True,
+                        env=engine_manifest.build_engine_env(artifact_dir),
+                        cwd=artifact_dir,
+                        timeout=60,
+                    )
+                    res = json.loads(proc.stdout.decode("utf-8", "replace"))
+                    self._send(200, {"ok": True, **res})
+                    return
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"error": "跨制品子进程分派失败：%r" % (exc,)})
+                return
+
         self._send(200, {"ok": True, **op(payload)})
 
 
 if __name__ == "__main__":
-    # 本地起一个同款服务（只在开发/测试时用；线上走 Vercel 的 handler）
-    from http.server import ThreadingHTTPServer
+    # 支持 stdin 直接管道调用与 HTTP 服务双模式
+    import select
 
-    port = int(os.environ.get("ORG_HTTP_PORT", "8788"))
-    print("authority_change listening on http://127.0.0.1:%d" % port, flush=True)
-    ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
+    if not sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0]:
+        print(json.dumps(op(json.loads(sys.stdin.read())), ensure_ascii=False))
+    else:
+        from http.server import ThreadingHTTPServer
+
+        port = int(os.environ.get("ORG_HTTP_PORT", "8788"))
+        print("authority_change listening on http://127.0.0.1:%d" % port, flush=True)
+        ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()

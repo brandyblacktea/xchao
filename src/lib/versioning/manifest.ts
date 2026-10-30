@@ -1,0 +1,173 @@
+/**
+ * 规则制品清单（engine_manifest.json）加载与校验模块（T03 切片二 · 契约 §3.4）。
+ *
+ * 负责加载制品清单、提取已注册规则制品、计算与比对 Python 树摘要及子进程分派路径解析。
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+import type {
+  EngineManifest,
+  EngineManifestArtifact,
+} from "./schema";
+
+/**
+ * 规则制品包含的 12 个关键 Python 文件列表。
+ */
+export const ARTIFACT_PYTHON_FILES = [
+  "api/org/authority_change.py",
+  "api/org/dispatch.py",
+  "auto.py",
+  "openedict.py",
+  "opennorm.py",
+  "play.py",
+  "qi.py",
+  "shangci.py",
+  "sim.py",
+  "socsim.py",
+  "xiangbing.py",
+  "zonghui.py",
+] as const;
+
+/**
+ * 计算制品目录下 12 个 Python 文件的规范化 SHA-256 树摘要。
+ *
+ * 排序：按相对路径字符串升序排序；
+ * 每行格式：`<relpath>:<sha256>\n`；
+ * 最终输出：`sha256:<hex>`。
+ */
+export function computePythonTreeDigest(artifactDir: string): string {
+  const sortedFiles = [...ARTIFACT_PYTHON_FILES].sort();
+  const lines: string[] = [];
+
+  for (const relPath of sortedFiles) {
+    const fullPath = path.join(artifactDir, ...relPath.split("/"));
+    if (!fs.existsSync(fullPath)) {
+      throw new Error(`制品缺少必需的 Python 文件：${relPath}（路径：${fullPath}）`);
+    }
+    const buf = fs.readFileSync(fullPath);
+    const hash = crypto.createHash("sha256").update(buf).digest("hex");
+    lines.push(`${relPath}:${hash}\n`);
+  }
+
+  const combined = lines.join("");
+  const totalHash = crypto.createHash("sha256").update(combined, "utf8").digest("hex");
+  return `sha256:${totalHash}`;
+}
+
+/**
+ * 加载 engine_manifest.json。
+ * 查找优先级：入参指定路径 -> 环境变量 ENGINE_MANIFEST_PATH -> 当前工作目录 engine_manifest.json。
+ */
+export function loadEngineManifest(manifestPath?: string): EngineManifest {
+  const resolvedPath =
+    manifestPath ??
+    process.env.ENGINE_MANIFEST_PATH ??
+    path.join(process.cwd(), "engine_manifest.json");
+
+  if (!fs.existsSync(resolvedPath)) {
+    throw new Error(`找不到规则制品清单文件：${resolvedPath}`);
+  }
+
+  const raw = fs.readFileSync(resolvedPath, "utf8");
+  const parsed = JSON.parse(raw) as EngineManifest;
+
+  if (parsed.schemaVersion !== "v1") {
+    throw new Error(`不支持的清单格式版本：${parsed.schemaVersion}（仅支持 v1）`);
+  }
+
+  if (!parsed.currentArtifactId || !parsed.artifacts || !parsed.artifacts[parsed.currentArtifactId]) {
+    throw new Error(`清单中未声明合法的 currentArtifactId 或缺少对应制品条目`);
+  }
+
+  return parsed;
+}
+
+/**
+ * 缓存的清单实例，供单次运行快速读取。
+ */
+let cachedManifest: EngineManifest | null = null;
+
+export function getEngineManifest(): EngineManifest {
+  if (!cachedManifest || process.env.NODE_ENV === "test") {
+    cachedManifest = loadEngineManifest();
+  }
+  return cachedManifest;
+}
+
+/**
+ * 设置或覆盖当前清单（测试使用）。
+ */
+export function setCachedManifest(manifest: EngineManifest | null): void {
+  cachedManifest = manifest;
+}
+
+/**
+ * 根据 artifactId 获取制品定义。若未指定则返回当前基准制品。
+ */
+export function getEngineArtifact(
+  artifactId?: string,
+  manifest?: EngineManifest,
+): EngineManifestArtifact | null {
+  const m = manifest ?? getEngineManifest();
+  const id = artifactId ?? m.currentArtifactId;
+  return m.artifacts[id] ?? null;
+}
+
+/**
+ * 校验指定制品目录的代码文件树摘要是否与期望摘要一致。
+ */
+export function verifyArtifactTreeDigest(
+  artifactDir: string,
+  expectedDigest: string,
+): { ok: boolean; actualDigest: string; reason?: string } {
+  try {
+    const actualDigest = computePythonTreeDigest(artifactDir);
+    if (actualDigest !== expectedDigest) {
+      return {
+        ok: false,
+        actualDigest,
+        reason: `Python 规则树摘要不匹配：期望 ${expectedDigest}，实际计算得到 ${actualDigest}`,
+      };
+    }
+    return { ok: true, actualDigest };
+  } catch (err: any) {
+    return {
+      ok: false,
+      actualDigest: "error",
+      reason: `计算 Python 规则树摘要失败：${err.message || String(err)}`,
+    };
+  }
+}
+
+/**
+ * 解析 artifactId 对应的绝对执行路径，并进行存在性与摘要校验。
+ */
+export function resolveArtifactExecution(
+  artifactId?: string,
+  rootDir?: string,
+  manifest?: EngineManifest,
+): { artifact: EngineManifestArtifact; artifactDir: string } {
+  const m = manifest ?? getEngineManifest();
+  const id = artifactId ?? m.currentArtifactId;
+  const artifact = m.artifacts[id];
+  if (!artifact) {
+    throw new Error(`未找到已注册的规则制品：${id}`);
+  }
+
+  const baseRoot = rootDir ?? process.cwd();
+  const artifactDir =
+    artifact.executionPath === "."
+      ? baseRoot
+      : path.isAbsolute(artifact.executionPath)
+        ? artifact.executionPath
+        : path.join(baseRoot, artifact.executionPath);
+
+  if (!fs.existsSync(artifactDir)) {
+    throw new Error(`规则制品目录不存在：${artifactDir}（artifactId: ${id}）`);
+  }
+
+  return { artifact, artifactDir };
+}

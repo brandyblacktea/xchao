@@ -41,6 +41,7 @@ from http.server import BaseHTTPRequestHandler
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import store  # noqa: E402  同目录模块
+import manifest as engine_manifest  # noqa: E402  制品清单模块
 
 # /var/task/api/engine/index.py → /var/task（引擎源码所在，部署根）
 APP_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -48,69 +49,10 @@ ENGINE = os.path.join(APP_DIR, "sim.py")
 DEFAULT_TIMEOUT = 60.0
 MAX_TIMEOUT = 300.0
 
-# 子进程环境白名单（复验 B5 第 3 条）。与 `src/engine-client/child-env.ts` 同口径：
-# 只放「不给它 Python 就起不来」的项，其余一律不传。
-PASSTHROUGH_ENV = frozenset({
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL",
-    "TMPDIR", "TEMP", "TMP",
-    "LANG", "TZ", "TZDIR", "LOCPATH",
-    "VIRTUAL_ENV", "CONDA_PREFIX",
-    "PYTHON_BIN", "PYTHONHOME", "PYTHONEXECUTABLE", "PYTHONUSERBASE",
-})
-PROXY_ENV = frozenset({
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-})
+def _engine_env(artifact_dir: str | None = None) -> dict:
+    """引擎的运行环境：白名单按名放行，并确保目标制品目录置于 PYTHONPATH 首位。"""
+    return engine_manifest.build_engine_env(artifact_dir)
 
-
-def _python_path() -> str:
-    """把当前解释器的 sys.path 传给子进程。
-
-    Vercel 的 Python 运行时把依赖装在 `/var/task/_vendor` 并只在**函数进程**里
-    往 `sys.path` 塞这一条（不是 PYTHONPATH），所以 `subprocess` 起的子进程看不到
-    numpy——`abm on` 会直接 ModuleNotFoundError。这里显式继承一遍。
-    """
-    parts = [p for p in sys.path if p and p != "." and os.path.isdir(p)]
-    inherited = os.environ.get("PYTHONPATH", "")
-    if inherited:
-        parts.extend(x for x in inherited.split(os.pathsep) if x)
-    return os.pathsep.join(dict.fromkeys(parts))
-
-
-def _engine_env() -> dict:
-    """引擎的运行环境：只放运行必需项（**白名单**，不是黑名单）。
-
-    原先是 `dict(os.environ)` 再 `pop` 六个凭据。删不完：玩家模型 Key、其它
-    `*_TOKEN`/`*_SECRET`/`*_PASSWORD` 都还在，而且新加一个凭证就要改一遍这里。
-    复验 B5 第 3 条要求「各本地/HTTP 子进程只继承所需环境」，所以改成按名放行。
-
-    保留哪些、为什么，见 `src/engine-client/child-env.ts` 的同名表（两份实现
-    必须同口径：一处放宽、另一处收紧，就会出现「本地干净、线上泄漏」）。
-    """
-    out = {}
-    for key in (PASSTHROUGH_ENV | set(k for k in os.environ if k.startswith(("LC_", "PYTHON")))):
-        value = os.environ.get(key)
-        if value is not None:
-            out[key] = value
-    for key in PROXY_ENV:
-        value = os.environ.get(key)
-        if value is not None:
-            out[key] = _strip_proxy_password(value)
-    out["PYTHONHASHSEED"] = "0"  # 哈希随机化会让 set 遍历次序漂移，对拍会假失败
-    out["TZ"] = "Asia/Shanghai"  # 备份文件名、叫醒计数都看本地时间；与线上一致
-    out["PYTHONIOENCODING"] = "utf-8"
-    out["PYTHONDONTWRITEBYTECODE"] = "1"  # 函数目录只读，别试图写 __pycache__
-    # 依赖加载必须能看见 _vendor：这是唯一需要从运行时现算的一项
-    out["PYTHONPATH"] = _python_path()
-    return out
-
-
-def _strip_proxy_password(value: str) -> str:
-    """代理 URL 里的口令抹掉，其它原样保留（与 TS 侧 `stripProxyPassword` 同口径）。"""
-    m = re.match(r"^([a-z+]+://)([^:/@]+):([^@]*)@(.*)$", value, re.I)
-    if m:
-        return "%s%s:***@%s" % (m.group(1), m.group(2), m.group(4))
-    return value
 
 
 def text_op(payload: dict) -> dict:
@@ -364,12 +306,50 @@ def open_op(payload: dict) -> dict:
 
 def run(payload: dict) -> dict:
     """跑一次引擎：目录进 → CLI → 目录出。纯函数，不碰网络与数据库。"""
-    if payload.get("text_op"):
-        return text_op(payload)
-    if payload.get("meta_op"):
-        return meta_op(payload)
-    if payload.get("open_op"):
-        return open_op(payload)
+    artifact_id = payload.get("artifactId")
+    try:
+        art, artifact_dir = engine_manifest.resolve_artifact_dir(artifact_id, APP_DIR)
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stdout": "", "stderr": "解析规则制品失败：%s" % (exc,), "files": None, "ms": 0}
+
+    expected_digest = payload.get("pythonTreeDigest")
+    if expected_digest:
+        art_tree = art.get("pythonTreeDigest", "")
+        if expected_digest != art_tree:
+            return {
+                "code": 1,
+                "stdout": "",
+                "stderr": "pythonTreeDigest 不匹配：期望 %s，制品清单为 %s" % (expected_digest, art_tree),
+                "files": None,
+                "ms": 0,
+            }
+
+    started = time.time()
+    # text_op / meta_op / open_op 在独立子进程中执行，彻底消除 sys.modules 缓存污染
+    if payload.get("text_op") or payload.get("meta_op") or payload.get("open_op"):
+        runner_script = os.path.join(APP_DIR, "api", "engine", "runner.py")
+        cmd = [sys.executable, runner_script]
+        env = _engine_env(artifact_dir)
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                capture_output=True,
+                env=env,
+                cwd=artifact_dir,
+                timeout=DEFAULT_TIMEOUT,
+            )
+            try:
+                res = json.loads(proc.stdout.decode("utf-8", "replace"))
+                return res
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "code": 1,
+                    "stderr": "子进程 runner 输出解析失败：%r，stderr：%s" % (exc, proc.stderr.decode("utf-8", "replace")),
+                    "ms": int((time.time() - started) * 1000),
+                }
+        except subprocess.TimeoutExpired:
+            return {"code": 124, "stderr": "op 超时", "ms": int((time.time() - started) * 1000)}
 
     argv = payload.get("argv") or []
     if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
@@ -381,16 +361,16 @@ def run(payload: dict) -> dict:
     timeout = DEFAULT_TIMEOUT if timeout is None else min(float(timeout), MAX_TIMEOUT)
 
     tmp = tempfile.mkdtemp(prefix="xchao-")
-    started = time.time()
     try:
         store.unpack(payload.get("files") or {}, tmp)
-        cmd = [sys.executable, ENGINE, "--world", os.path.join(tmp, "world.json")] + argv
+        engine_script = os.path.join(artifact_dir, "sim.py")
+        cmd = [sys.executable, engine_script, "--world", os.path.join(tmp, "world.json")] + argv
         try:
             proc = subprocess.run(
                 cmd,
                 cwd=tmp,
                 capture_output=True,
-                env=_engine_env(),
+                env=_engine_env(artifact_dir),
                 timeout=timeout,
             )
             code = proc.returncode
@@ -423,7 +403,9 @@ def run(payload: dict) -> dict:
 
 def _dir_size(path: str) -> int:
     total = 0
-    for dirpath, _dirnames, filenames in os.walk(path):
+    for dirpath, dirnames, filenames in os.walk(path):
+        # 排除开发环境中的巨大目录，避免自检遍历失控
+        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", ".next", "_regress", "_golden")]
         for name in filenames:
             full = os.path.join(dirpath, name)
             try:
@@ -435,7 +417,7 @@ def _dir_size(path: str) -> int:
 
 
 def diag() -> dict:
-    """自检：函数体积（Vercel 上限 250MB 解压后）、numpy 是否可用、引擎文件是否齐。"""
+    """自检：函数体积（Vercel 上限 250MB 解压后）、numpy 是否可用、引擎文件是否齐、规则清单是否健全。"""
     try:
         import numpy as np
 
@@ -451,6 +433,25 @@ def diag() -> dict:
     # `text_op` 直接 import 它，`openedict._amt` 也会 import 它取 normalize。
     # 少了它，开放旨意一拆到带数额的 spend 就整条报 ModuleNotFoundError，
     # 而健康检查曾只列前九个、照样报绿——所以这里要显式列上。
+
+    manifest_ok = False
+    current_artifact_id = None
+    artifacts_checked = {}
+    try:
+        m = engine_manifest.get_manifest()
+        current_artifact_id = m.get("currentArtifactId")
+        for aid, art_def in m.get("artifacts", {}).items():
+            exec_path = art_def.get("executionPath", ".")
+            adir = APP_DIR if exec_path == "." else (exec_path if os.path.isabs(exec_path) else os.path.join(APP_DIR, exec_path))
+            tree_ok, _ = engine_manifest.verify_artifact_tree_digest(adir, art_def.get("pythonTreeDigest", ""))
+            artifacts_checked[aid] = {
+                "valid": tree_ok,
+                "pythonTreeDigest": art_def.get("pythonTreeDigest"),
+            }
+        manifest_ok = bool(current_artifact_id and artifacts_checked.get(current_artifact_id, {}).get("valid"))
+    except Exception as exc:  # noqa: BLE001
+        artifacts_checked["error"] = str(exc)
+
     return {
         "python": sys.version.split()[0],
         "numpy": numpy_version,
@@ -458,6 +459,9 @@ def diag() -> dict:
         "numpyBytes": numpy_bytes,
         "functionBytes": _dir_size(APP_DIR),
         "engineFiles": {name: os.path.exists(os.path.join(APP_DIR, name)) for name in engines},
+        "manifestOk": manifest_ok,
+        "currentArtifactId": current_artifact_id,
+        "artifactsChecked": artifacts_checked,
         "limitBytes": 250 * 1024 * 1024,
     }
 
@@ -479,7 +483,7 @@ class handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers = [("Content-Type", "application/json; charset=utf-8")]
+        headers = [("Content-Type", "application/json; charset=utf-8"), ("Connection", "close")]
         if len(body) > 1024 and "gzip" in (self.headers.get("accept-encoding") or ""):
             body = gzip.compress(body, 6)
             headers.append(("Content-Encoding", "gzip"))
@@ -516,6 +520,10 @@ if __name__ == "__main__":
     # 本地起一个同款服务（只在开发时用；线上走 Vercel 的 handler）
     from http.server import ThreadingHTTPServer
 
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128
+        daemon_threads = True
+
     port = int(os.environ.get("ENGINE_PORT", "8787"))
     print("engine listening on http://127.0.0.1:%d" % port, flush=True)
-    ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
+    Server(("127.0.0.1", port), handler).serve_forever()

@@ -1,0 +1,58 @@
+{
+  "schemaVersion": "v1",
+  "currentArtifactId": "v1.2-s0-a2f4c0c",
+  "artifacts": {
+    "v1.2-s0-a2f4c0c": {
+      "artifactId": "v1.2-s0-a2f4c0c",
+      "commitSha": "a2f4c0cf1b223963402e66ad599b7730202d6387",
+      "executionPath": ".",
+      "pythonFiles": {
+        "api/org/authority_change.py": "sha256:558264c49ffa2a350d33f0c0c7ef2fbb3835b4f7486a5ee140d7bd3d28cbef77",
+        "api/org/dispatch.py": "sha256:d65976465adca4040bb75a9dc323cd991a828b50266abffd50349dbe1eb85deb",
+        "auto.py": "sha256:8bd5b821dd4ee95369d4f0eb47214b37cc6b0291a8693b66aacb54a68c6e11b6",
+        "openedict.py": "sha256:028c8ea89366775f6d2513eef103408aeeb385ed8f13b42c11fac6572a1ac4c8",
+        "opennorm.py": "sha256:3e4e570470469248e5e67de583c838cabfd4f37352a7b8a6f67bd94d2ae422e0",
+        "play.py": "sha256:40ba4b9a1d9e41ee1117bdec63e2cb52792d610977b1dc1bf25ba43990157e72",
+        "qi.py": "sha256:178446fcf6bc83add31e377a067733fad81930bf0a8e013958b8fe45a2bcdaf2",
+        "shangci.py": "sha256:e09ee49237b6e51a68cfe4b3b01bc5f85db20d2dfc12621e55cb8c6ae888183e",
+        "sim.py": "sha256:dd0bbf953cf91b01b3f7403b17cf22ec6819762b5697fd7b719326930497d7e2",
+        "socsim.py": "sha256:ef272403a0b2372d36be917ec85dbfe0e311ad34961abdf396459bf946a1b08a",
+        "xiangbing.py": "sha256:60eb26805e15e612eb2f3f02afd7d6d930372c79f381a962f9b9a288e65a82ea",
+        "zonghui.py": "sha256:1ad1b368a861b7b171ee41fdd766611d4720cbced9c0ac99f5fb87f1c2f80a41"
+      },
+      "pythonTreeDigest": "sha256:f036ed7b5f681461bf6a38954e735372842441429334b9e9d2f13e9b62e0a29b",
+      "tsAdapter": {
+        "id": "ts-org-v1b2-s0",
+        "digest": "sha256:4dde6823c8a43338d9a5c50ee95b9ad1677d15be2d74693321cb85e3a71cfe92"
+      },
+      "configDigest": "sha256:2c8ac66cc0117c105f6f32edf9dce3e571669bb3f29b37d019f263a18a9a5c02",
+      "dataFormatVersions": {
+        "worldSchema": 1,
+        "orgExtSchema": 1,
+        "abmSchema": 2
+      },
+      "rngSpec": {
+        "macro": "python3.12-mt19937",
+        "socsim": "sha256-littleendian-numpy2.3.3-pcg64"
+      },
+      "runtimePin": {
+        "production": {
+          "python": "3.12.15",
+          "numpy": "2.3.3"
+        },
+        "compatibleDiagnosticRange": {
+          "pythonPrefix": "3.12.",
+          "numpyPrefix": "2.3."
+        }
+      },
+      "capabilities": {
+        "supportsBal": true,
+        "supportsLegacy": true,
+        "supportsOrgExt": true,
+        "supportsAbmV2": true,
+        "supportsAbmV1": false
+      },
+      "status": "active"
+    }
+  }
+}

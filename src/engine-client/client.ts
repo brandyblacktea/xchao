@@ -5,6 +5,7 @@ import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import { engineChildEnv } from "./child-env";
+import { resolveArtifactExecution } from "@/lib/versioning/manifest";
 
 /**
  * 引擎传输层：把「一份目录 + 一串 argv」交给 Python 引擎，拿回「一份目录 + stdout + 退出码」。
@@ -39,6 +40,8 @@ export interface EngineCall {
   argv: string[];
   files: EngineFiles;
   timeout?: number;
+  artifactId?: string;
+  pythonTreeDigest?: string;
 }
 
 const DEFAULT_TIMEOUT = 60;
@@ -106,9 +109,20 @@ async function callLocal(call: EngineCall): Promise<EngineResult> {
       await fs.writeFile(dst, Buffer.from(b64, "base64"));
     }
 
-    const args = [path.join(appDir, "sim.py"), "--world", path.join(tmp, "world.json"), ...call.argv];
+    const { artifact, artifactDir } = resolveArtifactExecution(call.artifactId, appDir);
+    if (call.pythonTreeDigest && call.pythonTreeDigest !== artifact.pythonTreeDigest) {
+      throw new Error(`pythonTreeDigest 不匹配：期望 ${call.pythonTreeDigest}，制品清单为 ${artifact.pythonTreeDigest}`);
+    }
+
+    const args = [path.join(artifactDir, "sim.py"), "--world", path.join(tmp, "world.json"), ...call.argv];
     // 白名单造环境（复验 B5 第 3 条）：原实现整体继承再删一个键，其余凭证照样进子进程。
     const env = engineChildEnv();
+    // 确保目标制品目录置于 PYTHONPATH 首位
+    const pythonPathParts = [artifactDir, path.join(artifactDir, "api", "org")];
+    if (env.PYTHONPATH) {
+      pythonPathParts.push(...env.PYTHONPATH.split(path.delimiter).filter((p) => p !== appDir));
+    }
+    env.PYTHONPATH = pythonPathParts.join(path.delimiter);
 
     const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(process.env.PYTHON_BIN ?? "python3", args, { cwd: tmp, env });
