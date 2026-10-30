@@ -29,10 +29,14 @@
    - `resource_exceeded`：超出有界资源预算。
 4. **来源凭据 (`evidenceStatus`)**：`verified_provenance`（经验证的绑定）/ `unverified_declared`（未经验证的标称）/ `untracked_legacy`（无记录历史）。
 
-### 2.2 安全规程与完整性保证（A1–A7 增强）
-1. **真实来源校验 (A1)**：严禁单凭存在非空 `signature` 即认定为验证通过。当提供 `system/version_binding.json` 时，必须由注入的 `provenanceVerifier` 验证器校验证书、`saveId` 与用户绑定；若未提供验证器或校验失败，一律降级为 `unverified_declared`。
-2. **严格 ZIP/NPY 校验与防注入 (A2)**：
-   - 采用硬件加速的 CRC32 循环冗余校验，解压数据与头部 CRC 不符时立即拒绝；
+### 2.2 安全规程与完整性保证（A1–A7 及 C1–C5 增强）
+1. **真实来源校验与同步布尔门禁 (A1 / C2)**：
+   - 严禁单凭存在非空 `signature` 即认定为验证通过；
+   - 存在 `system/version_binding.json` 时，调用方必须同时传入非空的 `saveId` 与 `userId` 并与绑定记录严格一致，且注入的 `provenanceVerifier` 必须**同步返回严格布尔值 `true`（`=== true`）**；
+   - 若缺 `saveId`/`userId`、未提供验证器、返回 `false` 或返回非布尔值（如异步 `Promise` 对象），一律降级为 `unverified_declared`，杜绝真值判断导致的 fail-open。
+2. **严格 ZIP/ZIP64/NPY 校验与防注入 (A2 / C1)**：
+   - 支持按 PKWARE APPNOTE 4.5.3 解析 `0x0001` ZIP64 扩展字段（兼容 `numpy.savez` / `savez_compressed` 默认开启的 `force_zip64=True` 本地头 `0xFFFFFFFF` 尺寸标记），解析出真实 64 位尺寸后再与中央目录严格比对；扩展字段缺失或截断立即判为 `corrupted`；
+   - 采用 CRC32 循环冗余校验，解压数据与头部 CRC 不符时立即拒绝；
    - 严禁 ZIP 内包含重复文件名条目；
    - NPY 字典解析器采用严格单字典语法分析，禁止重复键、禁止白名单以外的键（仅允许 `descr`, `fortran_order`, `shape`）、禁止右括号后有多余表达式，彻底封堵对象类型伪装（如重复键覆盖）；
    - 严禁路径穿越（禁止包含 `..`、绝对路径或反斜杠）。
@@ -40,16 +44,17 @@
    - 22 个户级数组 `h_*`：必须为一维，长度严格等于 `world.abm.n`，数据类型逐一严格对齐 `H_COLS_DTYPES`；
    - 7 个县级数组 `c_*`：必须为一维长度 38，数据类型逐一严格对齐（如 `c_cprov: |i1`, `c_yield: <f4`, `c_mstock: <f8` 等）；
    - 13 个全局数组 `g_*`：包含 `due_hist` (3, 36)、`paid_hist` (3, 36)、`stats` (3, 6)、各类 (3,) 向量以及 `turn`、`version`、`tun_stock` 标量，严格匹配预期维度与类型。
-4. **目标制品能力动态计算 (A4)**：
-   - 动态判断目标制品是否支持 ABM v2、组织架构等功能，废除硬编码标签捷径；
-   - 若目标制品不存在于清单或已废弃，明确标记 `artifactResolvability: "blocked_target"` 并阻断。
+4. **制品可解析性与目标兼容性正交分离 (A4 / C3 / C5)**：
+   - `artifactResolvability` 严格仅描述存档自身声明的 `declaredRef` 在 `manifest` 中的解析状态，枚举值固定为：`resolvable_active`、`resolvable_readonly`、`missing_artifact`、`runtime_incompatible`、`unmapped_ref`；
+   - 目标制品 `targetArtifactId` 的存在性、状态与能力检查（如是否支持 `bal`、`org_ext`、`abm v2`）仅写入 `verdict`（不满足时置为 `"BLOCKED"`）与 `unsupportedReasons`，绝不覆盖存档自身的 `artifactResolvability`。
 5. **引用完整性与回合安全 (A5)**：
    - `world.turn` 必须为非负安全整数，缺失或非数值直接判定为 `corrupted` 与 `BLOCKED`，禁止静默退化为 0；
    - 空世界 `{}` 明确判定为 `corrupted`；
    - 深度验证 `org_ext` 内部跨表外键引用一致性（岗位 `unitId` 必须存在于 `units`、上级岗位 `parentPositionId` 必须存在于 `positions`、任免记录引用的角色与岗位必须存在、赋权记录引用的职权必须存在）。
-6. **切片一执行闸门 (A6)**：
-   - `executionAllowed` 恒为 `false`；
-   - 所有标明需要数据迁移的存档（`needs_migration`）在切片一均返回 `verdict: "BLOCKED"`。
+6. **切片一执行闸门与未验证历史档边界 (A6 / C4)**：
+   - `executionAllowed` 恒为 `false`，第一切片 `actionsRequired` 统一为空数组 `[]`（处置建议写入 `warnings`）；
+   - 在未取得经验证的真实历史 v1 存档样本前，检测到 `v=1` 的社会模拟格式统一判为 `abmMode: "unsupported_version"`、`structuralCompatibility: "unsupported_future"`、`verdict: "BLOCKED"`；
+   - 所有标明需要数据迁移的存档（如 `orphan_file` 对应的 `needs_migration`）在切片一均返回 `verdict: "BLOCKED"`。
 7. **零写证明 (A7)**：
    - 遍历数据库全部业务表，以完整有序行与字节指纹计算运行前后快照，确保无任何数据库 DML 变更；
    - 确保 `inspectSave()` 在 `BEGIN READ ONLY` 事务下平稳执行。
@@ -64,9 +69,9 @@ const input: InspectorInput = {
   saveId: "3fa85f64-5717-4562-b3fc-2c963f66afa6",
   userId: "user-123",
   declaredRef: "v1.2-s0-a2f4c0c",
-  provenanceVerifier: async ({ binding, saveId, userId }) => {
-    // 接入生产证书签名验签逻辑
-    return verifyCryptoSignature(binding, saveId, userId);
+  provenanceVerifier: (binding, ctx) => {
+    // 接入同步签名与摘要核验逻辑，必须返回严格布尔值 boolean
+    return verifyCryptoSignatureSync(binding, ctx.saveId, ctx.userId, ctx.worldBytes, ctx.npzBytes);
   },
   files: {
     "world.json": Buffer.from(JSON.stringify(worldObject)),

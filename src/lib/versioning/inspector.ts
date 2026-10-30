@@ -464,7 +464,11 @@ export function inspectSave(input: InspectorInput): PreflightReport {
                   abmMode = "active_v2";
                 }
               } else if (abmVersion === SOCSIM_CONSTANTS.VERSION_LEGACY) {
-                abmMode = "active_v1_legacy";
+                // C4 / 设计 2.2：无经验证的真实历史 v1 样本支持结构校验时，判为 unsupported_version，不冒充或追认历史兼容
+                abmMode = "unsupported_version";
+                abmReason = "检测到 v1 社会模拟格式，但无经验证的真实历史样本支持 v1 结构校验 (ABM_V1_NO_VERIFIED_HISTORICAL_SAMPLE)";
+                warnings.push(abmReason);
+                unsupportedReasons.push(abmReason);
               }
             }
 
@@ -510,7 +514,7 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     }
   }
 
-  // 5. 来源凭据分级 (evidenceStatus) - 严谨验签与外键一致性（A1 修复）
+  // 5. 来源凭据分级 (evidenceStatus) - 严谨验签与外键一致性（A1 / C2 修复）
   let evidenceStatus: EvidenceStatus = "untracked_legacy";
   const bindingBuf = toBuffer(input.files["system/version_binding.json"]);
   if (bindingBuf) {
@@ -520,7 +524,9 @@ export function inspectSave(input: InspectorInput): PreflightReport {
         binding &&
         binding.schemaVersion === "v1" &&
         typeof binding.saveId === "string" &&
+        binding.saveId.trim() !== "" &&
         typeof binding.userId === "string" &&
+        binding.userId.trim() !== "" &&
         typeof binding.originKind === "string" &&
         typeof binding.boundAtSaveVersion === "number" &&
         typeof binding.boundAtTurn === "number" &&
@@ -537,23 +543,27 @@ export function inspectSave(input: InspectorInput): PreflightReport {
       if (!isFormatValid) {
         warnings.push("版本绑定记录 system/version_binding.json 字段缺失或格式非法");
         evidenceStatus = "unverified_declared";
-      } else if (input.saveId && binding.saveId !== input.saveId) {
+      } else if (!input.saveId || !input.userId) {
+        warnings.push("存在版本绑定记录，但调用方未提供完整的 saveId 或 userId，无法完成归属核验");
+        evidenceStatus = "unverified_declared";
+      } else if (binding.saveId !== input.saveId) {
         warnings.push(`版本绑定记录 saveId 与当前存档不符 (${binding.saveId} != ${input.saveId})`);
         evidenceStatus = "unverified_declared";
-      } else if (input.userId && binding.userId !== input.userId) {
+      } else if (binding.userId !== input.userId) {
         warnings.push(`版本绑定记录 userId 与当前用户不符 (${binding.userId} != ${input.userId})`);
         evidenceStatus = "unverified_declared";
       } else if (input.provenanceVerifier) {
-        const isVerified = input.provenanceVerifier(binding, {
+        const isVerified: unknown = input.provenanceVerifier(binding, {
           saveId: input.saveId,
           userId: input.userId,
           worldBytes: worldBuf ?? undefined,
           npzBytes: npzBuf ?? undefined,
         });
-        if (isVerified) {
+        // C2 修复：严格只接受布尔值 true，拒绝 Promise 或其他非布尔真值导致的 fail-open
+        if (isVerified === true) {
           evidenceStatus = "verified_provenance";
         } else {
-          warnings.push("版本绑定记录验签失败或摘要不符");
+          warnings.push("版本绑定记录验签失败、返回非同步布尔 true 或摘要不符");
           evidenceStatus = "unverified_declared";
         }
       } else {
@@ -572,79 +582,68 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     }
   }
 
-  // 6. 制品可解析性 (artifactResolvability) - 移除已知标签特判（A4 修复）
+  // 6. 制品可解析性 (artifactResolvability) - 严格仅由存档自身 declaredRef 与清单决定（A4 / C3 修复）
   let artifactResolvability: ArtifactResolvability = "unmapped_ref";
   const manifest = input.manifest;
   const refToCheck = input.declaredRef;
 
-  if (manifest && refToCheck && refToCheck in manifest.artifacts) {
-    const art = manifest.artifacts[refToCheck]!;
-    if (art.status === "active") {
-      artifactResolvability = "resolvable_active";
-    } else if (art.status === "readonly") {
-      artifactResolvability = "resolvable_readonly";
+  if (manifest && refToCheck && refToCheck.trim() !== "" && refToCheck !== "unknown" && refToCheck !== "dev") {
+    if (refToCheck in manifest.artifacts) {
+      const art = manifest.artifacts[refToCheck]!;
+      if (art.status === "active") {
+        artifactResolvability = "resolvable_active";
+      } else if (art.status === "readonly") {
+        artifactResolvability = "resolvable_readonly";
+      } else {
+        artifactResolvability = "runtime_incompatible";
+      }
     } else {
-      artifactResolvability = "runtime_incompatible";
+      artifactResolvability = "missing_artifact";
     }
   } else {
     artifactResolvability = "unmapped_ref";
   }
 
   // 7. 结构兼容性 (structuralCompatibility)
+  const finalAbmMode: AbmMode = abmMode;
   let structuralCompatibility: StructuralCompatibility = "compatible";
   if (
     !isWorldStructureValid ||
     ruleMode === "invalid" ||
     orgMode === "corrupted" ||
-    abmMode === "corrupted" ||
-    abmMode === "resource_exceeded" ||
-    abmMode === "turn_mismatched" ||
-    abmMode === "schema_mismatch" ||
-    abmMode === "file_missing"
+    finalAbmMode === "corrupted" ||
+    finalAbmMode === "resource_exceeded" ||
+    finalAbmMode === "turn_mismatched" ||
+    finalAbmMode === "schema_mismatch" ||
+    finalAbmMode === "file_missing"
   ) {
     structuralCompatibility = "corrupted";
-  } else if (abmMode === "unsupported_version") {
+  } else if (finalAbmMode === "unsupported_version") {
     structuralCompatibility = "unsupported_future";
-  } else if (abmMode === "active_v1_legacy" || abmMode === "orphan_file") {
+  } else if (finalAbmMode === "orphan_file") {
     structuralCompatibility = "needs_migration";
   } else {
     structuralCompatibility = "compatible";
   }
 
-  // 8. 判定结论 (verdict) 与待执行计划 (actionsRequired)（A6 修复：需改世界的转换统一返回 BLOCKED）
+  // 8. 判定结论 (verdict) 与待执行计划 (actionsRequired)（A6 / C4 修复：第一切片改世界阻断且 actionsRequired 为空）
   let verdict: PreflightVerdict = "COMPATIBLE";
 
   if (structuralCompatibility === "corrupted" || structuralCompatibility === "unsupported_future") {
     verdict = "BLOCKED";
   } else if (structuralCompatibility === "needs_migration") {
     verdict = "BLOCKED";
-    if (abmMode === "active_v1_legacy") {
-      actionsRequired.push({
-        code: "UPGRADE_ABM_V1_TO_V2",
-        summary: "升级社会模拟格式至 P2 (v2，增加县商粮存量与省级统计标量)",
-        risk: "medium",
-        reversible: false,
-      });
-      warnings.push("检测到 v1 社会模拟格式（无经过验证的历史签名证据，第一切片阻断就地执行转换）");
-    }
-    if (abmMode === "orphan_file") {
-      actionsRequired.push({
-        code: "CLEANUP_ORPHAN_NPZ",
-        summary: "清理未开启社会模拟时的孤立 abm_state.npz 文件",
-        risk: "low",
-        reversible: true,
-      });
-      warnings.push("存档未开启社会模拟，但存在孤立残留的 abm_state.npz 文件（第一切片阻断就地执行转换）");
+    if (finalAbmMode === "orphan_file") {
+      warnings.push("存档未开启社会模拟，但存在孤立残留的 abm_state.npz 文件（第一切片阻断就地执行转换，建议在后续切片清理）");
     }
   } else {
     verdict = "COMPATIBLE";
   }
 
-  // 9. 校验目标制品能力与存在性（A4 修复）
+  // 9. 校验目标制品能力与存在性（A4 / C3 修复：结论仅写入 verdict 与 unsupportedReasons，不覆盖存档自身 artifactResolvability）
   if (input.targetArtifactId) {
     const targetId = input.targetArtifactId;
     if (!manifest || !(targetId in manifest.artifacts)) {
-      artifactResolvability = "missing_artifact";
       unsupportedReasons.push(`目标制品「${targetId}」在制品清单中不存在或未提供清单`);
       verdict = "BLOCKED";
     } else {
@@ -666,22 +665,13 @@ export function inspectSave(input: InspectorInput): PreflightReport {
         unsupportedReasons.push(`目标制品「${targetId}」不支持组织架构扩展 (org_ext)`);
         isTargetBlocked = true;
       }
-      if (abmMode === "active_v2" && !targetArt.capabilities.supportsAbmV2) {
+      if (finalAbmMode === "active_v2" && !targetArt.capabilities.supportsAbmV2) {
         unsupportedReasons.push(`目标制品「${targetId}」不支持社会模拟 v2`);
-        isTargetBlocked = true;
-      }
-      if (abmMode === "active_v1_legacy" && !targetArt.capabilities.supportsAbmV1) {
-        unsupportedReasons.push(`目标制品「${targetId}」不支持社会模拟旧版 v1`);
         isTargetBlocked = true;
       }
 
       if (isTargetBlocked) {
-        artifactResolvability = "runtime_incompatible";
         verdict = "BLOCKED";
-      } else if (targetArt.status === "active") {
-        artifactResolvability = "resolvable_active";
-      } else if (targetArt.status === "readonly") {
-        artifactResolvability = "resolvable_readonly";
       }
     }
   }

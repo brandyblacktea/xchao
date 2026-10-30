@@ -364,6 +364,102 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
     };
   }
 
+  /**
+   * 按 APPNOTE 4.5.3 解析 ZIP64 扩展字段 (0x0001)。
+   * 当原始尺寸、压缩尺寸或本地头偏移为 0xFFFFFFFF 时，按固定顺序从 0x0001 扩展字段读取 64 位无符号整数。
+   */
+  function resolveZip64Fields(
+    extraBuf: Buffer,
+    uncompressedSize: number,
+    compressedSize: number,
+    localHeaderOffset?: number,
+  ):
+    | {
+        ok: true;
+        uncompressedSize: number;
+        compressedSize: number;
+        localHeaderOffset: number;
+      }
+    | {
+        ok: false;
+        error: string;
+      } {
+    const needUncomp = uncompressedSize === 0xffffffff;
+    const needComp = compressedSize === 0xffffffff;
+    const needOffset = localHeaderOffset !== undefined && localHeaderOffset === 0xffffffff;
+
+    if (!needUncomp && !needComp && !needOffset) {
+      return {
+        ok: true,
+        uncompressedSize,
+        compressedSize,
+        localHeaderOffset: localHeaderOffset ?? 0,
+      };
+    }
+
+    let offset = 0;
+    while (offset + 4 <= extraBuf.length) {
+      const headerId = extraBuf.readUInt16LE(offset);
+      const dataSize = extraBuf.readUInt16LE(offset + 2);
+      if (offset + 4 + dataSize > extraBuf.length) {
+        return { ok: false, error: "ZIP 扩展字段长度越界或截断" };
+      }
+      if (headerId === 0x0001) {
+        const z64 = extraBuf.subarray(offset + 4, offset + 4 + dataSize);
+        let cursor = 0;
+        let resolvedUncomp = uncompressedSize;
+        let resolvedComp = compressedSize;
+        let resolvedOffset = localHeaderOffset ?? 0;
+
+        if (needUncomp) {
+          if (cursor + 8 > z64.length) {
+            return { ok: false, error: "ZIP64 扩展字段缺少原始尺寸或被截断" };
+          }
+          const val = z64.readBigUInt64LE(cursor);
+          if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
+            return { ok: false, error: "ZIP64 原始尺寸超出安全整数范围" };
+          }
+          resolvedUncomp = Number(val);
+          cursor += 8;
+        }
+
+        if (needComp) {
+          if (cursor + 8 > z64.length) {
+            return { ok: false, error: "ZIP64 扩展字段缺少压缩尺寸或被截断" };
+          }
+          const val = z64.readBigUInt64LE(cursor);
+          if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
+            return { ok: false, error: "ZIP64 压缩尺寸超出安全整数范围" };
+          }
+          resolvedComp = Number(val);
+          cursor += 8;
+        }
+
+        if (needOffset) {
+          if (cursor + 8 > z64.length) {
+            return { ok: false, error: "ZIP64 扩展字段缺少本地头偏移或被截断" };
+          }
+          const val = z64.readBigUInt64LE(cursor);
+          if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
+            return { ok: false, error: "ZIP64 本地头偏移超出安全整数范围" };
+          }
+          resolvedOffset = Number(val);
+          cursor += 8;
+        }
+
+        return {
+          ok: true,
+          uncompressedSize: resolvedUncomp,
+          compressedSize: resolvedComp,
+          localHeaderOffset: resolvedOffset,
+        };
+      }
+      offset += 4 + dataSize;
+    }
+
+    return { ok: false, error: "尺寸或偏移标记为 0xFFFFFFFF 但缺少 ZIP64 (0x0001) 扩展字段" };
+  }
+
   // 4. 遍历 Central Directory 解析条目元数据
   interface RawEntryMeta {
     name: string;
@@ -397,19 +493,19 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
     const flags = buf.readUInt16LE(pos + 8);
     const compressionMethod = buf.readUInt16LE(pos + 10);
     const crc32 = buf.readUInt32LE(pos + 16);
-    const compressedSize = buf.readUInt32LE(pos + 20);
-    const uncompressedSize = buf.readUInt32LE(pos + 24);
+    const rawCompressedSize = buf.readUInt32LE(pos + 20);
+    const rawUncompressedSize = buf.readUInt32LE(pos + 24);
     const fnLen = buf.readUInt16LE(pos + 28);
     const extraLen = buf.readUInt16LE(pos + 30);
     const commentLen = buf.readUInt16LE(pos + 32);
-    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+    const rawLocalHeaderOffset = buf.readUInt32LE(pos + 42);
 
-    if (pos + 46 + fnLen > buf.length) {
+    if (pos + 46 + fnLen + extraLen + commentLen > buf.length) {
       return {
         ok: false,
         resourceExceeded: false,
         corrupted: true,
-        error: "文件名超出文件边界",
+        error: "Central Directory 条目文件名或扩展字段超出文件边界",
         entryCount: totalEntries,
         totalCompressedBytes: buf.length,
         totalUncompressedBytes,
@@ -418,6 +514,28 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
     }
 
     const name = buf.subarray(pos + 46, pos + 46 + fnLen).toString("utf8");
+    const cdExtraBuf = buf.subarray(pos + 46 + fnLen, pos + 46 + fnLen + extraLen);
+    const cdZip64 = resolveZip64Fields(
+      cdExtraBuf,
+      rawUncompressedSize,
+      rawCompressedSize,
+      rawLocalHeaderOffset,
+    );
+    if (!cdZip64.ok) {
+      return {
+        ok: false,
+        resourceExceeded: false,
+        corrupted: true,
+        error: `条目「${name}」Central Directory ${cdZip64.error}`,
+        entryCount: totalEntries,
+        totalCompressedBytes: buf.length,
+        totalUncompressedBytes,
+        entries: new Map(),
+      };
+    }
+    const compressedSize = cdZip64.compressedSize;
+    const uncompressedSize = cdZip64.uncompressedSize;
+    const localHeaderOffset = cdZip64.localHeaderOffset;
 
     // 路径安全检查：禁止跨目录与绝对路径
     if (name.includes("..") || name.startsWith("/") || name.includes("\\")) {
@@ -527,11 +645,41 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
 
     const locMethod = buf.readUInt16LE(locPos + 8);
     const locCrc = buf.readUInt32LE(locPos + 14);
-    const locCompSize = buf.readUInt32LE(locPos + 18);
-    const locUncompSize = buf.readUInt32LE(locPos + 22);
+    const rawLocCompSize = buf.readUInt32LE(locPos + 18);
+    const rawLocUncompSize = buf.readUInt32LE(locPos + 22);
     const locFnLen = buf.readUInt16LE(locPos + 26);
     const locExtraLen = buf.readUInt16LE(locPos + 28);
     const dataOffset = locPos + 30 + locFnLen + locExtraLen;
+
+    if (dataOffset > buf.length) {
+      return {
+        ok: false,
+        resourceExceeded: false,
+        corrupted: true,
+        error: `条目「${raw.name}」本地头文件名或扩展字段超出文件边界`,
+        entryCount: totalEntries,
+        totalCompressedBytes: buf.length,
+        totalUncompressedBytes,
+        entries,
+      };
+    }
+
+    const locExtraBuf = buf.subarray(locPos + 30 + locFnLen, dataOffset);
+    const locZip64 = resolveZip64Fields(locExtraBuf, rawLocUncompSize, rawLocCompSize);
+    if (!locZip64.ok) {
+      return {
+        ok: false,
+        resourceExceeded: false,
+        corrupted: true,
+        error: `条目「${raw.name}」本地头 ${locZip64.error}`,
+        entryCount: totalEntries,
+        totalCompressedBytes: buf.length,
+        totalUncompressedBytes,
+        entries,
+      };
+    }
+    const locCompSize = locZip64.compressedSize;
+    const locUncompSize = locZip64.uncompressedSize;
 
     // 校验本地头与中央目录一致性
     if (locMethod !== raw.compressionMethod) {

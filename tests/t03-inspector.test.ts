@@ -207,7 +207,22 @@ describe("T03: inspectSave 纯只读多维分析器", () => {
     expect(report.executionAllowed).toBe(false);
   });
 
-  it("正例：真实 Python socsim 生成的完整 v2 ABM 存档", () => {
+  it("正例：真实 Python socsim 生成的完整 v2 ABM 存档", (ctx) => {
+    let pyBin: string | null = null;
+    for (const candidate of ["python3", "/Library/Developer/CommandLineTools/usr/bin/python3", "/usr/bin/python3"]) {
+      try {
+        execFileSync(candidate, ["-c", "import numpy"], { stdio: "ignore" });
+        pyBin = candidate;
+        break;
+      } catch {
+        // 尝试下一个候选解释器
+      }
+    }
+    if (!pyBin) {
+      ctx.skip(true, "当前环境未安装 numpy，跳过真实 Python socsim 生成存档测试");
+      return;
+    }
+
     const tempDir = mkdtempSync(path.join(tmpdir(), "socsim-full-"));
     const npzPath = path.join(tempDir, "abm_state.npz");
     const worldPath = path.resolve(__dirname, "../world.json");
@@ -223,7 +238,7 @@ socsim.save(S, '${npzPath}')
 with open('${tempDir}/world_out.json', 'w') as f:
     json.dump(w, f)
 `;
-      execFileSync("python3", ["-c", pythonScript], {
+      execFileSync(pyBin, ["-c", pythonScript], {
         cwd: path.resolve(__dirname, ".."),
       });
 
@@ -251,8 +266,8 @@ with open('${tempDir}/world_out.json', 'w') as f:
     }
   });
 
-  it("正例：v1 旧版 ABM 存档被识别为 active_v1_legacy 且第一切片转换阻断 (BLOCKED)", () => {
-    // 构造 v1 存档：world.abm.v = 1
+  it("C4 / 设计 2.2：无经验证真实历史样本的 v1 合成 ABM 存档判为 unsupported_version / unsupported_future 且 actionsRequired 为空", () => {
+    // 构造 v1 存档：world.abm.v = 1（无经验证真实历史样本）
     const worldJson = JSON.stringify({
       turn: 3,
       bal: 0,
@@ -269,12 +284,11 @@ with open('${tempDir}/world_out.json', 'w') as f:
       },
     });
 
-    expect(report.profile.abmMode).toBe("active_v1_legacy");
-    expect(report.profile.structuralCompatibility).toBe("needs_migration");
-    expect(report.verdict).toBe("BLOCKED"); // 第一切片严禁自动执行改世界迁移，阻断
-    expect(report.actionsRequired).toHaveLength(1);
-    expect(report.actionsRequired[0]?.code).toBe("UPGRADE_ABM_V1_TO_V2");
-    expect(report.executionAllowed).toBe(false); // 严禁第一切片签发执行令牌
+    expect(report.profile.abmMode).toBe("unsupported_version");
+    expect(report.profile.structuralCompatibility).toBe("unsupported_future");
+    expect(report.verdict).toBe("BLOCKED");
+    expect(report.actionsRequired).toEqual([]);
+    expect(report.executionAllowed).toBe(false);
   });
 
   it("分类诊断：缺失 (file_missing) - 声明开启但缺少 npz 文件", () => {
@@ -297,7 +311,7 @@ with open('${tempDir}/world_out.json', 'w') as f:
     expect(report.unsupportedReasons.join(" ")).toContain("缺少必需的 abm_state.npz 文件");
   });
 
-  it("分类诊断：孤立 (orphan_file) - 未开启 ABM 但残留 npz 文件，第一切片阻断改世界", () => {
+  it("分类诊断：孤立 (orphan_file) - 未开启 ABM 但残留 npz 文件，第一切片阻断改世界且 actionsRequired 为空（C4 修复）", () => {
     const worldJson = JSON.stringify({
       turn: 5,
       bal: 0,
@@ -316,9 +330,8 @@ with open('${tempDir}/world_out.json', 'w') as f:
     expect(report.profile.abmMode).toBe("orphan_file");
     expect(report.profile.structuralCompatibility).toBe("needs_migration");
     expect(report.verdict).toBe("BLOCKED"); // 第一切片阻断改世界
-    expect(report.actionsRequired).toContainEqual(
-      expect.objectContaining({ code: "CLEANUP_ORPHAN_NPZ" })
-    );
+    expect(report.actionsRequired).toEqual([]); // 第一切片 actionsRequired 统一为空，处置建议写入 warnings
+    expect(report.profile.warnings.join(" ")).toContain("孤立");
   });
 
   it("分类诊断：回合不符 (turn_mismatched) - world.turn != npz g_turn", () => {
@@ -403,7 +416,7 @@ with open('${tempDir}/world_out.json', 'w') as f:
     expect(report.verdict).toBe("BLOCKED");
   });
 
-  it("A1 审阅项：来源凭据严格验签，拒绝轻信伪造签名与不匹配的上下文", () => {
+  it("A1 / C2 审阅项：来源凭据严格验签，拒绝伪造签名、异步 Promise 返回、非布尔返回与缺失 saveId/userId", () => {
     const baseWorld = JSON.stringify({ turn: 1, bal: 0, prov: { 北直隶: { pop: 100 } } });
 
     // 1. untracked_legacy
@@ -486,7 +499,65 @@ with open('${tempDir}/world_out.json', 'w') as f:
     });
     expect(repVerifierRejects.profile.evidenceStatus).toBe("unverified_declared");
 
-    // 7. 正例：经过可信边界核验通过的合法绑定
+    // 7. 负例（C2）：传入 async 验签器（返回 Promise<false> 或 Promise<true>），严禁将 Promise 对象当作真值 fail-open
+    const repAsyncFalseVerifier = inspectSave({
+      saveId: "s3",
+      userId: "u1",
+      files: {
+        "world.json": baseWorld,
+        "system/version_binding.json": JSON.stringify(forgedBinding),
+      },
+      provenanceVerifier: (async () => false) as unknown as InspectorInput["provenanceVerifier"],
+    });
+    expect(repAsyncFalseVerifier.profile.evidenceStatus).toBe("unverified_declared");
+
+    const repAsyncTrueVerifier = inspectSave({
+      saveId: "s3",
+      userId: "u1",
+      files: {
+        "world.json": baseWorld,
+        "system/version_binding.json": JSON.stringify(forgedBinding),
+      },
+      provenanceVerifier: (async () => true) as unknown as InspectorInput["provenanceVerifier"],
+    });
+    expect(repAsyncTrueVerifier.profile.evidenceStatus).toBe("unverified_declared");
+
+    // 8. 负例（C2）：验签器返回非布尔真值（如字符串 "ok"、数字 1、对象 {}），严禁 fail-open
+    for (const nonBoolVal of ["ok", 1, {}]) {
+      const repNonBool = inspectSave({
+        saveId: "s3",
+        userId: "u1",
+        files: {
+          "world.json": baseWorld,
+          "system/version_binding.json": JSON.stringify(forgedBinding),
+        },
+        provenanceVerifier: (() => nonBoolVal) as unknown as InspectorInput["provenanceVerifier"],
+      });
+      expect(repNonBool.profile.evidenceStatus).toBe("unverified_declared");
+    }
+
+    // 9. 负例（C2）：存在绑定记录但调用方缺失 saveId 或缺失 userId，不得给出 verified_provenance
+    const repMissingSaveId = inspectSave({
+      userId: "u1",
+      files: {
+        "world.json": baseWorld,
+        "system/version_binding.json": JSON.stringify(forgedBinding),
+      },
+      provenanceVerifier: () => true,
+    });
+    expect(repMissingSaveId.profile.evidenceStatus).toBe("unverified_declared");
+
+    const repMissingUserId = inspectSave({
+      saveId: "s3",
+      files: {
+        "world.json": baseWorld,
+        "system/version_binding.json": JSON.stringify(forgedBinding),
+      },
+      provenanceVerifier: () => true,
+    });
+    expect(repMissingUserId.profile.evidenceStatus).toBe("unverified_declared");
+
+    // 10. 正例：saveId/userId 齐全且匹配，同步验签器返回严格布尔 true
     const repVerified = inspectSave({
       saveId: "s3",
       userId: "u1",
@@ -554,7 +625,7 @@ with open('${tempDir}/world_out.json', 'w') as f:
     expect(repEmptyStats.verdict).toBe("BLOCKED");
   });
 
-  it("A4 审阅项：目标制品兼容性真实计算，不硬编码标签", () => {
+  it("A4 / C3 审阅项：artifactResolvability 仅由 declaredRef 与清单决定，与目标制品兼容性正交分离", () => {
     const worldJson = JSON.stringify({
       turn: 10,
       bal: 1,
@@ -563,31 +634,28 @@ with open('${tempDir}/world_out.json', 'w') as f:
     });
     const npz = createSyntheticNpz(10, 2, 38, 100);
 
-    // 1. 指定不存在的目标制品
-    const repNotExist = inspectSave({
-      saveId: "target-not-exist",
-      files: {
-        "world.json": worldJson,
-        "abm_state.npz": npz,
-      },
-      targetArtifactId: "does-not-exist",
-    });
-    expect(repNotExist.verdict).toBe("BLOCKED");
-    expect(repNotExist.profile.artifactResolvability).toBe("missing_artifact");
-
-    // 2. 外部声明 declaredRef 但没有提供 manifest 映射
-    const repNoManifest = inspectSave({
-      saveId: "unmapped-ref",
-      files: { "world.json": worldJson },
-      declaredRef: "v1.2-s0-a2f4c0c",
-    });
-    expect(repNoManifest.profile.artifactResolvability).toBe("unmapped_ref");
-
-    // 3. 目标制品能力不满足：声明 target 不支持 ABM v2
     const manifest: EngineManifest = {
       schemaVersion: "v1",
-      currentArtifactId: "legacy-only-engine",
+      currentArtifactId: "v1.2-s0-a2f4c0c",
       artifacts: {
+        "v1.2-s0-a2f4c0c": {
+          artifactId: "v1.2-s0-a2f4c0c",
+          commitSha: "a2f4c0c",
+          executionPath: "engines/v1.2",
+          pythonFiles: {},
+          pythonTreeDigest: "def",
+          tsAdapter: { id: "ts-1", digest: "sha256:123" },
+          configDigest: "sha256:456",
+          dataFormatVersions: { worldSchema: 1, orgExtSchema: 1, abmSchema: 2 },
+          status: "active",
+          capabilities: {
+            supportsBal: true,
+            supportsLegacy: true,
+            supportsOrgExt: true,
+            supportsAbmV1: false,
+            supportsAbmV2: true,
+          },
+        },
         "legacy-only-engine": {
           artifactId: "legacy-only-engine",
           commitSha: "abc",
@@ -609,8 +677,60 @@ with open('${tempDir}/world_out.json', 'w') as f:
       },
     };
 
+    // 1. C3 用例一：无声明 (declaredRef: null) + 有效 active 目标 -> verdict 为 COMPATIBLE，但 artifactResolvability 必须保持 unmapped_ref
+    const repNoDeclaredActiveTarget = inspectSave({
+      saveId: "no-declared-active-target",
+      declaredRef: null,
+      files: {
+        "world.json": worldJson,
+        "abm_state.npz": npz,
+      },
+      targetArtifactId: "v1.2-s0-a2f4c0c",
+      manifest,
+    });
+    expect(repNoDeclaredActiveTarget.verdict).toBe("COMPATIBLE");
+    expect(repNoDeclaredActiveTarget.profile.artifactResolvability).toBe("unmapped_ref");
+
+    // 2. C3 用例二：有有效声明 (declaredRef: "v1.2-s0-a2f4c0c") + 缺失目标 (targetArtifactId: "does-not-exist")
+    // -> 目标缺失导致 verdict 为 BLOCKED，但存档自身的 artifactResolvability 必须保持 resolvable_active，不被目标抹掉
+    const repValidDeclaredMissingTarget = inspectSave({
+      saveId: "valid-declared-missing-target",
+      declaredRef: "v1.2-s0-a2f4c0c",
+      files: {
+        "world.json": worldJson,
+        "abm_state.npz": npz,
+      },
+      targetArtifactId: "does-not-exist",
+      manifest,
+    });
+    expect(repValidDeclaredMissingTarget.verdict).toBe("BLOCKED");
+    expect(repValidDeclaredMissingTarget.profile.artifactResolvability).toBe("resolvable_active");
+    expect(repValidDeclaredMissingTarget.unsupportedReasons.join(" ")).toContain("does-not-exist");
+
+    // 3. 存档声明了清单中不存在的制品 (declaredRef: "removed-artifact") -> artifactResolvability 为 missing_artifact
+    const repDeclaredMissingInManifest = inspectSave({
+      saveId: "declared-missing-in-manifest",
+      declaredRef: "removed-artifact",
+      files: {
+        "world.json": worldJson,
+        "abm_state.npz": npz,
+      },
+      manifest,
+    });
+    expect(repDeclaredMissingInManifest.profile.artifactResolvability).toBe("missing_artifact");
+
+    // 4. 外部声明 declaredRef 但没有提供 manifest 映射 -> unmapped_ref
+    const repNoManifest = inspectSave({
+      saveId: "unmapped-ref",
+      files: { "world.json": worldJson },
+      declaredRef: "v1.2-s0-a2f4c0c",
+    });
+    expect(repNoManifest.profile.artifactResolvability).toBe("unmapped_ref");
+
+    // 5. 目标制品能力不满足：target 不支持 ABM v2 -> verdict 为 BLOCKED，存档自身 declaredRef 仍按实际解析
     const repTargetIncapable = inspectSave({
       saveId: "target-incapable",
+      declaredRef: "v1.2-s0-a2f4c0c",
       files: {
         "world.json": worldJson,
         "abm_state.npz": npz,
@@ -618,8 +738,9 @@ with open('${tempDir}/world_out.json', 'w') as f:
       targetArtifactId: "legacy-only-engine",
       manifest,
     });
-    expect(repTargetIncapable.profile.artifactResolvability).toBe("runtime_incompatible");
+    expect(repTargetIncapable.profile.artifactResolvability).toBe("resolvable_active");
     expect(repTargetIncapable.verdict).toBe("BLOCKED");
+    expect(repTargetIncapable.unsupportedReasons.join(" ")).toContain("不支持社会模拟 v2");
   });
 
   it("A5 审阅项：世界结构缺失、非法回合及组织架构外键断裂校验", () => {

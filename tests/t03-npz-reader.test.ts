@@ -338,10 +338,141 @@ describe("T03: inspectNpzBuffer 有界资源防御与格式诊断", () => {
     expect(entry.header?.dataBytes).toBe(80000);
     expect(entry.uncompressedSize).toBe(80128);
   });
+
+  it("C1 审阅项：正确解析带 0x0001 ZIP64 扩展字段的本地头与中央目录，拒绝截断或尺寸不符的 ZIP64 归档", () => {
+    const turnBuf = Buffer.alloc(8);
+    turnBuf.writeBigInt64LE(7n, 0);
+    const npyData = Buffer.from(buildSyntheticNpy("<i8", [], turnBuf));
+    const compressed = zlib.deflateRawSync(npyData);
+    const crc = computeCrc32(npyData);
+    const nameBuf = Buffer.from("g_turn.npy", "utf8");
+
+    function buildZip64SingleEntry(opts: {
+      includeLocalZip64?: boolean;
+      truncateLocalZip64?: boolean;
+      mismatchLocalZip64Size?: boolean;
+      useCdZip64?: boolean;
+    }): Buffer {
+      let locExtra = Buffer.alloc(0);
+      if (opts.includeLocalZip64 !== false) {
+        if (opts.truncateLocalZip64) {
+          locExtra = Buffer.alloc(12); // 截断：不足 4 + 16 = 20 字节
+          locExtra.writeUInt16LE(0x0001, 0);
+          locExtra.writeUInt16LE(8, 2);
+          locExtra.writeBigUInt64LE(BigInt(npyData.length), 4);
+        } else {
+          locExtra = Buffer.alloc(20);
+          locExtra.writeUInt16LE(0x0001, 0);
+          locExtra.writeUInt16LE(16, 2);
+          locExtra.writeBigUInt64LE(
+            BigInt(opts.mismatchLocalZip64Size ? npyData.length + 64 : npyData.length),
+            4,
+          );
+          locExtra.writeBigUInt64LE(BigInt(compressed.length), 12);
+        }
+      }
+
+      const lh = Buffer.alloc(30 + nameBuf.length + locExtra.length);
+      lh.writeUInt32LE(0x04034b50, 0);
+      lh.writeUInt16LE(45, 4);
+      lh.writeUInt16LE(0, 6);
+      lh.writeUInt16LE(8, 8);
+      lh.writeUInt32LE(crc, 14);
+      lh.writeUInt32LE(0xffffffff, 18); // 本地头压缩尺寸置为 0xFFFFFFFF (force_zip64=True)
+      lh.writeUInt32LE(0xffffffff, 22); // 本地头原始尺寸置为 0xFFFFFFFF (force_zip64=True)
+      lh.writeUInt16LE(nameBuf.length, 26);
+      lh.writeUInt16LE(locExtra.length, 28);
+      nameBuf.copy(lh, 30);
+      locExtra.copy(lh, 30 + nameBuf.length);
+
+      let cdExtra = Buffer.alloc(0);
+      if (opts.useCdZip64) {
+        cdExtra = Buffer.alloc(28);
+        cdExtra.writeUInt16LE(0x0001, 0);
+        cdExtra.writeUInt16LE(24, 2);
+        cdExtra.writeBigUInt64LE(BigInt(npyData.length), 4);
+        cdExtra.writeBigUInt64LE(BigInt(compressed.length), 12);
+        cdExtra.writeBigUInt64LE(0n, 20);
+      }
+
+      const cdh = Buffer.alloc(46 + nameBuf.length + cdExtra.length);
+      cdh.writeUInt32LE(0x02014b50, 0);
+      cdh.writeUInt16LE(45, 4);
+      cdh.writeUInt16LE(45, 6);
+      cdh.writeUInt16LE(0, 8);
+      cdh.writeUInt16LE(8, 10);
+      cdh.writeUInt32LE(crc, 16);
+      cdh.writeUInt32LE(opts.useCdZip64 ? 0xffffffff : compressed.length, 20);
+      cdh.writeUInt32LE(opts.useCdZip64 ? 0xffffffff : npyData.length, 24);
+      cdh.writeUInt16LE(nameBuf.length, 28);
+      cdh.writeUInt16LE(cdExtra.length, 30);
+      cdh.writeUInt16LE(0, 32);
+      cdh.writeUInt32LE(opts.useCdZip64 ? 0xffffffff : 0, 42);
+      nameBuf.copy(cdh, 46);
+      cdExtra.copy(cdh, 46 + nameBuf.length);
+
+      const cdOffset = lh.length + compressed.length;
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(1, 8);
+      eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(cdh.length, 12);
+      eocd.writeUInt32LE(cdOffset, 16);
+
+      return Buffer.concat([lh, compressed, cdh, eocd]);
+    }
+
+    // 1. 正例：本地头 force_zip64=True (0xFFFFFFFF + 0x0001)，中央目录标准尺寸
+    const validLocalZip64 = inspectNpzBuffer(buildZip64SingleEntry({}));
+    expect(validLocalZip64.ok).toBe(true);
+    expect(validLocalZip64.corrupted).toBe(false);
+    expect(validLocalZip64.gTurn).toBe(7);
+
+    // 2. 正例：本地头与中央目录同时使用 0x0001 ZIP64 扩展字段
+    const validBothZip64 = inspectNpzBuffer(buildZip64SingleEntry({ useCdZip64: true }));
+    expect(validBothZip64.ok).toBe(true);
+    expect(validBothZip64.corrupted).toBe(false);
+    expect(validBothZip64.gTurn).toBe(7);
+
+    // 3. 负例：本地头尺寸为 0xFFFFFFFF 但缺少 0x0001 扩展字段 -> 判 corrupted
+    const missingExtra = inspectNpzBuffer(buildZip64SingleEntry({ includeLocalZip64: false }));
+    expect(missingExtra.ok).toBe(false);
+    expect(missingExtra.corrupted).toBe(true);
+    expect(missingExtra.error).toContain("ZIP64");
+
+    // 4. 负例：本地头 0x0001 扩展字段被截断 -> 判 corrupted
+    const truncatedExtra = inspectNpzBuffer(buildZip64SingleEntry({ truncateLocalZip64: true }));
+    expect(truncatedExtra.ok).toBe(false);
+    expect(truncatedExtra.corrupted).toBe(true);
+    expect(truncatedExtra.error).toContain("ZIP64");
+
+    // 5. 负例：本地头 0x0001 扩展字段读出的尺寸与中央目录不一致 -> 判 corrupted
+    const mismatchExtra = inspectNpzBuffer(buildZip64SingleEntry({ mismatchLocalZip64Size: true }));
+    expect(mismatchExtra.ok).toBe(false);
+    expect(mismatchExtra.corrupted).toBe(true);
+    expect(mismatchExtra.error).toContain("本地头校验和或尺寸与中央目录不符");
+  });
 });
 
+function resolvePythonWithNumpy(): string | null {
+  for (const bin of ["python3", "/Library/Developer/CommandLineTools/usr/bin/python3", "/usr/bin/python3"]) {
+    try {
+      execFileSync(bin, ["-c", "import numpy"], { stdio: "ignore" });
+      return bin;
+    } catch {
+      // 尝试下一个候选解释器
+    }
+  }
+  return null;
+}
+
 describe("T03: 真实 Python socsim 生成的 NPZ 端到端解析", () => {
-  it("解析真实 socsim 生成的 42 维 NPZ，提取 g_turn 与 g_version", () => {
+  it("解析真实 socsim 生成的 42 维 NPZ，提取 g_turn 与 g_version", (ctx) => {
+    const pyBin = resolvePythonWithNumpy();
+    if (!pyBin) {
+      ctx.skip(true, "当前环境未安装 numpy，跳过真实 Python socsim 端到端测试");
+      return;
+    }
     const tempDir = mkdtempSync(path.join(tmpdir(), "socsim-test-"));
     const npzPath = path.join(tempDir, "abm_state.npz");
     const worldPath = path.resolve(__dirname, "../world.json");
@@ -355,7 +486,7 @@ w['turn'] = 5
 S = socsim.init(w, n=200)
 socsim.save(S, '${npzPath}')
 `;
-      execFileSync("python3", ["-c", pythonScript], {
+      execFileSync(pyBin, ["-c", pythonScript], {
         cwd: path.resolve(__dirname, ".."),
       });
 
