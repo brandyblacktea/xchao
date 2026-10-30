@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { PRESETS, listSummary, presetByKey, switchPreset } from "@/ai/presets";
+import { PRESETS, listSummary, presetByKey, presetLabel, switchPreset } from "@/ai/presets";
 
 /**
  * 模型设置（SPEC §5.7 引导流程）。
@@ -17,10 +17,11 @@ import { PRESETS, listSummary, presetByKey, switchPreset } from "@/ai/presets";
  * `keyBroken` 为真时提示「去重填 API key」——那说明 `APP_SECRET` 换过了。
  */
 
-interface ProviderRow {
+export interface ProviderRow {
   id: string;
   name: string;
   kind: string;
+  preset: string | null;
   baseUrl: string;
   enabled: boolean;
   hasKey: boolean;
@@ -28,7 +29,7 @@ interface ProviderRow {
   keyBroken: boolean;
 }
 
-interface ModelRow {
+export interface ModelRow {
   id: string;
   providerId: string;
   modelId: string;
@@ -38,7 +39,7 @@ interface ModelRow {
   enabled: boolean;
 }
 
-interface RouteRow {
+export interface RouteRow {
   taskKey: string;
   primaryModelId: string | null;
   fallbackModelId: string | null;
@@ -57,7 +58,7 @@ interface Config {
  * `npc_chat` 是玩家主动找某人说话，`npc_reply` 是剧情事件里的应答，
  * 两者的选型诉求不同（聊天要像那个人，回奏要在事件里接得上）。
  */
-const TASK_LABEL: Record<string, string> = {
+export const TASK_LABEL: Record<string, string> = {
   parse: "解析旨意",
   report: "写旬报",
   open_parse: "开放旨意拆解",
@@ -65,6 +66,51 @@ const TASK_LABEL: Record<string, string> = {
   npc_reply: "角色回奏（剧情中的应答）",
   meeting_summary: "会议纪要（发言整理与决议候选）",
 };
+
+export interface DeleteImpactRoute {
+  taskKey: string;
+  taskLabel: string;
+  sides: ("主模型" | "备用模型")[];
+}
+
+/**
+ * 计算删除某服务商的影响范围（SPEC §5.7）：
+ * - 会一并删除的已登记模型（`providerId` 相同）；
+ * - 主/备模型属于这些模型的任务（删除后将显示为未配置，不自动改指其他模型）。
+ */
+export function providerDeleteImpact(
+  providerId: string,
+  models: ModelRow[],
+  routes: RouteRow[],
+  taskKeys: string[],
+): { models: ModelRow[]; routes: DeleteImpactRoute[] } {
+  const ownedModels = models.filter((m) => m.providerId === providerId);
+  const modelIds = new Set(ownedModels.map((m) => m.id));
+  const orderedKeys = [
+    ...taskKeys,
+    ...routes.map((r) => r.taskKey).filter((k) => !taskKeys.includes(k)),
+  ];
+  const affectedRoutes: DeleteImpactRoute[] = [];
+  for (const key of orderedKeys) {
+    const route = routes.find((r) => r.taskKey === key);
+    if (!route) continue;
+    const sides: ("主模型" | "备用模型")[] = [];
+    if (route.primaryModelId && modelIds.has(route.primaryModelId)) {
+      sides.push("主模型");
+    }
+    if (route.fallbackModelId && modelIds.has(route.fallbackModelId)) {
+      sides.push("备用模型");
+    }
+    if (sides.length > 0) {
+      affectedRoutes.push({
+        taskKey: key,
+        taskLabel: TASK_LABEL[key] ?? key,
+        sides,
+      });
+    }
+  }
+  return { models: ownedModels, routes: affectedRoutes };
+}
 
 export function LlmSettings() {
   const [cfg, setCfg] = useState<Config | null>(null);
@@ -86,6 +132,14 @@ export function LlmSettings() {
   const [showRegistered, setShowRegistered] = useState(true);
   /** 探测结果列表的折叠（R03）。默认收起——可能上百条 */
   const [showProbed, setShowProbed] = useState(false);
+
+  /** 已配服务商的就地编辑态与删除确认态 */
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editPreset, setEditPreset] = useState("");
+  const [editName, setEditName] = useState("");
+  const [editBaseUrl, setEditBaseUrl] = useState("");
+  const [editApiKey, setEditApiKey] = useState("");
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   /**
    * 换供应商：地址跟着换，**key 与上次探测结果必须清掉**
@@ -169,6 +223,91 @@ export function LlmSettings() {
     if (data) {
       setMsg({ kind: "ok", text: "服务商已保存（key 只以密文入库，此后只显示末四位）" });
       setApiKey("");
+    }
+  }
+
+  /** 打开某条已配服务商的就地编辑表单（key 不回显，留空表示不修改）。 */
+  function startEdit(p: ProviderRow): void {
+    setDeletingId(null);
+    setEditingId(p.id);
+    setEditPreset(p.preset ?? "");
+    setEditName(p.name);
+    setEditBaseUrl(p.baseUrl);
+    setEditApiKey("");
+  }
+
+  function cancelEdit(): void {
+    setEditingId(null);
+    setEditPreset("");
+    setEditName("");
+    setEditBaseUrl("");
+    setEditApiKey("");
+  }
+
+  /** 编辑表单切换品牌预设：回填预设地址并清空 key 输入框（规则同添加时）。 */
+  function applyEditPreset(nextKey: string): void {
+    const next = switchPreset(
+      {
+        preset: editPreset,
+        name: editName,
+        baseUrl: editBaseUrl,
+        apiKey: editApiKey,
+        probed: null,
+        probedFor: null,
+        pickedModel: "",
+      },
+      nextKey,
+    );
+    setEditPreset(next.preset);
+    setEditName(next.name);
+    setEditBaseUrl(next.baseUrl);
+    setEditApiKey(next.apiKey);
+    if (editingId && probedFor === editingId) {
+      probeRevision.current += 1;
+      setProbed(null);
+      setProbedFor(null);
+      setPickedModel("");
+      setShowProbed(false);
+    }
+  }
+
+  async function saveEditProvider(id: string): Promise<void> {
+    const data = await post(
+      {
+        op: "provider",
+        id,
+        name: editName,
+        baseUrl: editBaseUrl,
+        apiKey: editApiKey,
+        preset: editPreset,
+      },
+      "edit_provider",
+    );
+    if (data) {
+      setMsg({ kind: "ok", text: "服务商已更新" });
+      cancelEdit();
+    }
+  }
+
+  /** 确认删除服务商：若该服务商正在被探测或选中模型，一并清理前端界面状态。 */
+  async function confirmDeleteProvider(p: ProviderRow): Promise<void> {
+    if (probedFor === p.id) {
+      probeRevision.current += 1;
+    }
+    const data = await post({ op: "delete_provider", id: p.id }, "delete_provider");
+    if (data) {
+      if (probedFor === p.id) {
+        probeRevision.current += 1;
+        setProbed(null);
+        setProbedFor(null);
+        setPickedModel("");
+        setShowProbed(false);
+      }
+      if (editingId === p.id) {
+        cancelEdit();
+      }
+      setDeletingId(null);
+      setMsg({ kind: "ok", text: `已删除服务商「${p.name}」` });
     }
   }
 
@@ -368,88 +507,266 @@ export function LlmSettings() {
           <p className="mt-2 text-sm text-[var(--color-ink-soft)]">还没有。</p>
         ) : (
           <ul className="mt-3 space-y-3">
-            {cfg.providers.map((p) => (
-              <li key={p.id} className="border border-[var(--color-gold)]/30 p-3">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <span className="text-sm font-medium">{p.name}</span>
-                  <span className="min-w-0 break-all text-xs text-[var(--color-ink-soft)]">
-                    {p.baseUrl} · key {p.hasKey ? (p.keyMasked ?? "（解不开）") : "未填"}
-                  </span>
-                </div>
-                {p.keyBroken && (
-                  <p className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
-                    这个 key 解不开（多半是 APP_SECRET 换过了）。请重填一次 API key。
-                  </p>
-                )}
-
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void probeProvider(p)}
-                    disabled={busy !== null || !p.hasKey}
-                    className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs hover:border-[var(--color-gold)] disabled:opacity-40"
-                  >
-                    二、测连通并列模型
-                  </button>
-                </div>
-
-                {probed && probedFor === p.id && (
-                  <div className="mt-3">
-                    {/* R03：同样默认收起，收起后「登记/测回话」仍可用（选中的模型还在） */}
-                    <button
-                      type="button"
-                      aria-expanded={showProbed}
-              onClick={() => setShowProbed((v) => !v)}
-                      className="flex w-full items-baseline justify-between gap-2 text-left text-xs text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"
-                    >
-                      <span>该商报告的模型（选一个）</span>
-                      <span>
-                        {listSummary(probed.length, pickedModel)} {showProbed ? "▾ 收起" : "▸ 展开"}
-                      </span>
-                    </button>
-                    {showProbed && (
-                      <div className="mt-2 flex flex-wrap gap-1">
-                        {probed.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setPickedModel(m)}
-                            className={`border px-2 py-0.5 text-xs ${
-                              pickedModel === m
-                                ? "border-[var(--color-gold)] text-[var(--color-gold)]"
-                                : "border-[var(--color-ink-soft)]/30"
-                            }`}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {!showProbed && pickedModel && (
-                      <p className="mt-1 text-xs text-[var(--color-gold)]">已选：{pickedModel}</p>
-                    )}
-                    <div className="mt-2 flex flex-wrap gap-2">
+            {cfg.providers.map((p) => {
+              const impact = providerDeleteImpact(p.id, cfg.models, cfg.routes, cfg.taskKeys);
+              return (
+                <li key={p.id} className="border border-[var(--color-gold)]/30 p-3">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="text-sm font-medium">{p.name}</span>
+                    <span className="min-w-0 break-all text-xs text-[var(--color-ink-soft)]">
+                      {p.preset ? `${presetLabel(p.preset)} · ` : ""}
+                      {p.baseUrl} · key {p.hasKey ? (p.keyMasked ?? "（解不开）") : "未填"}
+                    </span>
+                  </div>
+                  {p.keyBroken && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
+                      <span>这个 key 解不开（多半是 APP_SECRET 换过了）。请重填一次 API key。</span>
                       <button
                         type="button"
-                        onClick={() => void addModel(p.id, pickedModel)}
-                        disabled={!pickedModel || busy !== null}
-                        className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs disabled:opacity-40"
+                        onClick={() => startEdit(p)}
+                        disabled={busy !== null}
+                        className="border border-[var(--color-cinnabar)]/60 px-2 py-0.5 text-xs text-[var(--color-cinnabar)] hover:bg-[var(--color-cinnabar)]/10 disabled:opacity-40"
                       >
-                        三、登记此模型
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void probeModel(p.id, pickedModel)}
-                        disabled={!pickedModel || busy !== null}
-                        className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs disabled:opacity-40"
-                      >
-                        四、测它能回话
+                        重填 key
                       </button>
                     </div>
+                  )}
+
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void probeProvider(p)}
+                      disabled={busy !== null || !p.hasKey}
+                      className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs hover:border-[var(--color-gold)] disabled:opacity-40"
+                    >
+                      二、测连通并列模型
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startEdit(p)}
+                      disabled={busy !== null}
+                      className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs hover:border-[var(--color-gold)] disabled:opacity-40"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (editingId === p.id) cancelEdit();
+                        setDeletingId((prev) => (prev === p.id ? null : p.id));
+                      }}
+                      disabled={busy !== null}
+                      className="border border-[var(--color-cinnabar)]/50 px-2.5 py-1 text-xs text-[var(--color-cinnabar)] hover:border-[var(--color-cinnabar)] disabled:opacity-40"
+                    >
+                      删除
+                    </button>
                   </div>
-                )}
-              </li>
-            ))}
+
+                  {editingId === p.id && (
+                    <div className="mt-3 space-y-3 border-t border-[var(--color-gold)]/20 pt-3">
+                      <p className="text-xs font-medium text-[var(--color-ink-soft)]">
+                        编辑服务商「{p.name}」
+                      </p>
+                      <label className="block">
+                        <span className="text-xs text-[var(--color-ink-soft)]">品牌预设</span>
+                        <select
+                          aria-label="品牌预设"
+                          value={editPreset}
+                          onChange={(e) => applyEditPreset(e.target.value)}
+                          className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm outline-none focus:border-[var(--color-gold)]"
+                        >
+                          <option value="">（选择供应商）</option>
+                          {PRESETS.map((preset) => (
+                            <option key={preset.key} value={preset.key}>
+                              {preset.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {presetByKey(editPreset)?.note && (
+                        <p className="text-xs text-[var(--color-ink-soft)]">{presetByKey(editPreset)!.note}</p>
+                      )}
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        <label className="block">
+                          <span className="text-xs text-[var(--color-ink-soft)]">显示名</span>
+                          <input
+                            aria-label="显示名"
+                            value={editName}
+                            onChange={(e) => setEditName(e.target.value)}
+                            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm outline-none focus:border-[var(--color-gold)]"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="text-xs text-[var(--color-ink-soft)]">API 根地址</span>
+                          <input
+                            aria-label="API 根地址"
+                            value={editBaseUrl}
+                            onChange={(e) => {
+                              setEditBaseUrl(e.target.value);
+                              if (probedFor === p.id) {
+                                probeRevision.current += 1;
+                                setProbed(null);
+                                setProbedFor(null);
+                                setPickedModel("");
+                                setShowProbed(false);
+                              }
+                            }}
+                            placeholder="https://api.deepseek.com"
+                            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm outline-none focus:border-[var(--color-gold)]"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="text-xs text-[var(--color-ink-soft)]">新 API key</span>
+                          <input
+                            aria-label="新 API key"
+                            value={editApiKey}
+                            onChange={(e) => setEditApiKey(e.target.value)}
+                            type="password"
+                            autoComplete="off"
+                            placeholder="留空则不修改"
+                            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-sm outline-none focus:border-[var(--color-gold)]"
+                          />
+                        </label>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void saveEditProvider(p.id)}
+                          disabled={busy !== null || !editName.trim() || !editBaseUrl.trim()}
+                          className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/90 px-3 py-1 text-xs text-[var(--color-paper)] disabled:opacity-40"
+                        >
+                          {busy === "edit_provider" ? "保存中…" : "保存修改"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={cancelEdit}
+                          disabled={busy !== null}
+                          className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs hover:border-[var(--color-gold)] disabled:opacity-40"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {deletingId === p.id && (
+                    <div
+                      role="alertdialog"
+                      aria-label={`确认删除服务商 ${p.name}`}
+                      className="mt-3 space-y-2 border border-[var(--color-cinnabar)]/50 bg-[var(--color-cinnabar)]/5 p-3 text-xs"
+                    >
+                      <p className="font-medium text-[var(--color-cinnabar)]">
+                        确认删除服务商「{p.name}」？此操作不可撤销。
+                      </p>
+                      <div>
+                        <p className="text-[var(--color-ink-soft)]">将一并删除的已登记模型：</p>
+                        {impact.models.length === 0 ? (
+                          <p className="mt-0.5 text-[var(--color-ink-soft)]">无</p>
+                        ) : (
+                          <ul className="mt-0.5 list-inside list-disc text-[var(--color-ink)]">
+                            {impact.models.map((m) => (
+                              <li key={m.id}>
+                                {m.label && m.label !== m.modelId ? `${m.label}（${m.modelId}）` : m.modelId}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                      <div>
+                        <p className="text-[var(--color-ink-soft)]">
+                          将失去主/备模型的任务（删除后显示为未配置，不自动改指其他模型）：
+                        </p>
+                        {impact.routes.length === 0 ? (
+                          <p className="mt-0.5 text-[var(--color-ink-soft)]">无</p>
+                        ) : (
+                          <ul className="mt-0.5 list-inside list-disc text-[var(--color-ink)]">
+                            {impact.routes.map((r) => (
+                              <li key={r.taskKey}>
+                                {r.taskLabel}（{r.sides.join("、")}）
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void confirmDeleteProvider(p)}
+                          disabled={busy !== null}
+                          className="border border-[var(--color-cinnabar)] bg-[var(--color-cinnabar)] px-3 py-1 text-xs text-[var(--color-paper)] disabled:opacity-40"
+                        >
+                          {busy === "delete_provider" ? "删除中…" : "确认删除"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeletingId(null)}
+                          disabled={busy !== null}
+                          className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs hover:border-[var(--color-gold)] disabled:opacity-40"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {probed && probedFor === p.id && (
+                    <div className="mt-3">
+                      {/* R03：同样默认收起，收起后「登记/测回话」仍可用（选中的模型还在） */}
+                      <button
+                        type="button"
+                        aria-expanded={showProbed}
+                        onClick={() => setShowProbed((v) => !v)}
+                        className="flex w-full items-baseline justify-between gap-2 text-left text-xs text-[var(--color-ink-soft)] hover:text-[var(--color-gold)]"
+                      >
+                        <span>该商报告的模型（选一个）</span>
+                        <span>
+                          {listSummary(probed.length, pickedModel)} {showProbed ? "▾ 收起" : "▸ 展开"}
+                        </span>
+                      </button>
+                      {showProbed && (
+                        <div className="mt-2 flex flex-wrap gap-1">
+                          {probed.map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => setPickedModel(m)}
+                              className={`border px-2 py-0.5 text-xs ${
+                                pickedModel === m
+                                  ? "border-[var(--color-gold)] text-[var(--color-gold)]"
+                                  : "border-[var(--color-ink-soft)]/30"
+                              }`}
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {!showProbed && pickedModel && (
+                        <p className="mt-1 text-xs text-[var(--color-gold)]">已选：{pickedModel}</p>
+                      )}
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void addModel(p.id, pickedModel)}
+                          disabled={!pickedModel || busy !== null}
+                          className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs disabled:opacity-40"
+                        >
+                          三、登记此模型
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void probeModel(p.id, pickedModel)}
+                          disabled={!pickedModel || busy !== null}
+                          className="border border-[var(--color-ink-soft)]/40 px-2.5 py-1 text-xs disabled:opacity-40"
+                        >
+                          四、测它能回话
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>

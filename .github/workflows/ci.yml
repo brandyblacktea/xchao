@@ -148,6 +148,15 @@ jobs:
           set -eo pipefail
           python3 tools/golden/gen.py --gen --check --seeds 1-20 --turns 120 | tee /tmp/golden.txt
           grep -q "全部 IDENTICAL" /tmp/golden.txt
+
+      - name: T03 只读分析器 × 26 份真实引擎底本矩阵校验
+        working-directory: xchao-sim-dev
+        run: |
+          # 在已安装 numpy 的引擎 job 中实际执行 26 份底本矩阵回归，严禁被标为 SKIP 混过。
+          set -eo pipefail
+          npx vitest run --reporter=verbose tests/t03-fixtures-matrix.test.ts | tee /tmp/t03-matrix.txt
+          grep -q "\[T03-MATRIX-PASS\]" /tmp/t03-matrix.txt
+
       - name: 把对拍结果贴进 Job Summary
         if: always()
         run: |
