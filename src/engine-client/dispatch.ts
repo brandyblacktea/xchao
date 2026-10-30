@@ -26,6 +26,7 @@ import { save } from "@/db/schema";
 import { callEngine, type EngineResult } from "@/engine-client/client";
 import { dirToPayload, loadDir, payloadToDir, writeDir, type DirMap, type Tx } from "@/engine-client/dir";
 import { mergeBackups, trimForTransport } from "@/engine-client/run";
+import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { extractEvents, routeOf } from "@/lib/org/engine-events";
 import { deliverEvent, type DeliveryRecord, type EngineEvent } from "@/lib/org/deliver";
@@ -58,6 +59,7 @@ export interface DispatchOptions {
   /** 触发它的幂等键（作用域化后），只记进台账便于把回执对上；不参与业务判断。 */
   idempotencyKey?: string | null;
   timeout?: number;
+  artifactId?: string;
 }
 
 export interface DispatchResult {
@@ -121,6 +123,9 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     }
 
     const before = await loadDir(tx, opts.saveId);
+    assertReadOnlyVersionGate(before);
+    const binding = readVersionBindingFromDir(before);
+    const artifactId = opts.artifactId ?? binding?.artifactId;
     const payload = dirToPayload(trimForTransport(before));
 
     const beforeWorld = before["world.json"]
@@ -134,7 +139,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       opts.mode === "event"
         ? ["event", ...(opts.seed !== undefined ? ["--seed", String(opts.seed)] : [])]
         : ["tick", ...(opts.slot ? ["--slot", opts.slot] : []), ...(beforeWorld.org_ext ? ["--json"] : [])];
-    const result: EngineResult = await callEngine({ argv, files: payload, timeout: opts.timeout });
+    const result: EngineResult = await callEngine({ argv, files: payload, timeout: opts.timeout, artifactId });
 
     const persisted = PERSIST_CODES.has(result.code) && result.files !== null;
     if (!persisted) {

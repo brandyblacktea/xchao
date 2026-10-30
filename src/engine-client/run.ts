@@ -26,6 +26,7 @@ import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver"
 
 import { callEngine, type EngineResult } from "./client";
 import { dirToPayload, loadDir, payloadToDir, sha256, writeDir, type Tx } from "./dir";
+import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
 
 /**
  * 结算编排：**行锁 → 取档 → 跑引擎 → 落库**，全程一个事务。
@@ -50,6 +51,8 @@ export interface RunOptions {
   /** 乐观锁：客户端带上读到的 version，不匹配就是 409（防止基于旧状态的重复提交） */
   expectedVersion?: number;
   timeout?: number;
+  /** 显式指定运行的规则制品（默认从存档 system/version_binding.json 或当前基准解析） */
+  artifactId?: string;
 }
 
 export interface RunOutcome {
@@ -93,6 +96,10 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
 
     // 2) 取整份目录
     const before = await loadDir(tx, opts.saveId);
+    assertReadOnlyVersionGate(before);
+    const binding = readVersionBindingFromDir(before);
+    const artifactId = opts.artifactId ?? binding?.artifactId;
+
     const isUndo = opts.argv[0] === "undo";
     // **引擎 undo 前**先确定它要消费哪份备份、这份备份由哪次落库生成。
     // 此时备份还在库里；调用之后引擎会删掉它。
@@ -114,6 +121,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
       argv,
       files: payload,
       timeout: opts.timeout,
+      artifactId,
     });
 
     // 4) 落库：仅成功码，且引擎确实交回了目录
@@ -262,20 +270,25 @@ async function resolveUndoSource(
  */
 const BACKUP_PREFIX = "backups/";
 
-/** 媒体前缀：这些是**存进 `save_file` 但不是引擎输入**的东西。 */
-const MEDIA_PREFIXES = ["portraits/"] as const;
+/** 非引擎文件前缀：这些是**存进 `save_file` 但不是引擎输入**的东西（立绘 portraits/、升级恢复 upgrades/、系统绑定 system/）。 */
+export const NON_ENGINE_PREFIXES = ["portraits/", "upgrades/", "system/"] as const;
 
-/** 这个路径是媒体（不进引擎载荷）吗。 */
+/** 这个路径是非引擎输入（不进发往引擎的载荷）吗。 */
+export function isNonEnginePath(path: string): boolean {
+  return NON_ENGINE_PREFIXES.some((p) => path.startsWith(p));
+}
+
+/** 媒体前缀（保留供旧单测与外部引用兼容）：这个路径是媒体吗。 */
 export function isMediaPath(path: string): boolean {
-  return MEDIA_PREFIXES.some((p) => path.startsWith(p));
+  return path.startsWith("portraits/");
 }
 
 export function trimForTransport(dir: Record<string, Buffer>): Record<string, Buffer> {
   const out: Record<string, Buffer> = {};
   for (const [path, buf] of Object.entries(dir)) {
     if (path.startsWith(BACKUP_PREFIX)) continue;
-    // 引擎不读媒体；送过去只会把请求体撑爆（见上面注释）
-    if (isMediaPath(path)) continue;
+    // 凡 isNonEnginePath 为真的路径不进入发往引擎的 files 载荷
+    if (isNonEnginePath(path)) continue;
     out[path] = buf;
   }
   for (const path of sentBackupPaths(dir)) out[path] = dir[path]!;
@@ -288,6 +301,7 @@ export function trimForTransport(dir: Record<string, Buffer>): Record<string, Bu
  * `backups/` 之外的路径以函数回传为准（引擎写什么就是什么，多出来的删掉）；
  * **没送出去**的备份原样保留——否则撤第二步时会把历史备份删光。
  * 送出去的那份若被 `undo` 删了，就是真删（不能补回来，否则撤销无效）。
+ * 没送出去的非引擎文件（isNonEnginePath 为真）原样合回，writeDir 不得删掉它们。
  * 最后按 `sim.py:268` 的规矩只留 10 份最新的。
  */
 export function mergeBackups(before: Record<string, Buffer>, after: Record<string, Buffer>): Record<string, Buffer> {
@@ -296,8 +310,8 @@ export function mergeBackups(before: Record<string, Buffer>, after: Record<strin
 
   for (const [path, buf] of Object.entries(before)) {
     // 没送出去的备份原样保留（否则撤第二步时会把历史备份删光）
-    // 没送出去的**媒体**也原样保留（引擎从不读图，它回传的目录里当然没有图）
-    if (!path.startsWith(BACKUP_PREFIX) && !isMediaPath(path)) continue;
+    // before 中所有 isNonEnginePath 为真的条目原样合回，writeDir 不得删掉它们
+    if (!path.startsWith(BACKUP_PREFIX) && !isNonEnginePath(path)) continue;
     if (sent.has(path)) continue; // 送出去的以引擎回传为准（含被 undo 删掉）
     merged[path] = buf;
   }
