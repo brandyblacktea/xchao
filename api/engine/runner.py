@@ -252,6 +252,29 @@ def handle_open_op(payload: dict) -> dict:
     }
 
 
+def handle_org_op(payload: dict) -> dict:
+    started = time.time()
+    kind = payload.get("org_op")
+    if kind in ("extract", "route_of", "test_dispatch"):
+        try:
+            import dispatch as mod  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001
+            return {"code": 1, "stderr": "导入 dispatch 失败：%r" % (exc,), "ms": 0}
+    else:
+        try:
+            import authority_change as mod  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001
+            return {"code": 1, "stderr": "导入 authority_change 失败：%r" % (exc,), "ms": 0}
+
+    try:
+        res = mod.op(payload)
+        if isinstance(res, dict) and "ms" not in res:
+            res["ms"] = int((time.time() - started) * 1000)
+        return res
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "stderr": "执行 org_op 失败：%r" % (exc,), "ms": int((time.time() - started) * 1000)}
+
+
 def main():
     try:
         raw = sys.stdin.read()
@@ -265,6 +288,8 @@ def main():
                 res = handle_meta_op(payload)
             elif payload.get("open_op"):
                 res = handle_open_op(payload)
+            elif payload.get("org_op"):
+                res = handle_org_op(payload)
             else:
                 res = {"code": 2, "stderr": "runner 未识别的载荷类型"}
     except Exception as exc:  # noqa: BLE001

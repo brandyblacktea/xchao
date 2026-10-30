@@ -304,6 +304,33 @@ def open_op(payload: dict) -> dict:
     }
 
 
+def _run_subprocess_op(artifact_dir: str, payload: dict) -> dict:
+    started = time.time()
+    runner_script = os.path.join(APP_DIR, "api", "engine", "runner.py")
+    cmd = [sys.executable, runner_script]
+    env = _engine_env(artifact_dir)
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            capture_output=True,
+            env=env,
+            cwd=artifact_dir,
+            timeout=DEFAULT_TIMEOUT,
+        )
+        try:
+            res = json.loads(proc.stdout.decode("utf-8", "replace"))
+            return res
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "code": 1,
+                "stderr": "子进程 runner 输出解析失败：%r，stderr：%s" % (exc, proc.stderr.decode("utf-8", "replace")),
+                "ms": int((time.time() - started) * 1000),
+            }
+    except subprocess.TimeoutExpired:
+        return {"code": 124, "stderr": "op 超时", "ms": int((time.time() - started) * 1000)}
+
+
 def run(payload: dict) -> dict:
     """跑一次引擎：目录进 → CLI → 目录出。纯函数，不碰网络与数据库。"""
     artifact_id = payload.get("artifactId")
@@ -312,44 +339,57 @@ def run(payload: dict) -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"code": 1, "stdout": "", "stderr": "解析规则制品失败：%s" % (exc,), "files": None, "ms": 0}
 
+    manifest_tree_digest = art.get("pythonTreeDigest", "")
     expected_digest = payload.get("pythonTreeDigest")
-    if expected_digest:
-        art_tree = art.get("pythonTreeDigest", "")
-        if expected_digest != art_tree:
-            return {
-                "code": 1,
-                "stdout": "",
-                "stderr": "pythonTreeDigest 不匹配：期望 %s，制品清单为 %s" % (expected_digest, art_tree),
-                "files": None,
-                "ms": 0,
-            }
+    if expected_digest and expected_digest != manifest_tree_digest:
+        return {
+            "code": 1,
+            "stdout": "",
+            "stderr": "pythonTreeDigest 不匹配：期望 %s，制品清单为 %s" % (expected_digest, manifest_tree_digest),
+            "files": None,
+            "ms": 0,
+        }
+
+    # 执行前真实核对实际文件摘要（设计 §3.2 第 3 步，按进程缓存）：实算 <artifactDir> 树摘要 == 清单摘要
+    ok, err_msg = engine_manifest.verify_artifact_tree_digest(artifact_dir, manifest_tree_digest)
+    if not ok:
+        return {
+            "code": 1,
+            "stdout": "",
+            "stderr": "规则制品完整性校验失败（Fail-Closed）：%s" % (err_msg,),
+            "files": None,
+            "ms": 0,
+        }
 
     started = time.time()
-    # text_op / meta_op / open_op 在独立子进程中执行，彻底消除 sys.modules 缓存污染
-    if payload.get("text_op") or payload.get("meta_op") or payload.get("open_op"):
-        runner_script = os.path.join(APP_DIR, "api", "engine", "runner.py")
-        cmd = [sys.executable, runner_script]
-        env = _engine_env(artifact_dir)
-        try:
-            proc = subprocess.run(
-                cmd,
-                input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                capture_output=True,
-                env=env,
-                cwd=artifact_dir,
-                timeout=DEFAULT_TIMEOUT,
-            )
+    manifest = engine_manifest.get_manifest()
+    # 仅当目标制品就是当前部署宿主目录时（APP_DIR），才在进程内执行（保 0ms 延迟，R4）；
+    # 其他任何独立/快照/合成制品一律起独立子进程隔离分派
+    is_current_artifact = (os.path.abspath(artifact_dir) == os.path.abspath(APP_DIR))
+
+    # 纯计算 op：当前制品留在此进程内执行；非当前制品起独立子进程隔离分派
+    if payload.get("text_op"):
+        return text_op(payload) if is_current_artifact else _run_subprocess_op(artifact_dir, payload)
+    if payload.get("meta_op"):
+        return meta_op(payload) if is_current_artifact else _run_subprocess_op(artifact_dir, payload)
+    if payload.get("open_op"):
+        return open_op(payload) if is_current_artifact else _run_subprocess_op(artifact_dir, payload)
+    if payload.get("org_op"):
+        if is_current_artifact:
+            org_dir = os.path.join(APP_DIR, "api", "org")
+            if org_dir not in sys.path:
+                sys.path.insert(0, org_dir)
+            kind = payload.get("org_op")
             try:
-                res = json.loads(proc.stdout.decode("utf-8", "replace"))
-                return res
+                if kind in ("extract", "route_of"):
+                    import dispatch as disp_mod  # noqa: PLC0415
+                    return disp_mod.op(payload)
+                else:
+                    import authority_change as auth_mod  # noqa: PLC0415
+                    return auth_mod.op(payload)
             except Exception as exc:  # noqa: BLE001
-                return {
-                    "code": 1,
-                    "stderr": "子进程 runner 输出解析失败：%r，stderr：%s" % (exc, proc.stderr.decode("utf-8", "replace")),
-                    "ms": int((time.time() - started) * 1000),
-                }
-        except subprocess.TimeoutExpired:
-            return {"code": 124, "stderr": "op 超时", "ms": int((time.time() - started) * 1000)}
+                return {"code": 1, "stderr": "执行 org_op 失败：%r" % (exc,), "ms": int((time.time() - started) * 1000)}
+        return _run_subprocess_op(artifact_dir, payload)
 
     argv = payload.get("argv") or []
     if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
@@ -525,5 +565,7 @@ if __name__ == "__main__":
         daemon_threads = True
 
     port = int(os.environ.get("ENGINE_PORT", "8787"))
-    print("engine listening on http://127.0.0.1:%d" % port, flush=True)
-    Server(("127.0.0.1", port), handler).serve_forever()
+    srv = Server(("127.0.0.1", port), handler)
+    actual_port = srv.server_address[1]
+    print("engine listening on http://127.0.0.1:%d" % actual_port, flush=True)
+    srv.serve_forever()

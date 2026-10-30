@@ -32,7 +32,6 @@ import gzip
 import hmac
 import json
 import os
-import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler
 
@@ -136,29 +135,6 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801   Vercel 认这个类名
         except Exception as exc:  # noqa: BLE001
             self._send(400, {"error": "请求不是合法 JSON：%r" % (exc,)})
             return
-
-        artifact_id = payload.get("artifactId")
-        if artifact_id:
-            try:
-                import manifest as engine_manifest  # noqa: PLC0415
-                art, artifact_dir = engine_manifest.resolve_artifact_dir(artifact_id, _APP)
-                if artifact_dir != _APP:
-                    target_script = os.path.join(artifact_dir, "api", "org", "dispatch.py")
-                    proc = subprocess.run(
-                        [sys.executable, target_script],
-                        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                        capture_output=True,
-                        env=engine_manifest.build_engine_env(artifact_dir),
-                        cwd=artifact_dir,
-                        timeout=60,
-                    )
-                    res = json.loads(proc.stdout.decode("utf-8", "replace"))
-                    self._send(200, {"ok": True, **res})
-                    return
-            except Exception as exc:  # noqa: BLE001
-                self._send(500, {"error": "跨制品子进程分派失败：%r" % (exc,)})
-                return
-
         self._send(200, {"ok": True, **op(payload)})
 
 

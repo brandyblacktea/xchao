@@ -142,9 +142,40 @@ def compute_python_tree_digest(artifact_dir: str) -> str:
     return "sha256:%s" % (tree_hash,)
 
 
+# 进程级树摘要缓存：(artifact_dir, stat_tuple) -> tree_digest
+_TREE_DIGEST_CACHE: dict[tuple, str] = {}
+
+
+def get_artifact_file_stat_signature(artifact_dir: str) -> tuple:
+    """获取 12 个关键文件的 (rel, mtime_ns, size) 元组签名，用于极速缓存判定。"""
+    sig = []
+    for rel in sorted(ARTIFACT_PYTHON_FILES):
+        full = os.path.join(artifact_dir, *rel.split("/"))
+        try:
+            st = os.stat(full)
+            mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))
+            sig.append((rel, mtime_ns, st.st_size))
+        except OSError:
+            sig.append((rel, -1, -1))
+    return tuple(sig)
+
+
+def get_or_compute_python_tree_digest(artifact_dir: str) -> str:
+    """按进程缓存获取或计算制品目录的规范化树摘要（键为目录 + 12文件mtime/size）。"""
+    sig = get_artifact_file_stat_signature(artifact_dir)
+    cache_key = (artifact_dir, sig)
+    cached = _TREE_DIGEST_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    digest = compute_python_tree_digest(artifact_dir)
+    _TREE_DIGEST_CACHE[cache_key] = digest
+    return digest
+
+
 def verify_artifact_tree_digest(artifact_dir: str, expected_digest: str) -> tuple[bool, str]:
+    """核对实际文件摘要（按进程缓存，有改动立即重新实算，Fail-Closed）。"""
     try:
-        actual = compute_python_tree_digest(artifact_dir)
+        actual = get_or_compute_python_tree_digest(artifact_dir)
         if actual != expected_digest:
             return False, "Python 树摘要不匹配：期望 %s，实际计算 %s" % (expected_digest, actual)
         return True, actual

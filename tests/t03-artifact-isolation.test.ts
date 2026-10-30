@@ -28,9 +28,9 @@ import {
 import type { EngineManifest } from "../src/lib/versioning/schema";
 
 const ROOT = process.cwd();
-const TEST_PORT = 18787;
 const TEST_TOKEN = "t03-isolation-test-token-secret";
 
+let testPort = 0;
 let tempDir: string;
 let artifactDirA: string;
 let artifactDirB: string;
@@ -75,14 +75,14 @@ beforeAll(async () => {
   const authA = fs.readFileSync(path.join(artifactDirA, "api/org/authority_change.py"), "utf8");
   fs.writeFileSync(
     path.join(artifactDirA, "api/org/authority_change.py"),
-    authA.replace("def op(payload: dict) -> dict:\n", 'def op(payload: dict) -> dict:\n    if payload.get("org_op") == "test_marker":\n        return {"code": 0, "marker": "AUTH_A_MARKER"}\n'),
+    authA.replace("def op(payload: dict) -> dict:\n", 'def op(payload: dict) -> dict:\n    if payload.get("org_op") == "test_authority":\n        return {"code": 0, "marker": "AUTH_A_MARKER"}\n'),
     "utf8",
   );
   // 在 dispatch.py 的 op() 返回中附加 marker
   const dispA = fs.readFileSync(path.join(artifactDirA, "api/org/dispatch.py"), "utf8");
   fs.writeFileSync(
     path.join(artifactDirA, "api/org/dispatch.py"),
-    dispA.replace("def op(payload: dict) -> dict:\n", 'def op(payload: dict) -> dict:\n    if payload.get("org_op") == "test_marker":\n        return {"code": 0, "marker": "DISPATCH_A_MARKER"}\n'),
+    dispA.replace("def op(payload: dict) -> dict:\n", 'def op(payload: dict) -> dict:\n    if payload.get("org_op") == "test_dispatch":\n        return {"code": 0, "marker": "DISPATCH_A_MARKER"}\n'),
     "utf8",
   );
 
@@ -104,13 +104,13 @@ beforeAll(async () => {
   const authB = fs.readFileSync(path.join(artifactDirB, "api/org/authority_change.py"), "utf8");
   fs.writeFileSync(
     path.join(artifactDirB, "api/org/authority_change.py"),
-    authB.replace("def op(payload: dict) -> dict:\n", 'def op(payload: dict) -> dict:\n    if payload.get("org_op") == "test_marker":\n        return {"code": 0, "marker": "AUTH_B_MARKER"}\n'),
+    authB.replace("def op(payload: dict) -> dict:\n", 'def op(payload: dict) -> dict:\n    if payload.get("org_op") == "test_authority":\n        return {"code": 0, "marker": "AUTH_B_MARKER"}\n'),
     "utf8",
   );
   const dispB = fs.readFileSync(path.join(artifactDirB, "api/org/dispatch.py"), "utf8");
   fs.writeFileSync(
     path.join(artifactDirB, "api/org/dispatch.py"),
-    dispB.replace("def op(payload: dict) -> dict:\n", 'def op(payload: dict) -> dict:\n    if payload.get("org_op") == "test_marker":\n        return {"code": 0, "marker": "DISPATCH_B_MARKER"}\n'),
+    dispB.replace("def op(payload: dict) -> dict:\n", 'def op(payload: dict) -> dict:\n    if payload.get("org_op") == "test_dispatch":\n        return {"code": 0, "marker": "DISPATCH_B_MARKER"}\n'),
     "utf8",
   );
 
@@ -179,10 +179,10 @@ beforeAll(async () => {
   process.env.ENGINE_MANIFEST_PATH = manifestPath;
   setCachedManifest(syntheticManifest);
 
-  // 6. 启动常驻 Python HTTP 引擎服务，验证单进程下的隔离性
+  // 6. 启动常驻 Python HTTP 引擎服务，采用系统分配随机端口（ENGINE_PORT=0），彻底规避端口并发冲突（R5）
   const env = {
     ...process.env,
-    ENGINE_PORT: String(TEST_PORT),
+    ENGINE_PORT: "0",
     ENGINE_TOKEN: TEST_TOKEN,
     ENGINE_MANIFEST_PATH: manifestPath,
   };
@@ -190,28 +190,35 @@ beforeAll(async () => {
   engineServerProc = spawn(process.env.PYTHON_BIN ?? "python3", [path.join(ROOT, "api", "engine", "index.py")], {
     env,
     cwd: ROOT,
-    stdio: "pipe",
+    stdio: ["pipe", "pipe", "pipe"],
   });
 
-  // 等待服务器就绪
+  // 从服务 stdout 捕获动态端口并等待就绪（R5 随机端口消除冲突）
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Python 引擎测试服务启动超时")), 10000);
-    const checkServer = async () => {
-      try {
-        const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/engine`, {
-          headers: { authorization: `Bearer ${TEST_TOKEN}` },
-        });
-        if (res.ok) {
-          clearTimeout(timer);
-          resolve();
-          return;
-        }
-      } catch {
-        // 继续重试
+    const timer = setTimeout(() => reject(new Error("Python 引擎测试服务启动超时")), 15000);
+    let stdoutBuf = "";
+
+    engineServerProc!.stdout!.on("data", (d) => {
+      stdoutBuf += d.toString("utf8");
+      const match = stdoutBuf.match(/engine listening on http:\/\/127\.0\.0\.1:(\d+)/);
+      if (match && testPort === 0) {
+        testPort = parseInt(match[1]!, 10);
+        clearTimeout(timer);
+        resolve();
       }
-      setTimeout(checkServer, 100);
-    };
-    checkServer();
+    });
+
+    engineServerProc!.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    engineServerProc!.on("close", (code) => {
+      if (testPort === 0) {
+        clearTimeout(timer);
+        reject(new Error(`Python 引擎服务未就绪即退出（exitCode=${code}），输出：${stdoutBuf}`));
+      }
+    });
   });
 }, 30000);
 
@@ -228,7 +235,7 @@ afterAll(() => {
 });
 
 async function callHttpEngine(payload: Record<string, unknown>): Promise<any> {
-  const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/engine`, {
+  const res = await fetch(`http://127.0.0.1:${testPort}/api/engine`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -296,45 +303,27 @@ describe("T03: 独立子进程跨制品隔离分派硬验收 (Subprocess Isolati
   });
 
   it("交错调用 A → B → A → B：authority_change 与 dispatch 100% 命中目标制品逻辑", async () => {
-    const { resolveArtifactExecution } = await import("../src/lib/versioning/manifest");
-
     const sequence = ["art_A", "art_B", "art_A", "art_B"];
     for (const target of sequence) {
-      const { artifactDir } = resolveArtifactExecution(target);
+      const expectedDigest = target === "art_A" ? treeDigestA : treeDigestB;
 
-      // 验证 authority_change
-      const authScript = path.join(artifactDir, "api", "org", "authority_change.py");
-      const authOut = await new Promise<string>((resolve, reject) => {
-        const proc = spawn(process.env.PYTHON_BIN ?? "python3", [authScript], {
-          env: { ...process.env, PYTHONPATH: `${artifactDir}:${path.join(artifactDir, "api", "org")}` },
-        });
-        let stdout = "";
-        let stderr = "";
-        proc.stdout.on("data", (d) => (stdout += d.toString()));
-        proc.stderr.on("data", (d) => (stderr += d.toString()));
-        proc.on("close", (c) => (c === 0 ? resolve(stdout) : reject(new Error(stderr))));
-        proc.stdin.end(JSON.stringify({ org_op: "test_marker" }));
+      // 验证 authority_change（经由 HTTP 网关 -> 宿主 runner -> 目标制品隔离执行）
+      const authRes = await callHttpEngine({
+        org_op: "test_authority",
+        artifactId: target,
+        pythonTreeDigest: expectedDigest,
       });
-      const authJson = JSON.parse(authOut);
       const expectedAuth = target === "art_A" ? "AUTH_A_MARKER" : "AUTH_B_MARKER";
-      expect(authJson.marker).toBe(expectedAuth);
+      expect(authRes.marker).toBe(expectedAuth);
 
-      // 验证 dispatch
-      const dispScript = path.join(artifactDir, "api", "org", "dispatch.py");
-      const dispOut = await new Promise<string>((resolve, reject) => {
-        const proc = spawn(process.env.PYTHON_BIN ?? "python3", [dispScript], {
-          env: { ...process.env, PYTHONPATH: `${artifactDir}:${path.join(artifactDir, "api", "org")}` },
-        });
-        let stdout = "";
-        let stderr = "";
-        proc.stdout.on("data", (d) => (stdout += d.toString()));
-        proc.stderr.on("data", (d) => (stderr += d.toString()));
-        proc.on("close", (c) => (c === 0 ? resolve(stdout) : reject(new Error(stderr))));
-        proc.stdin.end(JSON.stringify({ org_op: "test_marker" }));
+      // 验证 dispatch（经由 HTTP 网关 -> 宿主 runner -> 目标制品隔离执行）
+      const dispRes = await callHttpEngine({
+        org_op: "test_dispatch",
+        artifactId: target,
+        pythonTreeDigest: expectedDigest,
       });
-      const dispJson = JSON.parse(dispOut);
       const expectedDisp = target === "art_A" ? "DISPATCH_A_MARKER" : "DISPATCH_B_MARKER";
-      expect(dispJson.marker).toBe(expectedDisp);
+      expect(dispRes.marker).toBe(expectedDisp);
     }
   });
 
@@ -389,5 +378,35 @@ describe("T03: 独立子进程跨制品隔离分派硬验收 (Subprocess Isolati
     });
     expect(res.code).toBe(1);
     expect(res.stderr).toContain("pythonTreeDigest 不匹配");
+  });
+
+  it("Fail-Closed 校验：当制品目录实际文件内容被篡改时，实算核对并拒绝执行（R2）", async () => {
+    const tamperedDir = path.join(tempDir, "artifacts", "art_tampered");
+    for (const rel of ARTIFACT_PYTHON_FILES) {
+      copyFile(path.join(artifactDirA, rel), path.join(tamperedDir, rel));
+    }
+    const originalDigest = computePythonTreeDigest(tamperedDir);
+    expect(originalDigest).toBe(treeDigestA);
+
+    const currentManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    currentManifest.artifacts.art_tampered = {
+      ...currentManifest.artifacts.art_A,
+      artifactId: "art_tampered",
+      executionPath: tamperedDir,
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(currentManifest, null, 2), "utf8");
+
+    // 篡改 tamperedDir 下的 sim.py 字节
+    fs.appendFileSync(path.join(tamperedDir, "sim.py"), "\n# TAMPERED_BYTE_INJECTION\n", "utf8");
+
+    // 调用执行：即使请求中带的 digest 与清单一致，实算发现磁盘文件已变，必须 Fail-Closed
+    const res = await callHttpEngine({
+      meta_op: true,
+      artifactId: "art_tampered",
+      pythonTreeDigest: treeDigestA,
+    });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("规则制品完整性校验失败（Fail-Closed）");
+    expect(res.stderr).toContain("Python 树摘要不匹配");
   });
 });

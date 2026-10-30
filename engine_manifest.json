@@ -7,8 +7,8 @@
       "commitSha": "a2f4c0cf1b223963402e66ad599b7730202d6387",
       "executionPath": ".",
       "pythonFiles": {
-        "api/org/authority_change.py": "sha256:558264c49ffa2a350d33f0c0c7ef2fbb3835b4f7486a5ee140d7bd3d28cbef77",
-        "api/org/dispatch.py": "sha256:d65976465adca4040bb75a9dc323cd991a828b50266abffd50349dbe1eb85deb",
+        "api/org/authority_change.py": "sha256:e9157fd4ae2751414598082f30a508c0ce32af88d2f179b9465fafeed452e4f2",
+        "api/org/dispatch.py": "sha256:a0174eff37c8d8e9b08c8512634c56e76ec105be4d398377c1b4f9d2ab464a0d",
         "auto.py": "sha256:8bd5b821dd4ee95369d4f0eb47214b37cc6b0291a8693b66aacb54a68c6e11b6",
         "openedict.py": "sha256:028c8ea89366775f6d2513eef103408aeeb385ed8f13b42c11fac6572a1ac4c8",
         "opennorm.py": "sha256:3e4e570470469248e5e67de583c838cabfd4f37352a7b8a6f67bd94d2ae422e0",
@@ -20,7 +20,7 @@
         "xiangbing.py": "sha256:60eb26805e15e612eb2f3f02afd7d6d930372c79f381a962f9b9a288e65a82ea",
         "zonghui.py": "sha256:1ad1b368a861b7b171ee41fdd766611d4720cbced9c0ac99f5fb87f1c2f80a41"
       },
-      "pythonTreeDigest": "sha256:f036ed7b5f681461bf6a38954e735372842441429334b9e9d2f13e9b62e0a29b",
+      "pythonTreeDigest": "sha256:ed0490091e9639012deff8775a18e2ad4a0056f34aee8447d8e5b01de7a71d42",
       "tsAdapter": {
         "id": "ts-org-v1b2-s0",
         "digest": "sha256:4dde6823c8a43338d9a5c50ee95b9ad1677d15be2d74693321cb85e3a71cfe92"
