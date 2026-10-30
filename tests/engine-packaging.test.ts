@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
+// @ts-expect-error -- minimatch 5 has no bundled types
+import minimatch from "minimatch";
 import { describe, expect, it } from "vitest";
 
 import { computePythonTreeDigest, loadEngineManifest } from "../src/lib/versioning/manifest";
@@ -23,86 +25,11 @@ import { CURRENT_TS_ADAPTER_ID, verifyTsAdapter } from "../src/lib/versioning/ts
 
 const ROOT = process.cwd();
 
-/**
- * 将 includeFiles 字符串按逗号分段，保留花括号内部的逗号不拆分。
- */
-function parseIncludeFilesSegments(raw: string): string[] {
-  const segments: string[] = [];
-  let current = "";
-  let braceDepth = 0;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch === "{") {
-      braceDepth++;
-      current += ch;
-    } else if (ch === "}") {
-      braceDepth = Math.max(0, braceDepth - 1);
-      current += ch;
-    } else if (ch === "," && braceDepth === 0) {
-      if (current.trim()) segments.push(current.trim());
-      current = "";
-    } else {
-      current += ch;
-    }
-  }
-  if (current.trim()) segments.push(current.trim());
-  return segments;
-}
-
-/**
- * 展开花括号模式，如 `{sim,auto}.py` -> `["sim.py", "auto.py"]`
- */
-function expandBraces(pattern: string): string[] {
-  const m = /\{([^}]+)\}/.exec(pattern);
-  if (!m) return [pattern];
-  const before = pattern.slice(0, m.index);
-  const after = pattern.slice(m.index + m[0].length);
-  const options = m[1]!.split(",").map((s) => s.trim());
-  return options.flatMap((opt) => expandBraces(`${before}${opt}${after}`));
-}
-
-/**
- * 逐段匹配 glob：支持精确匹配、`**`（任意深子路径）和 `*`（同级通配）
- */
-function matchGlob(file: string, pattern: string): boolean {
-  if (pattern === file) return true;
-  if (pattern.endsWith("/**")) {
-    const prefix = pattern.slice(0, -3);
-    return file === prefix || file.startsWith(prefix + "/");
-  }
-  if (pattern.endsWith("/*")) {
-    const prefix = pattern.slice(0, -2);
-    return file.startsWith(prefix + "/") && !file.slice(prefix.length + 1).includes("/");
-  }
-  const regexStr = "^" + pattern
-    .split("*")
-    .map((s) => s.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&"))
-    .join(".*") + "$";
-  return new RegExp(regexStr).test(file);
-}
-
-/**
- * 检查给定文件路径是否被 includeFiles 的任一模式覆盖。
- */
-function isFileCoveredByIncludeFiles(file: string, entry = "api/engine/index.py"): boolean {
+function getVercelIncludePattern(entry = "api/engine/index.py"): string {
   const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
     functions: Record<string, { includeFiles?: string }>;
   };
-  const raw = cfg.functions[entry]?.includeFiles ?? "";
-  const segments = parseIncludeFilesSegments(raw);
-  const patterns = segments.flatMap(expandBraces);
-  return patterns.some((p) => matchGlob(file, p));
-}
-
-function vercelIncludeFiles(entry = "api/engine/index.py"): string[] {
-  const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
-    functions: Record<string, { includeFiles?: string }>;
-  };
-  const raw = cfg.functions[entry]?.includeFiles ?? "";
-  const segments = parseIncludeFilesSegments(raw);
-  const expanded = segments.flatMap(expandBraces);
-  const pyFiles = expanded.filter((p) => p.endsWith(".py"));
-  return pyFiles.map((p) => path.basename(p, ".py"));
+  return cfg.functions[entry]?.includeFiles ?? "";
 }
 
 function diagEngineList(): string[] {
@@ -112,49 +39,70 @@ function diagEngineList(): string[] {
   return [...m[1]!.matchAll(/"([^"]+\.py)"/g)].map((x) => x[1]!);
 }
 
-/** 引擎要 import 的全部 Python 模块（去掉 .py 后缀）。 */
-const REQUIRED = [
-  "sim",
-  "socsim",
-  "auto",
-  "shangci",
-  "xiangbing",
-  "qi",
-  "zonghui",
-  "openedict",
-  "opennorm",
-  "play",
+function getArtifactPythonFiles(): string[] {
+  const src = readFileSync(path.join(ROOT, "api", "engine", "manifest.py"), "utf8");
+  const m = /ARTIFACT_PYTHON_FILES\s*=\s*\(([\s\S]*?)\)/.exec(src);
+  if (!m) throw new Error("在 api/engine/manifest.py 里找不到 ARTIFACT_PYTHON_FILES 清单");
+  return [...m[1]!.matchAll(/"([^"]+\.py)"/g)].map((x) => x[1]!);
+}
+
+/** 引擎要 import 的全部 Python 模块文件名。 */
+const REQUIRED_FILES = [
+  "sim.py",
+  "socsim.py",
+  "auto.py",
+  "shangci.py",
+  "xiangbing.py",
+  "qi.py",
+  "zonghui.py",
+  "openedict.py",
+  "opennorm.py",
+  "play.py",
 ];
 
 describe("vercel.json 的 includeFiles", () => {
-  it("包含引擎要 import 的每一个模块", () => {
-    const listed = vercelIncludeFiles();
-    const missing = REQUIRED.filter((m) => !listed.includes(m));
-    expect(missing, `includeFiles 缺：${missing.join(", ")}`).toEqual([]);
+  it("包含引擎要 import 的每一个模块（真实 minimatch 匹配）", () => {
+    const pattern = getVercelIncludePattern();
+    for (const file of REQUIRED_FILES) {
+      expect(minimatch(file, pattern), `includeFiles 真实 glob 未匹配到：${file}`).toBe(true);
+    }
   });
 
   it("特别要有 play.py（W3 的 open_op / text_op 依赖它）", () => {
-    expect(vercelIncludeFiles()).toContain("play");
+    const pattern = getVercelIncludePattern();
+    expect(minimatch("play.py", pattern)).toBe(true);
   });
 
-  it("ARTIFACT_PYTHON_FILES 中的 12 个规则制品文件全部被 api/engine/index.py 的 includeFiles 覆盖 (R6)", () => {
-    const src = readFileSync(path.join(ROOT, "api", "engine", "manifest.py"), "utf8");
-    const m = /ARTIFACT_PYTHON_FILES\s*=\s*\(([\s\S]*?)\)/.exec(src);
-    if (!m) throw new Error("在 api/engine/manifest.py 里找不到 ARTIFACT_PYTHON_FILES 清单");
-    const artifactFiles = [...m[1]!.matchAll(/"([^"]+\.py)"/g)].map((x) => x[1]!);
+  it("ARTIFACT_PYTHON_FILES 中的 12 个规则制品文件全部被 api/engine/index.py 的 includeFiles 真实匹配 (R6/R8)", () => {
+    const pattern = getVercelIncludePattern("api/engine/index.py");
+    const artifactFiles = getArtifactPythonFiles();
     expect(artifactFiles.length).toBe(12);
 
     for (const rel of artifactFiles) {
-      const covered = isFileCoveredByIncludeFiles(rel, "api/engine/index.py");
-      expect(covered, `规则制品文件 ${rel} 未被 api/engine/index.py 的 includeFiles 覆盖`).toBe(true);
+      expect(minimatch(rel, pattern), `规则制品文件 ${rel} 未被 api/engine/index.py 的 includeFiles 匹配`).toBe(true);
     }
+  });
+
+  it("engine_manifest.json 必须被 api/engine/index.py 的 includeFiles 真实匹配", () => {
+    const pattern = getVercelIncludePattern("api/engine/index.py");
+    expect(minimatch("engine_manifest.json", pattern)).toBe(true);
+  });
+
+  it("反例断言：旧的花括号外逗号拼接写法无法匹配到 sim.py (R8)", () => {
+    const legacyBadPattern =
+      "{sim,auto,shangci,xiangbing,qi,zonghui,openedict,opennorm,socsim,play}.py,api/org/authority_change.py,api/org/dispatch.py,engine_manifest.json,engine/artifacts/**";
+    // 花括号外的逗号在 glob 语义中只是普通文件名字符，整串无法匹配任何正常单个文件
+    expect(minimatch("sim.py", legacyBadPattern)).toBe(false);
+    expect(minimatch("play.py", legacyBadPattern)).toBe(false);
+    expect(minimatch("api/org/authority_change.py", legacyBadPattern)).toBe(false);
+    expect(minimatch("engine_manifest.json", legacyBadPattern)).toBe(false);
   });
 });
 
 describe("健康检查的文件清单", () => {
   it("检查的文件都在 includeFiles 里（清单之间不许漂）", () => {
-    const listed = new Set(vercelIncludeFiles().map((s) => `${s}.py`));
-    const missing = diagEngineList().filter((f) => !listed.has(f));
+    const pattern = getVercelIncludePattern();
+    const missing = diagEngineList().filter((f) => !minimatch(f, pattern));
     expect(missing, `diag 检查了没打包的文件：${missing.join(", ")}`).toEqual([]);
   }, 30000);
 
@@ -181,8 +129,8 @@ describe("api/org/authority_change.py 的打包", () => {
   });
 
   it("它的 includeFiles 也含引擎要 import 的全部模块", () => {
-    const listed = vercelIncludeFiles(ENTRY);
-    const missing = REQUIRED.filter((m) => !listed.includes(m));
+    const pattern = getVercelIncludePattern(ENTRY);
+    const missing = REQUIRED_FILES.filter((f) => !minimatch(f, pattern));
     expect(missing, `${ENTRY} 的 includeFiles 缺：${missing.join(", ")}`).toEqual([]);
   });
 
@@ -192,11 +140,10 @@ describe("api/org/authority_change.py 的打包", () => {
 
   it("它 import 的引擎模块都在清单里", () => {
     const src = readFileSync(path.join(ROOT, ENTRY), "utf8");
-    const listed = new Set(vercelIncludeFiles(ENTRY).map((s) => `${s}.py`));
-    // 只检查它显式 import 的引擎单文件（`import sim as ...` 这类）
+    const pattern = getVercelIncludePattern(ENTRY);
     const imported = [...src.matchAll(/^import (\w+) as engine/gm)].map((m) => `${m[1]}.py`);
     for (const f of imported) {
-      expect(listed.has(f), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
+      expect(minimatch(f, pattern), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
     }
   });
 });
@@ -218,18 +165,18 @@ describe("api/org/dispatch.py 的打包", () => {
   });
 
   it("它的 includeFiles 也含引擎要 import 的全部模块", () => {
-    const listed = vercelIncludeFiles(ENTRY);
-    const missing = REQUIRED.filter((m) => !listed.includes(m));
+    const pattern = getVercelIncludePattern(ENTRY);
+    const missing = REQUIRED_FILES.filter((f) => !minimatch(f, pattern));
     expect(missing, `${ENTRY} 的 includeFiles 缺：${missing.join(", ")}`).toEqual([]);
   });
 
   it("它 import 的引擎模块都在清单里", () => {
     const src = readFileSync(path.join(ROOT, ENTRY), "utf8");
-    const listed = new Set(vercelIncludeFiles(ENTRY).map((s) => `${s}.py`));
+    const pattern = getVercelIncludePattern(ENTRY);
     const imported = [...src.matchAll(/^import (\w+) as \w+/gm)].map((m) => `${m[1]}.py`);
     expect(imported.length, "没找到 import 行，正则可能失效").toBeGreaterThan(0);
     for (const f of imported) {
-      expect(listed.has(f), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
+      expect(minimatch(f, pattern), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
     }
   });
 
@@ -273,6 +220,8 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
       const raw = cfg.functions[entry]?.includeFiles ?? "";
       expect(raw, `${entry} 必须包含 engine_manifest.json`).toContain("engine_manifest.json");
       expect(raw, `${entry} 必须包含 engine/artifacts/**`).toContain("engine/artifacts/**");
+      expect(minimatch("engine_manifest.json", raw), `${entry} 真实 glob 必须匹配 engine_manifest.json`).toBe(true);
+      expect(minimatch("engine/artifacts/test.py", raw), `${entry} 真实 glob 必须匹配 engine/artifacts/**`).toBe(true);
     }
   });
 
