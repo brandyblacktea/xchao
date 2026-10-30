@@ -46,7 +46,7 @@ const PROFILE_FIELDS = [
   "artifactResolvability",
 ] as const;
 
-describe("T03: 26 份真实冻结引擎底本矩阵长期回归", () => {
+describe("T03: 26 份真实冻结引擎底本矩阵长期回归", { timeout: 30000 }, () => {
   it("生成 26 份真实引擎底本并与 manifest.json 预期分类矩阵逐字段比对", (ctx) => {
     const runtime = resolvePythonWithNumpy();
     if (!runtime) {

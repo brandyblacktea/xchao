@@ -15,6 +15,7 @@ import path from "node:path";
 
 import { engineTransport } from "@/engine-client/client";
 import { engineChildEnv } from "@/engine-client/child-env";
+import { resolveArtifactExecution } from "@/lib/versioning/manifest";
 import type { EngineEvent, RouteConfig } from "@/lib/org/deliver";
 
 export async function extractEvents(
@@ -52,16 +53,30 @@ async function call<T>(payload: Record<string, unknown>): Promise<T> {
     return body as unknown as T;
   }
 
+  const appDir = process.cwd();
+  const artifactId = payload.artifactId as string | undefined;
+  const { artifact, artifactDir } = resolveArtifactExecution(artifactId, appDir);
+  if (payload.pythonTreeDigest && payload.pythonTreeDigest !== artifact.pythonTreeDigest) {
+    throw new Error(`pythonTreeDigest 不匹配：期望 ${payload.pythonTreeDigest}，制品清单为 ${artifact.pythonTreeDigest}`);
+  }
+
   const code = [
     "import sys, json",
-    `sys.path.insert(0, ${JSON.stringify(path.join(process.cwd(), "api", "org"))})`,
+    `sys.path.insert(0, ${JSON.stringify(path.join(artifactDir, "api", "org"))})`,
+    `sys.path.insert(0, ${JSON.stringify(artifactDir)})`,
     "import dispatch as m",
     "print(json.dumps(m.op(json.loads(sys.stdin.read())), ensure_ascii=False))",
   ].join("\n");
   // 白名单环境（复验 B5 第 3 条）：只放运行必需项
   const env = engineChildEnv();
+  const pythonPathParts = [artifactDir, path.join(artifactDir, "api", "org")];
+  if (env.PYTHONPATH) {
+    pythonPathParts.push(...env.PYTHONPATH.split(path.delimiter).filter((p) => p !== appDir));
+  }
+  env.PYTHONPATH = pythonPathParts.join(path.delimiter);
+
   const out = await new Promise<string>((resolve, reject) => {
-    const child = spawn(process.env.PYTHON_BIN ?? "python3", ["-c", code], { env, cwd: process.cwd() });
+    const child = spawn(process.env.PYTHON_BIN ?? "python3", ["-c", code], { env, cwd: artifactDir });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d.toString("utf8")));

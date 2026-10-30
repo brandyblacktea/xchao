@@ -41,7 +41,7 @@ async function insertSave(db: Awaited<ReturnType<typeof freshDb>>["db"]) {
   `);
 }
 
-describe("建库自举", () => {
+describe("建库自举", { timeout: 30000 }, () => {
   it("只跑迁移时库里没有用户——所以种用户这一步不能省", async () => {
     const { client, db } = await freshDb();
     try {

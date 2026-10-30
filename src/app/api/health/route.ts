@@ -122,6 +122,8 @@ async function probeEngine(timeoutMs = 5000) {
       numpy: json.numpy,
       // 引擎文件缺一个都会让下旨崩在半路，顺手核一遍
       engineFilesOk: Object.values((json.engineFiles ?? {}) as Record<string, boolean>).every(Boolean),
+      manifestOk: json.manifestOk === true,
+      currentArtifactId: typeof json.currentArtifactId === "string" ? json.currentArtifactId : null,
     };
   } catch (err) {
     return {
@@ -158,8 +160,8 @@ export async function GET(request: Request) {
 
   const ready =
     (!isProduction() || (checks.appPassword && checks.appSecret && checks.database)) &&
-    // 探了就得算数：对端不通 = 下不了旨，不能还报绿
-    (!engineProbe || engineProbe.reachable) &&
+    // 探了就得算数：对端不通 = 下不了旨，不能还报绿；manifestOk 不是 true 时 ok 必须为 false (R7)
+    (!engineProbe || (engineProbe.reachable && engineProbe.manifestOk === true)) &&
     (!dbProbe || dbProbe.reachable === true);
 
   return Response.json(
