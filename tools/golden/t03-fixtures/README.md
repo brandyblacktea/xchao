@@ -85,24 +85,24 @@
 | `pos_06_abm_v2_default_r0`| 正例 | 0 | `bal` | `none` | `active_v2` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | 默认 30,000 户全规模初始档（约 712KB npz） |
 | `pos_07_full_composite_r1`| 正例 | 1 | `bal` | `valid` | `active_v2` | `compatible` | `untracked_legacy` | `unmapped_ref` | `COMPATIBLE` | 四维全开复合状态档（bal + Python org + abm 推进） |
 | `neg_01_abm_file_missing` | 负例 | 0 | `bal` | `none` | `file_missing` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：删除 `abm_state.npz` |
-| `neg_02_abm_orphan_file` | 负例 | 0 | `bal` | `none` | `orphan_file` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：移除 `world.abm`，残留孤儿 npz |
+| `neg_02_abm_orphan_file` | 负例 | 0 | `bal` | `none` | `orphan_file` | `needs_migration` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：移除 `world.abm`，残留孤儿 npz（不混同为普通损坏，首片阻断） |
 | `neg_03_abm_turn_mismatched`| 负例 | 2 | `bal` | `none` | `turn_mismatched` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：修改 `world.turn=2`，npz 中 `g_turn=0` |
 | `neg_04_abm_schema_missing_column`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：从 npz 剔除必需列 `c_mstock` |
 | `neg_05_abm_schema_shape_mismatch`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`h_kou` 长度 150 !== `n=300` |
 | `neg_06_abm_schema_dtype_mismatch`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`h_prov` 类型为 `<f4` 而非 `\|i1` |
 | `neg_07_abm_future_version`| 负例 | 0 | `bal` | `none` | `unsupported_version` | `unsupported_future` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`world.abm.v=3` 且 `g_version=3` |
-| `neg_08_abm_corrupted_zip` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：破坏 npz 压缩包为截断字节（严格核验容器指纹） |
+| `neg_08_abm_corrupted_zip` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：破坏 npz 压缩包为截断字节（全运行时严格核验容器指纹） |
 | `neg_09_abm_corrupted_npy_magic`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`g_turn.npy` 魔数替换为零字节 |
 | `neg_10_abm_object_dtype` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：注入 `descr: "\|O"` 禁止条目 |
 | `neg_11_abm_duplicate_zip_entries`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：zip 目录写入重复名称条目 |
 | `neg_12_abm_resource_entry_count`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：条目数超限（65 项 > 上限 64） |
-| `neg_13_abm_resource_header_len`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：NPY Header 长度超限（4150 > 4096，强制断言） |
+| `neg_13_abm_resource_header_len`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：NPY Header 长度超限（4150 > 4096，按偏移 8 强制断言） |
 | `neg_14_abm_resource_uncompressed_bytes`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：解压总字节数超限 (~69.9MiB > 64MiB) |
 | `neg_15_world_bal_invalid`| 负例 | 0 | `invalid` | `none` | `none` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_02：设置 `world.bal = 2` |
 | `neg_16_world_org_corrupted_empty_dict`| 负例 | 0 | `bal` | `corrupted` | `none` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_03：设置 `world.org_ext = {}` |
 | `neg_17_world_org_corrupted_bad_string`| 负例 | 0 | `bal` | `corrupted` | `none` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_03：设置 `world.org_ext = "bad"` |
 | `neg_18_world_abm_corrupted_scalar_1`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：设置 `world.abm = 1` 历史错误格式 |
-| `unv_01_abm_v1_synthetic` | 合成历史 | 0 | `bal` | `none` | `active_v1_legacy` | `needs_migration` | `untracked_legacy` | `unmapped_ref` | `UPGRADE_REQUIRED` | 按 `socsim.py` v1 规范合成（**明确未验证**，标记为 `UNVERIFIED_SYNTHETIC`） |
+| `unv_01_abm_v1_synthetic` | 合成历史 | 0 | `bal` | `none` | `unsupported_version` | `unsupported_future` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 按 `socsim.py` v1 规范合成（**明确未验证**，缺真实历史样本判为 `unsupported_version` 与 `BLOCKED`） |
 
 ---
 
@@ -149,27 +149,30 @@
 
 ## 6. 跨运行时基线、双层核验与缺陷绝对断言机制
 
-### 6.1 运行时基线差异成因分析
-在 Linux 与 macOS 交叉审阅复验中，出现 14/26 通过、12/26 容器哈希不一致现象。其根本原因为：
-- `socsim.py:185` 冻结引擎调用原生 `np.savez_compressed(f, **arrs)` 进行 NPZ 打包；
-- Python 的 `zipfile` 模块底层依赖操作系统的 `zlib` 库（如 macOS 的 Apple libz vs Linux 的 GNU zlib）；不同版本的 Deflate 动态 Huffman 编码与分块策略存在细微差异；
-- **核心事实**：解压后的 42 个 `.npy` 数组展开二进制数据（`arr.tobytes()`）、标量值、数组形状、dtype 在两个平台间**100% 逐位一致**，差异仅存在于容器压缩流打包层面。
+### 6.1 运行时基线差异逐字节定位结论
+在 Python 3.12（如 Linux CI）与基线环境（macOS Darwin, Python 3.9.6, numpy 2.0.2）交叉复验中，出现 14/26 容器字节完全匹配、12/26 容器哈希不同的现象。经逐字节对比定位，其确切成因为：
+- `socsim.py:185` 冻结引擎与部分负例调用 `np.savez_compressed(f, **arrs)` 进行 NPZ 打包，numpy 内部以 `zipfile.ZipFile.open(..., "w", force_zip64=True)` 写入每个 `.npy` 条目；
+- 在 Python 3.9 的 `zipfile` 实现中，当单条目大小 < 4 GiB 时，`force_zip64=True` 仍写入 `create_version=20, extract_version=20`；而在 Python 3.11+（含 Python 3.12）中，`force_zip64=True` 无条件写入 `create_version=45, extract_version=45` 及本地文件头 ZIP64 扩展信息（在 `pos_04` 中 42 个条目 × 11 字节 = 462 字节差异）；
+- **核心事实**：
+  1. 解压后的 42 个 `.npy` 条目的完整二进制字节（含 NPY Header）、CRC32 校验和、Deflate 压缩后字节长度（`compress_size`）在两个运行时下 **100% 逐字节一致**；
+  2. 不经 `np.savez_compressed(force_zip64=True)`、而由 `write_deterministic_zip_entry` 直接写入 `ZipInfo` 的 6 份派生负例（`neg_09`～`neg_14`）以及固定坏包 `neg_08`，在 Python 3.9 与 Python 3.12 下整包 SHA-256 **100% 相同**。
 
-### 6.2 双层核验架构与坏 ZIP 严格校验
-为了严谨区分**业务数据一致性**与**打包容器哈希**，本交付在 `manifest.json` 与 `verify.py` 中建立双层核验机制：
+### 6.2 双层核验架构与全运行时坏 ZIP 严格校验
+为了严谨区分**业务数据一致性**与**打包容器头差异**，本交付在 `manifest.json` 与 `verify.py` 中建立双层核验机制：
 1. **容器归档字节层（Container Byte SHA-256）**：
    - 记录基线环境（macOS Darwin, Python 3.9.6, numpy 2.0.2）下生成的 `abm_state.npz` 文件 SHA-256；
-   - **全量覆盖损坏包**：即使 `abm_state.npz` 为截断损坏 ZIP（如 `neg_08`），在基准环境下依然强制核验其文件大小与 SHA-256 指纹，杜绝坏 ZIP 被任意替换或篡改；
-   - 在基准环境下执行 100% 逐位强校验；在异构环境（如 Linux Python 3.12, numpy 2.3）下如实报告 `UNVERIFIED_RUNTIME`，不隐瞒、不掩盖、不重写清单。
+   - **全运行时覆盖损坏包（B4 修复）**：无法解析的损坏 ZIP（`npzMeta.corrupted`，如 `neg_08`）由固定字节构造，与运行时无关，且无法通过内部数组载荷建立一致性证明。因此**无论在基准还是非基准运行环境下，均强制逐字节核对文件大小与 SHA-256 指纹**，任何坏字节替换在两种模式下均直接判定 `container: FAIL` 并报错拒绝，绝不被 `--allow-container-drift` 放行；
+   - 此外，凡 `container_status == "DRIFT"` 但 `payload_status not in ("MATCH", "VERIFIED")` 的归档，一律降级为 `FAIL` 并阻断；
+   - 在基准环境下执行 100% 逐位强校验；在异构环境下如实报告 `UNVERIFIED_RUNTIME`，不隐瞒、不掩盖、不重写清单。
 2. **数组数值载荷层（Payload Digest）**：
-   - 提取全部数组按键名升序排列，计算 `hashlib.sha256(f"{k}:{arr.dtype.str}:{arr.shape}:{arr.tobytes()}".encode())`；
+   - 提取全部数组按键名升序排列，计算 `hashlib.sha256(f"{k}:{list(arr.shape)}:{arr.dtype.str}:{data_hash}".encode())`；
    - 记录各数组的 `dataSha256` 以及整个 NPZ 的 `arrayPayloadDigest`；
    - 保证无论在任何操作系统、Python 或 numpy 版本下，数值载荷均具备绝对确定性。
 
-### 6.3 负例缺陷特征绝对断言
-针对派生负例，`verify.py` 为全部 18 项负例均建立了独立于清单结构的特定缺陷强制断言：
-- **`neg_13_abm_resource_header_len`**：使用二进制解包（`struct.unpack`）逐一扫描 ZIP 内各 `.npy` 头长度，强制断言存在 `hdr_len > 4096`；若缺陷被移除，核验立即报错，杜绝被误放行；
-- **`neg_08_abm_corrupted_zip`**：强制调用 ZIP 测试接口确认必须抛出损坏异常，同时严格校验其容器字节指纹；
+### 6.3 负例缺陷特征绝对断言与守门自检（B3 修复）
+针对派生负例，`verify.py` 为全部 18 项负例均建立了独立于清单结构的特定缺陷强制断言，并内置 `run_canary_self_tests` 守门自检：
+- **`neg_13_abm_resource_header_len`**：通过 `read_npy_header_len` 先读取 8 字节前缀（`\x93NUMPY` + 主次版本），再严格从**偏移 8** 起按版本读取头长度字段（NPY 1.0 为 2 字节 `<H`，NPY 2.0/3.0 为 4 字节 `<I`），对未支持主版本或截断长度字段直接抛出 `ValueError`，强制断言存在 `hdr_len > 4096`；无论将超长头替换为 NPY 1.0 普通头（118B）还是 NPY 2.0 普通头（116B），核验均立即报错拦截；
+- **`neg_08_abm_corrupted_zip`**：强制调用 ZIP 测试接口确认必须抛出损坏异常，并在基准与非基准模式下均严格校验其容器字节指纹；
 - **其它负例**：对必需列缺失、形状撕裂、类型篡改、未来版本、坏魔数、禁止 object、重复条目及资源超限等均执行精确正向检测。
 
 ### 6.4 入口前置断言
@@ -179,12 +182,12 @@
 
 ---
 
-## 7. v1 历史样本合规声明（执行要求 4）
+## 7. v1 历史样本合规声明（执行要求 4 与 B2 收口）
 
 在交付的底本中，包含 `unv_01_abm_v1_synthetic` 样本：
-- **事实记录**：当前工作区与版本历史树中未包含经签名的历史生产 v1 存档；
-- **构造依据**：严格按照 `socsim.py` 代码中保留的 v1 分支逻辑与字段结构合成（`v: 1`，剔除 v2 的 3 项县级与 6 项全局新增数组）；
-- **明确边界**：本底本在清单中明确标注为 `provenance: "UNVERIFIED_SYNTHETIC"`，**绝不声称、不伪造、不追认为真实历史生产存档**，其唯一用途是供任务一的只读分析器检验 `abmMode === "active_v1_legacy"` 的分支判定能力。
+- **事实记录**：未取得经验证的真实历史 v1 存档样本；
+- **构造依据**：按照 `socsim.py` 代码中保留的 v1 分支字段结构合成（`v: 1`，剔除 v2 的 3 项县级与 6 项全局新增数组）；
+- **明确边界与分类（按审定设计 2.2 与 4.1）**：本底本在清单中明确标注为 `provenance: "UNVERIFIED_SYNTHETIC"`，**绝不声称、不伪造、不追认为真实历史存档，亦不能据此认证历史兼容**。依设计 2.2，缺少足够真实历史样本支持 v1 结构校验时，预期分类为 `abmMode: "unsupported_version"`, `structuralCompatibility: "unsupported_future"`；依设计 4.1，第一切片对需改写世界的转换一律返回 `verdict: "BLOCKED"`, `actionsRequired: []`。
 
 ---
 

@@ -532,13 +532,13 @@ class FixtureGenerator:
                 "abmMode": "orphan_file",
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
-                "structuralCompatibility": "corrupted",
+                "structuralCompatibility": "needs_migration",
                 "artifactResolvability": "unmapped_ref",
                 "verdict": "BLOCKED",
                 "actionsRequired": [],
                 "warnings": ["ABM_ORPHAN_FILE"],
             },
-            "description": "world.json 无 abm 声明，但存在孤儿 npz，严禁静默判为 none。"
+            "description": "world.json 无 abm 声明，但存在孤儿 npz；判为 abmMode=orphan_file、structuralCompatibility=needs_migration，第一切片对需改写存档的转换一律返回 verdict=BLOCKED（严禁静默判为 none 或混同为普通损坏）。"
         }
 
     def gen_neg_03_abm_turn_mismatched(self) -> None:
@@ -1166,23 +1166,16 @@ class FixtureGenerator:
             "expectedClassification": {
                 "ruleMode": "bal",
                 "orgMode": "none",
-                "abmMode": "active_v1_legacy",
+                "abmMode": "unsupported_version",
                 "declaredRef": None,
                 "evidenceStatus": "untracked_legacy",
-                "structuralCompatibility": "needs_migration",
+                "structuralCompatibility": "unsupported_future",
                 "artifactResolvability": "unmapped_ref",
-                "verdict": "UPGRADE_REQUIRED",
-                "actionsRequired": [
-                    {
-                        "code": "MIGRATE_ABM_V1_TO_V2",
-                        "summary": "通过 init_p2 补齐市场粮银与状态列至 v2 格式",
-                        "risk": "medium",
-                        "reversible": True
-                    }
-                ],
-                "warnings": ["ABM_V1_LEGACY_MIGRATION_REQUIRED"],
+                "verdict": "BLOCKED",
+                "actionsRequired": [],
+                "warnings": ["ABM_V1_NO_VERIFIED_HISTORICAL_SAMPLE"],
             },
-            "description": "【明确未验证】此样本按 socsim.py 保留的 v1 规范合成（v:1，剔除 v2 新增列）。当前仓库未包含经密码学签名的真实历史生产样本，仅供迁移预演分析器分支逻辑验证。"
+            "description": "【明确未验证】此样本按 socsim.py 保留的 v1 规范合成（v:1，剔除 v2 新增列），不是真实历史 v1 存档，不能据此认证历史兼容。依设计 2.2：缺少足够真实历史样本支持 v1 结构校验时，应返回 unsupported_version；依设计 4.1：第一切片对需改写世界的转换一律 BLOCKED，不给出迁移计划。保留 UNVERIFIED_SYNTHETIC 来源标签。"
         }
 
     # ── 主流程 ────────────────────────────────────────────────────────

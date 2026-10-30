@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import platform
+import shutil
 import struct
 import sys
 import tempfile
@@ -31,6 +33,28 @@ MANIFEST_PATH = os.path.join(HERE, "manifest.json")
 # 引入同目录生成器
 sys.path.insert(0, HERE)
 from generate import FixtureGenerator, inspect_npz, file_sha256, get_engine_fingerprint  # noqa: E402
+
+
+def read_npy_header_len(f) -> int:
+    """按 NPY 版本读取头长度字段（偏移 8 起：1.0 为 2 字节 <H，2.0/3.0 为 4 字节 <I）。
+
+    - 非 NPY 魔数、前缀不足、未支持的主版本或长度字段读取不完整均抛出 ValueError，
+      绝不静默返回 0 或跳过。
+    """
+    prefix = f.read(8)
+    if len(prefix) != 8 or not prefix.startswith(b"\x93NUMPY"):
+        raise ValueError("NPY 魔数或版本前缀非法/不完整")
+    major = prefix[6]
+    if major == 1:
+        size, fmt = 2, "<H"
+    elif major in (2, 3):
+        size, fmt = 4, "<I"
+    else:
+        raise ValueError(f"不支持的 NPY 主版本 {major}")
+    raw = f.read(size)
+    if len(raw) != size:
+        raise ValueError("NPY 头长度字段读取不完整")
+    return struct.unpack(fmt, raw)[0]
 
 
 def verify_fixture(
@@ -88,14 +112,19 @@ def verify_fixture(
                 if actual_size != expected_size:
                     errors.append(f"文件大小不符 abm_state.npz: 实际 {actual_size} != 预期 {expected_size}")
             else:
-                if is_baseline_runtime:
+                # 无法解析的坏包（npzMeta.corrupted）由固定字节构造，不经 zlib 压缩，
+                # 其字节与运行时无关：任何运行时下都必须逐字节一致，不得当作压缩漂移放行。
+                bytes_runtime_independent = bool(
+                    expected_meta.get("worldMeta", {}).get("npzMeta", {}).get("corrupted")
+                )
+                if is_baseline_runtime or bytes_runtime_independent:
                     container_status = "FAIL"
                     errors.append(f"容器文件指纹不符 abm_state.npz: 实际 {actual_hash[:10]} != 预期 {expected_hash[:10]}")
                     if actual_size != expected_size:
                         errors.append(f"文件大小不符 abm_state.npz: 实际 {actual_size} != 预期 {expected_size}")
                 else:
                     container_status = "DRIFT"
-                    notes.append(f"容器哈希受跨运行时 zlib/numpy 压缩差异漂移: 实际 {actual_hash[:10]} != 基线 {expected_hash[:10]}")
+                    notes.append(f"容器哈希受跨运行时 ZIP/NPZ 头编码差异影响漂移: 实际 {actual_hash[:10]} != 基线 {expected_hash[:10]}")
 
     # 3. 核对 NPZ 数组数值载荷与内部结构（若声明 npzMeta）
     npz_meta = expected_meta.get("worldMeta", {}).get("npzMeta")
@@ -161,6 +190,12 @@ def verify_fixture(
                             errors.append(f"数组整体数值载荷不符 (Payload Digest): 实际 {act_digest[:10]} != 预期 {exp_digest[:10]}")
                     else:
                         payload_status = "VERIFIED" if not array_errors else "FAIL"
+
+    # 3.3 容器漂移只能放行“数值载荷已实际逐项验证一致”的可解析归档；
+    #     无法证明载荷一致（未解析/不匹配）的容器差异必须保持失败。
+    if container_status == "DRIFT" and payload_status not in ("MATCH", "VERIFIED"):
+        container_status = "FAIL"
+        errors.append(f"容器哈希漂移但数值载荷未能验证一致 (payload={payload_status})，不可放行")
 
     # 4. 负例缺陷特征绝对断言 (每个负例均必须检测到其特定缺陷，防止缺陷被移除后仍被放行)
     if fid == "neg_01_abm_file_missing":
@@ -258,19 +293,17 @@ def verify_fixture(
                     for zinfo in z.infolist():
                         if zinfo.filename.endswith(".npy"):
                             with z.open(zinfo.filename) as entry_f:
-                                prefix = entry_f.read(10)
-                                if prefix.startswith(b"\x93NUMPY"):
-                                    major = prefix[6]
-                                    if major == 1:
-                                        hdr_len = struct.unpack("<H", prefix[8:10])[0]
-                                    elif major == 2:
-                                        hdr_len = struct.unpack("<I", entry_f.read(4))[0]
-                                    else:
-                                        hdr_len = 0
-                                    if hdr_len > max_hdr_len:
-                                        max_hdr_len = hdr_len
-                                    if hdr_len > 4096:
-                                        has_oversized_header = True
+                                try:
+                                    hdr_len = read_npy_header_len(entry_f)
+                                except ValueError as e:
+                                    errors.append(f"neg_13 {zinfo.filename} 头解析失败: {e}")
+                                    continue
+                                if hdr_len is None:
+                                    continue
+                                if hdr_len > max_hdr_len:
+                                    max_hdr_len = hdr_len
+                                if hdr_len > 4096:
+                                    has_oversized_header = True
             except Exception as e:
                 errors.append(f"neg_13 读取 ZIP 异常: {e}")
         if not has_oversized_header:
@@ -303,6 +336,72 @@ def verify_fixture(
             errors.append("neg_18 预期 abm 为标量 1")
 
     return errors, notes, payload_status, container_status
+
+
+def run_canary_self_tests(manifest: dict, fixtures_dir: str) -> list[str]:
+    """内置守门自检（覆盖 NPY 1.0/2.0 普通头 vs 超长头、未支持版本、双运行时坏包替换及数值突变）。"""
+    canary_errors: list[str] = []
+
+    # 1. NPY 1.0 / 2.0 普通头、超长头及未支持主版本直接解析对照
+    hdr_dict = "{'descr': '<i8', 'fortran_order': False, 'shape': ()}"
+    v1_normal = b"\x93NUMPY\x01\x00" + struct.pack("<H", 118) + (hdr_dict + " " * (118 - len(hdr_dict) - 1) + "\n").encode("latin1")
+    v1_oversized = b"\x93NUMPY\x01\x00" + struct.pack("<H", 4150) + (hdr_dict + " " * (4150 - len(hdr_dict) - 1) + "\n").encode("latin1")
+    v2_normal = b"\x93NUMPY\x02\x00" + struct.pack("<I", 116) + (hdr_dict + " " * (116 - len(hdr_dict) - 1) + "\n").encode("latin1")
+    v2_oversized = b"\x93NUMPY\x02\x00" + struct.pack("<I", 4148) + (hdr_dict + " " * (4148 - len(hdr_dict) - 1) + "\n").encode("latin1")
+
+    if read_npy_header_len(io.BytesIO(v1_normal)) != 118:
+        canary_errors.append("NPY 1.0 普通头长度解析错误")
+    if read_npy_header_len(io.BytesIO(v1_oversized)) != 4150:
+        canary_errors.append("NPY 1.0 超长头长度解析错误")
+    if read_npy_header_len(io.BytesIO(v2_normal)) != 116:
+        canary_errors.append("NPY 2.0 普通头长度解析错误")
+    if read_npy_header_len(io.BytesIO(v2_oversized)) != 4148:
+        canary_errors.append("NPY 2.0 超长头长度解析错误")
+
+    try:
+        read_npy_header_len(io.BytesIO(b"\x93NUMPY\x09\x00\x00\x00\x00\x00"))
+        canary_errors.append("未支持的 NPY 主版本 v9.0 未抛出异常")
+    except ValueError:
+        pass
+
+    try:
+        read_npy_header_len(io.BytesIO(b"\x93NUMPY\x02\x00\x74\x00"))
+        canary_errors.append("不完整的 NPY 2.0 长度字段未抛出异常")
+    except ValueError:
+        pass
+
+    with tempfile.TemporaryDirectory(prefix="t03-verify-canary-") as tmp:
+        # 2. 移除 neg_13 超长头缺陷（NPY 1.0 与 NPY 2.0 普通头）在基准与非基准模式下均必须报错拒绝
+        fid_13 = "neg_13_abm_resource_header_len"
+        for ver in [(1, 0), (2, 0)]:
+            for baseline_flag in (True, False):
+                target = os.path.join(tmp, f"neg13_v{ver[0]}_b{int(baseline_flag)}")
+                shutil.copytree(os.path.join(fixtures_dir, fid_13), target)
+                npz_file = os.path.join(target, "abm_state.npz")
+                with zipfile.ZipFile(npz_file, "r") as zin:
+                    entries = {info.filename: zin.read(info.filename) for info in zin.infolist()}
+                buf = io.BytesIO()
+                np.lib.format.write_array(buf, np.array(0, dtype=np.int64), version=ver, allow_pickle=False)
+                entries["g_big_hdr.npy"] = buf.getvalue()
+                with zipfile.ZipFile(npz_file, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                    for k, v in entries.items():
+                        zout.writestr(k, v)
+                errs, _, _, _ = verify_fixture(fid_13, manifest["fixtures"][fid_13], target, baseline_flag)
+                if not errs:
+                    canary_errors.append(f"neg_13 替换为 NPY {ver[0]}.0 普通头 (baseline={baseline_flag}) 后未被拒绝")
+
+        # 3. 将 neg_08 坏 ZIP 替换为无关坏字节，在基准与非基准模式下均必须报错拒绝且 container=FAIL
+        fid_08 = "neg_08_abm_corrupted_zip"
+        for baseline_flag in (True, False):
+            target = os.path.join(tmp, f"neg08_b{int(baseline_flag)}")
+            shutil.copytree(os.path.join(fixtures_dir, fid_08), target)
+            with open(os.path.join(target, "abm_state.npz"), "wb") as f:
+                f.write(b"unrelated different corrupted bytes")
+            errs, _, _, c_status = verify_fixture(fid_08, manifest["fixtures"][fid_08], target, baseline_flag)
+            if not errs or c_status != "FAIL":
+                canary_errors.append(f"neg_08 替换为无关坏字节 (baseline={baseline_flag}) 后未被拒绝 (container={c_status})")
+
+    return canary_errors
 
 
 def main():
@@ -362,9 +461,9 @@ def main():
         print("✅ 当前运行环境与基线环境完全一致，执行逐位容器字节强校验模式。")
     else:
         print("⚠️  [NOTICE] 当前运行环境与清单基线不一致：")
-        print("   • 跨平台/跨 Python/numpy 版本时，zlib 压缩流与 Zip 容器字节可能存在编码差异；")
+        print("   • 跨 Python/numpy 版本时，np.savez_compressed(force_zip64=True) 写入的 ZIP 本地文件头版本可能不同；")
         print("   • verify.py 将同时输出【容器字节哈希】与【数组数值载荷 (Payload Digest)】核验结果；")
-        print("   • 容器字节差异将如实报告，不隐瞒、不将失败改通过、不重写清单。")
+        print("   • 无法解析/无法验证数值载荷的坏包在任何运行时下均强制比对原始字节哈希，不作为容器漂移放行。")
 
     print("=" * 115)
 
@@ -431,10 +530,19 @@ def main():
             )
 
         print("-" * 125)
+        canary_errs = run_canary_self_tests(manifest, fixtures_dir)
+        if canary_errs:
+            for ce in canary_errs:
+                failure_log.append(("__canary_self_test__", [ce]))
+            print(f"❌ 守门反例回归自检失败：{len(canary_errs)} 项")
+        else:
+            print("🛡️  守门反例回归自检通过（NPY 1.0/2.0 普通头与超长头对照、未支持版本拒绝、双运行时坏包替换拒绝均生效）")
+
+        print("-" * 125)
         print(f"📊 汇总：总计 {total_count} 份底本：")
         print(f"   • 逐位完全匹配（PASS）：{pass_count} 份")
         if container_drift_count:
-            print(f"   • 数组载荷通过但容器哈希漂移（UNVERIFIED_RUNTIME）：{container_drift_count} 份")
+            print(f"   • 数组载荷与负例缺陷已核实、仅容器头差异（UNVERIFIED_RUNTIME）：{container_drift_count} 份")
         if failure_log:
             print(f"   • 确定性错误（FAIL）：{len(failure_log)} 份")
 
@@ -447,16 +555,16 @@ def main():
             sys.exit(1)
 
         if container_drift_count > 0:
-            print(f"\n⚠️  [B1 问题留存事实] 在当前运行环境下有 {container_drift_count} 份 NPZ 容器哈希受跨平台 zlib/numpy 压缩差异影响漂移：")
+            print(f"\n⚠️  [B1 跨运行时容器差异记录] 当前运行环境下有 {container_drift_count} 份已验证载荷的 NPZ 容器哈希与基线不同：")
             for fid, notes in drift_log:
                 for n in notes:
                     print(f"  • [{fid}] {n}")
-            print("\n说明：所有 26 份底本的内部数组形状、类型、数值载荷 (Payload Digest) 及负例缺陷特征 100% 正确。")
+            print("\n说明：上述底本的内部数组形状、类型、数值载荷 (Payload Digest) 及负例缺陷特征已逐项验证一致（不可解析的坏包不在此列）。")
             if not args.allow_container_drift:
-                print("未开启 --allow-container-drift，按审阅要求报告非零状态以保留差异待审定。")
+                print("未开启 --allow-container-drift，按审阅要求返回非零退出码以保留容器字节差异。")
                 sys.exit(1)
             else:
-                print("已显式指定 --allow-container-drift，放行容器哈希漂移。")
+                print("已显式指定 --allow-container-drift（仅用作非基准运行时载荷诊断，不代表 26 份容器逐字节一致）。")
                 sys.exit(0)
 
         print("\n🎉 全部 26 份底本 100% 验收通过（容器哈希与数组载荷双层完全匹配）！")
