@@ -1,5 +1,6 @@
 /**
- * 预设：「嘉靖初设职权」`jiajing-v1`（SPEC §2.23.7；产品决策 2026-10-30 决策二）。
+ * 预设：「嘉靖初设职权」`jiajing-v1`（SPEC §2.23.7；产品决策 2026-10-30 决策二，
+ * 以及《预设可调与政令验权》第二节：六种政令只验承办）。
  *
  * ## 这是什么
  *
@@ -28,8 +29,9 @@
  *
  * ## 审阅口径
  *
- * - 事项类别只用引擎已有类型（`sim.py` 的 `types`）：拨款、任免、赈灾、出兵、查案、
- *   赏赐、募乡兵；流程节点只用 schema 的 draft/review/seal/dispatch/handle。
+ * - 事项类别只用引擎已有旨意类型（`sim.py` 的 `types`）与政令（`policies`）：七类旨意
+ *   ＋ 加派、蠲免、清丈、开中、清勾、一条鞭；流程节点只用 schema 的
+ *   draft/review/seal/dispatch/handle。政令只验承办、不掷骰，故不设账本与额度。
  * - 账本只用 SPEC §2.2 的三个账本：太仓、内帑、总会。
  * - 额度单位只用 `PowerRow.limitUnit` 允许的枚举（万两／万石／万人／两／石）。
  * - 每条权力都写 `basis`（明代该衙门职掌，或现行游戏规则出处），便于产品方审阅；
@@ -281,6 +283,14 @@ export const POWERS: PowerRow[] = [
     limitUnit: "万两",
     basis: "SPEC §2.7 募乡兵先付募兵银；募兵银由户部筹措、核销（太仓出）。额度为初设常设上限。",
   },
+  {
+    id: "pw_jj_hubu_zhengling",
+    positionId: HUBU.id,
+    actions: ["加派", "蠲免", "清丈", "开中", "一条鞭"],
+    unitScope: ["*"],
+    objectScope: ["*"],
+    basis: "明制户部掌田赋加派与蠲免、田亩清丈、盐法开中与赋役一条鞭；SPEC §2.13 政令由户部主办。政令只登记国策参数、不掷骰、不动支银两，故不设账本与额度。",
+  },
 
   /* ── 吏部 ── */
   {
@@ -312,6 +322,14 @@ export const POWERS: PowerRow[] = [
     limitAmount: 2,
     limitUnit: "万人",
     basis: "SPEC §2.7 乡兵招募、军籍与成军归兵部；募兵银仍由户部筹措。额度为初设常设上限。",
+  },
+  {
+    id: "pw_jj_bingbu_qinggou",
+    positionId: BINGBU.id,
+    actions: ["清勾"],
+    unitScope: ["*"],
+    objectScope: ["*"],
+    basis: "明制兵部掌军籍、清军勾补（勾回逃军充实军额）；SPEC §2.13 清勾由兵部主办。政令不掷骰、不动支银两，故不设账本与额度。",
   },
 
   /* ── 工部 ── */
@@ -393,6 +411,14 @@ export const POWERS: PowerRow[] = [
     objectScope: ["*"],
     basis: "明制巡按御史督募、稽核兵额；SPEC §2.7 募乡兵的督办环节。",
   },
+  {
+    id: "pw_jj_duchayuan_zhengling",
+    positionId: DUCHAYUAN.id,
+    actions: ["加派", "蠲免", "清丈", "开中", "清勾", "一条鞭"],
+    unitScope: ["*"],
+    objectScope: ["*"],
+    basis: "明制都察院巡按御史稽查田赋、盐法、军籍与赋役改革，纠劾奉行不力；SPEC §2.13 六种政令的督办环节。政令不掷骰、不动支银两，故不设账本与额度。",
+  },
 
   /* ── 言官 ── */
   {
@@ -463,9 +489,10 @@ export const POWERS: PowerRow[] = [
 /**
  * 事项要求（主办／协办／督办）。
  *
- * 只覆盖引擎已有事项类别（`sim.py` 的 `types`）。`needPowerIds` 引用的权力必须
- * 在其 `actions` 里包含对应事项（测试会断言），这样权责匹配才有可判依据；
+ * 覆盖七类旨意（`sim.py` 的 `types`）与六种政令（`policies`）。`needPowerIds` 引用的
+ * 权力必须在其 `actions` 里包含对应事项（测试会断言），这样权责匹配才有可判依据；
  * 具体吃骰系数与匹配档位属于待平衡设计（SPEC §2.23.2／§2.23.4），本包不写数值。
+ * 政令只验承办（主办与督办），不设协办、不掷骰、不写账本与额度（SPEC §2.13）。
  */
 export const REQUIREMENTS: RequirementRow[] = [
   {
@@ -590,6 +617,86 @@ export const REQUIREMENTS: RequirementRow[] = [
       supervise: {
         task: "巡按督募、稽核兵额",
         needPowerIds: ["pw_jj_duchayuan_xunan"],
+      },
+    },
+  },
+
+  /* ── 六种政令（SPEC §2.13）：只验承办，不掷骰、不设协办、不写账本与额度 ── */
+  {
+    action: "加派",
+    roles: {
+      host: {
+        task: "核定加派成数，行文地方征收",
+        needPowerIds: ["pw_jj_hubu_zhengling"],
+      },
+      supervise: {
+        task: "巡按稽查加派奉行与侵扰",
+        needPowerIds: ["pw_jj_duchayuan_zhengling"],
+      },
+    },
+  },
+  {
+    action: "蠲免",
+    roles: {
+      host: {
+        task: "核定蠲免成数与年期，行文地方减免",
+        needPowerIds: ["pw_jj_hubu_zhengling"],
+      },
+      supervise: {
+        task: "巡按稽查蠲免是否到户",
+        needPowerIds: ["pw_jj_duchayuan_zhengling"],
+      },
+    },
+  },
+  {
+    action: "清丈",
+    roles: {
+      host: {
+        task: "主持田亩清丈、隐田入册",
+        needPowerIds: ["pw_jj_hubu_zhengling"],
+      },
+      supervise: {
+        task: "巡按稽查清丈是否扰民及吏胥舞弊",
+        needPowerIds: ["pw_jj_duchayuan_zhengling"],
+      },
+    },
+  },
+  {
+    action: "开中",
+    roles: {
+      host: {
+        task: "主持边方纳粮开中、盐引发放",
+        needPowerIds: ["pw_jj_hubu_zhengling"],
+      },
+      supervise: {
+        task: "巡按稽查开中盐粮与盐银出入",
+        needPowerIds: ["pw_jj_duchayuan_zhengling"],
+      },
+    },
+  },
+  {
+    action: "清勾",
+    roles: {
+      host: {
+        task: "勾补逃军、清理军籍",
+        needPowerIds: ["pw_jj_bingbu_qinggou"],
+      },
+      supervise: {
+        task: "巡按稽查清勾兵额与扰累里甲",
+        needPowerIds: ["pw_jj_duchayuan_zhengling"],
+      },
+    },
+  },
+  {
+    action: "一条鞭",
+    roles: {
+      host: {
+        task: "主持役银并入田亩、摊征核算",
+        needPowerIds: ["pw_jj_hubu_zhengling"],
+      },
+      supervise: {
+        task: "巡按稽查一条鞭摊派与士绅优免",
+        needPowerIds: ["pw_jj_duchayuan_zhengling"],
       },
     },
   },
