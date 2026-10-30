@@ -23,15 +23,86 @@ import { CURRENT_TS_ADAPTER_ID, verifyTsAdapter } from "../src/lib/versioning/ts
 
 const ROOT = process.cwd();
 
+/**
+ * 将 includeFiles 字符串按逗号分段，保留花括号内部的逗号不拆分。
+ */
+function parseIncludeFilesSegments(raw: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let braceDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "{") {
+      braceDepth++;
+      current += ch;
+    } else if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      current += ch;
+    } else if (ch === "," && braceDepth === 0) {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+/**
+ * 展开花括号模式，如 `{sim,auto}.py` -> `["sim.py", "auto.py"]`
+ */
+function expandBraces(pattern: string): string[] {
+  const m = /\{([^}]+)\}/.exec(pattern);
+  if (!m) return [pattern];
+  const before = pattern.slice(0, m.index);
+  const after = pattern.slice(m.index + m[0].length);
+  const options = m[1]!.split(",").map((s) => s.trim());
+  return options.flatMap((opt) => expandBraces(`${before}${opt}${after}`));
+}
+
+/**
+ * 逐段匹配 glob：支持精确匹配、`**`（任意深子路径）和 `*`（同级通配）
+ */
+function matchGlob(file: string, pattern: string): boolean {
+  if (pattern === file) return true;
+  if (pattern.endsWith("/**")) {
+    const prefix = pattern.slice(0, -3);
+    return file === prefix || file.startsWith(prefix + "/");
+  }
+  if (pattern.endsWith("/*")) {
+    const prefix = pattern.slice(0, -2);
+    return file.startsWith(prefix + "/") && !file.slice(prefix.length + 1).includes("/");
+  }
+  const regexStr = "^" + pattern
+    .split("*")
+    .map((s) => s.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&"))
+    .join(".*") + "$";
+  return new RegExp(regexStr).test(file);
+}
+
+/**
+ * 检查给定文件路径是否被 includeFiles 的任一模式覆盖。
+ */
+function isFileCoveredByIncludeFiles(file: string, entry = "api/engine/index.py"): boolean {
+  const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
+    functions: Record<string, { includeFiles?: string }>;
+  };
+  const raw = cfg.functions[entry]?.includeFiles ?? "";
+  const segments = parseIncludeFilesSegments(raw);
+  const patterns = segments.flatMap(expandBraces);
+  return patterns.some((p) => matchGlob(file, p));
+}
+
 function vercelIncludeFiles(entry = "api/engine/index.py"): string[] {
   const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
     functions: Record<string, { includeFiles?: string }>;
   };
   const raw = cfg.functions[entry]?.includeFiles ?? "";
-  // 支持 `{sim,auto,...}.py` 及 `{sim,auto,...}.py,engine_manifest.json,engine/artifacts/**`
-  const m = /\{([^}]+)\}\.py/.exec(raw.trim());
-  if (!m) throw new Error(`includeFiles 形状不认识：${raw}`);
-  return m[1]!.split(",").map((s) => s.trim()).filter(Boolean);
+  const segments = parseIncludeFilesSegments(raw);
+  const expanded = segments.flatMap(expandBraces);
+  const pyFiles = expanded.filter((p) => p.endsWith(".py"));
+  return pyFiles.map((p) => path.basename(p, ".py"));
 }
 
 function diagEngineList(): string[] {
@@ -64,6 +135,19 @@ describe("vercel.json 的 includeFiles", () => {
 
   it("特别要有 play.py（W3 的 open_op / text_op 依赖它）", () => {
     expect(vercelIncludeFiles()).toContain("play");
+  });
+
+  it("ARTIFACT_PYTHON_FILES 中的 12 个规则制品文件全部被 api/engine/index.py 的 includeFiles 覆盖 (R6)", () => {
+    const src = readFileSync(path.join(ROOT, "api", "engine", "manifest.py"), "utf8");
+    const m = /ARTIFACT_PYTHON_FILES\s*=\s*\(([\s\S]*?)\)/.exec(src);
+    if (!m) throw new Error("在 api/engine/manifest.py 里找不到 ARTIFACT_PYTHON_FILES 清单");
+    const artifactFiles = [...m[1]!.matchAll(/"([^"]+\.py)"/g)].map((x) => x[1]!);
+    expect(artifactFiles.length).toBe(12);
+
+    for (const rel of artifactFiles) {
+      const covered = isFileCoveredByIncludeFiles(rel, "api/engine/index.py");
+      expect(covered, `规则制品文件 ${rel} 未被 api/engine/index.py 的 includeFiles 覆盖`).toBe(true);
+    }
   });
 });
 
