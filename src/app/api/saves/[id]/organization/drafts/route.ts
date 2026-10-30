@@ -5,6 +5,7 @@ import { save } from "@/db/schema";
 import { getSave } from "@/engine-client/saves";
 import { classifyBatch, classifyOp, type ChangeOp } from "@/lib/org/changes/classify";
 import { apiUser, fail, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -47,7 +48,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     try {
       classifyOp(raw as ChangeOp);
     } catch (err) {
-      return fail(2, err instanceof Error ? err.message : String(err), 400);
+      return failFromError(err, { code: 2, status: 400, area: "POST /api/saves/:id/organization/drafts" });
     }
     ops.push(raw as ChangeOp);
   }

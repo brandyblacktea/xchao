@@ -1,5 +1,6 @@
 import { PortraitError, readPortraitBytes } from "@/lib/portrait/store";
 import { apiUser, fail } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,6 +39,6 @@ export async function GET(
     });
   } catch (err) {
     if (err instanceof PortraitError) return fail(err.code, err.message, err.code === 404 ? 404 : 200);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "GET /api/saves/:id/portraits/:portraitId" });
   }
 }

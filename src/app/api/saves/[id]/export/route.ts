@@ -4,6 +4,7 @@ import { getSave } from "@/engine-client/saves";
 import { exportArchive } from "@/lib/portrait/archive";
 import { sha256 } from "@/engine-client/dir";
 import { apiUser, fail } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -66,7 +67,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
         },
       });
     } catch (err) {
-      return fail(1, err instanceof Error ? err.message : String(err));
+      return failFromError(err, { code: 1, area: "GET /api/saves/:id/export" });
     }
   }
 

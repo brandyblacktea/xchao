@@ -3,6 +3,7 @@ import { desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { save, worldState } from "@/db/schema";
 import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 import { createSave } from "@/engine-client/saves";
 import { IdempotencyPending, withIdempotency } from "@/engine-client/run";
 
@@ -54,6 +55,6 @@ export async function POST(request: Request) {
     return ok({ ...value, replayed });
   } catch (err) {
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves" });
   }
 }
