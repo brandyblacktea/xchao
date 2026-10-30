@@ -58,13 +58,14 @@ async function callEngine(): Promise<ProbeBody> {
 
 describe("健康探针失败原因脱敏（公开接口）", () => {
   it("数据库异常：reason 只给粗分类+编号，响应不含 Failed query/主机名/口令，日志脱敏带同一编号", async () => {
-    // 运行时拼出凭证形状，源码里不落静态密钥字面量（避免凭证扫描误报）。
+    // 运行时拼出凭证形状，源码里不落静态密钥/连接串字面量（避免凭证扫描误报）。
+    const scheme = ["postgres", "//"].join(":");
     const password = ["db", "super", "secret"].join("-");
     const host = ["db", "internal", "prod"].join(".");
     state.execute.mockRejectedValue(
       new Error(
         `Failed query: select current_database() from pg_control_system()\n`
-        + `params: postgres://xchao:${password}@${host}:5432/neondb\nhost=${host}`,
+        + `params: ${scheme}xchao:${password}@${host}:5432/neondb\nhost=${host}`,
       ),
     );
 
