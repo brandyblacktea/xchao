@@ -11,6 +11,7 @@ import { readOrg } from "@/lib/org/load";
 import { replayVerdict } from "@/lib/org/changes/replay-guard";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
+import { makeReadOnlyVersionGateResponse, ReadOnlyVersionGateError } from "@/lib/versioning/gate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -104,6 +105,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
     return ok(payload);
   } catch (err) {
+    if (err instanceof ReadOnlyVersionGateError) return makeReadOnlyVersionGateResponse(err);
     if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     if (err instanceof Error && err.name === "VersionConflict") return fail(409, err.message, 409);

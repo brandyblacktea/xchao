@@ -13,6 +13,7 @@ import {
 import { UndoSourceUnknown } from "@/lib/org/changes/undo-ledger";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
+import { makeReadOnlyVersionGateResponse, ReadOnlyVersionGateError } from "@/lib/versioning/gate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -97,6 +98,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (value.code === 0) return ok(payload, 0);
     return fail(value.code, (value.stdout || value.stderr).trim().split("\n")[0] ?? "", 200);
   } catch (err) {
+    if (err instanceof ReadOnlyVersionGateError) return makeReadOnlyVersionGateResponse(err);
     if (err instanceof UndoSourceUnknown) return fail(3, err.message, 200);
     if (err instanceof LegacyUndoKeyConflict) return fail(3, err.message, 409);
     if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
