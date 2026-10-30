@@ -108,7 +108,7 @@ describe("已配服务商的编辑与删除", () => {
       name: "待编辑商",
       baseUrl: "https://edit.invalid/v1",
       preset: "deepseek",
-      apiKey: "测试初始凭证-1111",
+      apiKey: "sk-test-0001",
     });
     targetProviderId = created.id;
 
@@ -130,7 +130,7 @@ describe("已配服务商的编辑与删除", () => {
 
     let getBody = await (await GET()).json();
     let item = getBody.data.providers.find((p: { id: string }) => p.id === targetProviderId);
-    expect(item.keyMasked).toBe("…1111");
+    expect(item.keyMasked).toBe("…0001");
 
     // 2) 填入新 key：密文变化，末四位变为新 key 的末四位
     await post({
@@ -139,16 +139,16 @@ describe("已配服务商的编辑与删除", () => {
       name: "待编辑商",
       baseUrl: "https://edit.invalid/v1",
       preset: "deepseek",
-      apiKey: "测试轮换凭证-9876",
+      apiKey: "sk-test-9876",
     });
     const [afterNewKeyRow] = await db.select().from(provider).where(eq(provider.id, targetProviderId));
     expect(afterNewKeyRow?.apiKeyEncrypted).toMatch(/^v1:/);
     expect(afterNewKeyRow?.apiKeyEncrypted).not.toBe(initialCipher);
-    expect(decryptKey(afterNewKeyRow!.apiKeyEncrypted!, "当前测试密钥")).toBe("测试轮换凭证-9876");
+    expect(decryptKey(afterNewKeyRow!.apiKeyEncrypted!, "当前测试密钥")).toBe("sk-test-9876");
 
     const getRes = await GET();
     const rawGet = await getRes.text();
-    expect(rawGet).not.toContain("测试轮换凭证-9876");
+    expect(rawGet).not.toContain("sk-test-9876");
     getBody = JSON.parse(rawGet);
     item = getBody.data.providers.find((p: { id: string }) => p.id === targetProviderId);
     expect(item.keyMasked).toBe("…9876");
@@ -308,14 +308,14 @@ describe("已配服务商的编辑与删除", () => {
           id: providerB.id,
           name: "a",
           baseUrl: "https://b.invalid/v1",
-          apiKey: "测试撞车凭证-5555",
+          apiKey: "sk-test-5555",
         }),
       }),
     );
     const rawText = await res.text();
     expect(rawText).not.toContain("Failed query");
     expect(rawText).not.toContain("v1:");
-    expect(rawText).not.toContain("测试撞车凭证-5555");
+    expect(rawText).not.toContain("sk-test-5555");
 
     const parsed = JSON.parse(rawText);
     expect(parsed.ok).toBe(false);
