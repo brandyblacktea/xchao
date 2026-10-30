@@ -1,15 +1,31 @@
 import { isAuthDisabled, isProduction } from "@/auth/env";
+import { logInternalError, newInternalErrorId } from "@/lib/api-error";
 
 /**
- * 引擎探活（审阅补）。
- *
- * W1 上线时踩过：网页端已是 W1、`ENGINE_BASE_URL` 也配了，但对端的引擎项目
- * 生产部署里根本没有 `api/engine`，而且还被 Vercel 的鉴权墙挡着——两个独立的断点，
- * 健康检查却照报 `ok:true`，因为它只看环境变量「设没设」，不看对端「通不通」。
- *
- * 所以加一次真实往返。默认不探（这个端点是公开的，每次都探等于给引擎开了一个
- * 免费调用入口）；要探就显式 `?engine=1`，部署后手点一次。
+ * 探针失败对外的 reason 只给「粗分类 + 编号」：这是**公开**接口（proxy 放行
+ * /api/health，无需登录），原始异常 message 可能带内部主机名、库名、SQL 片段。
+ * 原始错误经 redactLog 脱敏后带同一编号写服务端日志，排查靠编号对上号。
  */
+function probeFailureReason(err: unknown, area: string, category: string): string {
+  const id = newInternalErrorId();
+  logInternalError(err, area, id);
+  return `${category}（编号 ${id}）`;
+}
+
+function errText(err: unknown): string {
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
+
+/** 超时指纹：AbortSignal.timeout 与各驱动/引擎可能用的字样都覆盖。 */
+function looksLikeTimeout(err: unknown): boolean {
+  return /timeout|timed out|aborted|超时|ETIMEDOUT|57014/i.test(errText(err));
+}
+
+/** 连接失败指纹：拒绝连接、域名解析失败、网络不可达、连接被重置。 */
+function looksLikeConnectionFailure(err: unknown): boolean {
+  return /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ECONNRESET|fetch failed|connect/i.test(errText(err));
+}
+
 /**
  * 只读库探针。指纹只包含稳定的实例标识和库名，不包含行数或服务器地址：
  * 行数会随正常写入变化，地址也会随连接变化，把它们算进去会把同库误判成隔离。
@@ -77,15 +93,25 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
       events: Number(ident["events"] ?? 0),
     };
   } catch (err) {
-    return {
-      probed: true,
-      reachable: false,
-      ms: Date.now() - started,
-      reason: err instanceof Error ? err.message.slice(0, 200) : String(err),
-    };
+    const reason = probeFailureReason(
+      err,
+      "GET /api/health?db=1",
+      looksLikeTimeout(err) ? "超时" : looksLikeConnectionFailure(err) ? "连接失败" : "数据库不可用",
+    );
+    return { probed: true, reachable: false, ms: Date.now() - started, reason };
   }
 }
 
+/**
+ * 引擎探活（审阅补）。
+ *
+ * W1 上线时踩过：网页端已是 W1、`ENGINE_BASE_URL` 也配了，但对端的引擎项目
+ * 生产部署里根本没有 `api/engine`，而且还被 Vercel 的鉴权墙挡着——两个独立的断点，
+ * 健康检查却照报 `ok:true`，因为它只看环境变量「设没设」，不看对端「通不通」。
+ *
+ * 所以加一次真实往返。默认不探（这个端点是公开的，每次都探等于给引擎开了一个
+ * 免费调用入口）；要探就显式 `?engine=1`，部署后手点一次。
+ */
 async function probeEngine(timeoutMs = 5000) {
   const base = (process.env.ENGINE_BASE_URL ?? "").replace(/\/+$/, "");
   const token = process.env.ENGINE_TOKEN ?? "";
@@ -102,17 +128,21 @@ async function probeEngine(timeoutMs = 5000) {
       // 401 + HTML ≈ 撞上了 Vercel 的部署保护，不是我们的 token 不对
       const body = (await res.text().catch(() => "")).slice(0, 200);
       const looksLikeAuthWall = res.status === 401 && /<html|Authentication/i.test(body);
-      return {
-        probed: true,
-        reachable: false,
-        status: res.status,
-        ms,
-        reason: looksLikeAuthWall
-          ? "被 Vercel 部署保护挡住（不是 token 问题）：关掉引擎项目的 Vercel Authentication，或改用 Protection Bypass"
-          : `引擎返回 ${res.status}：${body}`,
-      };
+      const reason = probeFailureReason(
+        { status: res.status, body, looksLikeAuthWall },
+        "GET /api/health?engine=1",
+        looksLikeAuthWall ? "被 Vercel 部署保护挡住，HTTP 非 200" : "HTTP 非 200",
+      );
+      return { probed: true, reachable: false, status: res.status, ms, reason };
     }
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    let json: Record<string, unknown>;
+    try {
+      json = (await res.json()) as Record<string, unknown>;
+    } catch (err) {
+      // 200 但响应不是 JSON：引擎项目没部署对/被别的服务占了
+      const reason = probeFailureReason(err, "GET /api/health?engine=1", "响应不是合法 JSON");
+      return { probed: true, reachable: false, status: res.status, ms, reason };
+    }
     return {
       probed: true,
       reachable: true,
@@ -126,12 +156,12 @@ async function probeEngine(timeoutMs = 5000) {
       currentArtifactId: typeof json.currentArtifactId === "string" ? json.currentArtifactId : null,
     };
   } catch (err) {
-    return {
-      probed: true,
-      reachable: false,
-      ms: Date.now() - started,
-      reason: err instanceof Error ? err.message : String(err),
-    };
+    const reason = probeFailureReason(
+      err,
+      "GET /api/health?engine=1",
+      looksLikeTimeout(err) ? "超时" : looksLikeConnectionFailure(err) ? "连接失败" : "引擎不可用",
+    );
+    return { probed: true, reachable: false, ms: Date.now() - started, reason };
   }
 }
 

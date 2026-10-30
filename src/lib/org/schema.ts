@@ -316,4 +316,9 @@ export function readOrgExt(world: Record<string, unknown>): OrgExt | null {
 }
 
 /** 已存在的扩展损坏或版本不支持时停止读取，不能静默退回旧权威。 */
-export class OrgDataError extends Error {}
+export class OrgDataError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OrgDataError";
+  }
+}

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { IdempotencyPending } from "@/engine-client/run";
+import { OrgDataError } from "@/lib/org/schema";
 import {
   failFromError,
   internalErrorMessage,
@@ -106,6 +107,17 @@ describe("统一异常出口 failFromError", () => {
     expect(a.error).not.toBe(b.error);
     expect(JSON.stringify(a)).not.toContain("raw sql");
     expect(JSON.stringify(b)).not.toContain("column");
+  });
+
+  it("OrgDataError 已设置稳定 name，白名单生效、原文透出", async () => {
+    const err = new OrgDataError("组织扩展已损坏：岗位引用的 unitId 不存在");
+    expect(err.name).toBe("OrgDataError");
+    expect(isExposableError(err)).toBe(true);
+
+    const res = failFromError(err, { code: 3, status: 409, area: "GET /api/saves/:id/organization" });
+    const body = (await res.json()) as Envelope;
+    expect(body.error).toBe("组织扩展已损坏：岗位引用的 unitId 不存在");
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 
   it("code/status 原样保留（固定文案不改变各路由原来的信封）", async () => {
