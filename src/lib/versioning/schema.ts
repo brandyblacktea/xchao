@@ -151,6 +151,15 @@ export const SOCSIM_CONSTANTS = {
   } as const,
   C_COLS_V1: ["cprov", "yield", "price", "disaster"] as const,
   C_COLS_V2_EXTRA: ["mstock", "inbound", "msilver"] as const,
+  C_COLS_DTYPES: {
+    cprov: "|i1",
+    yield: "<f4",
+    price: "<f4",
+    disaster: "<f4",
+    mstock: "<f8",
+    inbound: "<f8",
+    msilver: "<f8",
+  } as const,
   G_KEYS_V1: [
     "due_hist", "paid_hist", "min_prev", "base_coef",
     "c0", "tax_rate", "turn",
@@ -158,6 +167,21 @@ export const SOCSIM_CONSTANTS = {
   G_KEYS_V2_EXTRA: [
     "stats", "version", "tun_stock", "pop_prev", "reg0", "out_acc",
   ] as const,
+  G_KEYS_SCHEMA: {
+    base_coef: { dtype: "<f8", shape: [3] },
+    c0: { dtype: "<f8", shape: [3] },
+    min_prev: { dtype: "<f8", shape: [3] },
+    tax_rate: { dtype: "<f8", shape: [3] },
+    due_hist: { dtype: "<f8", shape: [3, 36] },
+    paid_hist: { dtype: "<f8", shape: [3, 36] },
+    stats: { dtype: "<f8", shape: [3, 6] },
+    turn: { dtype: "<i8", shape: [] },
+    version: { dtype: "<i8", shape: [] },
+    tun_stock: { dtype: "<f8", shape: [] },
+    reg0: { dtype: "<f8", shape: [3] },
+    out_acc: { dtype: "<f8", shape: [3] },
+    pop_prev: { dtype: "<f8", shape: [3] },
+  } as const,
   EXPECTED_COUNTY_COUNT: 38, // 15 + 15 + 8
 } as const;
 
@@ -205,6 +229,24 @@ export interface EngineManifest {
 }
 
 /**
+ * 来源凭据可信验证上下文。
+ */
+export interface ProvenanceVerifierContext {
+  saveId?: string;
+  userId?: string;
+  worldBytes?: Buffer | Uint8Array;
+  npzBytes?: Buffer | Uint8Array;
+}
+
+/**
+ * 来源凭据可信验证函数签名。由具备服务端私钥或安全边界的调用方提供。
+ */
+export type ProvenanceVerifier = (
+  binding: VersionBindingRecord,
+  ctx: ProvenanceVerifierContext,
+) => boolean;
+
+/**
  * 存档文件只读映射字典（支持 UTF-8 文本或二进制 Buffer / Uint8Array）。
  */
 export type FileMap = Record<string, string | Buffer | Uint8Array>;
@@ -214,10 +256,12 @@ export type FileMap = Record<string, string | Buffer | Uint8Array>;
  */
 export interface InspectorInput {
   saveId?: string;
+  userId?: string;
   declaredRef?: string | null;
   files: FileMap;
   targetArtifactId?: string;
   manifest?: EngineManifest;
+  provenanceVerifier?: ProvenanceVerifier;
 }
 
 /**

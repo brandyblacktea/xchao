@@ -5,6 +5,8 @@
  * - 纯只读 ZIP Central Directory 与 NPY Header 解析；
  * - 严格有界资源预算（防 zip-bomb 与内存超限，区分 resource_exceeded 与 corrupted）；
  * - 严禁执行 pickle / eval / 归档代码，禁止允许 object dtype (|O)；
+ * - 严格受限语法消费 NPY Header，拒绝重复键、多余表达式与非法类型；
+ * - 验证 CRC32、本地头/中央目录一致性与条目唯一性（防坏包与条目重名欺骗）；
  * - 提取 g_turn 与 g_version 标量值以供一致性校验。
  */
 
@@ -28,6 +30,7 @@ export interface NpzEntryInfo {
   compressedSize: number;
   uncompressedSize: number;
   compressionMethod: number;
+  crc32: number;
   header?: NpyHeaderInfo;
   scalarValue?: number;
   error?: string;
@@ -47,13 +50,58 @@ export interface NpzInspectionResult {
 }
 
 /**
+ * CRC32 快速查找表（IEEE 802.3 标准多项式）。
+ */
+const CRC32_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) {
+    c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  CRC32_TABLE[i] = c >>> 0;
+}
+
+/**
+ * 计算二进制数据的 CRC32（IEEE 802.3 标准多项式）。
+ * 优先调用 Node 原生 zlib.crc32（毫秒级硬件加速），若不可用则采用查表法。
+ */
+export function computeCrc32(buf: Buffer | Uint8Array): number {
+  if (typeof (zlib as { crc32?: (b: Buffer | Uint8Array) => number }).crc32 === "function") {
+    return ((zlib as { crc32: (b: Buffer | Uint8Array) => number }).crc32(buf)) >>> 0;
+  }
+  let crc = ~0;
+  for (let i = 0; i < buf.length; i++) {
+    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ buf[i]!) & 0xff]!;
+  }
+  return (~crc) >>> 0;
+}
+
+/**
  * 获取 NPY 数据类型单元素字节大小。
  */
 export function getDtypeSize(descr: string): number | null {
   if (descr === "|i1" || descr === "|u1" || descr === "|b1" || descr === "b1") return 1;
   if (descr === "<i2" || descr === "<u2" || descr === ">i2" || descr === ">u2") return 2;
-  if (descr === "<i4" || descr === "<u4" || descr === "<f4" || descr === ">i4" || descr === ">u4" || descr === ">f4") return 4;
-  if (descr === "<i8" || descr === "<u8" || descr === "<f8" || descr === ">i8" || descr === ">u8" || descr === ">f8") return 8;
+  if (
+    descr === "<i4" ||
+    descr === "<u4" ||
+    descr === "<f4" ||
+    descr === ">i4" ||
+    descr === ">u4" ||
+    descr === ">f4"
+  ) {
+    return 4;
+  }
+  if (
+    descr === "<i8" ||
+    descr === "<u8" ||
+    descr === "<f8" ||
+    descr === ">i8" ||
+    descr === ">u8" ||
+    descr === ">f8"
+  ) {
+    return 8;
+  }
   return null;
 }
 
@@ -63,38 +111,152 @@ export function getDtypeSize(descr: string): number | null {
 export function parseShape(shapeContent: string): number[] | null {
   const trimmed = shapeContent.trim();
   if (trimmed === "" || trimmed === "()") return [];
-  const inner = trimmed.startsWith("(") && trimmed.endsWith(")")
-    ? trimmed.slice(1, -1).trim()
-    : trimmed;
+  const inner =
+    trimmed.startsWith("(") && trimmed.endsWith(")")
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
   if (inner === "") return [];
   const parts = inner.split(",").map((p) => p.trim()).filter(Boolean);
   const dims: number[] = [];
   for (const part of parts) {
     const n = Number(part);
-    if (!Number.isInteger(n) || n < 0) return null;
+    if (!Number.isInteger(n) || n < 0 || !Number.isSafeInteger(n)) return null;
     dims.push(n);
   }
   return dims;
 }
 
 /**
- * 安全解析 NPY Header 字符串字典（严禁 eval / Function）。
+ * 严格、受限的 NPY Header 字典解析器。
+ *
+ * 规则：
+ * 1. 严禁 eval / Function / 外部解释器；
+ * 2. 必须以 '{' 开始，以 '}' 结束，花括号后只允许空白字符或 '\\n'，严禁多余表达式；
+ * 3. 严格禁止重复键（如重复 descr 字段欺骗）；
+ * 4. 仅允许合法键：'descr', 'fortran_order', 'shape'；
+ * 5. descr 必须为受限单字符串，绝对拒绝包含 'O' (Object/pickle) 或 'V' (结构体)；
+ * 6. fortran_order 必须为 False；
+ * 7. shape 必须为包含非负安全整数的元组。
  */
-export function parseNpyHeaderString(rawHeader: string): { descr: string; fortranOrder: boolean; shape: number[] } | null {
-  const descrMatch = rawHeader.match(/'descr'\s*:\s*'([^']+)'/);
-  if (!descrMatch) return null;
-  const descr = descrMatch[1]!;
+export function parseNpyHeaderString(
+  rawHeader: string
+): { descr: string; fortranOrder: boolean; shape: number[] } | null {
+  let idx = 0;
+  const len = rawHeader.length;
 
-  const fortranMatch = rawHeader.match(/'fortran_order'\s*:\s*(True|False)/);
-  if (!fortranMatch) return null;
-  const fortranOrder = fortranMatch[1] === "True";
+  function skipWhitespace() {
+    while (idx < len && (rawHeader[idx] === " " || rawHeader[idx] === "\t" || rawHeader[idx] === "\r" || rawHeader[idx] === "\n")) {
+      idx++;
+    }
+  }
 
-  const shapeMatch = rawHeader.match(/'shape'\s*:\s*\(([^)]*)\)/);
-  if (!shapeMatch) return null;
-  const shape = parseShape(`(${shapeMatch[1]!})`);
-  if (!shape) return null;
+  skipWhitespace();
+  if (idx >= len || rawHeader[idx] !== "{") return null;
+  idx++; // 跳过 '{'
 
-  return { descr, fortranOrder, shape };
+  const seenKeys = new Set<string>();
+  let descrVal: string | null = null;
+  let fortranVal: boolean | null = null;
+  let shapeVal: number[] | null = null;
+
+  while (idx < len) {
+    skipWhitespace();
+    if (idx >= len) return null;
+    if (rawHeader[idx] === "}") {
+      idx++; // 字典正常闭合
+      break;
+    }
+
+    // 解析 Key（必须是单引号或双引号字符串）
+    const quote = rawHeader[idx];
+    if (quote !== "'" && quote !== '"') return null;
+    idx++;
+    const keyStart = idx;
+    while (idx < len && rawHeader[idx] !== quote) {
+      if (rawHeader[idx] === "\n" || rawHeader[idx] === "\r") return null;
+      idx++;
+    }
+    if (idx >= len) return null;
+    const key = rawHeader.slice(keyStart, idx);
+    idx++; // 跳过结束引号
+
+    if (seenKeys.has(key)) {
+      // 严禁重复键！拒绝覆盖式欺骗
+      return null;
+    }
+    seenKeys.add(key);
+
+    skipWhitespace();
+    if (idx >= len || rawHeader[idx] !== ":") return null;
+    idx++; // 跳过 ':'
+    skipWhitespace();
+
+    if (key === "descr") {
+      const q = rawHeader[idx];
+      if (q !== "'" && q !== '"') return null;
+      idx++;
+      const valStart = idx;
+      while (idx < len && rawHeader[idx] !== q) {
+        if (rawHeader[idx] === "\n" || rawHeader[idx] === "\r") return null;
+        idx++;
+      }
+      if (idx >= len) return null;
+      const d = rawHeader.slice(valStart, idx);
+      idx++; // 跳过结束引号
+
+      // 拒绝 object (|O) 或 void (V)
+      if (d.includes("O") || d.includes("V")) return null;
+      if (getDtypeSize(d) === null) return null;
+      descrVal = d;
+    } else if (key === "fortran_order") {
+      if (rawHeader.startsWith("True", idx)) {
+        fortranVal = true;
+        idx += 4;
+      } else if (rawHeader.startsWith("False", idx)) {
+        fortranVal = false;
+        idx += 5;
+      } else {
+        return null;
+      }
+    } else if (key === "shape") {
+      if (rawHeader[idx] !== "(") return null;
+      const shapeStart = idx;
+      while (idx < len && rawHeader[idx] !== ")") {
+        idx++;
+      }
+      if (idx >= len || rawHeader[idx] !== ")") return null;
+      idx++; // 跳过 ')'
+      const shapeStr = rawHeader.slice(shapeStart, idx);
+      const parsed = parseShape(shapeStr);
+      if (parsed === null) return null;
+      shapeVal = parsed;
+    } else {
+      // 出现未允许的异常键
+      return null;
+    }
+
+    skipWhitespace();
+    if (idx < len && rawHeader[idx] === ",") {
+      idx++; // 跳过逗号
+    }
+  }
+
+  // 必须完全包含三个必需键
+  if (descrVal === null || fortranVal === null || shapeVal === null) {
+    return null;
+  }
+
+  // 字典结束后，剩余部分必须全部是空格或换行
+  skipWhitespace();
+  while (idx < len) {
+    const ch = rawHeader[idx];
+    if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n" && ch !== "\0") {
+      return null;
+    }
+    idx++;
+  }
+
+  return { descr: descrVal, fortranOrder: fortranVal, shape: shapeVal };
 }
 
 /**
@@ -103,7 +265,9 @@ export function parseNpyHeaderString(rawHeader: string): { descr: string; fortra
 export function readScalarInt(data: Buffer, offset: number, descr: string): number | null {
   if (descr === "<i8" || descr === "<u8") {
     if (offset + 8 > data.length) return null;
-    return Number(data.readBigInt64LE(offset));
+    const val = data.readBigInt64LE(offset);
+    if (val < BigInt(Number.MIN_SAFE_INTEGER) || val > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return Number(val);
   }
   if (descr === "<i4" || descr === "<u4") {
     if (offset + 4 > data.length) return null;
@@ -206,10 +370,13 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
     compressionMethod: number;
     compressedSize: number;
     uncompressedSize: number;
+    crc32: number;
+    flags: number;
     localHeaderOffset: number;
   }
 
   const rawEntries: RawEntryMeta[] = [];
+  const seenEntryNames = new Set<string>();
   let pos = cdOffset;
   let totalUncompressedBytes = 0;
 
@@ -227,7 +394,9 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
       };
     }
 
+    const flags = buf.readUInt16LE(pos + 8);
     const compressionMethod = buf.readUInt16LE(pos + 10);
+    const crc32 = buf.readUInt32LE(pos + 16);
     const compressedSize = buf.readUInt32LE(pos + 20);
     const uncompressedSize = buf.readUInt32LE(pos + 24);
     const fnLen = buf.readUInt16LE(pos + 28);
@@ -249,6 +418,35 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
     }
 
     const name = buf.subarray(pos + 46, pos + 46 + fnLen).toString("utf8");
+
+    // 路径安全检查：禁止跨目录与绝对路径
+    if (name.includes("..") || name.startsWith("/") || name.includes("\\")) {
+      return {
+        ok: false,
+        resourceExceeded: false,
+        corrupted: true,
+        error: `条目「${name}」包含非法路径字符`,
+        entryCount: totalEntries,
+        totalCompressedBytes: buf.length,
+        totalUncompressedBytes,
+        entries: new Map(),
+      };
+    }
+
+    // 重复条目检查（A2 修复：拒绝同名条目覆盖）
+    if (seenEntryNames.has(name)) {
+      return {
+        ok: false,
+        resourceExceeded: false,
+        corrupted: true,
+        error: `ZIP 归档包含重复条目「${name}」`,
+        entryCount: totalEntries,
+        totalCompressedBytes: buf.length,
+        totalUncompressedBytes,
+        entries: new Map(),
+      };
+    }
+    seenEntryNames.add(name);
 
     // 预算检查：单个条目解压上限 (16 MiB)
     if (uncompressedSize > NPZ_RESOURCE_LIMITS.MAX_MEMBER_UNCOMPRESSED_BYTES) {
@@ -285,6 +483,8 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
       compressionMethod,
       compressedSize,
       uncompressedSize,
+      crc32,
+      flags,
       localHeaderOffset,
     });
 
@@ -325,9 +525,43 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
       };
     }
 
+    const locMethod = buf.readUInt16LE(locPos + 8);
+    const locCrc = buf.readUInt32LE(locPos + 14);
+    const locCompSize = buf.readUInt32LE(locPos + 18);
+    const locUncompSize = buf.readUInt32LE(locPos + 22);
     const locFnLen = buf.readUInt16LE(locPos + 26);
     const locExtraLen = buf.readUInt16LE(locPos + 28);
     const dataOffset = locPos + 30 + locFnLen + locExtraLen;
+
+    // 校验本地头与中央目录一致性
+    if (locMethod !== raw.compressionMethod) {
+      return {
+        ok: false,
+        resourceExceeded: false,
+        corrupted: true,
+        error: `条目「${raw.name}」本地头压缩方式与中央目录不一致`,
+        entryCount: totalEntries,
+        totalCompressedBytes: buf.length,
+        totalUncompressedBytes,
+        entries,
+      };
+    }
+
+    // 若非流式包（bit 3 未置位），校验本地头与中央目录的元数据
+    if ((raw.flags & 8) === 0) {
+      if (locCrc !== raw.crc32 || locCompSize !== raw.compressedSize || locUncompSize !== raw.uncompressedSize) {
+        return {
+          ok: false,
+          resourceExceeded: false,
+          corrupted: true,
+          error: `条目「${raw.name}」本地头校验和或尺寸与中央目录不符`,
+          entryCount: totalEntries,
+          totalCompressedBytes: buf.length,
+          totalUncompressedBytes,
+          entries,
+        };
+      }
+    }
 
     if (dataOffset + raw.compressedSize > buf.length) {
       return {
@@ -382,6 +616,21 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
         resourceExceeded: false,
         corrupted: true,
         error: `条目「${raw.name}」解压大小与目录记录不符 (${data.length} != ${raw.uncompressedSize})`,
+        entryCount: totalEntries,
+        totalCompressedBytes: buf.length,
+        totalUncompressedBytes,
+        entries,
+      };
+    }
+
+    // 校验真实 CRC32（A2 修复：拒绝 CRC 损坏包）
+    const computedCrc = computeCrc32(data);
+    if (computedCrc !== raw.crc32) {
+      return {
+        ok: false,
+        resourceExceeded: false,
+        corrupted: true,
+        error: `条目「${raw.name}」CRC32 校验失败 (计算值 0x${computedCrc.toString(16)} != 记录值 0x${raw.crc32.toString(16)})`,
         entryCount: totalEntries,
         totalCompressedBytes: buf.length,
         totalUncompressedBytes,
@@ -493,21 +742,7 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
         ok: false,
         resourceExceeded: false,
         corrupted: true,
-        error: `条目「${raw.name}」NPY Header 解析失败`,
-        entryCount: totalEntries,
-        totalCompressedBytes: buf.length,
-        totalUncompressedBytes,
-        entries,
-      };
-    }
-
-    // 严禁 object dtype (pickle)
-    if (parsedHeader.descr.includes("O")) {
-      return {
-        ok: false,
-        resourceExceeded: false,
-        corrupted: true,
-        error: `条目「${raw.name}」包含非法的 Object dtype (|O)，拒绝执行反序列化`,
+        error: `条目「${raw.name}」NPY Header 解析失败或包含非法/重复键`,
         entryCount: totalEntries,
         totalCompressedBytes: buf.length,
         totalUncompressedBytes,
@@ -586,6 +821,7 @@ export function inspectNpzBuffer(inputBuffer: Buffer | Uint8Array): NpzInspectio
       compressedSize: raw.compressedSize,
       uncompressedSize: raw.uncompressedSize,
       compressionMethod: raw.compressionMethod,
+      crc32: raw.crc32,
       header: {
         descr: parsedHeader.descr,
         fortranOrder: parsedHeader.fortranOrder,

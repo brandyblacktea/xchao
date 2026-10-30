@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 
 import {
+  computeCrc32,
   getDtypeSize,
   inspectNpzBuffer,
   parseNpyHeaderString,
@@ -13,20 +14,6 @@ import {
   readScalarInt,
 } from "../src/lib/versioning/npz-reader";
 import { NPZ_RESOURCE_LIMITS } from "../src/lib/versioning/schema";
-
-/**
- * 辅助工具：计算 CRC32
- */
-function crc32(buf: Uint8Array): number {
-  let crc = ~0;
-  for (let i = 0; i < buf.length; i++) {
-    crc ^= buf[i]!;
-    for (let j = 0; j < 8; j++) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
-  }
-  return (~crc) >>> 0;
-}
 
 /**
  * 辅助工具：构建单文件或多文件的合成 ZIP 字节流（支持 Stored 与 Deflated）
@@ -37,6 +24,7 @@ function buildSyntheticZip(
     data: Uint8Array;
     compress?: boolean;
     tamperLocalHeader?: boolean;
+    tamperData?: boolean;
   }>
 ): Uint8Array {
   const localHeaders: Buffer[] = [];
@@ -53,8 +41,17 @@ function buildSyntheticZip(
       compressedData = zlib.deflateRawSync(Buffer.from(entry.data));
       method = 8; // Deflated
     }
+
+    const crc = computeCrc32(entry.data);
+
+    if (entry.tamperData) {
+      // 翻转数据区 1 字节但不更新 CRC，构造 CRC 坏包
+      compressedData = Buffer.from(compressedData);
+      const firstByte = compressedData[0] ?? 0;
+      compressedData[0] = firstByte ^ 1;
+    }
+
     const compressedSize = compressedData.length;
-    const crc = crc32(entry.data);
 
     // Local Header (30 bytes + name)
     const lh = Buffer.alloc(30 + filenameBuf.length);
@@ -179,6 +176,11 @@ describe("T03: NPY Header 安全解析与基础组件", () => {
     expect(parseNpyHeaderString(malicious)).toBeNull();
   });
 
+  it("parseNpyHeaderString: 拒绝重复 Header 键（如重复 descr 字段欺骗，A2 修复）", () => {
+    const dupHeader = "{'descr': '<i8', 'fortran_order': False, 'shape': (), 'descr': '|O8'}\n";
+    expect(parseNpyHeaderString(dupHeader)).toBeNull();
+  });
+
   it("getDtypeSize: 返回各数据类型单项字节尺寸", () => {
     expect(getDtypeSize("<i8")).toBe(8);
     expect(getDtypeSize("<u8")).toBe(8);
@@ -260,13 +262,37 @@ describe("T03: inspectNpzBuffer 有界资源防御与格式诊断", () => {
     expect(report.error).toContain("非 NPY 条目");
   });
 
+  it("拒绝包含重复同名条目的 ZIP (corrupted: true，A2 修复)", () => {
+    const dummyNpy = buildSyntheticNpy("<i4", [1], new Uint8Array(4));
+    const zipBytes = buildSyntheticZip([
+      { name: "g_turn.npy", data: dummyNpy },
+      { name: "g_turn.npy", data: dummyNpy },
+    ]);
+    const report = inspectNpzBuffer(zipBytes);
+    expect(report.ok).toBe(false);
+    expect(report.corrupted).toBe(true);
+    expect(report.error).toContain("重复条目");
+  });
+
+  it("拒绝真实 CRC32 损坏的坏包 (corrupted: true，A2 修复)", () => {
+    const dummyNpy = buildSyntheticNpy("<i8", [10], new Uint8Array(80));
+    // 构造有效头但数据区发生 1 字节突变（且未更新 CRC）
+    const badCrcZip = buildSyntheticZip([
+      { name: "h_debt.npy", data: dummyNpy, tamperData: true },
+    ]);
+    const report = inspectNpzBuffer(badCrcZip);
+    expect(report.ok).toBe(false);
+    expect(report.corrupted).toBe(true);
+    expect(report.error).toContain("CRC32 校验失败");
+  });
+
   it("拒绝带有 Object dtype (|O) 的条目以杜绝 pickle/eval 风险 (corrupted: true)", () => {
     const dangerousNpy = buildSyntheticNpy("|O8", [1], new Uint8Array(8));
     const zipBytes = buildSyntheticZip([{ name: "payload.npy", data: dangerousNpy }]);
     const report = inspectNpzBuffer(zipBytes);
     expect(report.ok).toBe(false);
     expect(report.corrupted).toBe(true);
-    expect(report.error).toContain("Object dtype");
+    expect(report.error).toContain("NPY Header 解析失败或包含非法/重复键");
   });
 
   it("拒绝 fortran_order 为 True 的条目 (corrupted: true)", () => {
@@ -276,6 +302,15 @@ describe("T03: inspectNpzBuffer 有界资源防御与格式诊断", () => {
     expect(report.ok).toBe(false);
     expect(report.corrupted).toBe(true);
     expect(report.error).toContain("fortran_order 为 True");
+  });
+
+  it("拒绝包含非法路径字符或路径穿越的条目 (corrupted: true)", () => {
+    const dummyNpy = buildSyntheticNpy("<i4", [1], new Uint8Array(4));
+    const zipBytes = buildSyntheticZip([{ name: "../evil.npy", data: dummyNpy }]);
+    const report = inspectNpzBuffer(zipBytes);
+    expect(report.ok).toBe(false);
+    expect(report.corrupted).toBe(true);
+    expect(report.error).toContain("非法路径字符");
   });
 
   it("拒绝本地头损坏截断的条目 (corrupted: true)", () => {

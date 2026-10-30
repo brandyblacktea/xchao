@@ -1,38 +1,39 @@
 /**
- * T03 世界与规则版本只读分析器（切片一）。
+ * T03 世界与规则版本契约及只读分析器入口（切片一）。
  *
- * 遵循设计文档《spec/T03_世界与规则版本清单及迁移预演设计_2026-10-29.md》规范：
- * 1. 纯只读分析：只接收输入字节与元数据，零副作用，零改世界，输入字节严格保全不变；
- * 2. 四维正交诊断：分别报告 ruleMode / orgMode / abmMode，以及来源证据、结构兼容与制品可解析性；
- * 3. 严格区分：损坏 (corrupted)、缺失 (file_missing)、孤立 (orphan_file)、回合不符 (turn_mismatched)、未来版本 (unsupported_version)、资源超限 (resource_exceeded)；
- * 4. 第一切片安全边界：不接生产写路径，不开放升级/恢复 API，不签发可执行升级令牌 (executionAllowed 恒为 false)，需要改世界的转换返回 BLOCKED 或 UPGRADE_REQUIRED。
+ * 遵循《spec/T03_世界与规则版本清单及迁移预演设计_2026-10-29.md》及审阅意见：
+ * - 纯只读函数，输入字节 100% 恒等不变，严禁修改入参数据；
+ * - 严格校验 world 结构与非负安全整数 turn，不用 0 兜底损坏世界；
+ * - 严格校验组织架构跨表外键完整性（unitId / parentPositionId / appointment / grant）；
+ * - 严格核对 ABM 全部 42 项数组的形状、数据类型、标量与条目数；
+ * - 严格区分：损坏 (corrupted)、缺失 (file_missing)、孤立 (orphan_file)、回合不符 (turn_mismatched)、未来版本 (unsupported_version)、资源超限 (resource_exceeded)；
+ * - 来源凭据严格验签，未经可信验签上下文不轻信伪造签名；
+ * - 目标制品兼容性真实计算，不硬编码已知标签；
+ * - 第一切片所有改世界操作统一阻断 (BLOCKED)，executionAllowed 恒为 false。
  */
 
-import { readOrgExt } from "../org/schema";
+import { readOrgExt, OrgDataError, type OrgExt } from "../org/schema";
 import { inspectNpzBuffer } from "./npz-reader";
 import {
   type AbmMode,
   type ArtifactResolvability,
   type EngineManifest,
   type EvidenceStatus,
+  type FileMap,
+  type InspectorInput,
   type OrgMode,
   type PlannedAction,
   type PreflightReport,
   type PreflightVerdict,
+  type ProvenanceVerifier,
   type RuleMode,
   type SaveProfile,
   type StructuralCompatibility,
   type VersionBindingRecord,
-  type FileMap,
-  type InspectorInput,
   SOCSIM_CONSTANTS,
 } from "./schema";
 
-export type { FileMap, InspectorInput };
-
-const DEFAULT_TARGET_ARTIFACT = "v1.2-s0-a2f4c0c";
-
-const H_COLS_EXPECTED_DTYPES: Record<string, string> = SOCSIM_CONSTANTS.H_COLS_DTYPES;
+export type { FileMap, InspectorInput, ProvenanceVerifier };
 
 /**
  * 将输入文件统一转换为 Buffer（不修改原对象）。
@@ -45,10 +46,50 @@ function toBuffer(val: Buffer | Uint8Array | string | undefined): Buffer | null 
 }
 
 /**
+ * 校验组织架构跨表外键与任职引用完整性（A5 修复）。
+ */
+function validateOrgReferentialIntegrity(ext: OrgExt): void {
+  const unitIds = new Set(ext.units.map((u) => u.id));
+  const posIds = new Set(ext.positions.map((p) => p.id));
+  const charIds = new Set(ext.characters.map((c) => c.id));
+  const powerIds = new Set(ext.powers.map((pw) => pw.id));
+
+  for (const pos of ext.positions) {
+    if (!unitIds.has(pos.unitId)) {
+      throw new OrgDataError(`岗位「${pos.id}」引用的组织 unitId「${pos.unitId}」不存在`);
+    }
+    if (pos.parentPositionId && !posIds.has(pos.parentPositionId)) {
+      throw new OrgDataError(`岗位「${pos.id}」引用的上级岗位 parentPositionId「${pos.parentPositionId}」不存在`);
+    }
+  }
+
+  for (const app of ext.appointments) {
+    if (!posIds.has(app.positionId)) {
+      throw new OrgDataError(`任职「${app.id}」引用的岗位 positionId「${app.positionId}」不存在`);
+    }
+    if (!charIds.has(app.characterId)) {
+      throw new OrgDataError(`任职「${app.id}」引用的角色 characterId「${app.characterId}」不存在`);
+    }
+  }
+
+  for (const grant of ext.grants) {
+    if (!powerIds.has(grant.powerId)) {
+      throw new OrgDataError(`职权授权「${grant.id}」引用的权力 powerId「${grant.powerId}」不存在`);
+    }
+    if (grant.subjectType === "character" && !charIds.has(grant.subjectId)) {
+      throw new OrgDataError(`职权授权「${grant.id}」引用的角色主体「${grant.subjectId}」不存在`);
+    }
+    if (grant.subjectType === "position" && !posIds.has(grant.subjectId)) {
+      throw new OrgDataError(`职权授权「${grant.id}」引用的岗位主体「${grant.subjectId}」不存在`);
+    }
+  }
+}
+
+/**
  * 纯只读分析存档多维状态与结构兼容性。
  */
 export function inspectSave(input: InspectorInput): PreflightReport {
-  const targetArtifactId = input.targetArtifactId ?? DEFAULT_TARGET_ARTIFACT;
+  const targetArtifactId = input.targetArtifactId ?? input.manifest?.currentArtifactId ?? "unspecified";
   const warnings: string[] = [];
   const unsupportedReasons: string[] = [];
   const actionsRequired: PlannedAction[] = [];
@@ -111,7 +152,37 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     };
   }
 
-  const turn = typeof world["turn"] === "number" && Number.isInteger(world["turn"]) ? world["turn"] : 0;
+  // 校验 world 核心结构与 turn 非负安全整数（A5 修复：不拿 0 兜底损坏世界）
+  let isWorldStructureValid = true;
+  let turn = 0;
+
+  const rawTurn = world["turn"];
+  if (
+    typeof rawTurn !== "number" ||
+    !Number.isInteger(rawTurn) ||
+    rawTurn < 0 ||
+    !Number.isSafeInteger(rawTurn)
+  ) {
+    isWorldStructureValid = false;
+    const msg = `world.turn 必须是非负安全整数 (实际为 ${JSON.stringify(rawTurn)})`;
+    warnings.push(msg);
+    unsupportedReasons.push(msg);
+  } else {
+    turn = rawTurn;
+  }
+
+  if (
+    !("prov" in world) ||
+    typeof world["prov"] !== "object" ||
+    world["prov"] === null ||
+    Array.isArray(world["prov"]) ||
+    Object.keys(world["prov"]).length === 0
+  ) {
+    isWorldStructureValid = false;
+    const msg = "world.json 缺少必要的核心世界省份结构 (prov) 或为空对象";
+    warnings.push(msg);
+    unsupportedReasons.push(msg);
+  }
 
   // 1. 规则模式 (ruleMode)
   let ruleMode: RuleMode = "invalid";
@@ -124,7 +195,7 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     unsupportedReasons.push(`非法的 bal 规则模式标识 (${JSON.stringify(world["bal"])})`);
   }
 
-  // 2. 组织架构状态 (orgMode)
+  // 2. 组织架构状态 (orgMode) 与跨表外键完整性校验（A5 修复）
   let orgMode: OrgMode = "none";
   let orgReason: string | undefined;
   if (world["org_ext"] === undefined || world["org_ext"] === null || !("org_ext" in world)) {
@@ -133,6 +204,7 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     try {
       const ext = readOrgExt(world);
       if (ext) {
+        validateOrgReferentialIntegrity(ext);
         orgMode = "valid";
       } else {
         orgMode = "none";
@@ -145,7 +217,7 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     }
   }
 
-  // 3. 社会模拟状态 (abmMode)
+  // 3. 社会模拟状态 (abmMode) - 严格核对 42 项数组的 shape 与 dtype（A3 修复）
   let abmMode: AbmMode = "none";
   let abmVersion: number | undefined;
   let abmN: number | undefined;
@@ -167,7 +239,6 @@ export function inspectSave(input: InspectorInput): PreflightReport {
       abmMode = "none";
     }
   } else {
-    // rawAbm 开启状态检验：必须为非空普通字典对象
     if (typeof rawAbm !== "object" || Array.isArray(rawAbm) || Object.keys(rawAbm).length === 0) {
       abmMode = "corrupted";
       abmReason = "world.abm 必须是包含必需字段的对象，检测到非对象、数字或空对象";
@@ -244,7 +315,7 @@ export function inspectSave(input: InspectorInput): PreflightReport {
         }
       }
 
-      // 校验 abm_state.npz
+      // 校验 abm_state.npz 二进制与内部 42 列
       if (abmMode !== "corrupted" && abmMode !== "unsupported_version") {
         if (!npzBuf || npzBuf.length === 0) {
           abmMode = "file_missing";
@@ -266,11 +337,11 @@ export function inspectSave(input: InspectorInput): PreflightReport {
           } else {
             npzTurnVal = npzRes.gTurn;
 
-            // 1) 校验全部 22 项户级数组 h_<col> (形状均为 (N,) 且 N === world.abm.n)
+            // 1) 校验全部 22 项户级数组 h_<col> (形状均为 (N,) 且 N === world.abm.n，dtype 严格核对)
             for (const col of SOCSIM_CONSTANTS.H_COLS) {
               const entryName = `h_${col}.npy`;
               const entry = npzRes.entries.get(entryName);
-              const wantDtype = H_COLS_EXPECTED_DTYPES[col];
+              const wantDtype = (SOCSIM_CONSTANTS.H_COLS_DTYPES as Record<string, string>)[col];
               if (!entry || !entry.header) {
                 abmMode = "schema_mismatch";
                 abmReason = `缺少必需的户级数组条目 ${entryName}`;
@@ -288,28 +359,80 @@ export function inspectSave(input: InspectorInput): PreflightReport {
               }
             }
 
-            // 2) 校验县级数组 c_<col> (形状均为 (38,))
+            // 2) 校验县级数组 c_<col> (形状 (38,)，dtype 严格核对)
             if (abmMode !== "schema_mismatch") {
-              for (const col of SOCSIM_CONSTANTS.C_COLS_V1) {
+              const cColsToCheck =
+                abmVersion === 2
+                  ? [...SOCSIM_CONSTANTS.C_COLS_V1, ...SOCSIM_CONSTANTS.C_COLS_V2_EXTRA]
+                  : [...SOCSIM_CONSTANTS.C_COLS_V1];
+
+              for (const col of cColsToCheck) {
                 const entryName = `c_${col}.npy`;
                 const entry = npzRes.entries.get(entryName);
-                if (!entry || !entry.header || entry.header.shape.length !== 1 || entry.header.shape[0] !== SOCSIM_CONSTANTS.EXPECTED_COUNTY_COUNT) {
+                const wantDtype = (SOCSIM_CONSTANTS.C_COLS_DTYPES as Record<string, string>)[col];
+                if (!entry || !entry.header) {
                   abmMode = "schema_mismatch";
-                  abmReason = `缺少或非法县级数组 ${entryName}`;
+                  abmReason = `缺少县级数组条目 ${entryName}`;
+                  break;
+                }
+                if (
+                  entry.header.shape.length !== 1 ||
+                  entry.header.shape[0] !== SOCSIM_CONSTANTS.EXPECTED_COUNTY_COUNT
+                ) {
+                  abmMode = "schema_mismatch";
+                  abmReason = `县级数组 ${entryName} 形状错误: [${entry.header.shape.join(",")}] != [${SOCSIM_CONSTANTS.EXPECTED_COUNTY_COUNT}]`;
+                  break;
+                }
+                if (wantDtype && entry.header.descr !== wantDtype) {
+                  abmMode = "schema_mismatch";
+                  abmReason = `县级数组 ${entryName} 数据类型错误: ${entry.header.descr} != ${wantDtype}`;
                   break;
                 }
               }
             }
 
-            // 3) 校验省级/全局数组 g_<key>
+            // 3) 校验省级/全局数组 g_<key> (形状与 dtype 逐项严格核对)
             if (abmMode !== "schema_mismatch") {
-              for (const key of SOCSIM_CONSTANTS.G_KEYS_V1) {
+              const gSchema = SOCSIM_CONSTANTS.G_KEYS_SCHEMA;
+              const gKeysToCheck =
+                abmVersion === 2
+                  ? (Object.keys(gSchema) as (keyof typeof gSchema)[])
+                  : (SOCSIM_CONSTANTS.G_KEYS_V1 as readonly string[]);
+
+              for (const key of gKeysToCheck) {
                 const entryName = `g_${key}.npy`;
                 const entry = npzRes.entries.get(entryName);
+                const expected = (gSchema as Record<string, { dtype: string; shape: readonly number[] }>)[key];
                 if (!entry || !entry.header) {
                   abmMode = "schema_mismatch";
                   abmReason = `缺少必需的全局/省级条目 ${entryName}`;
                   break;
+                }
+                if (expected) {
+                  if (expected.shape.length === 0) {
+                    if (
+                      entry.header.shape.length > 1 ||
+                      (entry.header.shape.length === 1 && entry.header.shape[0] !== 1)
+                    ) {
+                      abmMode = "schema_mismatch";
+                      abmReason = `标量条目 ${entryName} 形状错误: [${entry.header.shape.join(",")}] 应为标量`;
+                      break;
+                    }
+                  } else {
+                    const matchShape =
+                      entry.header.shape.length === expected.shape.length &&
+                      entry.header.shape.every((d, i) => d === expected.shape[i]);
+                    if (!matchShape) {
+                      abmMode = "schema_mismatch";
+                      abmReason = `条目 ${entryName} 形状错误: [${entry.header.shape.join(",")}] != [${expected.shape.join(",")}]`;
+                      break;
+                    }
+                  }
+                  if (entry.header.descr !== expected.dtype) {
+                    abmMode = "schema_mismatch";
+                    abmReason = `条目 ${entryName} 数据类型错误: ${entry.header.descr} != ${expected.dtype}`;
+                    break;
+                  }
                 }
               }
             }
@@ -334,17 +457,13 @@ export function inspectSave(input: InspectorInput): PreflightReport {
                 abmReason = `npz g_version 不受支持 (${npzRes.gVersion} > ${SOCSIM_CONSTANTS.VERSION_CURRENT})`;
                 unsupportedReasons.push(abmReason);
               } else if (abmVersion === SOCSIM_CONSTANTS.VERSION_CURRENT) {
-                // v2 必须包含 v2 增量字段且 g_version === 2
-                const hasV2C = SOCSIM_CONSTANTS.C_COLS_V2_EXTRA.every((col) => npzRes.entries.has(`c_${col}.npy`));
-                const hasV2G = SOCSIM_CONSTANTS.G_KEYS_V2_EXTRA.every((key) => npzRes.entries.has(`g_${key}.npy`));
-                if (npzRes.gVersion === 2 && hasV2C && hasV2G) {
-                  abmMode = "active_v2";
-                } else {
+                if (npzRes.gVersion !== 2 || npzRes.entries.size !== 42) {
                   abmMode = "schema_mismatch";
-                  abmReason = "world 标称 v=2 但 npz 缺少 P2 新增列或 g_version != 2";
+                  abmReason = `v2 格式必须包含恰好 42 个数组且 g_version=2 (当前条目数 ${npzRes.entries.size}, g_version=${npzRes.gVersion})`;
+                } else {
+                  abmMode = "active_v2";
                 }
               } else if (abmVersion === SOCSIM_CONSTANTS.VERSION_LEGACY) {
-                // v1 格式
                 abmMode = "active_v1_legacy";
               }
             }
@@ -391,28 +510,58 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     }
   }
 
-  // 5. 来源凭据分级 (evidenceStatus)
+  // 5. 来源凭据分级 (evidenceStatus) - 严谨验签与外键一致性（A1 修复）
   let evidenceStatus: EvidenceStatus = "untracked_legacy";
   const bindingBuf = toBuffer(input.files["system/version_binding.json"]);
   if (bindingBuf) {
     try {
       const binding = JSON.parse(bindingBuf.toString("utf8")) as VersionBindingRecord;
-      if (
+      const isFormatValid =
         binding &&
         binding.schemaVersion === "v1" &&
-        binding.artifactId &&
-        binding.commitSha &&
-        binding.pythonTreeDigest
-      ) {
-        if (binding.signature && binding.signature.length > 0) {
+        typeof binding.saveId === "string" &&
+        typeof binding.userId === "string" &&
+        typeof binding.originKind === "string" &&
+        typeof binding.boundAtSaveVersion === "number" &&
+        typeof binding.boundAtTurn === "number" &&
+        typeof binding.artifactId === "string" &&
+        typeof binding.commitSha === "string" &&
+        typeof binding.pythonTreeDigest === "string" &&
+        typeof binding.tsAdapterId === "string" &&
+        typeof binding.tsAdapterDigest === "string" &&
+        typeof binding.configDigest === "string" &&
+        typeof binding.boundStateDigest === "string" &&
+        typeof binding.signature === "string" &&
+        binding.signature.trim() !== "";
+
+      if (!isFormatValid) {
+        warnings.push("版本绑定记录 system/version_binding.json 字段缺失或格式非法");
+        evidenceStatus = "unverified_declared";
+      } else if (input.saveId && binding.saveId !== input.saveId) {
+        warnings.push(`版本绑定记录 saveId 与当前存档不符 (${binding.saveId} != ${input.saveId})`);
+        evidenceStatus = "unverified_declared";
+      } else if (input.userId && binding.userId !== input.userId) {
+        warnings.push(`版本绑定记录 userId 与当前用户不符 (${binding.userId} != ${input.userId})`);
+        evidenceStatus = "unverified_declared";
+      } else if (input.provenanceVerifier) {
+        const isVerified = input.provenanceVerifier(binding, {
+          saveId: input.saveId,
+          userId: input.userId,
+          worldBytes: worldBuf ?? undefined,
+          npzBytes: npzBuf ?? undefined,
+        });
+        if (isVerified) {
           evidenceStatus = "verified_provenance";
         } else {
+          warnings.push("版本绑定记录验签失败或摘要不符");
           evidenceStatus = "unverified_declared";
         }
       } else {
+        // 第一切片无验签环境时保持未验证来源，不轻信伪造签名
         evidenceStatus = "unverified_declared";
       }
     } catch {
+      warnings.push("版本绑定记录 system/version_binding.json 解析失败");
       evidenceStatus = "unverified_declared";
     }
   } else {
@@ -423,19 +572,20 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     }
   }
 
-  // 6. 制品可解析性 (artifactResolvability)
+  // 6. 制品可解析性 (artifactResolvability) - 移除已知标签特判（A4 修复）
   let artifactResolvability: ArtifactResolvability = "unmapped_ref";
   const manifest = input.manifest;
   const refToCheck = input.declaredRef;
+
   if (manifest && refToCheck && refToCheck in manifest.artifacts) {
     const art = manifest.artifacts[refToCheck]!;
     if (art.status === "active") {
       artifactResolvability = "resolvable_active";
-    } else {
+    } else if (art.status === "readonly") {
       artifactResolvability = "resolvable_readonly";
+    } else {
+      artifactResolvability = "runtime_incompatible";
     }
-  } else if (refToCheck === DEFAULT_TARGET_ARTIFACT) {
-    artifactResolvability = "resolvable_active";
   } else {
     artifactResolvability = "unmapped_ref";
   }
@@ -443,6 +593,7 @@ export function inspectSave(input: InspectorInput): PreflightReport {
   // 7. 结构兼容性 (structuralCompatibility)
   let structuralCompatibility: StructuralCompatibility = "compatible";
   if (
+    !isWorldStructureValid ||
     ruleMode === "invalid" ||
     orgMode === "corrupted" ||
     abmMode === "corrupted" ||
@@ -460,12 +611,13 @@ export function inspectSave(input: InspectorInput): PreflightReport {
     structuralCompatibility = "compatible";
   }
 
-  // 8. 判定结论 (verdict) 与待执行计划 (actionsRequired)
+  // 8. 判定结论 (verdict) 与待执行计划 (actionsRequired)（A6 修复：需改世界的转换统一返回 BLOCKED）
   let verdict: PreflightVerdict = "COMPATIBLE";
+
   if (structuralCompatibility === "corrupted" || structuralCompatibility === "unsupported_future") {
     verdict = "BLOCKED";
   } else if (structuralCompatibility === "needs_migration") {
-    verdict = "UPGRADE_REQUIRED";
+    verdict = "BLOCKED";
     if (abmMode === "active_v1_legacy") {
       actionsRequired.push({
         code: "UPGRADE_ABM_V1_TO_V2",
@@ -473,6 +625,7 @@ export function inspectSave(input: InspectorInput): PreflightReport {
         risk: "medium",
         reversible: false,
       });
+      warnings.push("检测到 v1 社会模拟格式（无经过验证的历史签名证据，第一切片阻断就地执行转换）");
     }
     if (abmMode === "orphan_file") {
       actionsRequired.push({
@@ -481,9 +634,56 @@ export function inspectSave(input: InspectorInput): PreflightReport {
         risk: "low",
         reversible: true,
       });
+      warnings.push("存档未开启社会模拟，但存在孤立残留的 abm_state.npz 文件（第一切片阻断就地执行转换）");
     }
   } else {
     verdict = "COMPATIBLE";
+  }
+
+  // 9. 校验目标制品能力与存在性（A4 修复）
+  if (input.targetArtifactId) {
+    const targetId = input.targetArtifactId;
+    if (!manifest || !(targetId in manifest.artifacts)) {
+      artifactResolvability = "missing_artifact";
+      unsupportedReasons.push(`目标制品「${targetId}」在制品清单中不存在或未提供清单`);
+      verdict = "BLOCKED";
+    } else {
+      const targetArt = manifest.artifacts[targetId]!;
+      let isTargetBlocked = false;
+      if (targetArt.status === "retired") {
+        unsupportedReasons.push(`目标制品「${targetId}」已停用 (retired)`);
+        isTargetBlocked = true;
+      }
+      if (ruleMode === "bal" && !targetArt.capabilities.supportsBal) {
+        unsupportedReasons.push(`目标制品「${targetId}」不支持平衡模式 (bal)`);
+        isTargetBlocked = true;
+      }
+      if (ruleMode === "legacy" && !targetArt.capabilities.supportsLegacy) {
+        unsupportedReasons.push(`目标制品「${targetId}」不支持经典模式 (legacy)`);
+        isTargetBlocked = true;
+      }
+      if (orgMode === "valid" && !targetArt.capabilities.supportsOrgExt) {
+        unsupportedReasons.push(`目标制品「${targetId}」不支持组织架构扩展 (org_ext)`);
+        isTargetBlocked = true;
+      }
+      if (abmMode === "active_v2" && !targetArt.capabilities.supportsAbmV2) {
+        unsupportedReasons.push(`目标制品「${targetId}」不支持社会模拟 v2`);
+        isTargetBlocked = true;
+      }
+      if (abmMode === "active_v1_legacy" && !targetArt.capabilities.supportsAbmV1) {
+        unsupportedReasons.push(`目标制品「${targetId}」不支持社会模拟旧版 v1`);
+        isTargetBlocked = true;
+      }
+
+      if (isTargetBlocked) {
+        artifactResolvability = "runtime_incompatible";
+        verdict = "BLOCKED";
+      } else if (targetArt.status === "active") {
+        artifactResolvability = "resolvable_active";
+      } else if (targetArt.status === "readonly") {
+        artifactResolvability = "resolvable_readonly";
+      }
+    }
   }
 
   const profile: SaveProfile = {
