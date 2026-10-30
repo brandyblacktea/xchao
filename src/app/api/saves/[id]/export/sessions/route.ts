@@ -1,4 +1,5 @@
 import { apiUser, fail, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 import { getSave } from "@/engine-client/saves";
 import { createExportSession, ExportSessionError } from "@/lib/portrait/export-session";
 
@@ -27,6 +28,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return ok(manifest);
   } catch (err) {
     if (err instanceof ExportSessionError) return fail(err.code, err.message, err.httpStatus);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves/:id/export/sessions" });
   }
 }

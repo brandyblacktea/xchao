@@ -1,6 +1,7 @@
 import { IdempotencyConflict, IdempotencyPending, withIdempotency } from "@/engine-client/run";
 import { getSave } from "@/engine-client/saves";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 import {
   OrderVersionConflict,
   loadDepartmentOrders,
@@ -29,7 +30,7 @@ export async function GET(
   try {
     return ok({ orders: await loadDepartmentOrders(id, auth.user.id) });
   } catch (error) {
-    return fail(1, error instanceof Error ? error.message : String(error));
+    return failFromError(error, { code: 1, area: "GET /api/saves/:id/department-order" });
   }
 }
 
@@ -83,6 +84,6 @@ export async function PUT(
     if (error instanceof OrderVersionConflict) return fail(3, error.message, 409);
     if (error instanceof IdempotencyConflict) return fail(409, error.message, 409);
     if (error instanceof IdempotencyPending) return fail(3, error.message, 409);
-    return fail(1, error instanceof Error ? error.message : String(error));
+    return failFromError(error, { code: 1, area: "PUT /api/saves/:id/department-order" });
   }
 }

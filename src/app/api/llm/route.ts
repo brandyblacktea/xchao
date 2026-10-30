@@ -5,6 +5,7 @@ import { model as modelTable, provider as providerTable, taskRoute } from "@/db/
 import { KeyConfigError, KeyDecryptError, decryptKey, encryptKey, maskedFromStored } from "@/lib/crypto";
 import { listModels, chat, ModelUnavailableError } from "@/ai/openai-compatible";
 import { apiUser, fail, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 import { TASK_KEYS } from "@/ai/runTask";
 import { presetByKey } from "@/ai/presets";
 
@@ -242,7 +243,7 @@ export async function POST(request: Request) {
     if (err instanceof KeyDecryptError) return fail(4, err.message, 200);
     if (err instanceof KeyConfigError) return fail(4, err.message, 200);
     if (err instanceof ModelUnavailableError) return fail(4, err.message, 200);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/llm" });
   }
 }
 
