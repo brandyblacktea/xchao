@@ -630,7 +630,7 @@ describe("2. 同键异载荷（Same-key different-payload）", () => {
       form.set("importId", importId);
       form.set("index", "0");
       form.set("sha256", sha);
-      form.set("file", new File([buf], "c0.bin"));
+      form.set("file", new File([new Uint8Array(buf)], "c0.bin"));
       return postSavesImport(new Request("http://local/api/saves/import", { method: "POST", body: form }));
     };
 
