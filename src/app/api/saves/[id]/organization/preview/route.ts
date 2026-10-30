@@ -7,6 +7,7 @@ import type { ChangeOp } from "@/lib/org/changes/classify";
 import { ChangeValidationError, parseOrThrow, previewRequestSchema, validateChangeOps } from "@/lib/org/changes/validate";
 import { readOrgExt } from "@/lib/org/schema";
 import { apiUser, fail, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -62,6 +63,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return ok(result);
   } catch (err) {
     if (err instanceof ChangeValidationError) return fail(2, err.message, 400);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves/:id/organization/preview" });
   }
 }
