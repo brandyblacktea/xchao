@@ -12,6 +12,7 @@ import {
 } from "@/engine-client/run";
 import { UndoSourceUnknown } from "@/lib/org/changes/undo-ledger";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -101,6 +102,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     if (err instanceof Error && err.name === "VersionConflict") return fail(3, err.message, 409);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves/:id/undo" });
   }
 }

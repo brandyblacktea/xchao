@@ -2,6 +2,7 @@ import { getSave } from "@/engine-client/saves";
 import { IdempotencyPending, withIdempotency } from "@/engine-client/run";
 import { codeMessage, fieldsToArgv, previewEdict, submitEdict } from "@/ai/edict";
 import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
+import { failFromError, PlayerFacingError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -44,7 +45,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   try {
     argv = await resolveArgv(auth.user.id, id, body);
   } catch (err) {
-    return fail(2, err instanceof Error ? err.message : String(err), 400);
+    return failFromError(err, { code: 2, status: 400, area: "POST /api/saves/:id/edicts（解析）" });
   }
   if (argv.length === 0) return fail(2, "缺少可执行的命令", 400);
 
@@ -58,7 +59,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   } catch (err) {
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     if (err instanceof Error && err.name === "VersionConflict") return fail(3, err.message, 409);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves/:id/edicts" });
   }
 }
 
@@ -74,9 +75,9 @@ async function resolveArgv(
   },
 ): Promise<string[]> {
   if (Array.isArray(body.argv) && body.argv.length > 0) {
-    if (!body.argv.every((x) => typeof x === "string")) throw new Error("argv 必须是字符串数组");
+    if (!body.argv.every((x) => typeof x === "string")) throw new PlayerFacingError("argv 必须是字符串数组");
     if (body.argv.some((x) => x === "--world" || x.startsWith("--world="))) {
-      throw new Error("--world 由服务端指定，调用方不要传");
+      throw new PlayerFacingError("--world 由服务端指定，调用方不要传");
     }
     return body.argv;
   }
@@ -98,7 +99,7 @@ async function resolveArgv(
   if (!text) return [];
   const preview = await previewEdict(userId, saveId, text);
   if (!preview.argv) {
-    throw new Error(preview.rejectReason ?? "未能解析成可执行的命令，请改用手填结构");
+    throw new PlayerFacingError(preview.rejectReason ?? "未能解析成可执行的命令，请改用手填结构");
   }
   return preview.argv;
 }

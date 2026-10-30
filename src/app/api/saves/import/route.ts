@@ -1,4 +1,5 @@
 import { apiUser, fail, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 import { rulesVersion } from "@/engine-client/saves";
 import {
   ChunkError,
@@ -156,7 +157,7 @@ export async function POST(request: Request) {
     });
   } catch (err) {
     if (err instanceof ChunkError) return fail(err.code, err.message, err.httpStatus);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves/import" });
   }
 }
 
@@ -173,6 +174,6 @@ export async function GET(request: Request) {
     return ok(status);
   } catch (err) {
     if (err instanceof ChunkError) return fail(err.code, err.message, err.httpStatus);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "GET /api/saves/import" });
   }
 }
