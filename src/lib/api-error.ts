@@ -92,9 +92,24 @@ export function isExposableError(err: unknown): boolean {
   return SAFE_ERROR_NAMES.has(err.name);
 }
 
-/** 随机短编号：8 位十六进制，够区分一次请求、又不带任何内部信息。 */
-function errorId(): string {
+/**
+ * 随机短编号：8 位十六进制，够区分一次请求、又不带任何内部信息。
+ *
+ * 导出给探针类接口（如 /api/health 的库/引擎探针）复用：同一个编号要同时出现在
+ * 对外的粗分类 reason 与服务端脱敏日志里，排查时靠它对上号。
+ */
+export function newInternalErrorId(): string {
   return randomBytes(4).toString("hex");
+}
+
+/**
+ * 内部错误落日志的唯一写法：`[api-error][area][编号] 脱敏后的 name/message`。
+ *
+ * 不写原始堆栈（可能夹带请求体片段）；日志里只有编号能把浏览器侧看到的编号
+ * 对应回一次具体的服务端错误。
+ */
+export function logInternalError(err: unknown, area: string, id: string): void {
+  console.error(`[api-error][${area}][${id}] ${redactLog(err, ambientSecrets())}`);
 }
 
 /** 内部错误的固定文案；编号是给用户报障、给日志检索的唯一线索。 */
@@ -115,8 +130,7 @@ export function failFromError(err: unknown, context: ApiErrorContext): Response 
     return fail(context.code, err instanceof Error ? err.message : String(err), status);
   }
 
-  const id = errorId();
-  // 只写脱敏后的 name/message：不写原始堆栈（可能夹带请求体片段）。
-  console.error(`[api-error][${context.area}][${id}] ${redactLog(err, ambientSecrets())}`);
+  const id = newInternalErrorId();
+  logInternalError(err, context.area, id);
   return fail(context.code, internalErrorMessage(id), status);
 }
