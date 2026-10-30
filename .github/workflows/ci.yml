@@ -154,7 +154,7 @@ jobs:
         run: |
           # 在已安装 numpy 的引擎 job 中实际执行 26 份底本矩阵回归，严禁被标为 SKIP 混过。
           set -eo pipefail
-          npx vitest run tests/t03-fixtures-matrix.test.ts | tee /tmp/t03-matrix.txt
+          npx vitest run --reporter=verbose tests/t03-fixtures-matrix.test.ts | tee /tmp/t03-matrix.txt
           grep -q "\[T03-MATRIX-PASS\]" /tmp/t03-matrix.txt
 
       - name: 把对拍结果贴进 Job Summary
