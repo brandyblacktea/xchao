@@ -3,11 +3,11 @@
 
 在独立临时沙盒中运行底本生成器，并严格核验：
 1. 入口检查：引擎冻结十文件指纹（engineFingerprint）与运行时环境（runtimeEnvironment）；
-2. 逐项核验：world.json 完整性、大小与 sha256 指纹；
+2. 逐项核验：所有文件（world.json, log.md, abm_state.npz）的大小与 sha256 容器字节指纹（包括损坏归档）；
 3. NPZ 双层核验：
-   - 数组数值载荷层（Array Payload Digest、42数组键/形状/dtype/dataSha256、标量 g_turn/g_version）；
-   - 容器字节哈希层（Container Byte Hash，在受支持基准环境中严格逐位核对）；
-4. 派生负例的精准缺陷特征（缺文件、孤儿、回合撕裂、超限、损坏等）；
+   - 容器字节哈希层（Container Byte Hash，在受支持基准环境中严格逐位核对，损坏 ZIP 亦不例外）；
+   - 数组数值载荷层（Array Payload Digest、42 数组键/形状/dtype/dataSha256、标量 g_turn/g_version）；
+4. 负例绝对缺陷断言（18 份派生负例均强制检测特定缺陷特征，防止缺陷被移除后仍被放行）；
 5. 未验证合成历史档的合规边界与分类。
 """
 
@@ -18,9 +18,12 @@ import hashlib
 import json
 import os
 import platform
+import struct
 import sys
 import tempfile
 import zipfile
+
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MANIFEST_PATH = os.path.join(HERE, "manifest.json")
@@ -40,18 +43,18 @@ def verify_fixture(
 
     返回: (errors, notes, payload_status, container_status)
     """
-    errors = []
-    notes = []
+    errors: list[str] = []
+    notes: list[str] = []
     payload_status = "N/A"
     container_status = "N/A"
 
     wpath = os.path.join(fixture_dir, "world.json")
     if not os.path.exists(wpath):
-        return [f"缺失 world.json"], notes, "FAIL", "FAIL"
+        return ["缺失 world.json"], notes, "FAIL", "FAIL"
 
     files_meta = expected_meta.get("worldMeta", {}).get("files", {})
 
-    # 1. 核对 world.json 与辅助文本文件
+    # 1. 核对文本辅助文件 (world.json, log.md)
     for fname in ["world.json", "log.md"]:
         if fname not in files_meta:
             continue
@@ -67,79 +70,106 @@ def verify_fixture(
         if actual_hash != fmeta["sha256"]:
             errors.append(f"文件指纹不符 {fname}: 实际 {actual_hash[:10]} != 预期 {fmeta['sha256'][:10]}")
 
-    # 2. 核对 NPZ 数组数值载荷与容器哈希
-    npz_meta = expected_meta.get("worldMeta", {}).get("npzMeta")
+    # 2. 核对 NPZ 容器文件（无论是否为损坏归档，严格模式下必须严格核验容器字节哈希与大小）
+    npz_fmeta = files_meta.get("abm_state.npz")
     npz_path = os.path.join(fixture_dir, "abm_state.npz")
-    if npz_meta:
-        actual_npz = inspect_npz(npz_path)
-        if actual_npz.get("corrupted"):
-            if expected_meta.get("expectedClassification", {}).get("abmMode") == "corrupted":
-                payload_status = "CORRUPTED_OK"
-                container_status = "CORRUPTED_OK"
-            else:
-                errors.append(f"意外的 NPZ 损坏: {actual_npz.get('error')}")
-                payload_status = "FAIL"
-                container_status = "FAIL"
+    if npz_fmeta:
+        if not os.path.exists(npz_path):
+            errors.append("文件缺失: abm_state.npz")
+            container_status = "FAIL"
         else:
-            # 2.1 结构规格核验 (条目数、标量、形状、dtype)
-            if actual_npz["entryCount"] != npz_meta["entryCount"]:
-                errors.append(f"NPZ 条目数不符: 实际 {actual_npz['entryCount']} != 预期 {npz_meta['entryCount']}")
-            if actual_npz["gTurn"] != npz_meta["gTurn"]:
-                errors.append(f"NPZ gTurn 不符: 实际 {actual_npz['gTurn']} != 预期 {npz_meta['gTurn']}")
-            if actual_npz["gVersion"] != npz_meta["gVersion"]:
-                errors.append(f"NPZ gVersion 不符: 实际 {actual_npz['gVersion']} != 预期 {npz_meta['gVersion']}")
+            actual_size = os.path.getsize(npz_path)
+            actual_hash = file_sha256(npz_path)
+            expected_hash = npz_fmeta["sha256"]
+            expected_size = npz_fmeta["bytes"]
 
-            array_errors = False
-            for arr_name, arr_spec in npz_meta.get("arrays", {}).items():
-                if arr_name not in actual_npz["arrays"]:
-                    errors.append(f"NPZ 缺少数组: {arr_name}")
-                    array_errors = True
-                else:
-                    act_spec = actual_npz["arrays"][arr_name]
-                    if "error" in act_spec:
-                        continue
-                    if act_spec["shape"] != arr_spec["shape"]:
-                        errors.append(f"数组形状不符 {arr_name}: {act_spec['shape']} != {arr_spec['shape']}")
-                        array_errors = True
-                    if act_spec["dtype"] != arr_spec["dtype"]:
-                        errors.append(f"数组类型不符 {arr_name}: {act_spec['dtype']} != {arr_spec['dtype']}")
-                        array_errors = True
-                    # 核验单数组 dataSha256
-                    if "dataSha256" in arr_spec and act_spec.get("dataSha256") != arr_spec["dataSha256"]:
-                        errors.append(f"数组内容数值哈希不符 {arr_name}: 实际 {act_spec.get('dataSha256')[:10]} != 预期 {arr_spec['dataSha256'][:10]}")
-                        array_errors = True
-
-            # 2.2 整体数组数值载荷对比 (独立于容器压缩算法)
-            exp_digest = npz_meta.get("arrayPayloadDigest")
-            act_digest = actual_npz.get("arrayPayloadDigest")
-            if exp_digest and act_digest:
-                if act_digest == exp_digest and not array_errors:
-                    payload_status = "MATCH"
-                else:
-                    payload_status = "DIVERGED"
-                    errors.append(f"数组整体数值载荷不符 (Payload Digest): 实际 {act_digest[:10]} != 预期 {exp_digest[:10]}")
+            if actual_hash == expected_hash:
+                container_status = "MATCH"
+                if actual_size != expected_size:
+                    errors.append(f"文件大小不符 abm_state.npz: 实际 {actual_size} != 预期 {expected_size}")
             else:
-                payload_status = "VERIFIED" if not array_errors else "FAIL"
-
-            # 2.3 容器层字节 SHA-256 核验
-            npz_fmeta = files_meta.get("abm_state.npz")
-            if npz_fmeta:
-                act_container_hash = file_sha256(npz_path)
-                exp_container_hash = npz_fmeta["sha256"]
-                if act_container_hash == exp_container_hash:
-                    container_status = "MATCH"
+                if is_baseline_runtime:
+                    container_status = "FAIL"
+                    errors.append(f"容器文件指纹不符 abm_state.npz: 实际 {actual_hash[:10]} != 预期 {expected_hash[:10]}")
+                    if actual_size != expected_size:
+                        errors.append(f"文件大小不符 abm_state.npz: 实际 {actual_size} != 预期 {expected_size}")
                 else:
-                    if is_baseline_runtime:
-                        container_status = "FAIL"
-                        errors.append(f"容器文件指纹不符 abm_state.npz: 实际 {act_container_hash[:10]} != 预期 {exp_container_hash[:10]}")
-                    else:
-                        container_status = "DRIFT"
-                        notes.append(f"容器哈希受跨运行时 zlib/numpy 压缩差异漂移: 实际 {act_container_hash[:10]} != 基线 {exp_container_hash[:10]}（数组数值载荷已核验一致）")
+                    container_status = "DRIFT"
+                    notes.append(f"容器哈希受跨运行时 zlib/numpy 压缩差异漂移: 实际 {actual_hash[:10]} != 基线 {expected_hash[:10]}")
 
-    # 3. 负例专项特征核实
+    # 3. 核对 NPZ 数组数值载荷与内部结构（若声明 npzMeta）
+    npz_meta = expected_meta.get("worldMeta", {}).get("npzMeta")
+    if npz_meta:
+        if not os.path.exists(npz_path):
+            payload_status = "FAIL"
+        else:
+            actual_npz = inspect_npz(npz_path)
+
+            if npz_meta.get("corrupted"):
+                # 预期为无法解压或内部结构严重损坏的 NPZ
+                if actual_npz.get("corrupted"):
+                    payload_status = "CORRUPTED_OK"
+                else:
+                    payload_status = "FAIL"
+                    errors.append(f"预期 NPZ 归档损坏无法解析 (abmMode: corrupted)，但实际解析成功: {fid}")
+            else:
+                if actual_npz.get("corrupted"):
+                    payload_status = "FAIL"
+                    errors.append(f"意外的 NPZ 损坏: {actual_npz.get('error')}")
+                else:
+                    # 3.1 结构规格核验 (条目数、标量、形状、dtype)
+                    if actual_npz["entryCount"] != npz_meta["entryCount"]:
+                        errors.append(f"NPZ 条目数不符: 实际 {actual_npz['entryCount']} != 预期 {npz_meta['entryCount']}")
+                    if actual_npz["gTurn"] != npz_meta["gTurn"]:
+                        errors.append(f"NPZ gTurn 不符: 实际 {actual_npz['gTurn']} != 预期 {npz_meta['gTurn']}")
+                    if actual_npz["gVersion"] != npz_meta["gVersion"]:
+                        errors.append(f"NPZ gVersion 不符: 实际 {actual_npz['gVersion']} != 预期 {npz_meta['gVersion']}")
+
+                    array_errors = False
+                    for arr_name, arr_spec in npz_meta.get("arrays", {}).items():
+                        if arr_name not in actual_npz["arrays"]:
+                            errors.append(f"NPZ 缺少数组: {arr_name}")
+                            array_errors = True
+                        else:
+                            act_spec = actual_npz["arrays"][arr_name]
+                            if "error" in arr_spec:
+                                if "error" not in act_spec:
+                                    errors.append(f"预期数组损坏 {arr_name}，但实际成功加载")
+                                    array_errors = True
+                            elif "error" in act_spec:
+                                errors.append(f"数组意外损坏 {arr_name}: {act_spec['error']}")
+                                array_errors = True
+                            else:
+                                if act_spec["shape"] != arr_spec["shape"]:
+                                    errors.append(f"数组形状不符 {arr_name}: {act_spec['shape']} != {arr_spec['shape']}")
+                                    array_errors = True
+                                if act_spec["dtype"] != arr_spec["dtype"]:
+                                    errors.append(f"数组类型不符 {arr_name}: {act_spec['dtype']} != {arr_spec['dtype']}")
+                                    array_errors = True
+                                if "dataSha256" in arr_spec and act_spec.get("dataSha256") != arr_spec["dataSha256"]:
+                                    errors.append(f"数组内容数值哈希不符 {arr_name}: 实际 {act_spec.get('dataSha256')[:10]} != 预期 {arr_spec['dataSha256'][:10]}")
+                                    array_errors = True
+
+                    # 3.2 整体数组数值载荷对比 (独立于容器压缩算法)
+                    exp_digest = npz_meta.get("arrayPayloadDigest")
+                    act_digest = actual_npz.get("arrayPayloadDigest")
+                    if exp_digest and act_digest:
+                        if act_digest == exp_digest and not array_errors:
+                            payload_status = "MATCH"
+                        else:
+                            payload_status = "DIVERGED"
+                            errors.append(f"数组整体数值载荷不符 (Payload Digest): 实际 {act_digest[:10]} != 预期 {exp_digest[:10]}")
+                    else:
+                        payload_status = "VERIFIED" if not array_errors else "FAIL"
+
+    # 4. 负例缺陷特征绝对断言 (每个负例均必须检测到其特定缺陷，防止缺陷被移除后仍被放行)
     if fid == "neg_01_abm_file_missing":
         if os.path.exists(npz_path):
-            errors.append("neg_01 预期缺少 npz，但实际存在")
+            errors.append("neg_01 预期缺少 abm_state.npz，但实际存在")
+        with open(wpath, "r", encoding="utf-8") as f:
+            w = json.load(f)
+        if not w.get("abm"):
+            errors.append("neg_01 预期 world.json 开启 abm，但实际未开启")
     elif fid == "neg_02_abm_orphan_file":
         with open(wpath, "r", encoding="utf-8") as f:
             w = json.load(f)
@@ -153,23 +183,104 @@ def verify_fixture(
         actual_npz = inspect_npz(npz_path)
         if w.get("turn") == actual_npz.get("gTurn"):
             errors.append("neg_03 预期回合不一致，但实际相等")
+    elif fid == "neg_04_abm_schema_missing_column":
+        if os.path.exists(npz_path):
+            with zipfile.ZipFile(npz_path, "r") as z:
+                if "c_mstock.npy" in z.namelist():
+                    errors.append("neg_04 预期缺少必需列 c_mstock.npy，但实际存在")
+    elif fid == "neg_05_abm_schema_shape_mismatch":
+        if os.path.exists(npz_path):
+            with open(wpath, "r", encoding="utf-8") as f:
+                w = json.load(f)
+            expected_n = w.get("abm", {}).get("n", 300)
+            with np.load(npz_path) as data:
+                h_kou_len = len(data["h_kou"])
+                if h_kou_len == expected_n:
+                    errors.append(f"neg_05 预期 h_kou 长度与 n={expected_n} 不符，但实际长度相等 ({h_kou_len})")
+    elif fid == "neg_06_abm_schema_dtype_mismatch":
+        if os.path.exists(npz_path):
+            with np.load(npz_path) as data:
+                prov_dtype = data["h_prov"].dtype.str
+                if prov_dtype == "|i1":
+                    errors.append("neg_06 预期 h_prov dtype 异常，但实际为标准合法类型 |i1")
+    elif fid == "neg_07_abm_future_version":
+        with open(wpath, "r", encoding="utf-8") as f:
+            w = json.load(f)
+        v_world = w.get("abm", {}).get("v", 0)
+        v_npz = 0
+        if os.path.exists(npz_path):
+            with np.load(npz_path) as data:
+                v_npz = int(data["g_version"])
+        if v_world <= 2 or v_npz <= 2:
+            errors.append(f"neg_07 预期未来版本号 > 2，但实际 world.v={v_world}, npz.v={v_npz}")
+    elif fid == "neg_08_abm_corrupted_zip":
+        try:
+            with zipfile.ZipFile(npz_path, "r") as z:
+                z.testzip()
+            errors.append("neg_08 预期 ZIP 容器截断损坏，但实际解压测试未报错")
+        except Exception:
+            pass  # 必须抛出解压损坏异常
+    elif fid == "neg_09_abm_corrupted_npy_magic":
+        if os.path.exists(npz_path):
+            with zipfile.ZipFile(npz_path, "r") as z:
+                magic_bytes = z.read("g_turn.npy")[:6]
+                if magic_bytes == b"\x93NUMPY":
+                    errors.append("neg_09 预期 g_turn.npy 魔数损坏，但实际魔数正常")
+    elif fid == "neg_10_abm_object_dtype":
+        has_obj = False
+        if os.path.exists(npz_path):
+            with zipfile.ZipFile(npz_path, "r") as z:
+                for name in z.namelist():
+                    raw = z.read(name)
+                    if b"|O" in raw:
+                        has_obj = True
+                        break
+        if not has_obj:
+            errors.append("neg_10 预期包含禁止的 object (|O) 条目，但未检测到")
     elif fid == "neg_11_abm_duplicate_zip_entries":
-        with zipfile.ZipFile(npz_path, "r") as z:
-            names = [info.filename for info in z.infolist()]
-            if names.count("g_turn.npy") < 2:
-                errors.append("neg_11 预期 zip 中包含重复 g_turn.npy 条目，但未检测到")
+        if os.path.exists(npz_path):
+            with zipfile.ZipFile(npz_path, "r") as z:
+                names = [info.filename for info in z.infolist()]
+                if names.count("g_turn.npy") < 2:
+                    errors.append("neg_11 预期 zip 中包含重复 g_turn.npy 条目，但未检测到")
     elif fid == "neg_12_abm_resource_entry_count":
-        actual_npz = inspect_npz(npz_path)
-        if actual_npz.get("entryCount", 0) <= 64:
-            errors.append("neg_12 预期条目数 > 64，但实际未超限")
+        if os.path.exists(npz_path):
+            with zipfile.ZipFile(npz_path, "r") as z:
+                entry_cnt = len(z.infolist())
+                if entry_cnt <= 64:
+                    errors.append(f"neg_12 预期条目数 > 64，但实际仅为 {entry_cnt}")
     elif fid == "neg_13_abm_resource_header_len":
-        actual_npz = inspect_npz(npz_path)
-        if actual_npz.get("corrupted") or actual_npz.get("entryCount", 0) == 0:
-            pass  # header 超限引发损坏或异常同样符合预期
+        has_oversized_header = False
+        max_hdr_len = 0
+        if os.path.exists(npz_path):
+            try:
+                with zipfile.ZipFile(npz_path, "r") as z:
+                    for zinfo in z.infolist():
+                        if zinfo.filename.endswith(".npy"):
+                            with z.open(zinfo.filename) as entry_f:
+                                prefix = entry_f.read(10)
+                                if prefix.startswith(b"\x93NUMPY"):
+                                    major = prefix[6]
+                                    if major == 1:
+                                        hdr_len = struct.unpack("<H", prefix[8:10])[0]
+                                    elif major == 2:
+                                        hdr_len = struct.unpack("<I", entry_f.read(4))[0]
+                                    else:
+                                        hdr_len = 0
+                                    if hdr_len > max_hdr_len:
+                                        max_hdr_len = hdr_len
+                                    if hdr_len > 4096:
+                                        has_oversized_header = True
+            except Exception as e:
+                errors.append(f"neg_13 读取 ZIP 异常: {e}")
+        if not has_oversized_header:
+            errors.append(f"neg_13 预期存在 Header 长度超过 4096 字节的 NPY 条目，但实际最大 Header 长度为 {max_hdr_len} (超长缺陷缺失或已被移除)")
     elif fid == "neg_14_abm_resource_uncompressed_bytes":
-        actual_npz = inspect_npz(npz_path)
-        if actual_npz.get("uncompressedBytes", 0) <= 64 * 1024 * 1024:
-            errors.append("neg_14 预期展开总字节 > 64MiB，但实际未超限")
+        if os.path.exists(npz_path):
+            with zipfile.ZipFile(npz_path, "r") as z:
+                total_uncompressed = sum(info.file_size for info in z.infolist())
+                if total_uncompressed <= 64 * 1024 * 1024:
+                    errors.append(f"neg_14 预期展开总字节 > 64MiB，但实际仅为 {total_uncompressed} 字节")
     elif fid == "neg_15_world_bal_invalid":
         with open(wpath, "r", encoding="utf-8") as f:
             w = json.load(f)
@@ -271,7 +382,7 @@ def main():
         generator = FixtureGenerator(target_dir)
         generator.generate_all()
 
-        print(f"🔍 开始对照 manifest.json 逐一复验 26 份底本...")
+        print("🔍 开始对照 manifest.json 逐一复验 26 份底本...")
         print("-" * 125)
         print(
             f"{'底本编号 (ID)':<35} | {'类别':<18} | {'回合':<4} | "

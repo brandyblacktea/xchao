@@ -10,7 +10,7 @@
 | 文件 | 职责与交付形式 |
 | :--- | :--- |
 | [`generate.py`](./generate.py) | **一键生成脚本**：原生调用仓库内冻结引擎生成隔离测试档，按规范精准派生负例。**仅写指定临时输出目录，不向 Git 提交大体积生成二进制**。 |
-| [`verify.py`](./verify.py) | **独立核验脚本**：在独立临时沙盒中一键生成全部底本，并严格对照清单逐一复验文件存在性、大小、sha256 指纹、NPZ 数组键/形状/dtype、数组整体数值载荷哈希（`arrayPayloadDigest`）及负例缺陷特征。 |
+| [`verify.py`](./verify.py) | **独立核验脚本**：在独立临时沙盒中一键生成全部底本，并严格对照清单逐一复验文件存在性、大小、sha256 指纹（含坏 ZIP 容器字节）、NPZ 数组键/形状/dtype、数组整体数值载荷哈希（`arrayPayloadDigest`）及 18 份负例专属缺陷特征。 |
 | [`manifest.json`](./manifest.json) | **元数据清单**：固化记录 26 份样本的来源命令、运行时环境、冻结引擎指纹、世界回合、文件指纹、数值载荷哈希、全部 42 个 NPZ 数组规格及 T03 四维预期分类。 |
 | [`README.md`](./README.md) | **本说明文档**：定义底本清单、目录约定、真实数组规范、派生负例规则、双层核验机制及 v1 历史边界。 |
 
@@ -91,12 +91,12 @@
 | `neg_05_abm_schema_shape_mismatch`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`h_kou` 长度 150 !== `n=300` |
 | `neg_06_abm_schema_dtype_mismatch`| 负例 | 0 | `bal` | `none` | `schema_mismatch` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`h_prov` 类型为 `<f4` 而非 `\|i1` |
 | `neg_07_abm_future_version`| 负例 | 0 | `bal` | `none` | `unsupported_version` | `unsupported_future` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`world.abm.v=3` 且 `g_version=3` |
-| `neg_08_abm_corrupted_zip` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：破坏 npz 压缩包为截断字节 |
+| `neg_08_abm_corrupted_zip` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：破坏 npz 压缩包为截断字节（严格核验容器指纹） |
 | `neg_09_abm_corrupted_npy_magic`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：`g_turn.npy` 魔数替换为零字节 |
 | `neg_10_abm_object_dtype` | 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：注入 `descr: "\|O"` 禁止条目 |
 | `neg_11_abm_duplicate_zip_entries`| 负例 | 0 | `bal` | `none` | `corrupted` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：zip 目录写入重复名称条目 |
 | `neg_12_abm_resource_entry_count`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：条目数超限（65 项 > 上限 64） |
-| `neg_13_abm_resource_header_len`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：NPY Header 长度超限（4150 > 4096） |
+| `neg_13_abm_resource_header_len`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：NPY Header 长度超限（4150 > 4096，强制断言） |
 | `neg_14_abm_resource_uncompressed_bytes`| 负例 | 0 | `bal` | `none` | `resource_exceeded` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_04：解压总字节数超限 (~69.9MiB > 64MiB) |
 | `neg_15_world_bal_invalid`| 负例 | 0 | `invalid` | `none` | `none` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_02：设置 `world.bal = 2` |
 | `neg_16_world_org_corrupted_empty_dict`| 负例 | 0 | `bal` | `corrupted` | `none` | `corrupted` | `untracked_legacy` | `unmapped_ref` | `BLOCKED` | 派生自 pos_03：设置 `world.org_ext = {}` |
@@ -147,7 +147,7 @@
 
 ---
 
-## 6. 跨运行时基线与双层核验机制（B1 问题解决规范）
+## 6. 跨运行时基线、双层核验与缺陷绝对断言机制
 
 ### 6.1 运行时基线差异成因分析
 在 Linux 与 macOS 交叉审阅复验中，出现 14/26 通过、12/26 容器哈希不一致现象。其根本原因为：
@@ -155,17 +155,24 @@
 - Python 的 `zipfile` 模块底层依赖操作系统的 `zlib` 库（如 macOS 的 Apple libz vs Linux 的 GNU zlib）；不同版本的 Deflate 动态 Huffman 编码与分块策略存在细微差异；
 - **核心事实**：解压后的 42 个 `.npy` 数组展开二进制数据（`arr.tobytes()`）、标量值、数组形状、dtype 在两个平台间**100% 逐位一致**，差异仅存在于容器压缩流打包层面。
 
-### 6.2 双层核验架构
+### 6.2 双层核验架构与坏 ZIP 严格校验
 为了严谨区分**业务数据一致性**与**打包容器哈希**，本交付在 `manifest.json` 与 `verify.py` 中建立双层核验机制：
-1. **数组数值载荷层（Payload Digest）**：
+1. **容器归档字节层（Container Byte SHA-256）**：
+   - 记录基线环境（macOS Darwin, Python 3.9.6, numpy 2.0.2）下生成的 `abm_state.npz` 文件 SHA-256；
+   - **全量覆盖损坏包**：即使 `abm_state.npz` 为截断损坏 ZIP（如 `neg_08`），在基准环境下依然强制核验其文件大小与 SHA-256 指纹，杜绝坏 ZIP 被任意替换或篡改；
+   - 在基准环境下执行 100% 逐位强校验；在异构环境（如 Linux Python 3.12, numpy 2.3）下如实报告 `UNVERIFIED_RUNTIME`，不隐瞒、不掩盖、不重写清单。
+2. **数组数值载荷层（Payload Digest）**：
    - 提取全部数组按键名升序排列，计算 `hashlib.sha256(f"{k}:{arr.dtype.str}:{arr.shape}:{arr.tobytes()}".encode())`；
    - 记录各数组的 `dataSha256` 以及整个 NPZ 的 `arrayPayloadDigest`；
    - 保证无论在任何操作系统、Python 或 numpy 版本下，数值载荷均具备绝对确定性。
-2. **容器归档字节层（Container Byte SHA-256）**：
-   - 记录基线环境（macOS Darwin, Python 3.9.6, numpy 2.0.2）下生成的 `abm_state.npz` 文件 SHA-256；
-   - 在基准环境下执行 100% 逐位强校验；在异构环境（如 Linux Python 3.12, numpy 2.3）下如实报告 `UNVERIFIED_RUNTIME`，不隐瞒、不掩盖、不重写清单。
 
-### 6.3 入口前置断言
+### 6.3 负例缺陷特征绝对断言
+针对派生负例，`verify.py` 为全部 18 项负例均建立了独立于清单结构的特定缺陷强制断言：
+- **`neg_13_abm_resource_header_len`**：使用二进制解包（`struct.unpack`）逐一扫描 ZIP 内各 `.npy` 头长度，强制断言存在 `hdr_len > 4096`；若缺陷被移除，核验立即报错，杜绝被误放行；
+- **`neg_08_abm_corrupted_zip`**：强制调用 ZIP 测试接口确认必须抛出损坏异常，同时严格校验其容器字节指纹；
+- **其它负例**：对必需列缺失、形状撕裂、类型篡改、未来版本、坏魔数、禁止 object、重复条目及资源超限等均执行精确正向检测。
+
+### 6.4 入口前置断言
 `verify.py` 启动时强制执行两项入口前置检查：
 1. **`engineFingerprint`**：计算并核对 `sim.py`、`socsim.py` 等十个冻结引擎文件 SHA-256，任何一处变动即刻报错退出，确保底本绝非被篡改引擎生成；
 2. **`runtimeEnvironment`**：核验当前 OS、Python 与 numpy 版本，显式标明当前核验模式（基准强校验模式 vs 异构双层对照模式）。
