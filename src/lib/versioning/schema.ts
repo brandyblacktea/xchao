@@ -282,6 +282,11 @@ export interface VersionBindingRecord {
   tsAdapterDigest: string;
   configDigest: string;
   boundStateDigest: string;
+  dataFormatVersions?: {
+    worldSchema: number;
+    orgExtSchema: number;
+    abmSchema: number;
+  };
   rngSpec?: {
     macro: string;
     socsim: string;

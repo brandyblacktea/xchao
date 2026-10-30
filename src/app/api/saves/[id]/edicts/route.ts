@@ -3,6 +3,7 @@ import { IdempotencyPending, withIdempotency } from "@/engine-client/run";
 import { codeMessage, fieldsToArgv, previewEdict, submitEdict } from "@/ai/edict";
 import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
 import { failFromError, PlayerFacingError } from "@/lib/api-error";
+import { makeReadOnlyVersionGateResponse, ReadOnlyVersionGateError } from "@/lib/versioning/gate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -57,6 +58,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (value.code === 0 || value.code === 5) return ok(payload, value.code);
     return fail(value.code, payload.message, 200);
   } catch (err) {
+    if (err instanceof ReadOnlyVersionGateError) return makeReadOnlyVersionGateResponse(err);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     if (err instanceof Error && err.name === "VersionConflict") return fail(3, err.message, 409);
     return failFromError(err, { code: 1, area: "POST /api/saves/:id/edicts" });

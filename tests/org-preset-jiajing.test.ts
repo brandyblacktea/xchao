@@ -22,8 +22,9 @@ import { seedOrgExt } from "@/lib/org/seed";
  * 这组测试不做装载、不写任何存档，只回答产品方会问的四类问题：
  * 1. **不新设岗位**：预设引用的 15 个岗位是不是默认世界 `seedOrgExt` 实际产出的那 15 个；
  * 2. **引用都成立**：每个 `positionId`／`powerId` 都存在，事项要求引用的权力确实覆盖该事项；
- * 3. **枚举合法**：事项类别来自引擎 `types`、流程节点来自 schema，额度单位、账本、
- *    同一岗位不重复授予同一事项；
+ * 3. **枚举合法**：事项类别来自引擎 `types`（七类旨意）与 `policies`（六种政令，
+ *    测试不手抄政令名）、流程节点来自 schema，额度单位、账本、同一岗位不重复授予
+ *    同一事项；政令只验承办，不设协办、不写账本与额度；
  * 4. **能过组织数据契约**：把三张表装进默认世界 ext 后 `readOrgExt` 结构校验通过。
  *
  * 默认世界（`python3 sim.py init`）没有 `roster` 字段；首次启用组织扩展时由引擎
@@ -33,6 +34,8 @@ import { seedOrgExt } from "@/lib/org/seed";
 
 interface EngineMeta {
   types: string[];
+  /** 政令（SPEC §2.13）：`sim.py` 里 `cat == "政令"` 的六种，名字从引擎元数据取。 */
+  policies: { name: string; provs: string[]; rng: [number, number]; turns: number; doc: string }[];
   rosterDefaults: { name: string; post: string; org: string; fac: string; fen: string; since?: number; by?: string }[];
 }
 
@@ -43,6 +46,16 @@ const FLOW_NODES = ["draft", "review", "seal", "dispatch", "handle"] as const;
 const LIMIT_UNITS = ["万两", "万石", "万人", "两", "石"];
 /** SPEC §2.2 的三个账本：太仓（国库银）、内帑（皇帝私库）、总会（内帑皇产独立账本）。 */
 const LEDGERS = ["太仓", "内帑", "总会"];
+
+/** 政令名一律从引擎元数据取（`meta.policies`），测试不手抄政令名。 */
+function policyActions(): string[] {
+  return meta.policies.map((policy) => policy.name);
+}
+
+/** 预设声明的“事项”全集：七类旨意 + 政令（流程节点另有固定枚举）。 */
+function declaredActions(): string[] {
+  return [...meta.types, ...policyActions()];
+}
 
 /** 跑一段 Python 并解析 JSON 输出；取默认世界与引擎元数据用。 */
 function runPythonJson<T>(code: string): T {
@@ -103,7 +116,7 @@ beforeAll(() => {
   execFileSync(PYTHON, ["sim.py", "--world", worldFile, "init", "--force"], { cwd: process.cwd() });
   world = JSON.parse(readFileSync(worldFile, "utf8")) as Record<string, unknown>;
 
-  // 2) 默认名册与事项类别：从引擎元数据取，不手抄。
+  // 2) 默认名册、旨意类型与政令：从引擎元数据取，不手抄。
   meta = readEngineMeta();
   // 3) 与首次启用组织扩展相同的播种入口（设备世界无 roster，用 rosterDefaults）。
   seeded = seedOrgExt(PRESET_NAMESPACE, meta.rosterDefaults).ext;
@@ -184,7 +197,9 @@ describe("引用完整性：positionId、powerId 都存在", () => {
     const byId = new Map(POWERS.map((power) => [power.id, power]));
     for (const requirement of REQUIREMENTS) {
       for (const role of ["host", "assist", "supervise"] as const) {
-        const need = requirement.roles[role]?.needPowerIds ?? [];
+        // 政令只验承办（主办＋督办），没有协办这一项，跳过缺省 role。
+        const need = requirement.roles[role]?.needPowerIds;
+        if (need === undefined) continue;
         expect(need.length, `事项 ${requirement.action} 的 ${role} 没有所需权力`).toBeGreaterThan(0);
         for (const powerId of need) {
           expect(byId.get(powerId)!.actions, `权力 ${powerId} 不含事项 ${requirement.action}`).toContain(requirement.action);
@@ -195,27 +210,35 @@ describe("引用完整性：positionId、powerId 都存在", () => {
 });
 
 describe("枚举与约束：事项类别、流程节点、额度单位、账本", () => {
-  it("每个 action 都属于引擎事项类别或流程节点", () => {
-    const allowed = new Set<string>([...meta.types, ...FLOW_NODES]);
+  it("每个 action 都属于引擎事项类别（旨意/政令）或流程节点", () => {
+    const allowed = new Set<string>([...declaredActions(), ...FLOW_NODES]);
     for (const power of POWERS) {
       for (const action of power.actions) {
         expect(allowed.has(action), `权力 ${power.id} 用了未知事项/节点 ${action}`).toBe(true);
       }
     }
     for (const requirement of REQUIREMENTS) {
-      expect(meta.types, `事项 ${requirement.action} 不是引擎事项类别`).toContain(requirement.action);
+      expect(declaredActions(), `事项 ${requirement.action} 不是引擎事项类别`).toContain(requirement.action);
     }
     for (const flow of FLOW_ROLES) {
       expect(FLOW_NODES as readonly string[]).toContain(flow.node);
     }
   });
 
-  it("七个引擎事项类别都有主办/协办/督办要求，五个流程节点都有配置", () => {
-    expect(REQUIREMENTS.map((requirement) => requirement.action).sort()).toEqual([...meta.types].sort());
+  it("七类旨意与六种政令都有事项要求，五个流程节点都有配置", () => {
+    expect(REQUIREMENTS.map((requirement) => requirement.action).sort()).toEqual(declaredActions().sort());
     expect(FLOW_ROLES.map((flow) => flow.node).sort()).toEqual([...FLOW_NODES].sort());
+    const policies = new Set(policyActions());
     for (const requirement of REQUIREMENTS) {
-      for (const role of ["host", "assist", "supervise"] as const) {
-        expect(requirement.roles[role], `事项 ${requirement.action} 缺 ${role}`).toBeTruthy();
+      if (policies.has(requirement.action)) {
+        // 政令只验承办：有主办与督办，不设协办（SPEC §2.13）。
+        expect(requirement.roles.host, `政令 ${requirement.action} 缺承办`).toBeTruthy();
+        expect(requirement.roles.supervise, `政令 ${requirement.action} 缺督办`).toBeTruthy();
+        expect(requirement.roles.assist, `政令 ${requirement.action} 不应设协办`).toBeUndefined();
+      } else {
+        for (const role of ["host", "assist", "supervise"] as const) {
+          expect(requirement.roles[role], `事项 ${requirement.action} 缺 ${role}`).toBeTruthy();
+        }
       }
     }
   });
@@ -263,6 +286,56 @@ describe("枚举与约束：事项类别、流程节点、额度单位、账本"
     }
     const handle = FLOW_ROLES.find((flow) => flow.node === "handle")!;
     expect(handle.positionIds.length).toBeGreaterThan(0);
+  });
+});
+
+describe("政令（SPEC §2.13）：只验承办，不设协办、不写账本与额度", () => {
+  it("每种政令都有主办与督办要求；政令名来自引擎 policies，不手抄", () => {
+    const enginePolicies = new Set(policyActions());
+    const engineTypes = new Set(meta.types);
+    for (const policy of enginePolicies) {
+      const requirement = REQUIREMENTS.find((item) => item.action === policy);
+      expect(requirement, `政令 ${policy} 没有事项要求`).toBeTruthy();
+      expect(requirement!.roles.host, `政令 ${policy} 缺主办`).toBeTruthy();
+      expect(requirement!.roles.supervise, `政令 ${policy} 缺督办`).toBeTruthy();
+      expect(requirement!.roles.assist, `政令 ${policy} 不应设协办`).toBeUndefined();
+    }
+    // 反向：不在 types 里的要求必须是引擎政令，不能出现引擎没有的事项名。
+    for (const requirement of REQUIREMENTS) {
+      if (engineTypes.has(requirement.action)) continue;
+      expect(enginePolicies.has(requirement.action), `要求里出现引擎没有的事项 ${requirement.action}`).toBe(true);
+    }
+  });
+
+  it("政令主办只落在户部/兵部，督办只落在都察院", () => {
+    const positionName = new Map(POSITION_REFS.map((ref) => [ref.id, `${ref.unit}/${ref.name}`]));
+    const powerById = new Map(POWERS.map((power) => [power.id, power]));
+    const nameOf = (powerId: string): string | undefined => {
+      const power = powerById.get(powerId);
+      return power?.positionId ? positionName.get(power.positionId) : undefined;
+    };
+    for (const policy of policyActions()) {
+      const requirement = REQUIREMENTS.find((item) => item.action === policy)!;
+      const hostNames = (requirement.roles.host?.needPowerIds ?? []).map(nameOf);
+      expect(hostNames.length, `政令 ${policy} 缺主办权力`).toBeGreaterThan(0);
+      for (const name of hostNames) expect(["朝廷/户部", "朝廷/兵部"]).toContain(name);
+      const superviseNames = (requirement.roles.supervise?.needPowerIds ?? []).map(nameOf);
+      expect(superviseNames.length, `政令 ${policy} 缺督办权力`).toBeGreaterThan(0);
+      for (const name of superviseNames) expect(name).toBe("朝廷/都察院");
+    }
+  });
+
+  it("每种政令都有常设权力，且政令权力不写账本与额度（不动支银两）", () => {
+    const policies = new Set(policyActions());
+    const policyPowers = POWERS.filter((power) => power.actions.some((action) => policies.has(action)));
+    const covered = new Set(policyPowers.flatMap((power) => power.actions.filter((action) => policies.has(action))));
+    for (const policy of policies) expect(covered.has(policy), `政令 ${policy} 没有常设权力`).toBe(true);
+    // 只授予政令的权力：不得带账本或额度（§2.13 政令本身不动支银两）。
+    for (const power of policyPowers.filter((item) => item.actions.every((action) => policies.has(action)))) {
+      expect(power.ledger, `政令权力 ${power.id} 不应写账本`).toBeUndefined();
+      expect(power.limitAmount, `政令权力 ${power.id} 不应写额度`).toBeUndefined();
+      expect(power.limitUnit, `政令权力 ${power.id} 不应写额度单位`).toBeUndefined();
+    }
   });
 });
 

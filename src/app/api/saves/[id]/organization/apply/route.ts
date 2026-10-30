@@ -49,6 +49,11 @@ import { save as saveTable } from "@/db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
+import {
+  assertReadOnlyVersionGate,
+  makeReadOnlyVersionGateResponse,
+  ReadOnlyVersionGateError,
+} from "@/lib/versioning/gate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -145,6 +150,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (!current) throw new ChangeRejected("存档不存在");
 
         const files = await loadDir(tx, id);
+        assertReadOnlyVersionGate(files);
+
         const rawWorld = files["world.json"];
         if (!rawWorld) throw new ChangeRejected("该存档还没有 world.json");
         const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, any>;        // 引擎只读它真正会读的东西；旧 backups 不整包传来传去。
@@ -548,6 +555,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
     return ok({ ...value, replayed });
   } catch (err) {
+    if (err instanceof ReadOnlyVersionGateError) return makeReadOnlyVersionGateResponse(err);
     if (err instanceof ChangeValidationError) return fail(2, err.message, 400);
     if (err instanceof VersionConflict) return fail(409, err.message, 409);
     if (err instanceof BlockedPlan) return fail(3, err.message, 400);
