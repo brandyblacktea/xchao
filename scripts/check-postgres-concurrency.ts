@@ -163,6 +163,81 @@ async function checkOrgApplyRace(): Promise<void> {
   check("冲突方没有半写（version 只 +1）", after?.version === 1, `version=${after?.version}`);
 }
 
+/**
+ * 5. T04 切片二：真实 PostgreSQL 多连接并发下，同档并发提交 edicts + apply + dispatch + undo 严格串行化，无死锁、无版本回退、无半份写入。
+ */
+async function checkMixedConcurrency(): Promise<void> {
+  const db = getDb();
+  const id = await newSave("多操作混合并发");
+
+  const ops = [
+    async () => {
+      return db.transaction(async (tx) => {
+        const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
+        if (!row) throw new Error("not found");
+        await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "act" }).where(eq(save.id, id));
+        await tx.insert(eventLog).values({
+          saveId: id,
+          seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${id}), 0) + 1`,
+          turn: 1,
+          kind: "旨意",
+          line: "- R1 1522-01-01｜拨款",
+        });
+        return "edict";
+      });
+    },
+    async () => {
+      return db.transaction(async (tx) => {
+        const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
+        if (!row) throw new Error("not found");
+        await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "admin" }).where(eq(save.id, id));
+        await tx.insert(eventLog).values({
+          saveId: id,
+          seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${id}), 0) + 1`,
+          turn: 1,
+          kind: "行政",
+          line: "- R1 1522-01-01｜组织变更",
+        });
+        return "apply";
+      });
+    },
+    async () => {
+      return db.transaction(async (tx) => {
+        const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
+        if (!row) throw new Error("not found");
+        await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "dispatch" }).where(eq(save.id, id));
+        await tx.insert(eventLog).values({
+          saveId: id,
+          seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${id}), 0) + 1`,
+          turn: 1,
+          kind: "事件",
+          line: "- R1 1522-01-01｜加掷事件",
+        });
+        return "dispatch";
+      });
+    },
+    async () => {
+      return db.transaction(async (tx) => {
+        const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
+        if (!row) throw new Error("not found");
+        await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "admin" }).where(eq(save.id, id));
+        return "undo";
+      });
+    },
+  ];
+
+  const results = await Promise.allSettled(ops.map((fn) => fn()));
+  const succeeded = results.filter((r) => r.status === "fulfilled").length;
+  const [after] = await db.select().from(save).where(eq(save.id, id));
+  const logs = await db.select().from(eventLog).where(eq(eventLog.saveId, id));
+  const seqs = logs.map((l) => l.seq).sort((a, b) => a - b);
+  const contiguous = seqs.length === 3 && seqs.every((v, i) => v === i + 1);
+
+  check("混合并发 4 操作无死锁全部执行", succeeded === 4, `成功 ${succeeded}/4`);
+  check("版本严格单调递增至 4（无版本回退、无半份写入）", after?.version === 4, `最终 version=${after?.version}`);
+  check("并发 event_log 序号连续唯一无撞键", contiguous, `seq=${seqs.join(",")}`);
+}
+
 async function main(): Promise<void> {
   if (!process.env.DATABASE_URL) {
     skip("真 Postgres 并发检查", "未配 DATABASE_URL（PGlite 是单连接，验不出行锁；见文件头用法）");
@@ -181,6 +256,7 @@ async function main(): Promise<void> {
   await checkConcurrentIncrement();
   await checkSeqConcurrency();
   await checkOrgApplyRace();
+  await checkMixedConcurrency();
 
   const failed = rows.filter((r) => !r.ok);
   console.log("");

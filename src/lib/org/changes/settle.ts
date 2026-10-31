@@ -102,6 +102,8 @@ export interface SettleFormalInput {
    * `orderAuthorityOps` 决定（先建路由 lead，再改其 co/lvl/up）。
    */
   tweaks?: { field: string; value: unknown }[];
+  artifactId?: string;
+  pythonTreeDigest?: string | null;
 }
 
 /** 正式动作：真实 `cmd_act`（成行或封驳都推进一旬）。 */
@@ -114,6 +116,8 @@ export async function commitNoAdvance(input: {
   files: EngineFiles;
   world: Record<string, any>;
   logLine: string;
+  artifactId?: string;
+  pythonTreeDigest?: string | null;
 }): Promise<SettlementResult> {
   return call({ org_op: "commit_no_advance", ...input });
 }

@@ -23,6 +23,7 @@ import { and, eq, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { save } from "@/db/schema";
+import { appendEventLogTx } from "@/ai/edict";
 import { callEngine, type EngineResult } from "@/engine-client/client";
 import { dirToPayload, loadDir, payloadToDir, writeDir, type DirMap, type Tx } from "@/engine-client/dir";
 import { mergeBackups, trimForTransport } from "@/engine-client/run";
@@ -95,6 +96,8 @@ export interface DispatchResult {
    * 这是审阅 A-1 要求的**持久关联**，不再靠当前世界摘要猜。
    */
   ledgerVersion?: number;
+  /** 同步写入起居注的序号（D-09） */
+  eventLogSeq?: number;
 }
 
 const PERSIST_CODES = new Set([0, 5]);
@@ -218,6 +221,32 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       .set({ version: sql`${save.version} + 1`, lastKind: opts.mode === "tick" ? "tick" : "admin", updatedAt: sql`now()` })
       .where(owner);
 
+    // 产生起居注行时在同一事务内写 event_log（修 D-09）
+    const logLine = lastLogLine(dir["log.md"]);
+    let eventLogSeq: number | undefined;
+    if (logLine) {
+      const kind = opts.mode === "tick" ? "空旬" : "事件";
+      let settlementRes: Record<string, any> | null = null;
+      try {
+        settlementRes = JSON.parse(result.stdout);
+      } catch {
+        settlementRes = null;
+      }
+      const report = opts.mode === "tick"
+        ? result.stdout.trim()
+        : ((settlementRes?.["随机事件"] as Record<string, any> | undefined)?.["事件"] as string | undefined) ?? null;
+      eventLogSeq = await appendEventLogTx(tx, {
+        saveId: opts.saveId,
+        line: logLine,
+        res: settlementRes,
+        kind,
+        turn,
+        actor: null,
+        report: report ?? undefined,
+        reportSrc: "template",
+      });
+    }
+
     // 操作台账（审阅 A-1/A-2）：派单也要能被撤销持久识别。
     // 派单**不改 org_ext**，所以只能靠「这一次落库被撤」来判定，不能靠组织摘要。
     const createdBackups = changedBackupPaths(before, dir);
@@ -233,6 +262,8 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       turnBefore: Number(worldBefore?.["turn"] ?? 0),
       turnAfter: Number(world["turn"] ?? 0),
       backupPaths: createdBackups,
+      eventLogSeq,
+      artifactId: artifactId ?? null,
     });
     await recordBackupLinks(tx, row.userId, opts.saveId, row.version + 1, createdBackups, actionKind);
     await deleteBackupLinks(tx, opts.saveId, removedBackups);
@@ -261,6 +292,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       }),
       /** 台账主键里的版本号（审阅 A-1） */
       ledgerVersion: row.version + 1,
+      eventLogSeq,
     };
 }
 
@@ -323,6 +355,13 @@ async function planDelivery(input: {
     failures.push(...out.failures);
   }
   return { events, records, failures, skipped };
+}
+
+function lastLogLine(log: Buffer | undefined): string | null {
+  const text = log?.toString("utf8");
+  if (!text) return null;
+  const lines = text.split("\n").filter((l) => l.trim().length > 0);
+  return lines.at(-1) ?? null;
 }
 
 export { appendInbox, readInbox } from "@/lib/org/inbox";

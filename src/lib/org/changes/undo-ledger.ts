@@ -17,9 +17,9 @@
  * 已 voided 的记录不允许被 upsert 复活；撤销只按备份来源标作废，不看当前世界摘要。
  */
 
-import { and, eq, like } from "drizzle-orm";
+import { and, eq, inArray, like } from "drizzle-orm";
 
-import { idempotency } from "@/db/schema";
+import { eventLog, idempotency } from "@/db/schema";
 import type { Tx } from "@/engine-client/dir";
 
 import { worldDigest } from "./receipt";
@@ -57,6 +57,10 @@ export interface ActionRecord {
   voidedAt?: string;
   /** 被哪一次撤销动作作废（撤销自身的版本号） */
   voidedByVersion?: number;
+  /** 关联的起居注序号（T04 统一事实索引） */
+  eventLogSeq?: number | null;
+  /** 本次动作绑定的规则制品标识（T03/T04 审计追踪） */
+  artifactId?: string | null;
 }
 
 /** 备份 → 生成它的那次落库。只增不改；旧路径重复写入保持第一次。 */
@@ -97,6 +101,26 @@ export async function recordAction(
       response: { ...record, voided: false } as never,
     })
     .onConflictDoNothing();
+}
+
+/**
+ * 更新已存在的台账记录（例如在同事务内补记 eventLogSeq 或 artifactId）。
+ */
+export async function updateActionRecord(
+  tx: Tx,
+  saveId: string,
+  versionAfter: number,
+  patch: Partial<ActionRecord>,
+): Promise<void> {
+  const key = ledgerKey(saveId, versionAfter);
+  const rows = await tx.select().from(idempotency).where(eq(idempotency.key, key)).limit(1);
+  if (rows[0]) {
+    const existing = rows[0].response as ActionRecord;
+    await tx
+      .update(idempotency)
+      .set({ response: { ...existing, ...patch } as never })
+      .where(eq(idempotency.key, key));
+  }
 }
 
 /**
@@ -168,12 +192,16 @@ export async function markRestoredFrom(
     : like(idempotency.key, `${PREFIX}${saveId}:%`);
   const rows = await tx.select().from(idempotency).where(where);
   let marked = 0;
+  const voidedSeqs: number[] = [];
   for (const row of rows) {
     const body = row.response as Partial<ActionRecord> | null;
     if (!body || typeof body.versionAfter !== "number") continue;
     if (body.actionKind === "undo") continue;
     if (body.versionAfter < sourceVersion) continue;
     if (body.voided) continue;
+    if (typeof body.eventLogSeq === "number") {
+      voidedSeqs.push(body.eventLogSeq);
+    }
     const next: ActionRecord = {
       ...(body as ActionRecord),
       voided: true,
@@ -183,6 +211,21 @@ export async function markRestoredFrom(
     await tx.update(idempotency).set({ response: next as never }).where(eq(idempotency.key, row.key));
     marked += 1;
   }
+
+  // 同事务作废被撤动作的起居注行（修 D-08）：作废边界以台账实际恢复的备份为准，不按回合
+  if (voidedSeqs.length > 0) {
+    await tx
+      .update(eventLog)
+      .set({ voided: true })
+      .where(
+        and(
+          eq(eventLog.saveId, saveId),
+          inArray(eventLog.seq, voidedSeqs),
+          eq(eventLog.voided, false),
+        ),
+      );
+  }
+
   return marked;
 }
 

@@ -72,6 +72,8 @@ export interface RunOutcome {
   receipt?: ActionReceipt | null;
   /** 台账版本号（与持久台账关联） */
   ledgerVersion?: number;
+  /** 本次执行绑定的规则制品标识（T03/T04） */
+  artifactId?: string;
 }
 
 /** 只有 0（成功）与 5（已推进、世外待票拟）会写档；其余退出码一律不落库。 */
@@ -188,6 +190,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
           backupPaths: [],
           undoOfVersion: undoSource?.sourceVersion ?? null,
           restoredFrom: undoSource?.restorePath ?? null,
+          artifactId: artifactId ?? null,
         });
       } else {
         await recordAction(tx, row.userId, {
@@ -200,6 +203,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
           turnBefore: Number(beforeWorld?.["turn"] ?? 0),
           turnAfter: Number(afterWorld["turn"] ?? 0),
           backupPaths: createdBackups,
+          artifactId: artifactId ?? null,
         });
         await recordBackupLinks(tx, row.userId, opts.saveId, newVersion, createdBackups, opts.kind);
       }
@@ -227,6 +231,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
       dirtyOnError,
       receipt,
       ledgerVersion: persisted ? row.version + 1 : undefined,
+      artifactId: artifactId ?? undefined,
     };
 }
 
@@ -478,7 +483,8 @@ export type IdempotencyDomain =
   | "save-create"
   | "import"
   | "dept-order"
-  | "meeting";
+  | "meeting"
+  | "drafts";
 
 /**
  * 按「操作域 + 用户 + 存档 + 原始 key」派生幂等键（审阅 F05 · T04 §3.2）。

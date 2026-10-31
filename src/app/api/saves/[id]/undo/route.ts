@@ -10,6 +10,10 @@ import {
   scopedIdempotencyKey,
   withIdempotencyTx,
 } from "@/engine-client/run";
+import {
+  resolveArtifactExecutionRef,
+  type ExecutionEnvelope,
+} from "@/engine-client/envelope";
 import { UndoSourceUnknown } from "@/lib/org/changes/undo-ledger";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
@@ -49,25 +53,52 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const argv = force ? ["undo", "--force"] : ["undo"];
 
   try {
-    // 幂等记录、世界、台账、备份绑定在**同一个事务**：不能先提交世界再补幂等结果，
-    // 否则崩溃后重试会再撤一次。键按 undo 作用域隔离，避免与 edicts/apply 撞键。
+    const artifactRef = resolveArtifactExecutionRef(row);
     const fingerprint = payloadFingerprint({ saveId: id, domain: "undo", force });
     const scopedKey = scopedIdempotencyKey("undo", auth.user.id, id, key);
+
+    const envelope: ExecutionEnvelope<{ type: "undo"; force: boolean }> = {
+      envelopeVersion: "t04-v1",
+      source: "ui-undo",
+      domain: "undo",
+      userId: auth.user.id,
+      userRole: auth.user.role,
+      saveId: id,
+      actor: {
+        kind: auth.user.role === "admin" ? "system" : "emperor",
+        engineName: null,
+        characterId: null,
+        appointmentId: null,
+        positionId: null,
+      },
+      action: {
+        type: "undo",
+        force,
+      },
+      expectedSaveVersion: null,
+      artifactRef,
+      rawIdempotencyKey: key,
+      scopedKey,
+      payloadFingerprint: fingerprint,
+    };
+
+    // 幂等记录、世界、台账、备份绑定在**同一个事务**：不能先提交世界再补幂等结果，
+    // 否则崩溃后重试会再撤一次。键按 undo 作用域隔离，避免与 edicts/apply 撞键。
     const { replayed, value } = await getDb().transaction(async (tx) => {
       // A-3/A-4：旧版 undo 用原始键存库；升级后用同一个键重试不能再次撤销。
       // 新版先在同一事务里**占据 raw 键**（共享一次性边界），旧版本二进制恢复时
       // 会在同一唯一索引上命中/等待这条镜像行，从而回放或拒办，绝不会两边都执行。
       // 旧记录缺 saveId/domain，无法可靠证明属于本档：命中本用户的旧记录一律 409。
       // 其他用户的 raw 记录不读、不阻断（A-5，CLAUDE 规则 4）。
-      const boundary = key === scopedKey
+      const boundary = key === envelope.scopedKey
         ? { claimed: false, blocker: null }
-        : await claimLegacyUndoBoundary(tx, auth.user.id, key, scopedKey);
+        : await claimLegacyUndoBoundary(tx, auth.user.id, key, envelope.scopedKey);
       if (boundary.blocker) {
         throw new LegacyUndoKeyConflict(boundary.blocker.kind, boundary.blocker.message);
       }
       const outcome = await withIdempotencyTx(
         tx,
-        scopedKey,
+        envelope.scopedKey,
         auth.user.id,
         async () => {
           const out = await runInSaveTx(tx, {
@@ -75,6 +106,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             userId: auth.user.id,
             argv,
             kind: "admin",
+            artifactId: envelope.artifactRef.artifactId,
           });
           return {
             code: out.code,
@@ -85,11 +117,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             ms: out.ms,
           };
         },
-        fingerprint,
+        envelope.payloadFingerprint,
       );
       if (boundary.claimed) {
         // 与 scoped 结果、世界、版本同一事务提交：旧版本二进制回放时读到完成结果。
-        await completeLegacyUndoBoundary(tx, auth.user.id, key, scopedKey, outcome.value);
+        await completeLegacyUndoBoundary(tx, auth.user.id, key, envelope.scopedKey, outcome.value);
       }
       return outcome;
     });

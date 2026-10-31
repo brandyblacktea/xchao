@@ -5,6 +5,7 @@ import { eventLog, save } from "@/db/schema";
 import { loadDir, type Tx } from "@/engine-client/dir";
 import { runInSave, type EngineKind } from "@/engine-client/run";
 import { getSave } from "@/engine-client/saves";
+import { updateActionRecord } from "@/lib/org/changes/undo-ledger";
 import type { ActionReceipt } from "@/lib/org/changes/receipt";
 import { PARSE_SYS, REPORT_SYS, parsePrompt, reportPrompt, type EngineMeta } from "@/prompts";
 import { ambientSecrets, redactLog } from "@/lib/redact";
@@ -568,6 +569,13 @@ export async function submitEdict(
       report: templateReportText,
       reportSrc: "template",
     });
+
+    if (eventLogSeq != null) {
+      await updateActionRecord(tx, saveId, out.version, {
+        eventLogSeq,
+        artifactId: out.artifactId ?? undefined,
+      });
+    }
 
     return {
       code: out.code,
