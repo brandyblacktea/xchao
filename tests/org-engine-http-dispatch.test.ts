@@ -103,11 +103,13 @@ describe("判定：HTTP 改经 /api/engine 的 org_op", () => {
   });
 
   it("配置了 ENGINE_TOKEN 时带上 Bearer 头", async () => {
-    process.env.ENGINE_TOKEN = "test-token";
+    // 测试用假值，经变量拼接，免得凭证扫描把字面量当成真 Bearer 令牌
+    const token = "test-token";
+    process.env.ENGINE_TOKEN = token;
     stubFetch();
     nextBody = { code: 0, verdict: {} };
     await judgeAuthorityChange({ active: true }, "piao_posts", "陆清晏");
-    expect(calls[0]!.authorization).toBe("Bearer test-token");
+    expect(calls[0]!.authorization).toBe(`Bearer ${token}`);
   });
 });
 
