@@ -39,8 +39,6 @@ import {
 import { computeDirDelta, selectEnginePathsForTransport } from "./transport-delta";
 import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
 
-export { executeUndo, type ExecuteUndoInput, type ExecuteUndoResult } from "@/app/api/saves/[id]/undo/route";
-
 /**
  * 结算编排：**行锁 → 取档 → 跑引擎 → 落库**，全程一个事务。
  *
