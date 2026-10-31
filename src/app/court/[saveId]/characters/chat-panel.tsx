@@ -4,6 +4,13 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { chatDraftStorageKey, updateChatEntry } from "@/lib/chat/core";
+import {
+  browserStorage,
+  readShowInnerVoice,
+  SHOW_INNER_VOICE_EVENT,
+  SHOW_INNER_VOICE_STORAGE_KEY,
+} from "@/lib/chat/display-prefs";
+import { parseStageDirections } from "@/lib/chat/stage-directions";
 import { composerFixedStyle } from "@/lib/ui/mobile-composer";
 import { useMobileComposer } from "@/lib/ui/use-mobile-composer";
 
@@ -17,10 +24,10 @@ import { PortraitImage, usePortraitLibrary } from "./portrait-view";
  * - 每个会话的草稿写 sessionStorage，切换人物/关闭窗口都不丢；
  * - 消息与发送结果都写回**发起请求的那个会话键**，晚到的回复不会串到当前人物；
  * - 模型未配/回复失败时保留玩家消息，只对失败的那条角色回复提供重试；
- * - 满 6 轮后只能点「再次召见」，不自动续聊。
+ * - 同一会话可连续交谈，不设轮数上限。
  *
  * 本次新增的交互（条文 1–7、9）：
- * - 朝堂配色气泡、居中系统提示；轮次只在顶部显示「已用 x/6 轮」；
+ * - 朝堂配色气泡、居中系统提示；轮次只在顶部显示「已聊 N 轮」；
  * - 等待回复时显示「某某正在回话…」，不再占一整条消息；
  * - 回车发送 / Shift+回车换行 / 中文输入法组字时回车不发送；
  * - 只有消息区滚动，停在底部才跟随新消息；
@@ -64,7 +71,7 @@ interface ChatPayload {
   rounds: {
     summonNo: number;
     used: number;
-    limit: number;
+    limit: number | null;
     canSend: boolean;
     mustSummonAgain: boolean;
   };
@@ -98,7 +105,6 @@ interface Entry {
   error: string | null;
   sending: boolean;
   retrying: string | null;
-  summoning: boolean;
 }
 
 interface SystemNotice {
@@ -107,7 +113,7 @@ interface SystemNotice {
 }
 
 function blankEntry(): Entry {
-  return { loading: true, data: null, error: null, sending: false, retrying: null, summoning: false };
+  return { loading: true, data: null, error: null, sending: false, retrying: null };
 }
 
 /** 悬浮私聊窗口：负责遮罩、无障碍、滚动锁定与焦点归还；内容由 ChatPanel 渲染。 */
@@ -231,6 +237,8 @@ function ChatPanel({
   const [entries, setEntries] = useState<Record<string, Entry>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [notices, setNotices] = useState<SystemNotice[]>([]);
+  /** 「显示心声」偏好（默认开启；只影响心理活动的显示，不改消息原文）。 */
+  const [showInnerVoice, setShowInnerVoice] = useState(true);
   const [portraitCollapsed, setPortraitCollapsed] = useState(false);
   const noticeSeq = useRef(0);
   const loaded = useRef<Set<string>>(new Set());
@@ -303,6 +311,25 @@ function ChatPanel({
     });
   }, [key, saveId, load]);
 
+  // 读取「显示心声」偏好，并监听设置页切换（同页 CustomEvent + 跨标签页 storage）。
+  useEffect(() => {
+    const storage = browserStorage();
+    setShowInnerVoice(readShowInnerVoice(storage));
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key === SHOW_INNER_VOICE_STORAGE_KEY) setShowInnerVoice(readShowInnerVoice(storage));
+    };
+    const onCustom = (event: Event): void => {
+      const detail = (event as CustomEvent<boolean>).detail;
+      if (typeof detail === "boolean") setShowInnerVoice(detail);
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(SHOW_INNER_VOICE_EVENT, onCustom);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(SHOW_INNER_VOICE_EVENT, onCustom);
+    };
+  }, []);
+
   // 只有消息区自己滚，而且只有停在底部（距底 < 40px）时才跟随新消息。
   useEffect(() => {
     const element = messagesRef.current;
@@ -320,7 +347,6 @@ function ChatPanel({
   // 所以用显式 focus 而不是依赖 autoFocus。
   useEffect(() => {
     if (focusedOnce.current || !entry.data) return;
-    if (entry.data.rounds.mustSummonAgain) return;
     focusedOnce.current = true;
     inputRef.current?.focus();
   }, [entry.data]);
@@ -333,7 +359,7 @@ function ChatPanel({
 
   async function send(): Promise<void> {
     const text = (drafts[key] ?? "").trim();
-    if (!text || entry.sending || entry.data?.rounds.mustSummonAgain) return;
+    if (!text || entry.sending) return;
     const idempotency = newKey();
     update(key, (current) => ({ ...current, sending: true, error: null }));
     stickToBottom.current = true;
@@ -406,43 +432,6 @@ function ChatPanel({
     }
   }
 
-  async function summonAgain(): Promise<void> {
-    if (!entry.data || entry.summoning) return;
-    update(key, (current) => ({ ...current, summoning: true, error: null }));
-    try {
-      const response = await fetch(
-        `/api/saves/${saveId}/characters/${encoded}/conversation/summon`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ expectedSummonNo: entry.data.conversation.summonNo }),
-        },
-      );
-      const body = (await response.json()) as Envelope<ChatPayload>;
-      if (body.data) {
-        update(key, (current) => ({
-          ...current,
-          summoning: false,
-          data: body.data!,
-          error: body.ok ? null : body.error ?? "再次召见失败",
-        }));
-        if (body.ok) pushNotice("已再次召见");
-      } else {
-        update(key, (current) => ({
-          ...current,
-          summoning: false,
-          error: body.error ?? "再次召见失败",
-        }));
-      }
-    } catch (error) {
-      update(key, (current) => ({
-        ...current,
-        summoning: false,
-        error: error instanceof Error ? error.message : String(error),
-      }));
-    }
-  }
-
   function onComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>): void {
     if (event.key !== "Enter" || event.shiftKey) return;
     // 中文输入法选字时的回车只确认候选：isComposing（含 keyCode 229）一律不发。
@@ -458,7 +447,6 @@ function ChatPanel({
     ? posts.map((p) => `${p.org} · ${p.post}`).join("／")
     : post ?? "暂无在任岗位";
   const draft = drafts[key] ?? "";
-  const blockedByRounds = Boolean(data?.rounds.mustSummonAgain);
   const settingsPath = data?.model.settingsPath ?? "/settings/llm";
   const waiting = entry.sending || Boolean(data?.messages.some((message) => message.role === "character" && message.status === "pending"));
 
@@ -469,7 +457,7 @@ function ChatPanel({
           <h2 className="truncate text-base font-medium tracking-widest">{characterName}</h2>
           <p className="mt-1 text-xs text-[var(--color-ink-soft)]">{currentPost}</p>
           <p className="mt-1 text-xs text-[var(--color-ink-soft)]" data-testid="chat-rounds">
-            已用 {data?.rounds.used ?? 0}/{data?.rounds.limit ?? 6} 轮
+            已聊 {data?.rounds.used ?? 0} 轮
             {data && data.rounds.summonNo > 1 ? ` · 第 ${data.rounds.summonNo} 次召见` : ""}
           </p>
         </div>
@@ -577,9 +565,9 @@ function ChatPanel({
                     }
                     return (
                       <li key={message.id} className="flex justify-start">
-                        <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-bl-sm border border-[var(--color-ink-soft)]/20 bg-[var(--color-paper-deep)] px-3 py-2 text-sm leading-6">
-                          {message.body}
-                        </p>
+                        <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-[var(--color-ink-soft)]/20 bg-[var(--color-paper-deep)] px-3 py-2 text-sm leading-6">
+                          <CharacterBubbleBody body={message.body} showInnerVoice={showInnerVoice} />
+                        </div>
                       </li>
                     );
                   })}
@@ -597,17 +585,6 @@ function ChatPanel({
             </div>
 
             <div className="shrink-0 border-t border-[var(--color-gold)]/25 px-4 py-3">
-              {blockedByRounds ? (
-                <div className="text-sm">
-                  <p className="text-[var(--color-cinnabar)]">
-                    本次召见已满 {data?.rounds.limit ?? 6} 轮。同一会话内需显式「再次召见」才能继续。
-                  </p>
-                  <button type="button" onClick={() => void summonAgain()} disabled={entry.summoning}
-                    className="mt-2 border border-[var(--color-gold)] px-3 py-1.5 disabled:opacity-40">
-                    {entry.summoning ? "正在另起一段…" : "再次召见"}
-                  </button>
-                </div>
-              ) : (
                 <>
                   <label className="block text-xs text-[var(--color-ink-soft)]" htmlFor={`chat-input-${key}`}>
                     对{characterName}说话（草稿按人物分别保留）
@@ -640,12 +617,54 @@ function ChatPanel({
                     回车发送，Shift+回车换行；聊天不推进一旬，也不改世界数值。
                   </p>
                 </>
-              )}
             </div>
           </div>
         </div>
       </div>
     </>
+  );
+}
+
+/**
+ * 角色气泡正文：按 SPEC §4.9「动作与心理活动」分段显示。
+ *
+ * - 台词：正常字（`whitespace-pre-wrap` 保留换行）；
+ * - 动作：浅色小字，保留全角圆括号；
+ * - 心理活动：浅色斜体 + 前置小「心」字；「显示心声」关闭时只隐藏这一段。
+ *
+ * 解析只是显示层：消息原文（含标记）已按原样入库，这里不改写、不重排、不执行。
+ */
+function CharacterBubbleBody({ body, showInnerVoice }: { body: string; showInnerVoice: boolean }) {
+  const segments = parseStageDirections(body);
+  if (segments.length === 0) {
+    return <p className="whitespace-pre-wrap">{body}</p>;
+  }
+  return (
+    <div className="space-y-1">
+      {segments.map((segment, index) => {
+        if (segment.kind === "speech") {
+          return (
+            <p key={`${index}-speech`} className="whitespace-pre-wrap">{segment.text}</p>
+          );
+        }
+        if (segment.kind === "action") {
+          return (
+            <p key={`${index}-action`} data-stage="action"
+              className="whitespace-pre-wrap text-xs leading-5 text-[var(--color-ink-soft)]">
+              （{segment.text}）
+            </p>
+          );
+        }
+        if (!showInnerVoice) return null;
+        return (
+          <p key={`${index}-inner`} data-stage="inner"
+            className="whitespace-pre-wrap text-xs italic leading-5 text-[var(--color-gold)]">
+            <span className="mr-1 not-italic" aria-hidden="true">心</span>
+            〔{segment.text}〕
+          </p>
+        );
+      })}
+    </div>
   );
 }
 

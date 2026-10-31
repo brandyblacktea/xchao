@@ -52,7 +52,6 @@ export const SAFE_ERROR_NAMES: ReadonlySet<string> = new Set([
   // 聊天
   "ChatError",
   "ChatNotFoundError",
-  "ChatRoundLimitError",
   "ChatIdempotencyConflict",
   "ChatPendingError",
   "ChatVersionConflict",
