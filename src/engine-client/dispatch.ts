@@ -24,6 +24,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { save } from "@/db/schema";
 import { appendEventLogTx } from "@/ai/edict";
+import { ambientSecrets, redactLog } from "@/lib/redact";
 import { callEngine, type EngineResult } from "@/engine-client/client";
 import {
   dirToPayload,
@@ -52,6 +53,16 @@ import {
 import { eventOwner, redeliverEngineEvents } from "@/lib/org/redeliver";
 import { readOrgExt } from "@/lib/org/schema";
 import type { OrgExt } from "@/lib/org/schema";
+import {
+  acquireTickRun,
+  completeTickRun,
+  hasByteChanges,
+  InvalidSlotError,
+  parseTickOutcome,
+  recordTickRunError,
+  resolveTickSlot,
+  SlotConflictError,
+} from "./tick-run";
 
 export interface DispatchOptions {
   saveId: string;
@@ -108,13 +119,32 @@ export interface DispatchResult {
   eventLogSeq?: number;
   /** 同步写入起居注的全部序号（支持一次推进多旬，R1） */
   eventLogSeqs?: number[];
+  /** 规范化槽名（T05 切片一：推进所使用的标准槽名） */
+  slot?: string;
 }
 
 const PERSIST_CODES = new Set([0, 5]);
 
 export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchResult> {
   const db = getDb();
-  return db.transaction((tx) => dispatchInSaveTx(tx, opts));
+  try {
+    return await db.transaction((tx) => dispatchInSaveTx(tx, opts));
+  } catch (err) {
+    if (
+      opts.mode === "tick" &&
+      opts.slot &&
+      !(err instanceof InvalidSlotError) &&
+      !(err instanceof SlotConflictError)
+    ) {
+      const incidentId = crypto.randomUUID();
+      try {
+        await recordTickRunError(db, opts.saveId, opts.slot, incidentId, (err as Error).message);
+      } catch (logErr) {
+        console.error("记录 tick_run error 失败:", redactLog(logErr, ambientSecrets()));
+      }
+    }
+    throw err;
+  }
 }
 
 /** 同事务版本：调用方已开事务（幂等记录与派单结果必须一起提交）。 */
@@ -152,14 +182,58 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     const worldBefore = loadedFiles["world.json"]
       ? JSON.parse(loadedFiles["world.json"].toString("utf8")) as Record<string, any>
       : null;
+
+    let resolvedSlot: string | undefined = opts.slot;
+    if (opts.mode === "tick") {
+      const slotResolution = resolveTickSlot(worldBefore, opts.slot);
+      resolvedSlot = slotResolution.slot;
+      // 把推导出的规范化 slot 同步回 opts，便于外部调用方/异常捕获
+      opts.slot = resolvedSlot;
+
+      // 槽位原子抢占（在主事务中执行，方案 §3.2）
+      const acquire = await acquireTickRun(tx, opts.saveId, resolvedSlot);
+      if (!acquire.ok) {
+        if (acquire.reason === "running") {
+          throw new SlotConflictError(`该时段推进已在进行中或已完成（槽位 ${resolvedSlot}）`);
+        }
+        // 已完成（done / skip_edict）：严禁覆盖或重做，直接幂等返回已存在的推进结果，版本保持不变（方案 §2.2 / §3.2）
+        return {
+          code: 0,
+          stdout: `（槽 ${resolvedSlot} 已办过，未重推、未写档）`,
+          stderr: "",
+          ms: 0,
+          version: row.version,
+          persisted: false,
+          events: [],
+          records: [],
+          failures: [],
+          skipped: [
+            {
+              kind: "slot_already_taken",
+              reason: `槽位 ${resolvedSlot} 此前已完成（状态：${acquire.status}），未重推、未写档`,
+            },
+          ],
+          turn: Number(worldBefore?.["turn"] ?? 0),
+          orgRevision: worldBefore ? readOrgExt(worldBefore)?.revision ?? null : null,
+          org_anchor: orgAnchor(worldBefore),
+          slot: resolvedSlot,
+          eventLogSeqs: [],
+        };
+      }
+    }
+
     const argv =
       opts.mode === "event"
         ? ["event", ...(opts.seed !== undefined ? ["--seed", String(opts.seed)] : [])]
-        : ["tick", ...(opts.slot ? ["--slot", opts.slot] : []), ...(beforeWorld.org_ext ? ["--json"] : [])];
+        : ["tick", ...(resolvedSlot ? ["--slot", resolvedSlot] : []), ...(beforeWorld.org_ext ? ["--json"] : [])];
     const result: EngineResult = await callEngine({ argv, files: payload, timeout: opts.timeout, artifactId });
 
     const persisted = PERSIST_CODES.has(result.code) && result.files !== null;
     if (!persisted) {
+      if (opts.mode === "tick" && resolvedSlot) {
+        const incidentId = crypto.randomUUID();
+        await recordTickRunError(tx, opts.saveId, resolvedSlot, incidentId, (result.stderr || result.stdout).trim());
+      }
       return {
         code: result.code,
         stdout: result.stdout,
@@ -173,11 +247,16 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         skipped: [],
         turn: 0,
         orgRevision: null,
+        slot: resolvedSlot,
       };
     }
 
     const returnedFiles = payloadToDir(result.files!);
     if (orgWriteBlocked(loadedFiles["world.json"], returnedFiles["world.json"])) {
+      if (opts.mode === "tick" && resolvedSlot) {
+        const incidentId = crypto.randomUUID();
+        await recordTickRunError(tx, opts.saveId, resolvedSlot, incidentId, "组织扩展处于只读阶段");
+      }
       return {
         code: 3,
         stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，派单须通过受控流程" }),
@@ -191,6 +270,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         skipped: [],
         turn: 0,
         orgRevision: null,
+        slot: resolvedSlot,
       };
     }
 
@@ -236,10 +316,51 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       isUndo: false,
       latestBackup,
     });
+
+    const changed = hasByteChanges(loadedFiles, returnedFiles, delta.deletes);
+    if (!changed) {
+      // 最终引擎文件完全无变化时（如同槽重复命中 _tick_done）：
+      // 不写回 save_file、不增加 save.version、不造业务台账/新备份；tick_run 可完成。
+      if (opts.mode === "tick" && resolvedSlot) {
+        await completeTickRun(tx, opts.saveId, resolvedSlot, {
+          status: "done",
+          turnFrom: Number(worldBefore?.["turn"] ?? 0),
+          turnTo: turn,
+          woke: [],
+        });
+      }
+      return {
+        code: result.code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        ms: result.ms,
+        version: row.version,
+        persisted: false,
+        events: outcome.events,
+        records: outcome.records,
+        failures: outcome.failures,
+        skipped: outcome.skipped,
+        turn,
+        orgRevision: ext?.revision ?? null,
+        org_anchor: orgAnchor(world),
+        slot: resolvedSlot,
+        eventLogSeqs: [],
+      };
+    }
+
     await writeDirDelta(tx, opts.saveId, delta);
+    const autoOn = Boolean(world["auto"]);
+    const engineLastKind =
+      (world["auto"] as Record<string, any> | undefined)?.["last_kind"] ??
+      (opts.mode === "tick" ? "tick" : "admin");
     await tx
       .update(save)
-      .set({ version: sql`${save.version} + 1`, lastKind: opts.mode === "tick" ? "tick" : "admin", updatedAt: sql`now()` })
+      .set({
+        version: sql`${save.version} + 1`,
+        lastKind: engineLastKind,
+        autoOn,
+        updatedAt: sql`now()`,
+      })
       .where(owner);
 
     // 产生起居注行时在同一事务内写 event_log（修 D-09、R1、P3）
@@ -300,6 +421,17 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     await recordBackupLinks(tx, row.userId, opts.saveId, row.version + 1, createdBackups, actionKind);
     await deleteBackupLinks(tx, opts.saveId, removedBackups);
 
+    if (opts.mode === "tick" && resolvedSlot) {
+      const outcomeTick = parseTickOutcome(result.stdout, returnedFiles["ticks.jsonl"]);
+      const tickStatus = outcomeTick.isSkipEdict ? "skip_edict" : "done";
+      await completeTickRun(tx, opts.saveId, resolvedSlot, {
+        status: tickStatus,
+        turnFrom: Number(worldBefore?.["turn"] ?? 0),
+        turnTo: turn,
+        woke: outcomeTick.woke,
+      });
+    }
+
     return {
       code: result.code,
       stdout: result.stdout,
@@ -313,6 +445,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       skipped: outcome.skipped,
       turn,
       orgRevision: ext?.revision ?? null,
+      slot: resolvedSlot,
       /** R4：撤销后回放要能判断「当时的组织状态是否还在」 */
       org_anchor: orgAnchor(world),
       /** 复验 B3：派单不改 org_ext，必须用世界状态证据判断它是否已被撤销 */
@@ -414,5 +547,7 @@ export function extractAppendedLogLines(beforeLog?: Buffer, afterLog?: Buffer): 
 }
 
 export { appendInbox, readInbox } from "@/lib/org/inbox";
+
+export { SlotConflictError, InvalidSlotError } from "./tick-run";
 
 export type { Tx };

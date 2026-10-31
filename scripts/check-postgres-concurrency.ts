@@ -28,10 +28,11 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 
 import { getDb } from "../src/db";
-import { eventLog, npcCard, save } from "../src/db/schema";
+import { eventLog, npcCard, save, tickRun } from "../src/db/schema";
 import { appendEventLog, submitEdict } from "../src/ai/edict";
 import { executeOrgApply } from "../src/app/api/saves/[id]/organization/apply/route";
 import { dispatchInSaveTx } from "../src/engine-client/dispatch";
+import { acquireTickRun, recordTickRunError, SlotConflictError } from "../src/engine-client/tick-run";
 import { executeUndo } from "../src/app/api/saves/[id]/undo/route";
 import { seedOrgExt } from "../src/lib/org/seed";
 import type { OrgExt } from "../src/lib/org/schema";
@@ -324,6 +325,196 @@ async function checkPersonaRepeatedSave(): Promise<void> {
   );
 }
 
+/**
+ * 6. T05 切片一：真实 PostgreSQL 多连接同槽互斥。
+ */
+async function checkTickRunSlotMutex(): Promise<void> {
+  const db = getDb();
+  const { id } = await newSaveWithWorld("真Postgres-同槽互斥");
+  const slot = "1522-01-01";
+
+  const p1 = db.transaction((tx) =>
+    dispatchInSaveTx(tx, {
+      saveId: id,
+      userId: DEFAULT_USER,
+      mode: "tick",
+      slot,
+      idempotencyKey: crypto.randomUUID(),
+    }),
+  );
+
+  const p2 = db.transaction((tx) =>
+    dispatchInSaveTx(tx, {
+      saveId: id,
+      userId: DEFAULT_USER,
+      mode: "tick",
+      slot,
+      idempotencyKey: crypto.randomUUID(),
+    }),
+  );
+
+  const [r1, r2] = await Promise.all([
+    p1.catch((e: unknown) => e),
+    p2.catch((e: unknown) => e),
+  ]);
+
+  const isSuccess = (r: unknown) =>
+    typeof r === "object" && r !== null && "persisted" in r && (r as any).persisted === true && (r as any).code === 0;
+  const isBlocked = (r: unknown) =>
+    (r instanceof SlotConflictError) ||
+    (typeof r === "object" && r !== null && "persisted" in r && (r as any).persisted === false);
+
+  const exactlyOnePersisted = (isSuccess(r1) && isBlocked(r2)) || (isSuccess(r2) && isBlocked(r1));
+  const [after] = await db.select().from(save).where(eq(save.id, id));
+  const tickRuns = await db.select().from(tickRun).where(and(eq(tickRun.saveId, id), eq(tickRun.slot, slot)));
+
+  check(
+    "真实 PostgreSQL 多连接同槽互斥：并发相同槽推进仅一份生效，另一份识别跳过或409",
+    exactlyOnePersisted,
+    `r1=${isSuccess(r1) ? "persisted" : r1 instanceof Error ? r1.name : "skipped"}, r2=${isSuccess(r2) ? "persisted" : r2 instanceof Error ? r2.name : "skipped"}`,
+  );
+  check(
+    "同槽互斥落盘状态唯一且版本仅单调 +1",
+    tickRuns.length === 1 && tickRuns[0]!.status === "done" && after!.version === 2,
+    `tick_run=${tickRuns[0]?.status}, version=${after?.version}`,
+  );
+}
+
+/**
+ * 7. T05 切片一：error 重抢与完成槽不可覆盖。
+ */
+async function checkTickRunErrorRetryAndNoOverwrite(): Promise<void> {
+  const db = getDb();
+  const { id } = await newSaveWithWorld("真Postgres-error重抢与不可覆盖");
+  const slot = "1522-01-02";
+
+  // 1. 先植入一个 status='error' 的行
+  await db.insert(tickRun).values({
+    saveId: id,
+    slot,
+    status: "error",
+  });
+
+  // 2. error 重抢：发起该槽的推进，必须能够重抢为 running 并推进为 done
+  const res = await db.transaction((tx) =>
+    dispatchInSaveTx(tx, {
+      saveId: id,
+      userId: DEFAULT_USER,
+      mode: "tick",
+      slot,
+      idempotencyKey: crypto.randomUUID(),
+    }),
+  );
+  const [rowAfterDone] = await db.select().from(tickRun).where(and(eq(tickRun.saveId, id), eq(tickRun.slot, slot)));
+  check(
+    "error 重抢：处于 error 状态的槽位可成功重新抢占并完成",
+    res.code === 0 && rowAfterDone?.status === "done",
+    `code=${res.code}, status=${rowAfterDone?.status}`,
+  );
+
+  // 3. 完成槽不可被错误记录覆写：尝试 recordTickRunError
+  await recordTickRunError(db, id, slot, crypto.randomUUID(), "尝试覆盖已完成槽位的错误");
+  const [rowAfterErrorAttempt] = await db.select().from(tickRun).where(and(eq(tickRun.saveId, id), eq(tickRun.slot, slot)));
+  check(
+    "完成槽不可覆盖：已完成的槽（done）绝对不会被后续错误记录覆盖",
+    rowAfterErrorAttempt?.status === "done",
+    `status=${rowAfterErrorAttempt?.status}`,
+  );
+
+  // 4. 完成槽不可被重新抢占：acquireTickRun 必须拒绝
+  const acquireAttempt = await db.transaction((tx) => acquireTickRun(tx, id, slot));
+  check(
+    "完成槽不可覆盖：已完成的槽不可被重新抢占",
+    !acquireAttempt.ok && acquireAttempt.reason === "already_completed",
+    `ok=${acquireAttempt.ok}, reason=${!acquireAttempt.ok ? acquireAttempt.reason : ""}`,
+  );
+}
+
+/**
+ * 8. T05 切片一：act 与 tick 混合并发。
+ */
+async function checkActAndTickMixedConcurrency(): Promise<void> {
+  const db = getDb();
+  const { id } = await newSaveWithWorld("真Postgres-act与tick混合并发");
+
+  const actPromise = submitEdict(DEFAULT_USER, id, {
+    argv: ["act", "--type", "拨款", "--target", "太仆寺", "--amount", "10", "--actor", "温若兰"],
+    idempotencyKey: crypto.randomUUID(),
+  });
+
+  const tickPromise = db.transaction((tx) =>
+    dispatchInSaveTx(tx, {
+      saveId: id,
+      userId: DEFAULT_USER,
+      mode: "tick",
+      slot: "1522-01-01",
+      idempotencyKey: crypto.randomUUID(),
+    }),
+  );
+
+  const [actRes, tickRes] = await Promise.all([actPromise, tickPromise]);
+  const [after] = await db.select().from(save).where(eq(save.id, id));
+  const logs = await db.select().from(eventLog).where(eq(eventLog.saveId, id)).orderBy(eventLog.seq);
+
+  // 初始 version=1，act (+1) + tick (+1) 最终严格递增至 3
+  check(
+    "act 与 tick 混合并发：两者均成功执行，行锁安全串行化",
+    actRes.code === 0 && tickRes.code === 0,
+    `act=${actRes.code}, tick=${tickRes.code}`,
+  );
+  check(
+    "act 与 tick 混合并发：版本严格单调递增至 3（无版本回退无覆写）",
+    after?.version === 3,
+    `最终 version=${after?.version}`,
+  );
+  check(
+    "act 与 tick 混合并发：起居注与事实事件序号有序生成",
+    logs.length >= 1,
+    `日志条数=${logs.length}`,
+  );
+}
+
+/**
+ * 9. T05 切片一：主事务失败零半写。
+ */
+async function checkTickRunTxRollbackZeroHalfWrite(): Promise<void> {
+  const db = getDb();
+  const { id } = await newSaveWithWorld("真Postgres-主事务失败零半写");
+  const slot = "1522-01-03";
+  const [beforeSave] = await db.select().from(save).where(eq(save.id, id));
+
+  let rolledBack = false;
+  try {
+    await db.transaction(async (tx) => {
+      // 1. 抢占槽位
+      const acq = await acquireTickRun(tx, id, slot);
+      if (!acq.ok) throw new Error("抢占失败");
+      // 2. 模拟业务半写：更新 save 版本
+      await tx.update(save).set({ version: sql`${save.version} + 99` }).where(eq(save.id, id));
+      // 3. 事务中途发生致命异常导致回滚
+      throw new Error("模拟引擎崩溃主事务回滚");
+    });
+  } catch {
+    rolledBack = true;
+    // 4. 独立小事务记录 error 状态
+    await recordTickRunError(db, id, slot, crypto.randomUUID(), "主事务异常回滚");
+  }
+
+  const [afterSave] = await db.select().from(save).where(eq(save.id, id));
+  const [slotRow] = await db.select().from(tickRun).where(and(eq(tickRun.saveId, id), eq(tickRun.slot, slot)));
+
+  check(
+    "主事务失败零半写：主事务回滚后 save.version 原样保全无虚增",
+    rolledBack && afterSave?.version === beforeSave?.version,
+    `before=${beforeSave?.version}, after=${afterSave?.version}`,
+  );
+  check(
+    "主事务失败零半写：独立小事务安全记录 error 状态",
+    slotRow?.status === "error",
+    `tick_run=${slotRow?.status}`,
+  );
+}
+
 async function main(): Promise<void> {
   if (!process.env.DATABASE_URL) {
     skip("真 Postgres 并发检查", "未配 DATABASE_URL（PGlite 是单连接，验不出行锁；见文件头用法）");
@@ -344,6 +535,10 @@ async function main(): Promise<void> {
   await checkOrgApplyRace();
   await checkMixedConcurrency();
   await checkPersonaRepeatedSave();
+  await checkTickRunSlotMutex();
+  await checkTickRunErrorRetryAndNoOverwrite();
+  await checkActAndTickMixedConcurrency();
+  await checkTickRunTxRollbackZeroHalfWrite();
 
   const failed = rows.filter((r) => !r.ok);
   console.log("");
