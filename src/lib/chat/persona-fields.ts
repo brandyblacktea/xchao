@@ -26,6 +26,8 @@ export const PERSONA_LIMITS = Object.freeze({
   examplesMax: 4,
   /** 「自定义」尺度描述的上限（SPEC §3.7／§4.9） */
   scaleNote: 300,
+  /** 「一句话生成」输入的描述上限（SPEC §4.9；trim 后 1–brief 字） */
+  brief: 500,
 });
 
 /** 内容尺度四档（SPEC §3.7／§4.9「角色尺度」）。 */
