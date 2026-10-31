@@ -174,27 +174,27 @@ describe("A8: 新旧路径 20 步混合长序列确定性等价证明 (tests/wri
     });
 
     // 20 步长序列定义
-    const steps: { type: "act" | "tick" | "event" | "undo"; argv?: string[]; force?: boolean }[] = [
+    const steps: { type: "act" | "tick" | "event" | "undo"; argv?: string[]; force?: boolean; slot?: string }[] = [
       { type: "act", argv: ["act", "免赋", "浙江"] }, // 步 1
       { type: "event", argv: ["event", "--seed", "12345"] }, // 步 2
-      { type: "tick" }, // 步 3
+      { type: "tick", slot: "1522-01-02" }, // 步 3
       { type: "act", argv: ["act", "拨款", "太仆寺"] }, // 步 4
-      { type: "tick" }, // 步 5
+      { type: "tick", slot: "1522-01-03" }, // 步 5
       { type: "undo", force: true }, // 步 6 (撤销步 5)
       { type: "act", argv: ["act", "赈灾", "河南"] }, // 步 7
-      { type: "tick" }, // 步 8
-      { type: "tick" }, // 步 9
-      { type: "tick" }, // 步 10
-      { type: "tick" }, // 步 11
-      { type: "tick" }, // 步 12
-      { type: "tick" }, // 步 13
-      { type: "tick" }, // 步 14 (触发轮转 > 10)
-      { type: "tick" }, // 步 15 (再次轮转)
+      { type: "tick", slot: "1522-01-04" }, // 步 8
+      { type: "tick", slot: "1522-01-05" }, // 步 9
+      { type: "tick", slot: "1522-01-06" }, // 步 10
+      { type: "tick", slot: "1522-01-07" }, // 步 11
+      { type: "tick", slot: "1522-01-08" }, // 步 12
+      { type: "tick", slot: "1522-01-09" }, // 步 13
+      { type: "tick", slot: "1522-01-10" }, // 步 14 (触发轮转 > 10)
+      { type: "tick", slot: "1522-01-11" }, // 步 15 (再次轮转)
       { type: "undo", force: true }, // 步 16 (连续撤销 1)
       { type: "undo", force: true }, // 步 17 (连续撤销 2)
       { type: "act", argv: ["act", "免赋", "山东"] }, // 步 18
       { type: "event", argv: ["event", "--seed", "67890"] }, // 步 19
-      { type: "tick" }, // 步 20
+      { type: "tick", slot: "1522-01-12" }, // 步 20
     ];
 
     expect(steps.length).toBe(20);
@@ -210,7 +210,7 @@ describe("A8: 新旧路径 20 步混合长序列确定性等价证明 (tests/wri
         );
       } else if (step.type === "tick") {
         await db.transaction((tx) =>
-          dispatchInSaveTx(tx, { saveId: saveB, userId: ownerId, mode: "tick" })
+          dispatchInSaveTx(tx, { saveId: saveB, userId: ownerId, mode: "tick", slot: step.slot })
         );
       } else if (step.type === "event") {
         await db.transaction((tx) =>
@@ -234,7 +234,7 @@ describe("A8: 新旧路径 20 步混合长序列确定性等价证明 (tests/wri
         );
       } else if (step.type === "tick") {
         await db.transaction((tx) =>
-          dispatchInSaveTx(tx, { saveId: saveA, userId: ownerId, mode: "tick" })
+          dispatchInSaveTx(tx, { saveId: saveA, userId: ownerId, mode: "tick", slot: step.slot })
         );
       } else if (step.type === "event") {
         await db.transaction((tx) =>
