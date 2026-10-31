@@ -7,6 +7,7 @@ import {
   nextRoundNo,
   normalizeChatText,
   roundState,
+  restoreChatDraft,
   sameRequestPayload,
   updateChatEntry,
 } from "@/lib/chat/core";
@@ -93,5 +94,15 @@ describe("草稿与晚到回复按会话隔离", () => {
     expect(after.A!.messages).toEqual(["旧", "晚到回复"]);
     expect(after.B).toEqual({ messages: ["乙"] });
     expect(before.A.messages).toEqual(["旧"]);
+  });
+});
+
+describe("发送失败恢复草稿", () => {
+  it("空输入框恢复提交的原文", () => {
+    expect(restoreChatDraft("请回话", "")).toBe("请回话");
+  });
+
+  it("保留等待期间输入的新草稿及其空白", () => {
+    expect(restoreChatDraft("请回话", "  下一句\n")).toBe("请回话\n  下一句\n");
   });
 });
