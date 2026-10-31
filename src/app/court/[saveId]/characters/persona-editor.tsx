@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { PERSONA_LIMITS } from "@/lib/chat/persona-fields";
 
@@ -45,6 +45,12 @@ interface Props {
   characterId: string;
 }
 
+/** 生成请求的幂等键：优先 UUID，老浏览器退化为时间戳+随机串（≤64 字符）。 */
+function newIdempotencyKey(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return uuid ?? `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 const EMPTY_FORM = {
   persona: "",
   conduct: "",
@@ -73,7 +79,56 @@ export function PersonaEditor({ saveId, characterId }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
+  // 「一句话生成」：只生成 persona/conduct 两段草稿，采用前不改表单。
+  const [brief, setBrief] = useState("");
+  const [generating, setGenerating] = useState(false);
+  const [draft, setDraft] = useState<{ persona: string; conduct: string } | null>(null);
+  const [generateError, setGenerateError] = useState<string | null>(null);
+  const [needModelConfig, setNeedModelConfig] = useState(false);
+  const [generateNotice, setGenerateNotice] = useState<string | null>(null);
+  const generateSeq = useRef(0);
+  const generateAbort = useRef<AbortController | null>(null);
+  const lastGenerate = useRef<{ key: string; brief: string } | null>(null);
+  const generatingRef = useRef(false);
+
   const url = `/api/saves/${encodeURIComponent(saveId)}/characters/${encodeURIComponent(characterId)}/persona`;
+  const generateUrl = `${url}/generate`;
+
+  // 卸载时中止在途生成，避免迟到回包改到已关闭的编辑器。
+  useEffect(() => {
+    return () => {
+      generateSeq.current += 1;
+      generateAbort.current?.abort();
+    };
+  }, []);
+
+  // 切换人物/存档时组件可能被复用而不重新挂载：必须主动中止旧请求、清预览。
+  useEffect(() => {
+    generateSeq.current += 1;
+    generateAbort.current?.abort();
+    generateAbort.current = null;
+    lastGenerate.current = null;
+    generatingRef.current = false;
+    setBrief("");
+    setGenerating(false);
+    setDraft(null);
+    setGenerateError(null);
+    setNeedModelConfig(false);
+    setGenerateNotice(null);
+  }, [url]);
+
+  /** 取消预览/在途请求：先递增序号并 abort，旧回包到达时会被丢弃。 */
+  function clearGenerated(): void {
+    generateSeq.current += 1;
+    generateAbort.current?.abort();
+    generateAbort.current = null;
+    setGenerating(false);
+    generatingRef.current = false;
+    setDraft(null);
+    setGenerateError(null);
+    setNeedModelConfig(false);
+    setGenerateNotice(null);
+  }
 
   const applyPayload = useCallback((data: PersonaPayload) => {
     setForm({
@@ -116,7 +171,86 @@ export function PersonaEditor({ saveId, characterId }: Props) {
     return () => controller.abort();
   }, [load]);
 
+  async function generateDraft(retry = false): Promise<void> {
+    // 同步闸：state 更新是异步的，快速连点仍可能进两次，这里直接挡住。
+    if (generatingRef.current) return;
+    generatingRef.current = true;
+    const text = brief.trim();
+    if (text.length === 0 || text.length > PERSONA_LIMITS.brief) {
+      setGenerateError(
+        text.length === 0 ? "请用一句话描述角色" : `描述最多 ${PERSONA_LIMITS.brief} 字`,
+      );
+      setNeedModelConfig(false);
+      generatingRef.current = false;
+      return;
+    }
+    // 网络重试复用同一个键；改了描述或点「重新生成」则换新键。
+    if (!retry || !lastGenerate.current || lastGenerate.current.brief !== text) {
+      lastGenerate.current = { key: newIdempotencyKey(), brief: text };
+    }
+    const key = lastGenerate.current.key;
+    const seq = generateSeq.current + 1;
+    generateSeq.current = seq;
+    generateAbort.current?.abort();
+    const controller = new AbortController();
+    generateAbort.current = controller;
+    setGenerating(true);
+    setDraft(null);
+    setGenerateError(null);
+    setNeedModelConfig(false);
+    setGenerateNotice(null);
+
+    try {
+      const response = await fetch(generateUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": key,
+        },
+        body: JSON.stringify({ brief: text }),
+        signal: controller.signal,
+      });
+      const body = (await response.json()) as {
+        ok: boolean;
+        code?: number;
+        data?: { persona: string; conduct: string; replayed?: boolean };
+        error?: string;
+      };
+      // 后发先至保护：只有本请求仍是最新一次生成时才允许改 UI。
+      if (seq !== generateSeq.current || controller.signal.aborted) return;
+      if (!response.ok || !body.ok || !body.data) {
+        const detail = body.error ?? `生成失败（HTTP ${response.status}）`;
+        setGenerateError(detail);
+        setNeedModelConfig(body.code === 4);
+        return;
+      }
+      setDraft({ persona: body.data.persona, conduct: body.data.conduct });
+      setGenerateNotice(body.data.replayed ? "相同请求已回放上次生成结果。" : null);
+    } catch (err) {
+      if (seq !== generateSeq.current || controller.signal.aborted) return;
+      setGenerateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === generateSeq.current) setGenerating(false);
+      if (seq === generateSeq.current) generatingRef.current = false;
+    }
+  }
+
+  /** 采用草稿：只填 persona 与 conduct 两个编辑框，仍标为未保存。 */
+  function adoptGenerated(): void {
+    if (!draft) return;
+    const adopted = draft;
+    generateSeq.current += 1;
+    generateAbort.current?.abort();
+    setGenerating(false);
+    setForm((prev) => ({ ...prev, persona: adopted.persona, conduct: adopted.conduct }));
+    setDraft(null);
+    setGenerateError(null);
+    setNeedModelConfig(false);
+    setGenerateNotice("已填入个性与行事风格；尚未保存，可继续修改后点「保存」。");
+  }
+
   async function save(): Promise<void> {
+    clearGenerated();
     setSaving(true);
     setError(null);
     setMessage(null);
@@ -165,6 +299,7 @@ export function PersonaEditor({ saveId, characterId }: Props) {
   }
 
   async function reset(): Promise<void> {
+    clearGenerated();
     setSaving(true);
     setError(null);
     setMessage(null);
@@ -221,6 +356,99 @@ export function PersonaEditor({ saveId, characterId }: Props) {
         <p className="text-sm text-[var(--color-ink-soft)]">读取人设…</p>
       ) : (
         <div className="space-y-3">
+          <div className="space-y-2 border border-[var(--color-gold)]/30 bg-[var(--color-paper)] p-3">
+            <label className="block text-xs text-[var(--color-ink-soft)]">
+              一句话生成个性与行事风格
+              <textarea
+                value={brief}
+                onChange={(event) => {
+                  setBrief(event.target.value);
+                  clearGenerated();
+                }}
+                maxLength={PERSONA_LIMITS.brief}
+                rows={2}
+                placeholder="例如：外柔内刚，办事谨慎，但遇到不公会据理力争"
+                className="mt-1 block w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-3 py-1.5 text-sm outline-none focus:border-[var(--color-gold)]"
+                disabled={disabled || generating}
+              />
+            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--color-ink-soft)]">
+              <span>用一句话描述，生成后先预览；采用只填「个性」「行事风格」，仍要点「保存」才生效。</span>
+              <span>{brief.length} / {PERSONA_LIMITS.brief}</span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void generateDraft(false)}
+                disabled={disabled || generating || brief.trim().length === 0}
+                className="border border-[var(--color-gold)]/40 px-3 py-1.5 text-sm hover:border-[var(--color-gold)] disabled:opacity-40"
+              >
+                {generating ? "生成中…" : "一句话生成"}
+              </button>
+              {generating ? (
+                <button
+                  type="button"
+                  onClick={clearGenerated}
+                  className="border border-[var(--color-ink-soft)]/30 px-3 py-1.5 text-sm hover:border-[var(--color-cinnabar)]"
+                >
+                  取消
+                </button>
+              ) : null}
+              {generateError && lastGenerate.current ? (
+                <button
+                  type="button"
+                  onClick={() => void generateDraft(true)}
+                  className="border border-[var(--color-gold)]/40 px-3 py-1.5 text-sm hover:border-[var(--color-gold)]"
+                >
+                  重试
+                </button>
+              ) : null}
+            </div>
+            {generateError && (
+              <p role="alert" className="border-l-2 border-[var(--color-cinnabar)] pl-3 text-sm text-[var(--color-cinnabar)]">
+                {generateError}
+                {needModelConfig ? (
+                  <>
+                    {" "}
+                    <a href="/settings/llm" className="underline hover:text-[var(--color-gold)]">
+                      去配置角色对话模型
+                    </a>
+                  </>
+                ) : null}
+              </p>
+            )}
+            {generateNotice && <p className="text-xs text-[var(--color-gold)]">{generateNotice}</p>}
+            {draft && (
+              <div className="space-y-2 border-t border-[var(--color-gold)]/20 pt-2">
+                <p className="text-xs font-medium tracking-widest text-[var(--color-gold)]">生成预览（未保存）</p>
+                <div className="text-sm">
+                  <p className="text-xs text-[var(--color-ink-soft)]">个性</p>
+                  <p className="mt-0.5 whitespace-pre-wrap">{draft.persona}</p>
+                </div>
+                <div className="text-sm">
+                  <p className="text-xs text-[var(--color-ink-soft)]">行事风格</p>
+                  <p className="mt-0.5 whitespace-pre-wrap">{draft.conduct}</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={adoptGenerated}
+                    className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/90 px-3 py-1.5 text-sm text-[var(--color-paper)]"
+                  >
+                    采用
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearGenerated}
+                    className="border border-[var(--color-ink-soft)]/30 px-3 py-1.5 text-sm hover:border-[var(--color-gold)]"
+                  >
+                    取消预览
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <label className="block text-xs text-[var(--color-ink-soft)]">
             个性
             <textarea
