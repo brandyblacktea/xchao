@@ -22,6 +22,99 @@ import { makeReadOnlyVersionGateResponse, ReadOnlyVersionGateError } from "@/lib
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+export interface ExecuteUndoInput {
+  userId: string;
+  userRole?: "admin" | "player";
+  saveId: string;
+  idempotencyKey: string;
+  force?: boolean;
+}
+
+export interface ExecuteUndoResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  version: number;
+  persisted: boolean;
+  ms: number;
+  replayed: boolean;
+}
+
+export async function executeUndo(input: ExecuteUndoInput): Promise<ExecuteUndoResult> {
+  const row = await getSave(input.userId, input.saveId);
+  if (!row) throw new Error("存档不存在");
+
+  const force = Boolean(input.force && (input.userRole ?? "admin") === "admin");
+  const argv = force ? ["undo", "--force"] : ["undo"];
+
+  const artifactRef = resolveArtifactExecutionRef(row);
+  const fingerprint = payloadFingerprint({ saveId: input.saveId, domain: "undo", force });
+  const scopedKey = scopedIdempotencyKey("undo", input.userId, input.saveId, input.idempotencyKey);
+
+  const envelope: ExecutionEnvelope<{ type: "undo"; force: boolean }> = {
+    envelopeVersion: "t04-v1",
+    source: "ui-undo",
+    domain: "undo",
+    userId: input.userId,
+    userRole: input.userRole ?? "admin",
+    saveId: input.saveId,
+    actor: {
+      kind: (input.userRole ?? "admin") === "admin" ? "system" : "emperor",
+      engineName: null,
+      characterId: null,
+      appointmentId: null,
+      positionId: null,
+    },
+    action: {
+      type: "undo",
+      force,
+    },
+    expectedSaveVersion: null,
+    artifactRef,
+    rawIdempotencyKey: input.idempotencyKey,
+    scopedKey,
+    payloadFingerprint: fingerprint,
+  };
+
+  const { replayed, value } = await getDb().transaction(async (tx) => {
+    const boundary = input.idempotencyKey === envelope.scopedKey
+      ? { claimed: false, blocker: null }
+      : await claimLegacyUndoBoundary(tx, input.userId, input.idempotencyKey, envelope.scopedKey);
+    if (boundary.blocker) {
+      throw new LegacyUndoKeyConflict(boundary.blocker.kind, boundary.blocker.message);
+    }
+    const outcome = await withIdempotencyTx(
+      tx,
+      envelope.scopedKey,
+      input.userId,
+      async () => {
+        const out = await runInSaveTx(tx, {
+          saveId: input.saveId,
+          userId: input.userId,
+          argv,
+          kind: "admin",
+          artifactId: envelope.artifactRef.artifactId,
+        });
+        return {
+          code: out.code,
+          stdout: out.stdout,
+          stderr: out.stderr,
+          version: out.version,
+          persisted: out.persisted,
+          ms: out.ms,
+        };
+      },
+      envelope.payloadFingerprint,
+    );
+    if (boundary.claimed) {
+      await completeLegacyUndoBoundary(tx, input.userId, input.idempotencyKey, envelope.scopedKey, outcome.value);
+    }
+    return outcome;
+  });
+
+  return { ...value, replayed };
+}
+
 /**
  * POST /api/saves/:id/undo：收回成命。
  *
@@ -49,85 +142,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     body = {};
   }
 
-  const force = Boolean(body.force && auth.user.role === "admin");
-  const argv = force ? ["undo", "--force"] : ["undo"];
-
   try {
-    const artifactRef = resolveArtifactExecutionRef(row);
-    const fingerprint = payloadFingerprint({ saveId: id, domain: "undo", force });
-    const scopedKey = scopedIdempotencyKey("undo", auth.user.id, id, key);
-
-    const envelope: ExecutionEnvelope<{ type: "undo"; force: boolean }> = {
-      envelopeVersion: "t04-v1",
-      source: "ui-undo",
-      domain: "undo",
+    const value = await executeUndo({
       userId: auth.user.id,
       userRole: auth.user.role,
       saveId: id,
-      actor: {
-        kind: auth.user.role === "admin" ? "system" : "emperor",
-        engineName: null,
-        characterId: null,
-        appointmentId: null,
-        positionId: null,
-      },
-      action: {
-        type: "undo",
-        force,
-      },
-      expectedSaveVersion: null,
-      artifactRef,
-      rawIdempotencyKey: key,
-      scopedKey,
-      payloadFingerprint: fingerprint,
-    };
-
-    // 幂等记录、世界、台账、备份绑定在**同一个事务**：不能先提交世界再补幂等结果，
-    // 否则崩溃后重试会再撤一次。键按 undo 作用域隔离，避免与 edicts/apply 撞键。
-    const { replayed, value } = await getDb().transaction(async (tx) => {
-      // A-3/A-4：旧版 undo 用原始键存库；升级后用同一个键重试不能再次撤销。
-      // 新版先在同一事务里**占据 raw 键**（共享一次性边界），旧版本二进制恢复时
-      // 会在同一唯一索引上命中/等待这条镜像行，从而回放或拒办，绝不会两边都执行。
-      // 旧记录缺 saveId/domain，无法可靠证明属于本档：命中本用户的旧记录一律 409。
-      // 其他用户的 raw 记录不读、不阻断（A-5，CLAUDE 规则 4）。
-      const boundary = key === envelope.scopedKey
-        ? { claimed: false, blocker: null }
-        : await claimLegacyUndoBoundary(tx, auth.user.id, key, envelope.scopedKey);
-      if (boundary.blocker) {
-        throw new LegacyUndoKeyConflict(boundary.blocker.kind, boundary.blocker.message);
-      }
-      const outcome = await withIdempotencyTx(
-        tx,
-        envelope.scopedKey,
-        auth.user.id,
-        async () => {
-          const out = await runInSaveTx(tx, {
-            saveId: id,
-            userId: auth.user.id,
-            argv,
-            kind: "admin",
-            artifactId: envelope.artifactRef.artifactId,
-          });
-          return {
-            code: out.code,
-            stdout: out.stdout,
-            stderr: out.stderr,
-            version: out.version,
-            persisted: out.persisted,
-            ms: out.ms,
-          };
-        },
-        envelope.payloadFingerprint,
-      );
-      if (boundary.claimed) {
-        // 与 scoped 结果、世界、版本同一事务提交：旧版本二进制回放时读到完成结果。
-        await completeLegacyUndoBoundary(tx, auth.user.id, key, envelope.scopedKey, outcome.value);
-      }
-      return outcome;
+      idempotencyKey: key,
+      force: body.force,
     });
-
-    const payload = { ...value, replayed };
-    if (value.code === 0) return ok(payload, 0);
+    if (value.code === 0) return ok(value, 0);
     return fail(value.code, (value.stdout || value.stderr).trim().split("\n")[0] ?? "", 200);
   } catch (err) {
     if (err instanceof ReadOnlyVersionGateError) return makeReadOnlyVersionGateResponse(err);

@@ -355,7 +355,7 @@ describe("T04 切片二验收场景（§7.2 核心验收与并发收敛）", () 
     expect(logsAfterUndo3[2]!.voided).toBe(true);
   }, 90_000);
 
-  it("场景 2: 真实 PostgreSQL 多连接并发下，同档并发提交 edicts + apply + dispatch + undo 严格串行化，无死锁、无版本回退、无半份写入", async () => {
+  it("场景 2: 真实 PostgreSQL 多连接并发下，同档并发提交 edicts + apply + dispatch + undo 严格串行化，无死锁、无版本回退、无半份写入", async (ctx) => {
     // 优先使用本地运行的真 PostgreSQL 测试库（与 scripts/check-postgres-concurrency.ts 对齐）
     const realDbUrl =
       process.env.DATABASE_URL ||
@@ -376,8 +376,7 @@ describe("T04 切片二验收场景（§7.2 核心验收与并发收敛）", () 
     }
 
     if (!realDb || !pgClient) {
-      // 环境无真 Postgres 时提示
-      expect(true).toBe(true);
+      ctx.skip();
       return;
     }
 
@@ -716,5 +715,130 @@ describe("T04 切片二验收场景（§7.2 核心验收与并发收敛）", () 
     const bodyDay = (await resDay.json()) as Record<string, any>;
     expect(bodyDay.ok).toBe(true);
     expect(bodyDay.data.persisted).toBe(true);
+  }, 60_000);
+
+  it("场景 7: 下旨后同日派 tick 因旨跳过，event_log 行数不变 (R1)", async () => {
+    const f = await createSaveFixture(true);
+
+    // 1. 提交一道旨意（date 为 1522-01-01）
+    const edictRes = await postEdicts(
+      jsonRequest(
+        `http://local/api/saves/${f.id}/edicts`,
+        {
+          argv: ["act", "--type", "拨款", "--target", "太仆寺", "--amount", "10", "--actor", "温若兰"],
+          text: "同日下旨拨款",
+        },
+        crypto.randomUUID(),
+      ),
+      idParams(f.id),
+    );
+    expect(edictRes.status).toBe(200);
+    const edictBody = (await edictRes.json()) as Record<string, any>;
+    expect(edictBody.ok).toBe(true);
+
+    // 下旨后，event_log 应增加 1 条（旨意）
+    const logsAfterEdict = await db
+      .select()
+      .from(eventLog)
+      .where(eq(eventLog.saveId, f.id))
+      .orderBy(eventLog.seq);
+    expect(logsAfterEdict.length).toBe(1);
+    expect(logsAfterEdict[0]!.kind).toBe("旨意");
+
+    // 2. 同日派发 tick 推进（slot 为 auto.today()，与下旨同日）
+    // 因 auto.py 中 skip_if_edict 生效，引擎输出「本日已奉旨推进...不再空推」，不向 log.md 追加新行
+    const todaySlot = execFileSync("python3", ["-c", "import auto; print(auto.today())"], { encoding: "utf8" }).trim();
+    const tickRes = await postOrgDispatch(
+      jsonRequest(
+        `http://local/api/saves/${f.id}/organization/dispatch`,
+        {
+          mode: "tick",
+          slot: todaySlot,
+        },
+        crypto.randomUUID(),
+      ),
+      idParams(f.id),
+    );
+    expect(tickRes.status).toBe(200);
+    const tickBody = (await tickRes.json()) as Record<string, any>;
+    expect(tickBody.ok).toBe(true);
+    expect(tickBody.data.persisted).toBe(true);
+    expect(tickBody.data.stdout).toContain("不再空推");
+
+    // 3. 断言 event_log 行数保持不变（仍然只有下旨的那 1 条，不得重复记录上一条或记为「空旬」）
+    const logsAfterTick = await db
+      .select()
+      .from(eventLog)
+      .where(eq(eventLog.saveId, f.id))
+      .orderBy(eventLog.seq);
+    expect(logsAfterTick.length).toBe(1);
+    expect(logsAfterTick[0]!.kind).toBe("旨意");
+    expect(logsAfterTick[0]!.seq).toBe(logsAfterEdict[0]!.seq);
+  }, 60_000);
+
+  it("场景 8: xun_per_tick=3 的 tick 新增 3 行，撤销后 3 行全部 voided (R1/P3)", async () => {
+    // 1. 创建包含 auto.cfg.xun_per_tick = 3 的存档
+    const f = await createSaveFixture({
+      withOrgExt: true,
+      autoOverrides: {
+        xun_per_tick: 3,
+      },
+    });
+
+    const initialVersion = await versionOf(f.id);
+    expect(initialVersion).toBe(1);
+
+    // 2. 派发 tick 推进
+    const tickKey = crypto.randomUUID();
+    const tickRes = await postOrgDispatch(
+      jsonRequest(
+        `http://local/api/saves/${f.id}/organization/dispatch`,
+        {
+          mode: "tick",
+          slot: "1522-01-01",
+        },
+        tickKey,
+      ),
+      idParams(f.id),
+    );
+    expect(tickRes.status).toBe(200);
+    const tickBody = (await tickRes.json()) as Record<string, any>;
+    expect(tickBody.ok).toBe(true);
+    expect(tickBody.data.persisted).toBe(true);
+    expect(tickBody.data.eventLogSeqs).toHaveLength(3);
+
+    // 3. 检查 event_log：新增了 3 行，且 report 留空（不放整段引擎 stdout，符合 P3）
+    const logsAfterTick = await db
+      .select()
+      .from(eventLog)
+      .where(eq(eventLog.saveId, f.id))
+      .orderBy(eventLog.seq);
+    expect(logsAfterTick).toHaveLength(3);
+    for (const log of logsAfterTick) {
+      expect(log.kind).toBe("空旬");
+      expect(log.voided).toBe(false);
+      expect(log.report).toBeNull(); // P3: tick 的 report 留空
+      expect(log.line).toContain("空旬");
+    }
+
+    // 4. 执行撤销（POST /undo，空旬需 force: true）
+    const undoRes = await postUndo(
+      jsonRequest(`http://local/api/saves/${f.id}/undo`, { force: true }, crypto.randomUUID()),
+      idParams(f.id),
+    );
+    expect(undoRes.status).toBe(200);
+    const undoBody = (await undoRes.json()) as Record<string, any>;
+    expect(undoBody.ok).toBe(true);
+
+    // 5. 检查撤销后：该动作产生的全部 3 条 event_log 均被标为 voided: true
+    const logsAfterUndo = await db
+      .select()
+      .from(eventLog)
+      .where(eq(eventLog.saveId, f.id))
+      .orderBy(eventLog.seq);
+    expect(logsAfterUndo).toHaveLength(3);
+    for (const log of logsAfterUndo) {
+      expect(log.voided).toBe(true);
+    }
   }, 60_000);
 });

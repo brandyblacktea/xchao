@@ -573,6 +573,7 @@ export async function submitEdict(
     if (eventLogSeq != null) {
       await updateActionRecord(tx, saveId, out.version, {
         eventLogSeq,
+        eventLogSeqs: [eventLogSeq],
         artifactId: out.artifactId ?? undefined,
       });
     }

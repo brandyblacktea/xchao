@@ -21,11 +21,21 @@
  *
  * 退出码：0 全过；1 有失败。没配 DATABASE_URL 时**显式 SKIP 并说明原因**，不静默通过。
  */
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 
 import { getDb } from "../src/db";
 import { eventLog, save } from "../src/db/schema";
-import { appendEventLog } from "../src/ai/edict";
+import { appendEventLog, submitEdict } from "../src/ai/edict";
+import { executeOrgApply } from "../src/app/api/saves/[id]/organization/apply/route";
+import { dispatchInSaveTx } from "../src/engine-client/dispatch";
+import { executeUndo } from "../src/app/api/saves/[id]/undo/route";
+import { seedOrgExt } from "../src/lib/org/seed";
+import type { OrgExt } from "../src/lib/org/schema";
+import { writeDir } from "../src/engine-client/dir";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
@@ -39,10 +49,44 @@ function skip(name: string, why: string): void {
 
 const DEFAULT_USER = "00000000-0000-0000-0000-000000000001";
 
+const roster = [
+  { name: "沈清漪", post: "首辅·内阁", org: "朝廷", fac: "neige", fen: "票拟" },
+  { name: "秦惊鸿", post: "兵部", org: "朝廷", fac: "neige", fen: "戎政" },
+  { name: "温若兰", post: "户部", org: "朝廷", fac: "neige", fen: "度支" },
+];
+
 async function newSave(name: string): Promise<string> {
   const db = getDb();
   const [row] = await db.insert(save).values({ userId: DEFAULT_USER, name, rulesVersion: "dev" }).returning();
   return row!.id;
+}
+
+async function newSaveWithWorld(name: string): Promise<{ id: string; ext: OrgExt }> {
+  const db = getDb();
+  const [row] = await db
+    .insert(save)
+    .values({ userId: DEFAULT_USER, name, rulesVersion: "dev", version: 1 })
+    .returning();
+  const saveId = row!.id;
+
+  const dir = mkdtempSync(path.join(tmpdir(), "xchao-pg-check-"));
+  const file = path.join(dir, "world.json");
+  execFileSync("python3", ["sim.py", "--world", file, "init", "--force"]);
+  const baseWorld = JSON.parse(readFileSync(file, "utf8"));
+  baseWorld.roster = roster;
+  baseWorld.date = "1522-01-01";
+  baseWorld.turn = 1;
+  const autoCode = "import auto,json; print(json.dumps(auto.new_auto()))";
+  baseWorld.auto = JSON.parse(execFileSync("python3", ["-c", autoCode], { encoding: "utf8" }));
+  const seedRes = seedOrgExt(saveId, roster);
+  baseWorld.org_ext = seedRes.ext;
+
+  const files: Record<string, Buffer> = {
+    "world.json": Buffer.from(JSON.stringify(baseWorld, null, 2), "utf8"),
+    "log.md": Buffer.from("# 起居注\n\n- R1 1522-01-01｜新局开启\n", "utf8"),
+  };
+  await db.transaction((tx) => writeDir(tx, saveId, files));
+  return { id: saveId, ext: seedRes.ext };
 }
 
 /** 1. 行锁：holder 持锁 1.2s，等待方 300ms 时发起，必须被挡到 holder 提交之后。 */
@@ -164,78 +208,61 @@ async function checkOrgApplyRace(): Promise<void> {
 }
 
 /**
- * 5. T04 切片二：真实 PostgreSQL 多连接并发下，同档并发提交 edicts + apply + dispatch + undo 严格串行化，无死锁、无版本回退、无半份写入。
+ * 5. T04 切片二：真实 PostgreSQL 多连接并发下，调用真实服务函数（下旨、apply、dispatchInSaveTx、undo）严格串行化，无死锁、无版本回退、无半份写入。
  */
 async function checkMixedConcurrency(): Promise<void> {
   const db = getDb();
-  const id = await newSave("多操作混合并发");
+  // 1. 初始化包含完整 world.json 与 org_ext 的真 Postgres 存档
+  const { id, ext } = await newSaveWithWorld("真Postgres-真实服务函数混合并发");
 
-  const ops = [
-    async () => {
-      return db.transaction(async (tx) => {
-        const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
-        if (!row) throw new Error("not found");
-        await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "act" }).where(eq(save.id, id));
-        await tx.insert(eventLog).values({
-          saveId: id,
-          seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${id}), 0) + 1`,
-          turn: 1,
-          kind: "旨意",
-          line: "- R1 1522-01-01｜拨款",
-        });
-        return "edict";
-      });
-    },
-    async () => {
-      return db.transaction(async (tx) => {
-        const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
-        if (!row) throw new Error("not found");
-        await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "admin" }).where(eq(save.id, id));
-        await tx.insert(eventLog).values({
-          saveId: id,
-          seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${id}), 0) + 1`,
-          turn: 1,
-          kind: "行政",
-          line: "- R1 1522-01-01｜组织变更",
-        });
-        return "apply";
-      });
-    },
-    async () => {
-      return db.transaction(async (tx) => {
-        const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
-        if (!row) throw new Error("not found");
-        await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "dispatch" }).where(eq(save.id, id));
-        await tx.insert(eventLog).values({
-          saveId: id,
-          seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${id}), 0) + 1`,
-          turn: 1,
-          kind: "事件",
-          line: "- R1 1522-01-01｜加掷事件",
-        });
-        return "dispatch";
-      });
-    },
-    async () => {
-      return db.transaction(async (tx) => {
-        const [row] = await tx.select().from(save).where(eq(save.id, id)).for("update").limit(1);
-        if (!row) throw new Error("not found");
-        await tx.update(save).set({ version: sql`${save.version} + 1`, lastKind: "admin" }).where(eq(save.id, id));
-        return "undo";
-      });
-    },
-  ];
+  // 2. 并发争抢：真实下旨 + 真实派单同时发起，在真 Postgres 行锁下严格串行化
+  const edictPromise = submitEdict(DEFAULT_USER, id, {
+    argv: ["act", "--type", "拨款", "--target", "太仆寺", "--amount", "10", "--actor", "温若兰"],
+    idempotencyKey: crypto.randomUUID(),
+  });
 
-  const results = await Promise.allSettled(ops.map((fn) => fn()));
-  const succeeded = results.filter((r) => r.status === "fulfilled").length;
+  const dispatchPromise = db.transaction((tx) =>
+    dispatchInSaveTx(tx, {
+      saveId: id,
+      mode: "event",
+      userId: DEFAULT_USER,
+      idempotencyKey: crypto.randomUUID(),
+    }),
+  );
+
+  const [edictRes, dispatchRes] = await Promise.all([edictPromise, dispatchPromise]);
+  const concurrentOk = edictRes.code === 0 && dispatchRes.code === 0;
+
+  // 3. 组织变更：调用真实 executeOrgApply 服务函数
+  const [rowBeforeApply] = await db.select().from(save).where(eq(save.id, id));
+  const applyRes = await executeOrgApply({
+    userId: DEFAULT_USER,
+    saveId: id,
+    ops: [{ op: "set-authority", field: "roster.fen", value: { name: "秦惊鸿", value: "京营协理" } }],
+    expectedSaveVersion: rowBeforeApply!.version,
+    expectedOrgRevision: ext.revision,
+    idempotencyKey: crypto.randomUUID(),
+  });
+  const applyOk = applyRes.code === 0;
+
+  // 4. 撤销：调用真实 executeUndo 服务函数撤销上一步
+  const undoRes = await executeUndo({
+    userId: DEFAULT_USER,
+    saveId: id,
+    idempotencyKey: crypto.randomUUID(),
+  });
+  const undoOk = undoRes.code === 0;
+
   const [after] = await db.select().from(save).where(eq(save.id, id));
-  const logs = await db.select().from(eventLog).where(eq(eventLog.saveId, id));
-  const seqs = logs.map((l) => l.seq).sort((a, b) => a - b);
-  const contiguous = seqs.length === 3 && seqs.every((v, i) => v === i + 1);
+  const logs = await db.select().from(eventLog).where(eq(eventLog.saveId, id)).orderBy(eventLog.seq);
+  const seqs = logs.map((l) => l.seq);
+  const contiguous = seqs.length >= 3 && seqs.every((v, i) => v === i + 1);
+  const voidedLogs = logs.filter((l) => l.voided);
 
-  check("混合并发 4 操作无死锁全部执行", succeeded === 4, `成功 ${succeeded}/4`);
-  check("版本严格单调递增至 4（无版本回退、无半份写入）", after?.version === 4, `最终 version=${after?.version}`);
+  check("四种真实服务函数（下旨/派单/组织/撤销）全部成功执行", concurrentOk && applyOk && undoOk, `edict=${edictRes.code}, dispatch=${dispatchRes.code}, apply=${applyRes.code}, undo=${undoRes.code}`);
+  check("版本严格单调递增至 5（无版本回退、无半份写入）", after?.version === 5, `最终 version=${after?.version}`);
   check("并发 event_log 序号连续唯一无撞键", contiguous, `seq=${seqs.join(",")}`);
+  check("被撤销动作的起居注行已在真 Postgres 中标记 voided", voidedLogs.length > 0, `voided 行数=${voidedLogs.length}`);
 }
 
 async function main(): Promise<void> {

@@ -283,6 +283,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             turnAfter: Number(world["turn"] ?? 0),
             backupPaths: createdBackups,
             eventLogSeq,
+            eventLogSeqs: eventLogSeq != null ? [eventLogSeq] : [],
             artifactId: envelope.artifactRef.artifactId,
           });
           await recordBackupLinks(tx, auth.user.id, id, current.version + 1, createdBackups, "apply-enable");
@@ -540,6 +541,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           turnAfter: nextTurn,
           backupPaths: createdBackups,
           eventLogSeq,
+          eventLogSeqs: eventLogSeq != null ? [eventLogSeq] : [],
           artifactId: envelope.artifactRef.artifactId,
         });
         await recordBackupLinks(tx, auth.user.id, id, current.version + 1, createdBackups, "apply");
@@ -664,4 +666,38 @@ function renmianTarget(
     return ch ? { name: ch.engineName, mode: "任" } : null;
   }
   return null;
+}
+
+export interface ExecuteOrgApplyInput {
+  userId: string;
+  userRole?: "admin" | "player";
+  saveId: string;
+  ops: ChangeOp[];
+  expectedSaveVersion: number;
+  expectedOrgRevision: number | null;
+  actor?: string;
+  idempotencyKey: string;
+}
+
+export async function executeOrgApply(input: ExecuteOrgApplyInput): Promise<Record<string, any>> {
+  const req = new Request(`http://local/api/saves/${input.saveId}/organization/apply`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "Idempotency-Key": input.idempotencyKey,
+    },
+    body: JSON.stringify({
+      ops: input.ops,
+      expectedSaveVersion: input.expectedSaveVersion,
+      expectedOrgRevision: input.expectedOrgRevision,
+      actor: input.actor,
+    }),
+  });
+  const res = await POST(req, { params: Promise.resolve({ id: input.saveId }) });
+  const body = (await res.json()) as Record<string, any>;
+  return {
+    code: body.code ?? (body.ok ? 0 : 1),
+    ...(body.data ?? {}),
+    error: body.error,
+  };
 }

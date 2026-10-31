@@ -57,7 +57,9 @@ export interface ActionRecord {
   voidedAt?: string;
   /** 被哪一次撤销动作作废（撤销自身的版本号） */
   voidedByVersion?: number;
-  /** 关联的起居注序号（T04 统一事实索引） */
+  /** 关联的起居注序号列表（T04 统一事实索引，支持一次推进多旬记录多行） */
+  eventLogSeqs?: number[];
+  /** 关联的起居注序号（T04 统一事实索引；兼容旧数据单个值） */
   eventLogSeq?: number | null;
   /** 本次动作绑定的规则制品标识（T03/T04 审计追踪） */
   artifactId?: string | null;
@@ -93,18 +95,25 @@ export async function recordAction(
   userId: string,
   record: Omit<ActionRecord, "voided">,
 ): Promise<void> {
+  const seqs = record.eventLogSeqs ?? (typeof record.eventLogSeq === "number" ? [record.eventLogSeq] : []);
+  const body: ActionRecord = {
+    ...record,
+    eventLogSeqs: seqs,
+    eventLogSeq: record.eventLogSeq ?? (seqs.length > 0 ? seqs[0] : null),
+    voided: false,
+  };
   await tx
     .insert(idempotency)
     .values({
       key: ledgerKey(record.saveId, record.versionAfter),
       userId,
-      response: { ...record, voided: false } as never,
+      response: body as never,
     })
     .onConflictDoNothing();
 }
 
 /**
- * 更新已存在的台账记录（例如在同事务内补记 eventLogSeq 或 artifactId）。
+ * 更新已存在的台账记录（例如在同事务内补记 eventLogSeqs、eventLogSeq 或 artifactId）。
  */
 export async function updateActionRecord(
   tx: Tx,
@@ -116,9 +125,15 @@ export async function updateActionRecord(
   const rows = await tx.select().from(idempotency).where(eq(idempotency.key, key)).limit(1);
   if (rows[0]) {
     const existing = rows[0].response as ActionRecord;
+    const seqs = patch.eventLogSeqs ?? (typeof patch.eventLogSeq === "number" ? [patch.eventLogSeq] : existing.eventLogSeqs);
+    const updated: ActionRecord = {
+      ...existing,
+      ...patch,
+      ...(seqs !== undefined ? { eventLogSeqs: seqs, eventLogSeq: patch.eventLogSeq ?? (seqs.length > 0 ? seqs[0] : null) } : {}),
+    };
     await tx
       .update(idempotency)
-      .set({ response: { ...existing, ...patch } as never })
+      .set({ response: updated as never })
       .where(eq(idempotency.key, key));
   }
 }
@@ -199,7 +214,11 @@ export async function markRestoredFrom(
     if (body.actionKind === "undo") continue;
     if (body.versionAfter < sourceVersion) continue;
     if (body.voided) continue;
-    if (typeof body.eventLogSeq === "number") {
+    if (Array.isArray(body.eventLogSeqs)) {
+      for (const s of body.eventLogSeqs) {
+        if (typeof s === "number") voidedSeqs.push(s);
+      }
+    } else if (typeof body.eventLogSeq === "number") {
       voidedSeqs.push(body.eventLogSeq);
     }
     const next: ActionRecord = {
