@@ -6,6 +6,8 @@
 set -eo pipefail
 cd "$1"
 W=$(mktemp -d)
+# 清掉上一个候选留下的 .next：其中生成的路由类型会让 typecheck 误报找不到别的分支的路由
+rm -rf .next
 npm ci --no-audit --no-fund >/dev/null 2>&1; echo "STEP npm ci OK"
 npm run typecheck >/dev/null; echo "STEP typecheck OK"
 npm test 2>&1 | tail -8; echo "STEP npm test OK"
