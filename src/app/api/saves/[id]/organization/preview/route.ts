@@ -1,6 +1,6 @@
 import { fetchEngineMeta } from "@/ai/meta";
 import { getDb } from "@/db";
-import { loadDir } from "@/engine-client/dir";
+import { loadFiles } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import { previewPlan } from "@/lib/org/changes/enable";
 import type { ChangeOp } from "@/lib/org/changes/classify";
@@ -44,7 +44,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     throw err;
   }
 
-  const dir = await loadDir(getDb(), id);
+  const dir = await loadFiles(getDb(), id, ["world.json"]);
   const raw = dir["world.json"];
   if (!raw) return fail(1, "该存档还没有 world.json", 404);
   const world = JSON.parse(raw.toString("utf8")) as Record<string, any>;

@@ -1,5 +1,5 @@
 import { getDb } from "@/db";
-import { loadDir } from "@/engine-client/dir";
+import { listDirPaths } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import { apiUser, fail, ok } from "@/lib/api";
 
@@ -23,8 +23,9 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   const row = await getSave(auth.user.id, id);
   if (!row) return fail(1, "存档不存在", 404);
 
-  const dir = await loadDir(getDb(), id);
-  const items = Object.keys(dir)
+  // 只列清单（路径 + 大小），不取备份文件内容——备份里带 ABM `.npz`，很大。
+  const entries = await listDirPaths(getDb(), id);
+  const items = entries.map((entry) => entry.path)
     .filter((p) => p.startsWith("backups/") && p.endsWith(".json"))
     .sort()
     .map((path) => {

@@ -2,7 +2,7 @@ import { readOrg } from "@/lib/org/load";
 import { resolveRouteSubject } from "@/lib/org/deliver";
 import { resolveHolder } from "@/lib/org/dispatch";
 import { readOrgExt } from "@/lib/org/schema";
-import { loadDir } from "@/engine-client/dir";
+import { loadFiles } from "@/engine-client/dir";
 import { getDb } from "@/db";
 import { getSave } from "@/engine-client/saves";
 import { apiUser, fail, ok } from "@/lib/api";
@@ -87,7 +87,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   const row = await getSave(auth.user.id, id);
   if (!row) return fail(1, "存档不存在", 404);
 
-  const dir = await loadDir(getDb(), id);
+  const dir = await loadFiles(getDb(), id, ["world.json"]);
   const raw = dir["world.json"];
   if (!raw) return fail(1, "该存档还没有 world.json", 404);
   const world = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;

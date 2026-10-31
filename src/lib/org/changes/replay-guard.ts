@@ -21,7 +21,7 @@ import { and, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { save as saveTable } from "@/db/schema";
-import { loadDir } from "@/engine-client/dir";
+import { loadFiles } from "@/engine-client/dir";
 import { orgAnchor, sameAnchor, type OrgAnchor } from "./anchor";
 import { judgeReplay, readReceipt } from "./receipt";
 import { readAction } from "./undo-ledger";
@@ -60,7 +60,7 @@ export async function replayVerdict<T extends ReplayableValue>(
     .limit(1);
   // 归属不一致时按“无从判断”处理：调用方已经做过 getSave，这里再兜一层。
   if (!now) return null;
-  const dir = await loadDir(getDb(), saveId);
+  const dir = await loadFiles(getDb(), saveId, ["world.json"]);
   const currentWorld = dir["world.json"]
     ? (JSON.parse(dir["world.json"].toString("utf8")) as Record<string, any>)
     : null;
