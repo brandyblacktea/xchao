@@ -87,10 +87,20 @@ describe("角色单聊提示词", () => {
     expect(prompt.user).toContain("（尚无对话）");
   });
 
-  it("提示词只输出角色台词，不写死模型 ID", () => {
+  it("提示词允许最多一处动作与一处心理活动，并写明固定符号与约束（SPEC §4.9）", () => {
     const prompt = buildNpcChatPrompt(base);
-    expect(prompt.system).toContain("只输出角色台词");
-    expect(prompt.user).toContain("只输出台词");
+    // 旧的「只输出台词」铁律已被替换：现在允许（且只允许）这两种格式标记。
+    expect(prompt.system).not.toContain("只输出角色台词");
+    expect(prompt.system).toContain("动作写在全角圆括号里");
+    expect(prompt.system).toContain("心理活动写在〔〕里");
+    expect(prompt.system).toContain("每条回复最多各一处");
+    expect(prompt.system).toContain("不超过约 30 字");
+    expect(prompt.system).toContain("不替皇上做动作");
+    expect(prompt.system).toContain("不揣写皇上的心思");
+    expect(prompt.system).toContain("不得宣称已办成任何事");
+    expect(prompt.system).toContain("输出格式：台词（动作）〔心理活动〕");
+    expect(prompt.user).not.toContain("只输出台词");
+    expect(prompt.user).toContain("可带最多一处动作与一处心理活动");
     expect(prompt.system).not.toMatch(/gpt|deepseek|claude|gemini/i);
   });
 });

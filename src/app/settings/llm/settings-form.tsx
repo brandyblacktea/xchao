@@ -3,6 +3,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { PRESETS, listSummary, presetByKey, presetLabel, switchPreset } from "@/ai/presets";
+import {
+  browserStorage,
+  notifyShowInnerVoice,
+  readShowInnerVoice,
+  writeShowInnerVoice,
+} from "@/lib/chat/display-prefs";
 
 /**
  * 模型设置（SPEC §5.7 引导流程）。
@@ -116,8 +122,14 @@ export function LlmSettings() {
   const [cfg, setCfg] = useState<Config | null>(null);
   const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  /** 「显示心声」：纯浏览器显示偏好，默认开启；关闭只隐藏心理活动。 */
+  const [showInnerVoice, setShowInnerVoice] = useState(true);
 
   const [name, setName] = useState("");
+
+  useEffect(() => {
+    setShowInnerVoice(readShowInnerVoice(browserStorage()));
+  }, []);
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [probedFor, setProbedFor] = useState<string | null>(null);
@@ -769,6 +781,28 @@ export function LlmSettings() {
             })}
           </ul>
         )}
+      </section>
+
+      <section data-testid="chat-display-settings">
+        <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">对话显示</h2>
+        <label className="mt-2 flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            data-testid="show-inner-voice"
+            checked={showInnerVoice}
+            onChange={(event) => {
+              const next = event.target.checked;
+              setShowInnerVoice(next);
+              writeShowInnerVoice(browserStorage(), next);
+              notifyShowInnerVoice(next);
+            }}
+          />
+          显示心声
+        </label>
+        <p className="mt-1 text-xs leading-5 text-[var(--color-ink-soft)]">
+          默认开启。关闭后只隐藏角色回复里的心理活动（〔〕部分），台词与动作照常显示；
+          已保存的聊天记录内容不会因此改动。
+        </p>
       </section>
 
       <section>
