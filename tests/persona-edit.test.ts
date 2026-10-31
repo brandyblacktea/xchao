@@ -188,6 +188,25 @@ describe("读取与首次编辑：默认走全局卡，只写本存档", () => {
     expect(await saveCards(fx.saveA)).toHaveLength(0);
   });
 
+  it("连续编辑三次：每次用上一次返回的 updatedAt，全部成功", async () => {
+    let snapshot = await callGet(fx.saveA);
+    expect(snapshot.data!.customized).toBe(false);
+    for (let round = 1; round <= 3; round += 1) {
+      const saved = await callPut(fx.saveA, {
+        persona: `第 ${round} 次编辑`,
+        expectedUpdatedAt: snapshot.data!.updatedAt,
+      });
+      expect(saved.ok).toBe(true);
+      expect(saved.data!.customized).toBe(true);
+      expect(saved.data!.persona).toBe(`第 ${round} 次编辑`);
+      expect(saved.data!.updatedAt).toBeTruthy();
+      snapshot = saved;
+    }
+    const cards = await saveCards(fx.saveA);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.persona).toBe("第 3 次编辑");
+  });
+
   it("PUT 首次编辑从全局卡复制一份：只改提供的字段，其余沿用全局", async () => {
     const before = await callGet(fx.saveA);
     const body = await callPut(fx.saveA, {

@@ -271,10 +271,18 @@ export async function savePersonaSnapshot(input: {
     if (invalid) throw new PersonaValidationError(invalid);
 
     if (saveCard) {
+      // 乐观锁按**毫秒**比较：drizzle 读出的 Date 只到毫秒，而 Postgres now() 是微秒。
+      // 直接用 eq(updatedAt, saveCard.updatedAt) 在真 PG 上永远不命中（PGlite 掩盖过
+      // 这个问题，PR #40 审阅复现：第二次保存起一律 409）。写入与比较统一截断到毫秒。
       const updated = await tx
         .update(npcCard)
-        .set({ ...merged, updatedAt: sql`now()` })
-        .where(and(eq(npcCard.id, saveCard.id), eq(npcCard.updatedAt, saveCard.updatedAt)))
+        .set({ ...merged, updatedAt: sql`date_trunc('milliseconds', now())` })
+        .where(and(
+          eq(npcCard.id, saveCard.id),
+          // 右侧显式转 timestamptz：postgres.js 不在裸 sql 参数里做 Date 序列化，
+          // 而 drizzle 的 eq() 会走列编码。PGlite 两种都收，真 PG 只认字符串。
+          sql`date_trunc('milliseconds', ${npcCard.updatedAt}) = ${saveCard.updatedAt.toISOString()}::timestamptz`,
+        ))
         .returning();
       if (updated.length === 0) throw new PersonaConflictError();
     } else {
@@ -287,6 +295,8 @@ export async function savePersonaSnapshot(input: {
           voice: merged.voice,
           selfRef: merged.selfRef,
           examples: merged.examples,
+          // 首次插入也显式写毫秒值，不依赖默认 now()（避免下一次保存比较不到）。
+          updatedAt: sql`date_trunc('milliseconds', now())`,
         });
       } catch (error) {
         // 并发首次编辑：唯一约束 (save_id, name) 兜底，返回 409 让界面刷新。
