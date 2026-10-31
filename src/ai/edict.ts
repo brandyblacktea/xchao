@@ -3,8 +3,9 @@ import { eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { eventLog, save } from "@/db/schema";
 import { loadDir, type Tx } from "@/engine-client/dir";
-import { runInSave } from "@/engine-client/run";
+import { runInSave, type EngineKind } from "@/engine-client/run";
 import { getSave } from "@/engine-client/saves";
+import type { ActionReceipt } from "@/lib/org/changes/receipt";
 import { PARSE_SYS, REPORT_SYS, parsePrompt, reportPrompt, type EngineMeta } from "@/prompts";
 import { ambientSecrets, redactLog } from "@/lib/redact";
 import { digest, templateReport } from "@/text/digest";
@@ -80,6 +81,10 @@ export interface SubmitResult {
   /** 旬报被数字校验挡下的原因（有就说明用了模板兜底） */
   reportRejected?: string;
   dirtyOnError?: boolean;
+  ledgerVersion?: number;
+  receipt?: ActionReceipt | null;
+  eventLogSeq?: number;
+  [field: string]: unknown;
 }
 
 /** 手动表单的空白模板：降级时总得给出可填的字段，否则提示「在下面手填」而下面什么都没有。 */
@@ -490,13 +495,23 @@ export async function previewEdict(
   });
 }
 
+export interface SubmitEdictInput {
+  argv: string[];
+  note?: string;
+  expectedSaveVersion?: number | null;
+  tx?: Tx;
+  idempotencyKey?: string | null;
+}
+
 /**
- * 提交下旨。`action`/`argv` 给了就**直接用**，不再调模型（工单 §1.3）。
+ * 提交下旨（三阶段执行：锁外解析 → 锁内单事务完成结算、确定性模板旬报、appendEventLogTx、台账并返回 receipt 与 ledgerVersion → 锁外模型润色旬报）。
+ *
+ * `action`/`argv` 给了就**直接用**，不再调模型（工单 §1.3）。
  */
 export async function submitEdict(
   userId: string,
   saveId: string,
-  input: { argv: string[]; note?: string },
+  input: SubmitEdictInput,
 ): Promise<SubmitResult> {
   const started = Date.now();
   const argv = [...input.argv];
@@ -507,49 +522,75 @@ export async function submitEdict(
   // 一律记成 `act` 会让 save.last_kind 偏掉——`sim.py:cmd_undo` 用它判
   // 「最近一步是不是空旬」。RunOptions 的 kind 只有那六个值，故归入 admin。
   const head = argv[0] ?? "";
-  const kind = head === "open" ? "open" : head === "tick" ? "tick" : head === "act" ? "act" : "admin";
-  const out = await runInSave({ saveId, userId, argv, kind });
-  const dir = await loadDir(getDb(), saveId);
-  const logLine = lastLogLine(dir["log.md"]);
+  const kind: EngineKind = head === "open" ? "open" : head === "tick" ? "tick" : head === "act" ? "act" : "admin";
 
-  // 只在真的推进了才写旬报（报错路径引擎不写档）
-  if (out.code !== 0 && out.code !== 5) {
+  const runOpts = {
+    saveId,
+    userId,
+    argv,
+    kind,
+    expectedVersion: input.expectedSaveVersion ?? undefined,
+    idempotencyKey: input.idempotencyKey,
+  };
+
+  const executeInTx = async (tx: Tx) => {
+    const out = await runInSave(runOpts, tx);
+    const dir = await loadDir(tx, saveId);
+    const logLine = lastLogLine(dir["log.md"]);
+
+    // 只在真的推进了才写旬报（报错路径引擎不写档）
+    if (out.code !== 0 && out.code !== 5) {
+      return {
+        code: out.code,
+        res: null,
+        report: firstLine(out.stderr || out.stdout),
+        reportSrc: "none" as const,
+        logLine,
+        version: out.version,
+        persisted: out.persisted,
+        ms: Date.now() - started,
+        dirtyOnError: out.dirtyOnError ?? false,
+        ledgerVersion: out.ledgerVersion,
+        receipt: out.receipt ?? null,
+      };
+    }
+
+    const res = parseSettlement(out.stdout);
+    const templateReportText = buildTemplateReport(res, input.note ?? "");
+
+    // 阶段二：单事务原子写入起居注事实索引（落确定性模板旬报）
+    const eventLogSeq = await appendEventLogTx(tx, {
+      saveId,
+      line: logLine,
+      res,
+      kind: kindOfArgv(argv),
+      edictText: input.note,
+      report: templateReportText,
+      reportSrc: "template",
+    });
+
     return {
       code: out.code,
-      res: null,
-      report: firstLine(out.stderr || out.stdout),
-      reportSrc: "none",
+      res,
+      report: templateReportText,
+      reportSrc: "template" as const,
       logLine,
       version: out.version,
       persisted: out.persisted,
       ms: Date.now() - started,
       dirtyOnError: out.dirtyOnError ?? false,
+      ledgerVersion: out.ledgerVersion,
+      receipt: out.receipt ?? null,
+      eventLogSeq,
     };
+  };
+
+  if (input.tx) {
+    return executeInTx(input.tx);
   }
 
-  const res = parseSettlement(out.stdout);
-  const { report, src, rejected } = await makeReport(userId, saveId, res, input.note ?? "", out.code);
-  // 起居注索引：正文仍是 log.md 里那一行，这里只补类别/结算 JSON/旬报
-  await appendEventLog({
-    saveId,
-    line: logLine,
-    res,
-    kind: kindOfArgv(argv),
-    edictText: input.note,
-    report,
-    reportSrc: src,
-  });
-  return {
-    code: out.code,
-    res,
-    report,
-    reportSrc: src,
-    logLine,
-    version: out.version,
-    persisted: out.persisted,
-    ms: Date.now() - started,
-    reportRejected: rejected,
-  };
+  const db = getDb();
+  return db.transaction(executeInTx);
 }
 
 function lastLogLine(log: Buffer | undefined): string | null {
@@ -587,27 +628,32 @@ export interface AppendEventLogInput {
 }
 
 /**
- * 同一事务版：调用方已经持有存档行锁/事务（F03 的组织 apply）。
+ * 同一事务版：调用方已经持有存档行锁/事务（F03 的组织 apply、T04 下旨三阶段事务）。
  *
  * 与 `appendEventLog` 的区别是**不吞异常**：日志索引写失败要连同结算一起回滚，
  * 不能出现「档已推进、起居注索引却少一行」。
+ * 成功插入后返回本次落盘的起居注序号 seq。
  */
-export async function appendEventLogTx(tx: Tx, input: AppendEventLogInput): Promise<void> {
-  if (!input.line) return;
+export async function appendEventLogTx(tx: Tx, input: AppendEventLogInput): Promise<number | undefined> {
+  if (!input.line) return undefined;
   const [owner] = await tx.select({ id: save.id }).from(save).where(eq(save.id, input.saveId)).for("update");
   if (!owner) throw new Error("存档不存在，无法写入起居注");
-  await tx.insert(eventLog).values({
-    saveId: input.saveId,
-    seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${input.saveId}), 0) + 1`,
-    turn: Number(input.turn ?? input.res?.["回合"] ?? 0),
-    kind: input.kind,
-    line: input.line,
-    res: input.res ?? null,
-    edictText: input.edictText ?? null,
-    actor: input.actor ?? (input.res?.["主办"] as string | undefined) ?? null,
-    report: input.report ?? null,
-    reportSrc: input.reportSrc ?? null,
-  });
+  const [inserted] = await tx
+    .insert(eventLog)
+    .values({
+      saveId: input.saveId,
+      seq: sql<number>`coalesce((select max(${eventLog.seq}) from ${eventLog} where ${eventLog.saveId} = ${input.saveId}), 0) + 1`,
+      turn: Number(input.turn ?? input.res?.["回合"] ?? 0),
+      kind: input.kind,
+      line: input.line,
+      res: input.res ?? null,
+      edictText: input.edictText ?? null,
+      actor: input.actor ?? (input.res?.["主办"] as string | undefined) ?? null,
+      report: input.report ?? null,
+      reportSrc: input.reportSrc ?? null,
+    })
+    .returning();
+  return inserted?.seq;
 }
 
 /**
@@ -643,6 +689,22 @@ export function kindOfArgv(argv: string[]): string {
   if (head === "tick") return "空旬";
   if (head === "policy" || head === "balance" || head === "abm" || head === "open") return "参数";
   return "旨意";
+}
+
+/**
+ * 确定性模板旬报生成器（不调模型，锁内与降级时使用）。
+ */
+export function buildTemplateReport(
+  res: Record<string, any> | null,
+  edict: string,
+): string {
+  if (!res) return "";
+  const parsed = parseJsonWithRaw(JSON.stringify(res));
+  const dg = digest(parsed.value, parsed.raw);
+  if (res["只记账"]) {
+    return templateTemplateForBookkeeping(res, dg, edict);
+  }
+  return templateReport(dg, edict);
 }
 
 /**

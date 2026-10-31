@@ -20,7 +20,7 @@ import {
   UndoSourceUnknown,
   readBackupLink,
 } from "@/lib/org/changes/undo-ledger";
-import { worldDigest } from "@/lib/org/changes/receipt";
+import { worldDigest, buildReceipt, type ActionReceipt } from "@/lib/org/changes/receipt";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver";
 
@@ -53,6 +53,8 @@ export interface RunOptions {
   timeout?: number;
   /** 显式指定运行的规则制品（默认从存档 system/version_binding.json 或当前基准解析） */
   artifactId?: string;
+  /** 触发本次运行的幂等键（用于写入操作台账） */
+  idempotencyKey?: string | null;
 }
 
 export interface RunOutcome {
@@ -66,12 +68,17 @@ export interface RunOutcome {
   persisted: boolean;
   /** 引擎在报错路径上改动了存档（不该发生，出现即引擎 bug，日志要能看见） */
   dirtyOnError?: boolean;
+  /** 动作前后的世界证据（用于幂等回放失效判定） */
+  receipt?: ActionReceipt | null;
+  /** 台账版本号（与持久台账关联） */
+  ledgerVersion?: number;
 }
 
 /** 只有 0（成功）与 5（已推进、世外待票拟）会写档；其余退出码一律不落库。 */
 const PERSIST_CODES = new Set([0, 5]);
 
-export async function runInSave(opts: RunOptions): Promise<RunOutcome> {
+export async function runInSave(opts: RunOptions, existingTx?: Tx): Promise<RunOutcome> {
+  if (existingTx) return runInSaveTx(existingTx, opts);
   const db = getDb();
   return db.transaction((tx) => runInSaveTx(tx, opts));
 }
@@ -127,6 +134,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
     // 4) 落库：仅成功码，且引擎确实交回了目录
     const persisted = PERSIST_CODES.has(result.code) && result.files !== null;
     let dirtyOnError = false;
+    let receipt: ActionReceipt | null = null;
 
     if (persisted) {
       const after = mergeBackups(before, payloadToDir(result.files!));
@@ -186,7 +194,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
           saveId: opts.saveId,
           versionAfter: newVersion,
           actionKind: opts.kind,
-          idempotencyKey: null,
+          idempotencyKey: opts.idempotencyKey ?? null,
           preDigest: worldDigest(beforeWorld),
           postDigest: worldDigest(afterWorld),
           turnBefore: Number(beforeWorld?.["turn"] ?? 0),
@@ -197,6 +205,13 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
       }
       // 轮转或被 undo 消费掉的备份，绑定也一起清掉（同一事务）。
       await deleteBackupLinks(tx, opts.saveId, removedBackups);
+
+      receipt = buildReceipt({
+        worldBefore: beforeWorld,
+        worldAfter: afterWorld,
+        turnBefore: Number(beforeWorld?.["turn"] ?? 0),
+        turnAfter: Number(afterWorld["turn"] ?? 0),
+      });
     } else if (result.files) {
       // 报错却改了档：记下来（不影响返回，落库仍然不做）
       dirtyOnError = digestChanged(before, payloadToDir(result.files));
@@ -210,6 +225,8 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
       version: persisted ? row.version + 1 : row.version,
       persisted,
       dirtyOnError,
+      receipt,
+      ledgerVersion: persisted ? row.version + 1 : undefined,
     };
 }
 
@@ -431,23 +448,46 @@ export async function withIdempotency<T>(
     return { replayed: true, value: existing.response as T };
   }
 
-  const value = await fn();
-  await db
-    .update(idempotency)
-    // 指纹要跟着结果一起存：否则重放时就无从判断「载荷是不是同一份」
-    .set({ response: { ...(value as object), ...(fingerprint ? { fp: fingerprint } : {}) } as never })
-    .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
-  return { replayed: false, value };
+  try {
+    const value = await fn();
+    await db
+      .update(idempotency)
+      // 指纹要跟着结果一起存：否则重放时就无从判断「载荷是不是同一份」
+      .set({ response: { ...(value as object), ...(fingerprint ? { fp: fingerprint } : {}) } as never })
+      .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
+    return { replayed: false, value };
+  } catch (err) {
+    if (claimed.length > 0) {
+      await db
+        .delete(idempotency)
+        .where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)))
+        .catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /**
- * 按「操作域 + 用户 + 存档 + 原始 key」派生幂等键（审阅 F05）。
+ * 幂等作用域操作域。
+ */
+export type IdempotencyDomain =
+  | "edicts"
+  | "apply"
+  | "dispatch"
+  | "undo"
+  | "save-create"
+  | "import"
+  | "dept-order"
+  | "meeting";
+
+/**
+ * 按「操作域 + 用户 + 存档 + 原始 key」派生幂等键（审阅 F05 · T04 §3.2）。
  *
  * 底层表仍按 key 主键查；如果拿原始 key 直接写，两个存档用同一个 key 就会
  * 互相回放。作用域化之后，同档同键才是同一个动作，跨档/跨用户自然隔离。
  */
 export function scopedIdempotencyKey(
-  domain: "apply" | "dispatch" | "undo",
+  domain: IdempotencyDomain,
   userId: string,
   saveId: string,
   rawKey: string,
@@ -471,6 +511,7 @@ export async function withIdempotencyTx<T>(
   userId: string,
   fn: () => Promise<T>,
   fingerprint?: string,
+  rawKey?: string,
 ): Promise<{ replayed: boolean; value: T }> {
   const record = { pending: true, ...(fingerprint ? { fp: fingerprint } : {}) };
   const claimed = await tx
@@ -479,7 +520,34 @@ export async function withIdempotencyTx<T>(
     .onConflictDoNothing()
     .returning();
 
-  if (claimed.length === 0) {
+  if (claimed.length > 0) {
+    // 键格式切换过渡窗口处理（Transition Window · T04 §3.2）：
+    // 若 scopedKey 是首次领取，兜底检查一次旧裸键 rawKey 是否已在旧版本完成。
+    if (rawKey && rawKey !== key) {
+      const [legacy] = await tx
+        .select()
+        .from(idempotency)
+        .where(and(eq(idempotency.key, rawKey), eq(idempotency.userId, userId)))
+        .for("update")
+        .limit(1);
+      if (legacy) {
+        const body = legacy.response as { pending?: boolean; fp?: string } | null;
+        if (fingerprint && body?.fp && body.fp !== fingerprint) {
+          throw new IdempotencyConflict(
+            "同一 Idempotency-Key 提交了不同载荷；请换一个键（旧结果不会被新载荷覆盖）",
+          );
+        }
+        if (body?.pending) {
+          const age = Date.now() - new Date(legacy.createdAt).getTime();
+          if (age < PENDING_TTL_MS) throw new IdempotencyPending();
+        } else {
+          // 命中旧裸键已完成记录：先删掉刚才占位的 scopedKey 行，直接按旧回执回放！
+          await tx.delete(idempotency).where(and(eq(idempotency.key, key), eq(idempotency.userId, userId)));
+          return { replayed: true, value: legacy.response as T };
+        }
+      }
+    }
+  } else {
     const [existing] = await tx
       .select()
       .from(idempotency)

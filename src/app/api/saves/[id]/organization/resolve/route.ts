@@ -4,6 +4,7 @@ import { resolveHolder } from "@/lib/org/dispatch";
 import { readOrgExt } from "@/lib/org/schema";
 import { loadDir } from "@/engine-client/dir";
 import { getDb } from "@/db";
+import { getSave } from "@/engine-client/saves";
 import { apiUser, fail, ok } from "@/lib/api";
 
 export const runtime = "nodejs";
@@ -83,6 +84,9 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   if ("response" in auth) return auth.response;
 
   const { id } = await params;
+  const row = await getSave(auth.user.id, id);
+  if (!row) return fail(1, "存档不存在", 404);
+
   const dir = await loadDir(getDb(), id);
   const raw = dir["world.json"];
   if (!raw) return fail(1, "该存档还没有 world.json", 404);
