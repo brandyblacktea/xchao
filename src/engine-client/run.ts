@@ -350,7 +350,7 @@ export function mergeBackups(before: Record<string, Buffer>, after: Record<strin
 }
 
 /** 按引擎备份排序比较两个相对路径（旧/新命名都支持）。 */
-function latestBackupSort(a: string, b: string): number {
+export function latestBackupSort(a: string, b: string): number {
   return backupSortKey(a).localeCompare(backupSortKey(b));
 }
 
