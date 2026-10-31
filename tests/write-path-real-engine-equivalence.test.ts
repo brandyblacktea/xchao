@@ -20,6 +20,7 @@ import {
   writeDirDelta,
 } from "@/engine-client/dir";
 import { mergeBackups, trimForTransport } from "@/engine-client/run";
+import { extractAppendedLogLines } from "@/engine-client/dispatch";
 import { computeDirDelta, selectEnginePathsForTransport } from "@/engine-client/transport-delta";
 import { callEngine, type EngineFiles } from "@/engine-client/client";
 import { commitNoAdvance, settleFormal, type SettleFormalInput } from "@/lib/org/changes/settle";
@@ -113,6 +114,14 @@ describe("R1: 真实引擎（sim.py 与 authority_change.py）双轨长序列确
       expect(res.code).toBe(0);
       expect(res.files).not.toBeNull();
       returnedFiles = payloadToDir(res.files!);
+      if (action.argv[0] === "tick") {
+        const beforeWorld = JSON.parse(loadedNew["world.json"]!.toString("utf8"));
+        const afterWorld = JSON.parse(returnedFiles["world.json"]!.toString("utf8"));
+        expect(afterWorld.turn - beforeWorld.turn).toBe(3);
+        const appended = extractAppendedLogLines(loadedNew["log.md"], returnedFiles["log.md"]);
+        expect(appended).toHaveLength(3);
+        expect(appended.every((line) => line.includes("空旬"))).toBe(true);
+      }
     } else if (action.type === "commit_no_advance") {
       // 本地直跑真实 api/org/authority_change.py:commit_no_advance
       const currentWorld = JSON.parse(loadedNew["world.json"]!.toString("utf8"));
@@ -237,6 +246,7 @@ describe("R1: 真实引擎（sim.py 与 authority_change.py）双轨长序列确
       type: "commit_no_advance",
       updateWorld: (w) => {
         w.auto.cfg.xun_per_tick = 3;
+        w.auto.cfg.skip_if_edict = 0;
       },
       logLine: "- R2 组织微调：配置每次调度推进三旬",
     });
@@ -244,7 +254,7 @@ describe("R1: 真实引擎（sim.py 与 authority_change.py）双轨长序列确
     // ── 步骤 4: 派单 tick 一次推三旬 ──
     await runDualEngineStep(sOld!.id, sNew!.id, {
       type: "engine",
-      argv: ["tick", "--json"],
+      argv: ["tick", "--slot", "2026-01-01", "--json"],
       kind: "tick",
     });
 
@@ -372,6 +382,7 @@ with open(${JSON.stringify(worldPath)}, 'w') as f:
       type: "commit_no_advance",
       updateWorld: (w) => {
         w.auto.cfg.xun_per_tick = 3;
+        w.auto.cfg.skip_if_edict = 0;
       },
       logLine: "- R2 ABM 组织微调",
     });
@@ -379,7 +390,7 @@ with open(${JSON.stringify(worldPath)}, 'w') as f:
     // ── 步骤 3: 派单 tick 一次推三旬 ──
     await runDualEngineStep(sOld!.id, sNew!.id, {
       type: "engine",
-      argv: ["tick", "--json"],
+      argv: ["tick", "--slot", "2026-01-01", "--json"],
       kind: "tick",
     });
 
