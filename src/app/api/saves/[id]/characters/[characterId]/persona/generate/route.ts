@@ -1,9 +1,10 @@
 import { z } from "zod";
 
-import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
 import {
+  PersonaGenerateModelError,
+  PersonaGenerateNotConfiguredError,
   PersonaGenerateOutputError,
   PersonaGenerateValidationError,
   generatePersonaDraft,
@@ -69,8 +70,16 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     return ok({ persona: draft.persona, conduct: draft.conduct, replayed });
   } catch (error) {
     if (error instanceof PersonaGenerateValidationError) return fail(2, error.message, 400);
-    if (error instanceof PersonaGenerateOutputError) return fail(4, error.message, 200);
-    if (error instanceof ModelUnavailableError) return fail(4, error.message, 200);
+    // 稳定安全提示 + reason：只有未配置才引导设置页；不返回服务商响应/异常原文。
+    if (error instanceof PersonaGenerateNotConfiguredError) {
+      return fail(4, error.message, 200, { reason: error.reason });
+    }
+    if (error instanceof PersonaGenerateModelError) {
+      return fail(4, error.message, 200, { reason: error.reason });
+    }
+    if (error instanceof PersonaGenerateOutputError) {
+      return fail(4, error.message, 200, { reason: error.reason });
+    }
     if (error instanceof IdempotencyConflict) return fail(409, error.message, 409);
     if (error instanceof IdempotencyPending) return fail(3, error.message, 409);
     return failFromError(error, { code: 1, area });

@@ -213,15 +213,17 @@ export function PersonaEditor({ saveId, characterId }: Props) {
       const body = (await response.json()) as {
         ok: boolean;
         code?: number;
-        data?: { persona: string; conduct: string; replayed?: boolean };
+        data?: { persona: string; conduct: string; replayed?: boolean; reason?: string };
         error?: string;
       };
       // 后发先至保护：只有本请求仍是最新一次生成时才允许改 UI。
       if (seq !== generateSeq.current || controller.signal.aborted) return;
       if (!response.ok || !body.ok || !body.data) {
-        const detail = body.error ?? `生成失败（HTTP ${response.status}）`;
+        // 服务端只回稳定安全提示 + reason；这里不拼任何服务商原文。
+        // 只有「未配置」引导去设置页，其它失败保留输入、给重试。
+        const detail = body.error ?? "生成失败，请稍后重试";
         setGenerateError(detail);
-        setNeedModelConfig(body.code === 4);
+        setNeedModelConfig(body.data?.reason === "not_configured");
         return;
       }
       setDraft({ persona: body.data.persona, conduct: body.data.conduct });
@@ -394,7 +396,7 @@ export function PersonaEditor({ saveId, characterId }: Props) {
                   取消
                 </button>
               ) : null}
-              {generateError && lastGenerate.current ? (
+              {generateError && lastGenerate.current && !needModelConfig ? (
                 <button
                   type="button"
                   onClick={() => void generateDraft(true)}

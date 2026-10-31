@@ -8,6 +8,8 @@ const state = vi.hoisted(() => ({
   db: null as unknown,
   userId: "",
   runTask: vi.fn(),
+  hasRoute: vi.fn(),
+  fetchEngineMeta: vi.fn(),
 }));
 
 vi.mock("@/db", () => ({ getDb: () => state.db }));
@@ -15,12 +17,14 @@ vi.mock("@/lib/api", async (original) => ({
   ...(await original<typeof import("@/lib/api")>()),
   apiUser: async () => ({ user: { id: state.userId } }),
 }));
-vi.mock("@/ai/runTask", () => ({ runTask: state.runTask, hasRoute: vi.fn(async () => true) }));
+vi.mock("@/ai/runTask", () => ({ runTask: state.runTask, hasRoute: state.hasRoute }));
+vi.mock("@/ai/meta", () => ({ fetchEngineMeta: state.fetchEngineMeta }));
 
 import { POST } from "@/app/api/saves/[id]/characters/[characterId]/persona/generate/route";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import * as schema from "@/db/schema";
 import { appUser, conversation, message, npcCard, save, saveFile } from "@/db/schema";
+import { resolvePersonaTarget } from "@/lib/chat/persona-store";
 import { parsePersonaDraftOutput } from "@/lib/chat/persona-generate";
 import { PERSONA_LIMITS } from "@/lib/chat/persona-fields";
 import { PERSONA_GENERATE_SYS, buildPersonaGeneratePrompt } from "@/prompts/persona-generate";
@@ -91,6 +95,16 @@ afterAll(async () => {
 beforeEach(async () => {
   state.userId = userA;
   state.runTask.mockReset();
+  state.hasRoute.mockReset();
+  state.hasRoute.mockResolvedValue(true);
+  state.fetchEngineMeta.mockReset();
+  state.fetchEngineMeta.mockResolvedValue({
+    rosterDefaults: [
+      { name: "顾惜珠", post: "户部", fac: "neige", org: "朝廷", fen: "钱粮" },
+      { name: "秦惊鸿", post: "兵部", fac: "neige", org: "朝廷", fen: "兵部" },
+    ],
+    roster: { 顾惜珠: "户部", 秦惊鸿: "兵部" },
+  });
   state.runTask.mockResolvedValue({
     text: JSON.stringify({ persona: "谨慎寡言，重情念旧。", conduct: "凡事请旨，遇不公则据理力争。" }),
     model: "fake-model",
@@ -252,13 +266,41 @@ describe("接口：合法生成与只产生草稿", () => {
     expect(Buffer.from(afterWorld!.content).equals(Buffer.from(beforeWorld!.content))).toBe(true);
   });
 
-  it("未配置模型：返回可重试错误，不伪造结果、不写角色卡", async () => {
-    state.runTask.mockRejectedValueOnce(new ModelUnavailableError("未配置「角色对话」模型"));
+  it("未配置模型：稳定提示 + 只引导设置页，不调用 runTask、不伪造结果", async () => {
+    state.hasRoute.mockResolvedValueOnce(false);
     const body = await callPost(saveA, { brief: "外柔内刚" }, { key: "d6-nomodel" });
     expect(body.ok).toBe(false);
     expect(body.code).toBe(4);
-    expect(body.error).toContain("未配置");
+    expect(body.error).toBe("请先配置「角色对话」模型");
+    expect((body as GenerateResponse & { data?: { reason?: string } }).data?.reason).toBe("not_configured");
+    expect(state.runTask).toHaveBeenCalledTimes(0);
     expect(await mainDb.select().from(npcCard)).toHaveLength(1);
+  });
+
+  it("服务商错误带敏感占位：只返回稳定提示，不透传响应正文/异常，可重试", async () => {
+    state.runTask.mockRejectedValueOnce(
+      new ModelUnavailableError('HTTP 500：{"error":"provider-body sk-live-SECRET endpooint https://secret.example"}'),
+    );
+    const body = await callPost(saveA, { brief: "外柔内刚" }, { key: "d6-leak" });
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe(4);
+    expect(body.error).toBe("模型调用失败，请稍后重试");
+    expect(JSON.stringify(body)).not.toContain("sk-live-SECRET");
+    expect(JSON.stringify(body)).not.toContain("secret.example");
+    expect(JSON.stringify(body)).not.toContain("HTTP 500");
+    expect((body as GenerateResponse & { data?: { reason?: string } }).data?.reason).toBe("model_failed");
+    // 失败清理后同键重试可再调模型（输入保留由前端负责，服务端不写卡）。
+    state.runTask.mockResolvedValueOnce({
+      text: '{"persona":"p","conduct":"c"}',
+      model: "fake",
+      inputTokens: 1,
+      outputTokens: 1,
+      ms: 1,
+      fallback: false,
+      providerName: "fake",
+    });
+    const retried = await callPost(saveA, { brief: "外柔内刚" }, { key: "d6-leak" });
+    expect(retried.ok).toBe(true);
   });
 
   it("模型返回非法 JSON/多余字段/超长：返回可重试错误，不回填半份结果", async () => {
@@ -279,6 +321,8 @@ describe("接口：合法生成与只产生草稿", () => {
       const body = await callPost(saveA, { brief: "外柔内刚" }, { key: `d6-bad-${text.length}` });
       expect(body.ok).toBe(false);
       expect(body.code).toBe(4);
+      expect((body as GenerateResponse & { data?: { reason?: string } }).data?.reason).toBe("invalid_output");
+      expect(body.error).not.toContain(text.slice(0, 10));
     }
     expect(await mainDb.select().from(npcCard)).toHaveLength(1);
   });
@@ -340,5 +384,75 @@ describe("幂等：同键回放、改载荷 409、并发只一次", () => {
       expect(body.data!.replayed).toBe(false);
     }
     expect(state.runTask).toHaveBeenCalledTimes(3);
+  });
+});
+
+
+/**
+ * R1：旧档（无 org_ext、无 roster）必须用引擎权威默认名册校验人物，
+ * 不能接受任意非空姓名。使用真实“旧档 world 字节 + 真实路由 + 真实解析器”，
+ * 只把引擎元数据的取法 mock 成固定默认名册（不在测试里另维护生产名单）。
+ */
+async function makeLegacySave(userId: string, name: string): Promise<string> {
+  const [row] = await mainDb.insert(save).values({ userId, name, rulesVersion: "test" }).returning();
+  const world = Buffer.from(JSON.stringify({ turn: 3, date: "嘉靖元年三月中旬" }), "utf8");
+  await mainDb.insert(saveFile).values({
+    saveId: row!.id,
+    path: "world.json",
+    content: world,
+    size: world.byteLength,
+    sha256: "legacy-world-sha",
+  });
+  return row!.id;
+}
+
+describe("R1：旧档（无 org_ext/roster）按权威默认名册校验人物", () => {
+  it("真实默认名册人物可生成；不存在人物 404 且模型调用为 0", async () => {
+    const legacySave = await makeLegacySave(userA, "真实旧档");
+    state.runTask.mockClear();
+
+    const ok = await callPost(legacySave, { brief: "外柔内刚" }, { key: "legacy-real" });
+    expect(ok.ok).toBe(true);
+    expect(state.runTask).toHaveBeenCalledTimes(1);
+    expect((state.runTask.mock.calls[0]![0] as { user: string }).user).toContain("顾惜珠");
+
+    state.runTask.mockClear();
+    const missing = await callPost(
+      legacySave,
+      { brief: "外柔内刚" },
+      { characterId: "不存在的人物", key: "legacy-missing", status: 404 },
+    );
+    expect(missing.ok).toBe(false);
+    expect(state.runTask).toHaveBeenCalledTimes(0);
+  });
+
+  it("默认名册之外、但非空的姓名同样 404（不能靠任意姓名发起模型调用）", async () => {
+    const legacySave = await makeLegacySave(userA, "名册外旧档");
+    state.fetchEngineMeta.mockResolvedValueOnce({
+      rosterDefaults: [{ name: "顾惜珠", post: "户部", fac: "neige", org: "朝廷", fen: "钱粮" }],
+      roster: { 顾惜珠: "户部" },
+    });
+    state.runTask.mockClear();
+    await callPost(legacySave, { brief: "外柔内刚" }, { characterId: "秦惊鸿", key: "legacy-outside", status: 404 });
+    expect(state.runTask).toHaveBeenCalledTimes(0);
+  });
+
+  it("跨用户旧档 404 且模型调用为 0", async () => {
+    const legacySave = await makeLegacySave(userA, "跨用户旧档");
+    state.userId = userB;
+    state.runTask.mockClear();
+    await callPost(legacySave, { brief: "外柔内刚" }, { key: "legacy-cross", status: 404 });
+    expect(state.runTask).toHaveBeenCalledTimes(0);
+    state.userId = userA;
+  });
+
+  it("共享解析器对旧档只返回权威名册中的人物，不存在返回 null", async () => {
+    const legacySave = await makeLegacySave(userA, "解析器旧档");
+    expect(await resolvePersonaTarget(legacySave, userA, "顾惜珠", mainDb)).toEqual({
+      name: "顾惜珠",
+      stableId: null,
+    });
+    expect(await resolvePersonaTarget(legacySave, userA, "不存在的人物", mainDb)).toBeNull();
+    expect(await resolvePersonaTarget(legacySave, userB, "顾惜珠", mainDb)).toBeNull();
   });
 });

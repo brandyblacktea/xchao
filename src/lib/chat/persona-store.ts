@@ -16,6 +16,7 @@
 
 import { and, eq, isNull, sql } from "drizzle-orm";
 
+import { fetchEngineMeta } from "@/ai/meta";
 import { getDb, type Db } from "@/db";
 import { npcCard, save, saveFile } from "@/db/schema";
 import { readOrgExt } from "@/lib/org/schema";
@@ -173,8 +174,20 @@ export async function resolvePersonaTarget(
     return hit ? { name: raw, stableId: null } : null;
   }
 
-  // 旧档没有 roster（新局默认世界）：姓名由引擎默认名册提供，这里不擅自猜身份。
-  return { name: raw, stableId: null };
+  // 旧档没有 roster（新局默认世界）：姓名的权威来源是引擎默认名册
+  // （`sim.roster_map` 缺字段时的 `sim.ROSTER`），不能凭空维护一份名单，
+  // 也不能接受任意非空姓名——否则不存在的人物也能发起模型调用。
+  // 元数据由引擎吐一次并在进程内缓存；取不到时 fail closed（404）。
+  let defaultNames: string[] = [];
+  try {
+    const meta = await fetchEngineMeta();
+    defaultNames = meta.rosterDefaults?.length
+      ? meta.rosterDefaults.map((row) => row.name)
+      : Object.keys(meta.roster);
+  } catch {
+    return null;
+  }
+  return defaultNames.includes(raw) ? { name: raw, stableId: null } : null;
 }
 
 /** 读取当前生效的人设（本存档卡优先，其次全局卡）。 */
