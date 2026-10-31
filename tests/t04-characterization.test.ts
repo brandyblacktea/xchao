@@ -640,7 +640,7 @@ describe("2. 同键异载荷（Same-key different-payload）", () => {
     expect((await conflict.json()).ok).toBe(false);
   });
 
-  it("[现状缺陷表征 D-02] POST /edicts 当前未绑定 saveId 作用域与载荷指纹：同键异载荷或跨存档同键会静默回放第一次结果", async () => {
+  it("[已修复 D-02] POST /edicts 接入 saveId 作用域与载荷指纹：同键异载荷报 409，跨存档同原始键独立执行互不串档", async () => {
     const saveA = await createSaveFixture();
     const saveB = await createSaveFixture();
     const sharedKey = crypto.randomUUID();
@@ -658,7 +658,7 @@ describe("2. 同键异载荷（Same-key different-payload）", () => {
     expect(bA.ok).toBe(true);
     expect(bA.data.replayed).toBe(false);
 
-    // 同一存档同键但把金额改为 50 万两：现状因未传 fingerprint 静默返回 replayed=true 而非 409
+    // 同一存档同键但把金额改为 50 万两：返回 409 IdempotencyConflict
     const rDiffPayload = await postEdicts(
       jsonRequest(
         `http://local/api/saves/${saveA.id}/edicts`,
@@ -667,11 +667,11 @@ describe("2. 同键异载荷（Same-key different-payload）", () => {
       ),
       idParams(saveA.id),
     );
+    expect(rDiffPayload.status).toBe(409);
     const bDiffPayload = (await rDiffPayload.json()) as Record<string, any>;
-    expect(rDiffPayload.status).toBe(200);
-    expect(bDiffPayload.data.replayed).toBe(true);
+    expect(bDiffPayload.ok).toBe(false);
 
-    // 跨存档 saveB 使用同一个 sharedKey：现状因未调 scopedIdempotencyKey 会直接回放 saveA 的结果，saveB 实际版本仍为 1
+    // 跨存档 saveB 使用同一个 sharedKey：按 scopedIdempotencyKey 隔离，独立执行，版本推进为 2
     const rCrossSave = await postEdicts(
       jsonRequest(
         `http://local/api/saves/${saveB.id}/edicts`,
@@ -681,13 +681,10 @@ describe("2. 同键异载荷（Same-key different-payload）", () => {
       idParams(saveB.id),
     );
     const bCrossSave = (await rCrossSave.json()) as Record<string, any>;
-    expect(bCrossSave.data.replayed).toBe(true);
-    expect(await versionOf(saveB.id), "saveB 实际并未执行，却收到了 saveA 的回放").toBe(1);
+    expect(bCrossSave.ok).toBe(true);
+    expect(bCrossSave.data.replayed).toBe(false);
+    expect(await versionOf(saveB.id)).toBe(2);
   }, 60_000);
-
-  it.todo(
-    "[TODO T04-Slice1 D-02] POST /edicts 接入 scopedIdempotencyKey('edicts', userId, saveId, key) 与 payloadFingerprint 后：同键异载荷应返回 409 IdempotencyConflict，跨存档同原始键应独立执行互不串档",
-  );
 });
 
 // ============================================================================
@@ -893,7 +890,7 @@ describe("4. 撤销后重试（Retry after undo）与快照联动", () => {
     expect(replayApplyAfter.data.voidedReasonKind).toBe("ledger");
   }, 90_000);
 
-  it("[现状缺陷表征 D-03 & D-08] POST /edicts 成功后被 undo 撤回：台账已标 voided，但 edicts 原键重放尚未调 replayVerdict（仍回 persisted=true），且 event_log.voided 仍为 false", async () => {
+  it("[已修复 D-03] POST /edicts 返回值携带 ledgerVersion 与 receipt 并接入 replayVerdict：被 undo 撤回后原键重放返回 voided=true", async () => {
     const f = await createSaveFixture();
     const edictKey = crypto.randomUUID();
     const payload = {
@@ -922,7 +919,7 @@ describe("4. 撤销后重试（Retry after undo）与快照联动", () => {
     // 台账里 versionAfter=2 已被 markRestoredFrom 标为 voided=true
     expect((await readAction(db, f.id, 2))?.voided).toBe(true);
 
-    // 但现状下：用 edictKey 重放时，edicts/route.ts 未调 replayVerdict，仍原样返回 persisted=true 且无 voided 字段
+    // 用 edictKey 重放时，接入 replayVerdict，返回 replayed=true, voided=true
     const replayRes = await postEdicts(
       jsonRequest(`http://local/api/saves/${f.id}/edicts`, payload, edictKey),
       idParams(f.id),
@@ -930,17 +927,13 @@ describe("4. 撤销后重试（Retry after undo）与快照联动", () => {
     const replayBody = (await replayRes.json()) as Record<string, any>;
     expect(replayBody.ok).toBe(true);
     expect(replayBody.data.replayed).toBe(true);
-    expect(replayBody.data.persisted).toBe(true);
-    expect(replayBody.data.voided).toBeUndefined();
+    expect(replayBody.data.voided).toBe(true);
+    expect(replayBody.data.voidedReasonKind).toBe("ledger");
 
-    // 且现状下 event_log 表中该行 voided 仍为 false（D-08）
+    // 切片二 D-08: event_log 表中该行 voided 仍为 false
     const [logRow] = await db.select().from(eventLog).where(eq(eventLog.saveId, f.id));
     expect(logRow!.voided).toBe(false);
   }, 60_000);
-
-  it.todo(
-    "[TODO T04-Slice1 D-03] POST /edicts 返回值携带 ledgerVersion 与 receipt 并接入 replayVerdict：被 undo 撤回后原键重放应返回 voided=true",
-  );
 
   it.todo(
     "[TODO T04-Slice2 D-08] POST /undo 在 markRestoredFrom 同事务内将对应被撤动作的 event_log 行标记为 voided=true",
@@ -1119,7 +1112,7 @@ describe("5. 失败不写半份（Failure leaves no partial writes）与边界�
     ).toBe(true);
   });
 
-  it("[现状缺陷表征 D-01] 非事务 withIdempotency 在内部函数抛错后残留 pending:true，导致 120s 内重试抛 IdempotencyPending", async () => {
+  it("[已修复 D-01] 非事务 withIdempotency 在内部函数抛错后清理 pending，重试不会残留 IdempotencyPending", async () => {
     const key = crypto.randomUUID();
     await expect(
       withIdempotency(
@@ -1132,22 +1125,17 @@ describe("5. 失败不写半份（Failure leaves no partial writes）与边界�
       ),
     ).rejects.toThrow("模拟业务异常中断");
 
-    // 现状下：idempotency 表残留 { pending: true }，同键立即重试会抛 IdempotencyPending
+    // 修复后：idempotency 表清理了本次插入的 pending 行，同键立即重试成功
     const [leftover] = await db.select().from(idempotency).where(eq(idempotency.key, key));
-    expect(leftover?.response).toEqual({ pending: true });
+    expect(leftover).toBeUndefined();
 
-    await expect(
-      withIdempotency(key, ownerId, async () => "retry-ok", db),
-    ).rejects.toBeInstanceOf(IdempotencyPending);
+    const retryRes = await withIdempotency(key, ownerId, async () => "retry-ok", db);
+    expect(retryRes).toEqual({ replayed: false, value: "retry-ok" });
   });
 
-  it.todo(
-    "[TODO T04-Slice1 D-01] 将各写入口统一收敛至事务内 withIdempotencyTx（或抛错时清理本次插入的 pending 行），确保异常回滚后不留僵尸 pending",
-  );
-
-  it("[现状缺陷表征 D-04] POST /edicts 当前仅过滤 --world，未用白名单拦截非下旨子命令或客户端自传 --seed", async () => {
+  it("[已修复 D-04] POST /edicts 启用 argv 白名单：拒绝非下旨子命令或客户端自传 --seed/--world/--force/--json", async () => {
     const f = await createSaveFixture();
-    // 客户端在 edicts 直接传 status 子命令或带 --seed 的 act 命令，现状均被 resolveArgv 放行
+    // 客户端在 edicts 传带 --seed 的 act 命令，被白名单拦截返回 400
     const res = await postEdicts(
       jsonRequest(
         `http://local/api/saves/${f.id}/edicts`,
@@ -1159,15 +1147,11 @@ describe("5. 失败不写半份（Failure leaves no partial writes）与边界�
       idParams(f.id),
     );
     const body = (await res.json()) as Record<string, any>;
-    expect(res.status).toBe(200);
-    expect(body.ok).toBe(true);
+    expect(res.status).toBe(400);
+    expect(body.ok).toBe(false);
   }, 60_000);
 
-  it.todo(
-    "[TODO T04-Slice3 D-04] POST /edicts 启用 argv 白名单与结构化编译器：拒绝 init/undo/tick/event 等非下旨子命令，拒绝客户端自传 --seed/--force，已启用 org_ext 时拒绝裸跑 roster replace",
-  );
-
-  it("[现状缺陷表征 D-07] POST /organization/resolve 已校验归属（跨用户 404），但 GET /organization/resolve 当前未校验 userId", async () => {
+  it("[已修复 D-07] GET /organization/resolve 校验 userId 归属，跨用户访问返回 404", async () => {
     const ownerSave = await createSaveFixture({ userId: ownerId });
 
     // 切换到另一位用户 otherUserId
@@ -1180,15 +1164,11 @@ describe("5. 失败不写半份（Failure leaves no partial writes）与边界�
     );
     expect(postRes.status).toBe(404);
 
-    // 但 GET 当前直接调 loadDir(getDb(), id) 未验归属，返回了 200
+    // GET 补齐了 getSave(auth.user.id, id) 校验，跨用户访问返回 404
     const getRes = await getOrgResolve(
       new Request(`http://local/api/saves/${ownerSave.id}/organization/resolve`),
       idParams(ownerSave.id),
     );
-    expect(getRes.status).toBe(200);
+    expect(getRes.status).toBe(404);
   });
-
-  it.todo(
-    "[TODO T04-Slice2 D-07] GET /api/saves/:id/organization/resolve 补齐 getSave(auth.user.id, id) 归属校验，跨用户访问一律返回 404",
-  );
 });

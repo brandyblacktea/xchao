@@ -325,7 +325,9 @@ describe("T03 切片 2b · 版本只读门禁 (READ_ONLY_VERSION_GATE)", () => {
           "content-type": "application/json",
           "idempotency-key": "test-key-edict-gate",
         },
-        body: JSON.stringify({ argv: ["act", "免赋", "浙江"] }),
+        body: JSON.stringify({
+          argv: ["act", "--type", "赈灾", "--target", "浙江", "--amount", "10", "--actor", "温若兰"],
+        }),
       });
 
       const res = await edictsRoute(req, { params: Promise.resolve({ id: saveId }) });
@@ -493,7 +495,9 @@ describe("T03 切片 2b · 版本只读门禁 (READ_ONLY_VERSION_GATE)", () => {
           "content-type": "application/json",
           "idempotency-key": "legacy-edict-key-1",
         },
-        body: JSON.stringify({ argv: ["act", "免赋", "直隶"] }),
+        body: JSON.stringify({
+          argv: ["act", "--type", "赈灾", "--target", "直隶", "--amount", "10", "--actor", "温若兰"],
+        }),
       });
 
       const res = await edictsRoute(req, { params: Promise.resolve({ id: saveId }) });
