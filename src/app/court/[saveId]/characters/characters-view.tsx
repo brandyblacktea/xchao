@@ -22,6 +22,7 @@ import type { MeetingData, MeetingOption } from "./meeting-types";
 import { ROLE_GROUPS, isRoleGroup, roleGroup, type RoleGroup } from "@/lib/org/groups";
 import { ClickablePortrait, usePortraitLibrary } from "./portrait-view";
 import { PortraitManager } from "./portrait-manager";
+import { PersonaEditor } from "./persona-editor";
 
 /** 组织浏览、单聊与会议；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
 export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgView; initialGroup?: string; saveId: string }) {
@@ -295,7 +296,7 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
           <MeetingPanel key={meetingId} saveId={saveId} meetingId={meetingId}
             onChanged={() => void refreshMeetings()} />
         ) : member ? <>
-          <MemberCard saveId={saveId} member={member} allPosts={allPosts} portraitVersion={portraitVersion}
+          <MemberCard key={member.characterId ?? member.name} saveId={saveId} member={member} allPosts={allPosts} portraitVersion={portraitVersion}
             onPortraitChanged={() => setPortraitVersion((v) => v + 1)}
             onOpenChat={() => setChatTarget({ name: member.name, characterId: member.characterId, post: member.post })}
             authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} />
@@ -406,6 +407,7 @@ function MemberCard({
   void onPortraitChanged;
   /** 手机上立绘是否收起（桌面恒显示，收起按钮只在窄屏出现） */
   const [portraitCollapsed, setPortraitCollapsed] = useState(false);
+  const [editingPersona, setEditingPersona] = useState(false);
   return <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)] lg:items-start">
     {/* 立绘栏：点击即打开悬浮私聊窗口（无立绘时占位块仍可点） */}
     <div className={`relative min-w-0 ${portraitCollapsed ? "hidden lg:block" : "block"}`}>
@@ -445,6 +447,14 @@ function MemberCard({
           召见（对话）
         </button>
       </div>
+      <button type="button" aria-expanded={editingPersona}
+        onClick={() => setEditingPersona((open) => !open)}
+        className="mt-3 border border-[var(--color-gold)]/40 px-3 py-1.5 text-sm hover:border-[var(--color-gold)]">
+        {editingPersona ? "收起人设编辑" : "编辑人设"}
+      </button>
+      {editingPersona && <div className="mt-3">
+        <PersonaEditor saveId={saveId} characterId={member.characterId ?? member.name} />
+      </div>}
       <p className="mt-1 text-sm text-[var(--color-ink-soft)]">
         {member.fac ? `派系：${Object.hasOwn(FAC_CN, member.fac) ? FAC_CN[member.fac] : member.fac} · ` : ""}{roleGroup({ name: member.department, parent: member.org }) === "其他" ? member.org : roleGroup({ name: member.department, parent: member.org })} · {member.post}
         {member.gone && <span className="ml-2 text-[var(--color-cinnabar)]">已去职</span>}

@@ -73,13 +73,15 @@ export function PersonaEditor({ saveId, characterId }: Props) {
       try {
         const response = await fetch(url, { cache: "no-store", signal });
         const body = (await response.json()) as { ok: boolean; data?: PersonaPayload; error?: string };
+        if (signal?.aborted) return;
         if (!body.ok || !body.data) throw new Error(body.error ?? "读取人设失败");
         applyPayload(body.data);
       } catch (err) {
         if (signal?.aborted) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        // 已取消的旧读取不能提前解锁表单，否则迟到的读取会覆盖保存后的显示。
+        if (!signal?.aborted) setLoading(false);
       }
     },
     [url, applyPayload],
