@@ -245,6 +245,8 @@ export const npcCard = pgTable(
     saveId: uuid("save_id").references(() => save.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     persona: text("persona"),
+    /** 行事风格（对话风格与建议倾向；不影响任何数值） */
+    conduct: text("conduct"),
     voice: text("voice"),
     selfRef: text("self_ref"),
     examples: jsonb("examples").notNull().default(sql`'[]'::jsonb`),

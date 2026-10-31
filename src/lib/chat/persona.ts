@@ -25,6 +25,7 @@ export async function loadNpcPersona(db: Db, saveId: string, name: string): Prom
   return {
     name,
     persona: card?.persona ?? null,
+    conduct: card?.conduct ?? null,
     voice: card?.voice ?? null,
     selfRef: card?.selfRef ?? null,
     examples: parseExamples(card?.examples),
