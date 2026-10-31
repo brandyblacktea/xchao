@@ -6,8 +6,10 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKe
 import { chatDraftStorageKey, restoreChatDraft, updateChatEntry } from "@/lib/chat/core";
 import { useShowInnerVoice } from "@/lib/chat/use-show-inner-voice";
 import { composerFixedStyle } from "@/lib/ui/mobile-composer";
+import { chatEscapeTarget } from "@/lib/ui/chat-overlay-escape";
 import { useMobileComposer } from "@/lib/ui/use-mobile-composer";
 
+import { ChatWardrobe } from "./chat-wardrobe";
 import { PortraitImage, usePortraitLibrary } from "./portrait-view";
 import { StageTextBody } from "./stage-text";
 
@@ -205,7 +207,7 @@ export function ChatDialog({
           aria-modal="true"
           aria-label={`与${name}对话`}
           onKeyDown={trapFocus}
-          className="flex h-dvh w-full flex-col overflow-hidden border border-[var(--color-gold)]/40 bg-[var(--color-paper)] text-[var(--color-ink)] shadow-2xl lg:m-auto lg:h-[calc(100dvh-4rem)] lg:max-w-6xl lg:rounded-xl"
+          className="relative flex h-dvh w-full flex-col overflow-hidden border border-[var(--color-gold)]/40 bg-[var(--color-paper)] text-[var(--color-ink)] shadow-2xl lg:m-auto lg:h-[calc(100dvh-4rem)] lg:max-w-6xl lg:rounded-xl"
         >
           <ChatPanel saveId={saveId} characterId={characterId} name={name} post={post} onClose={onClose} />
         </div>
@@ -238,8 +240,10 @@ function ChatPanel({
   const [portraitCollapsed, setPortraitCollapsed] = useState(false);
   /** 立绘放大层：叠加在对话窗之上，Esc 先关它、再关对话窗。 */
   const [zoomOpen, setZoomOpen] = useState(false);
+  const [wardrobeOpen, setWardrobeOpen] = useState(false);
   const portraitButtonRef = useRef<HTMLButtonElement | null>(null);
   const zoomCloseRef = useRef<HTMLButtonElement | null>(null);
+  const wardrobeButtonRef = useRef<HTMLButtonElement | null>(null);
   const noticeSeq = useRef(0);
   const loaded = useRef<Set<string>>(new Set());
   const composing = useRef(false);
@@ -255,7 +259,7 @@ function ChatPanel({
   const [composerFocused, setComposerFocused] = useState(false);
   const composerLayout = useMobileComposer(composerFocused);
   const fixedStyle = composerFixedStyle(composerLayout);
-  const { current: portrait } = usePortraitLibrary(saveId, characterId ?? name);
+  const { current: portrait, all: portraits, reload: reloadPortraits } = usePortraitLibrary(saveId, characterId ?? name);
 
   const update = useCallback((target: string, fn: (current: Entry) => Entry) => {
     setEntries((prev) => updateChatEntry(prev, target, (current) => fn(current ?? blankEntry())));
@@ -339,24 +343,37 @@ function ChatPanel({
     }
   });
 
-  // 放大层打开时焦点进入「关闭」；Esc 在 window 捕获阶段先关放大层，阻止对话窗的 Esc 关闭。
+  // 放大层/换装面板打开时，Esc 在 window 捕获阶段先按顺序关闭它们（放大层 → 换装面板），
+  // 阻止对话窗的 Esc 关闭；两者都关掉后，下一次 Esc 才轮到对话窗。
   useEffect(() => {
-    if (!zoomOpen) return;
-    zoomCloseRef.current?.focus();
+    if (!zoomOpen && !wardrobeOpen) return;
+    if (zoomOpen) zoomCloseRef.current?.focus();
     function onKeyDown(event: KeyboardEvent): void {
       if (event.key !== "Escape") return;
+      const target = chatEscapeTarget(zoomOpen, wardrobeOpen);
+      if (target === "dialog") return; // 两层都没开：交给 ChatDialog 关对话窗
       event.preventDefault();
       event.stopPropagation();
-      setZoomOpen(false);
-      portraitButtonRef.current?.focus();
+      if (target === "zoom") {
+        setZoomOpen(false);
+        portraitButtonRef.current?.focus();
+      } else {
+        setWardrobeOpen(false);
+        wardrobeButtonRef.current?.focus();
+      }
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [zoomOpen]);
+  }, [zoomOpen, wardrobeOpen]);
 
   function closeZoom(): void {
     setZoomOpen(false);
     portraitButtonRef.current?.focus();
+  }
+
+  function closeWardrobe(): void {
+    setWardrobeOpen(false);
+    wardrobeButtonRef.current?.focus();
   }
 
   // 打开窗口时焦点进入输入框（条文第 9 条）。输入框要等会话数据回来才挂载，
@@ -495,6 +512,11 @@ function ChatPanel({
               </Link>
             )
           ) : null}
+          <button type="button" ref={wardrobeButtonRef} onClick={() => setWardrobeOpen(true)}
+            data-testid="open-wardrobe"
+            className="border border-[var(--color-gold)]/50 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
+            换装
+          </button>
           <button type="button" onClick={onClose} aria-label="关闭对话"
             className="border border-[var(--color-gold)]/50 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
             关闭
@@ -508,7 +530,7 @@ function ChatPanel({
           className={`${portraitCollapsed ? "hidden" : "flex"} relative min-h-0 shrink-0 flex-col items-center justify-center border-b border-[var(--color-gold)]/20 px-2 py-2 lg:flex lg:w-auto lg:border-b-0 lg:border-r lg:px-3 lg:py-3`}
         >
           <div data-testid="chat-portrait"
-            className="flex h-[40dvh] w-full items-center justify-center bg-[var(--color-paper)] lg:h-full">
+            className="flex h-[40dvh] w-full items-center justify-center bg-[var(--color-paper)] lg:h-full lg:max-w-[calc(40vw-1.6rem)]">
             <button
               type="button"
               ref={portraitButtonRef}
@@ -518,7 +540,8 @@ function ChatPanel({
               data-testid="chat-portrait-button"
               className="flex h-full items-center justify-center focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-gold)] disabled:cursor-default"
             >
-              <PortraitImage saveId={saveId} portrait={portrait} name={characterName} crop="full" fit="contain" heightDriven />
+              <PortraitImage saveId={saveId} portrait={portrait} name={characterName} crop="full" fit="contain" heightDriven
+                className="chat-portrait-capped" />
             </button>
           </div>
           <button type="button" onClick={() => setPortraitCollapsed(true)}
@@ -664,6 +687,17 @@ function ChatPanel({
           </div>
         </div>
       </div>
+      {wardrobeOpen && (
+        <ChatWardrobe
+          saveId={saveId}
+          characterKey={key}
+          name={characterName}
+          all={portraits}
+          currentId={portrait?.id ?? null}
+          onChanged={reloadPortraits}
+          onClose={closeWardrobe}
+        />
+      )}
       {zoomOpen && portrait && (
         <div
           role="dialog"
