@@ -235,6 +235,10 @@ function ChatPanel({
   /** 「显示心声」偏好（默认开启；与会议面板共用同一设置）。 */
   const showInnerVoice = useShowInnerVoice();
   const [portraitCollapsed, setPortraitCollapsed] = useState(false);
+  /** 立绘放大层：叠加在对话窗之上，Esc 先关它、再关对话窗。 */
+  const [zoomOpen, setZoomOpen] = useState(false);
+  const portraitButtonRef = useRef<HTMLButtonElement | null>(null);
+  const zoomCloseRef = useRef<HTMLButtonElement | null>(null);
   const noticeSeq = useRef(0);
   const loaded = useRef<Set<string>>(new Set());
   const composing = useRef(false);
@@ -319,6 +323,26 @@ function ChatPanel({
       naturalHeight.current = chatBlockRef.current.offsetHeight;
     }
   });
+
+  // 放大层打开时焦点进入「关闭」；Esc 在 window 捕获阶段先关放大层，阻止对话窗的 Esc 关闭。
+  useEffect(() => {
+    if (!zoomOpen) return;
+    zoomCloseRef.current?.focus();
+    function onKeyDown(event: KeyboardEvent): void {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setZoomOpen(false);
+      portraitButtonRef.current?.focus();
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [zoomOpen]);
+
+  function closeZoom(): void {
+    setZoomOpen(false);
+    portraitButtonRef.current?.focus();
+  }
 
   // 打开窗口时焦点进入输入框（条文第 9 条）。输入框要等会话数据回来才挂载，
   // 所以用显式 focus 而不是依赖 autoFocus。
@@ -458,10 +482,21 @@ function ChatPanel({
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:items-stretch">
         {/* 立绘：桌面在左（2:3 撑满窗口高）；手机在上、可收起（条文第 7/9 条） */}
         <div
-          className={`${portraitCollapsed ? "hidden" : "flex"} relative min-h-0 shrink-0 flex-col items-center justify-center border-b border-[var(--color-gold)]/20 px-2 py-2 lg:flex lg:w-[min(20rem,34%)] lg:border-b-0 lg:border-r lg:px-3 lg:py-3`}
+          className={`${portraitCollapsed ? "hidden" : "flex"} relative min-h-0 shrink-0 flex-col items-center justify-center border-b border-[var(--color-gold)]/20 px-2 py-2 lg:flex lg:w-auto lg:border-b-0 lg:border-r lg:px-3 lg:py-3`}
         >
-          <div className="flex h-[28dvh] max-h-72 w-full items-center justify-center lg:h-full lg:max-h-none">
-            <PortraitImage saveId={saveId} portrait={portrait} name={characterName} crop="full" heightDriven />
+          <div data-testid="chat-portrait"
+            className="flex h-[40dvh] w-full items-center justify-center bg-[var(--color-paper)] lg:h-full">
+            <button
+              type="button"
+              ref={portraitButtonRef}
+              onClick={() => setZoomOpen(true)}
+              disabled={!portrait}
+              aria-label={`放大查看${characterName}的立绘`}
+              data-testid="chat-portrait-button"
+              className="flex h-full items-center justify-center focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-gold)] disabled:cursor-default"
+            >
+              <PortraitImage saveId={saveId} portrait={portrait} name={characterName} crop="full" fit="contain" heightDriven />
+            </button>
           </div>
           <button type="button" onClick={() => setPortraitCollapsed(true)}
             className="absolute right-2 top-2 border border-[var(--color-gold)]/40 bg-[var(--color-paper)] px-1.5 py-0.5 text-[10px] text-[var(--color-ink-soft)] lg:hidden">
@@ -488,7 +523,7 @@ function ChatPanel({
             )}
 
             <div ref={messagesRef} onScroll={handleMessagesScroll} data-testid="chat-messages"
-              className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
+              className="min-h-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto px-4 py-3">
               {entry.loading && <p className="text-sm text-[var(--color-ink-soft)]">正在读取会话…</p>}
               {entry.error && (
                 <p role="alert" className="border-l-2 border-[var(--color-cinnabar)] pl-2 text-sm text-[var(--color-cinnabar)]">
@@ -513,7 +548,7 @@ function ChatPanel({
                     if (message.role === "player") {
                       return (
                         <li key={message.id} className="flex justify-end">
-                          <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/15 px-3 py-2 text-sm leading-6">
+                          <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/15 px-3 py-2 text-sm leading-6 [overflow-wrap:anywhere]">
                             {message.body}
                           </p>
                         </li>
@@ -542,7 +577,7 @@ function ChatPanel({
                     }
                     return (
                       <li key={message.id} className="flex justify-start">
-                        <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-[var(--color-ink-soft)]/20 bg-[var(--color-paper-deep)] px-3 py-2 text-sm leading-6">
+                        <div className="max-w-[85%] min-w-0 rounded-2xl rounded-bl-sm border border-[var(--color-ink-soft)]/20 bg-[var(--color-paper-deep)] px-3 py-2 text-sm leading-6 [overflow-wrap:anywhere]">
                           <StageTextBody body={message.body} showInnerVoice={showInnerVoice} />
                         </div>
                       </li>
@@ -598,6 +633,35 @@ function ChatPanel({
           </div>
         </div>
       </div>
+      {zoomOpen && portrait && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="放大查看立绘"
+          data-testid="portrait-zoom"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-auto bg-black/75 p-4"
+          onClick={closeZoom}
+        >
+          <button
+            type="button"
+            ref={zoomCloseRef}
+            onClick={(event) => { event.stopPropagation(); closeZoom(); }}
+            className="absolute right-4 top-4 z-10 border border-[var(--color-gold)]/60 bg-[var(--color-paper)] px-3 py-1.5 text-sm text-[var(--color-ink)] hover:bg-[var(--color-gold)]/10"
+          >
+            关闭
+          </button>
+          <div className="max-h-full max-w-full" onClick={(event) => event.stopPropagation()}>
+            <PortraitImage
+              saveId={saveId}
+              portrait={portrait}
+              name={characterName}
+              crop="full"
+              fit="contain"
+              natural
+            />
+          </div>
+        </div>
+      )}
     </>
   );
 }

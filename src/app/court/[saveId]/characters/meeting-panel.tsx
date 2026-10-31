@@ -374,7 +374,7 @@ export function MeetingPanel({
       <section aria-label="会议发言" className="border border-[var(--color-gold)]/25 p-3">
         <h3 className="text-sm font-medium tracking-widest">发言（按轮次）</h3>
         {data.rounds.length === 0 && <p className="mt-2 text-sm text-[var(--color-ink-soft)]">尚未开始发言。</p>}
-        <div className="mt-2 space-y-4">
+        <div data-testid="meeting-messages" className="mt-2 min-w-0 space-y-4 overflow-x-hidden">
           {data.rounds.map((round) => (
             <RoundBlock key={round.id} round={round}
               messages={data.messages.filter((m) => m.roundNo === round.roundNo)}
@@ -480,11 +480,11 @@ function RoundBlock({
                 </button>
               </div>
             ) : (
-              <div className="mt-1 border-l-2 border-[var(--color-gold)]/35 pl-2 leading-6">
+              <div className="mt-1 min-w-0 border-l-2 border-[var(--color-gold)]/35 pl-2 leading-6 [overflow-wrap:anywhere]">
                 {message.role === "character" ? (
                   <StageTextBody body={message.body} showInnerVoice={showInnerVoice} />
                 ) : (
-                  <p className="whitespace-pre-wrap">{message.body}</p>
+                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{message.body}</p>
                 )}
               </div>
             )}

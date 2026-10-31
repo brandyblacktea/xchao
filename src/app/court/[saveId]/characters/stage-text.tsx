@@ -14,10 +14,10 @@ import { parseStageDirections } from "@/lib/chat/stage-directions";
 export function StageTextBody({ body, showInnerVoice }: { body: string; showInnerVoice: boolean }) {
   const segments = parseStageDirections(body);
   if (segments.length === 0) {
-    return <p className="whitespace-pre-wrap">{body}</p>;
+    return <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{body}</p>;
   }
   return (
-    <div className="space-y-1">
+    <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
       {segments.map((segment, index) => {
         if (segment.kind === "speech") {
           return (
@@ -27,7 +27,7 @@ export function StageTextBody({ body, showInnerVoice }: { body: string; showInne
         if (segment.kind === "action") {
           return (
             <p key={`${index}-action`} data-stage="action"
-              className="whitespace-pre-wrap text-xs leading-5 text-[var(--color-ink-soft)]">
+              className="whitespace-pre-wrap text-xs leading-5 text-[var(--color-ink-soft)] [overflow-wrap:anywhere]">
               （{segment.text}）
             </p>
           );
@@ -35,7 +35,7 @@ export function StageTextBody({ body, showInnerVoice }: { body: string; showInne
         if (!showInnerVoice) return null;
         return (
           <p key={`${index}-inner`} data-stage="inner"
-            className="whitespace-pre-wrap text-xs italic leading-5 text-[var(--color-gold)]">
+            className="whitespace-pre-wrap text-xs italic leading-5 text-[var(--color-gold)] [overflow-wrap:anywhere]">
             <span className="mr-1 not-italic" aria-hidden="true">心</span>
             〔{segment.text}〕
           </p>
