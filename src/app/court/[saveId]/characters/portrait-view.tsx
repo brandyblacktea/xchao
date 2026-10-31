@@ -142,6 +142,8 @@ export function PortraitImage({
   portrait,
   name,
   crop = "full",
+  fit = "cover",
+  natural = false,
   className = "",
   /**
    * 高度驱动：桌面并列布局里，立绘栏要**跟聊天面板一样高**。
@@ -154,6 +156,10 @@ export function PortraitImage({
   portrait: PortraitRow | null;
   name: string;
   crop?: "full" | "bust";
+  /** 图片在框内的适配方式：`contain` 完整显示不裁切（手机对话窗用）。 */
+  fit?: "cover" | "contain";
+  /** 放大查看用：不套 2:3 框，按原图比例、尽量大（不裁切）。 */
+  natural?: boolean;
   className?: string;
   heightDriven?: boolean;
 }) {
@@ -164,9 +170,10 @@ export function PortraitImage({
     setBroken(false);
   }, [currentId]);
 
-  const size = heightDriven ? "h-full w-auto max-w-full" : "w-full";
-  // 高度驱动时：`h-full` 定住高度，`aspectRatio` 决定宽度 → 既不拉伸也与聊天面板同高
-  const style = { aspectRatio: PORTRAIT_ASPECT_CSS };
+  // 高度驱动时：`h-full` 定住高度，`aspectRatio` 决定宽度 → 固定 2:3 框、既不拉伸也与聊天面板同高。
+  // 不写 `max-w-full`：否则桌面窄栏会把宽度压小、框不再是 2:3（2026-10-31 站主追加）。
+  const size = natural ? "h-auto w-auto max-h-[90dvh] max-w-[90vw]" : heightDriven ? "h-full w-auto" : "w-full";
+  const style = natural ? undefined : { aspectRatio: PORTRAIT_ASPECT_CSS };
 
   if (!portrait || broken) {
     return (
@@ -192,7 +199,7 @@ export function PortraitImage({
       height={portrait.height}
       style={style}
       onError={() => setBroken(true)}
-      className={`border border-[var(--color-gold)]/30 bg-[var(--color-paper)] object-cover ${size} ${crop === "bust" ? "object-top" : "object-center"} ${className}`}
+      className={`border border-[var(--color-gold)]/30 bg-[var(--color-paper)] ${fit === "contain" ? "object-contain" : "object-cover"} ${size} ${crop === "bust" ? "object-top" : "object-center"} ${className}`}
     />
   );
 }

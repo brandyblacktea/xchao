@@ -28,3 +28,21 @@ body {
   font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif;
   -webkit-font-smoothing: antialiased;
 }
+
+/*
+ * 手机（< lg 断点）下表单控件字号不小于 16px。
+ *
+ * 原因：iPhone Safari 聚焦字号小于 16px 的 input/select/textarea 时会自动放大页面，
+ * 收起键盘也不缩回，页面于是可以左右拖动（站主 2026-10-31 反馈）。
+ * 只在窄屏生效，桌面保持原有 text-sm/text-xs 字号；不禁止缩放，不伤害视力不好的玩家。
+ *
+ * 这一条故意不放进 Tailwind 的 utilities 层：未分层规则优先于 utilities，
+ * 一处全局规则即可压过各页面原来的 `text-sm`，不用逐个组件加 16px。
+ */
+@media (max-width: 1023.98px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
