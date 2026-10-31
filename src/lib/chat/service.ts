@@ -18,7 +18,6 @@ import {
 
 import {
   CHAT_HISTORY_LIMIT,
-  SUMMON_ROUND_LIMIT,
   characterConversationKey,
   normalizeChatText,
   roundState,
@@ -81,17 +80,6 @@ export class ChatNotFoundError extends ChatError {
   constructor(message = "找不到该人物或会话") {
     super(message, 1, 404);
     this.name = "ChatNotFoundError";
-  }
-}
-
-export class ChatRoundLimitError extends ChatError {
-  constructor() {
-    super(
-      `本次召见已满 ${SUMMON_ROUND_LIMIT} 轮，请先点「再次召见」再继续说话（同一会话，另起一段召见）`,
-      3,
-      409,
-    );
-    this.name = "ChatRoundLimitError";
   }
 }
 
@@ -500,7 +488,6 @@ export async function sendPlayerMessage(
         ),
       );
     const used = Number(countRow?.count ?? 0);
-    if (used >= SUMMON_ROUND_LIMIT) throw new ChatRoundLimitError();
 
     const [maxRow] = await tx
       .select({ maxSeq: sql<number>`coalesce(max(${message.seq}), 0)::int` })

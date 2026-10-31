@@ -2,10 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   CHAT_TEXT_MAX_LENGTH,
-  SUMMON_ROUND_LIMIT,
   characterConversationKey,
   chatDraftStorageKey,
-  isRoundLimitReached,
   nextRoundNo,
   normalizeChatText,
   roundState,
@@ -20,23 +18,18 @@ import {
  * SPEC §4.9 说它仍是待确认草案，本期不实现每日上限。
  */
 
-describe("每次召见 6 轮", () => {
-  it("前 6 轮可以发送，第 6 轮之后必须再次召见", () => {
-    expect(SUMMON_ROUND_LIMIT).toBe(6);
-    for (let used = 0; used < 6; used += 1) {
+describe("单聊轮数不限", () => {
+  it("达到或超过旧上限仍可发送，无需再次召见", () => {
+    for (const used of [0, 5, 6, 7, 1000]) {
       const state = roundState(1, used);
+      expect(state.used).toBe(used);
       expect(state.canSend).toBe(true);
       expect(state.mustSummonAgain).toBe(false);
-      expect(state.limit).toBe(6);
+      expect(state.limit).toBeNull();
     }
-    const reached = roundState(1, 6);
-    expect(reached.canSend).toBe(false);
-    expect(reached.mustSummonAgain).toBe(true);
-    expect(isRoundLimitReached(5)).toBe(false);
-    expect(isRoundLimitReached(6)).toBe(true);
   });
 
-  it("轮号从 1 开始，满 6 后仍然只给出下一轮号", () => {
+  it("轮号从 1 开始，超过旧上限继续递增", () => {
     expect(nextRoundNo(0)).toBe(1);
     expect(nextRoundNo(5)).toBe(6);
     expect(nextRoundNo(6)).toBe(7);
@@ -46,7 +39,7 @@ describe("每次召见 6 轮", () => {
     expect(roundState(3, 2)).toEqual({
       summonNo: 3,
       used: 2,
-      limit: 6,
+      limit: null,
       canSend: true,
       mustSummonAgain: false,
     });
