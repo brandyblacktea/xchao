@@ -1,0 +1,14 @@
+# 引擎项目的 Vercel 构建入口。
+#
+# 引擎项目在 Vercel 项目设置里选用 Python 框架预设后，api/ 下的 .py 不再逐个
+# 成为函数（官方文档见 PR）；但本项目的入口不在 Vercel 默认候选路径
+# （api/index.py、app.py 等），所以用官方支持的 tool.vercel.entrypoint 指过去。
+# 依赖仍与 requirements.txt 保持一致（numpy 2.3.3）。
+[project]
+name = "xchao-engine"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = ["numpy==2.3.3"]
+
+[tool.vercel]
+entrypoint = "api.engine.index:handler"

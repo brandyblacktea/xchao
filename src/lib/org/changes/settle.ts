@@ -2,8 +2,9 @@
  * 正式动作的目录级结算（F03）。
  *
  * 判定的数值后果、推进一旬、随机/必发事件、起居注、备份都必须由**引擎自己**做，
- * 否则就会出现第二套结算（与 `runInSave` 分叉）。所以这里把整份目录交给
- * `api/org/authority_change.py` 的 `settle`/`commit_no_advance`：
+ * 否则就会出现第二套结算（与 `runInSave` 分叉）。所以这里把整份目录通过
+ * `/api/engine` 的 `org_op` 交给 `api/org/authority_change.py` 的
+ * `settle`/`commit_no_advance`（该文件不再单独部署为函数，由 engine 宿主进程内分派）：
  *
  * - `settle`：在临时目录里用 `Store` 跑一次真实 `cmd_act`，返回整目录（含新 backup）；
  * - `commit_no_advance`：备份 → 写新 world → 追加起居注，但 turn 不变。
@@ -32,7 +33,7 @@ async function call(payload: Record<string, unknown>): Promise<SettlementResult>
   if (engineTransport() === "http") {
     const base = (process.env.ENGINE_BASE_URL ?? "").replace(/\/+$/, "");
     const token = process.env.ENGINE_TOKEN ?? "";
-    const res = await fetch(`${base}/api/org/authority_change`, {
+    const res = await fetch(`${base}/api/engine`, {
       method: "POST",
       headers: {
         "content-type": "application/json",

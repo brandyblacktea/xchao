@@ -1,5 +1,9 @@
 # 部署时排除的东西：日志、临时沙盒、本地库、以及只给本地对拍用的冻结副本。
 # 引擎源码（sim.py 等）必须留在部署根，W1 的 Python 函数要 import 它们。
+#
+# `.git/` 不能排除：引擎项目的 Ignored Build Step 用 `git diff` 判断这次是否改到
+# 引擎（改了才构建）；构建机若先删掉 .git，这条命令就会失败并退化成「每次都构建」。
+# 它不会进函数包：includeFiles 只列引擎文件与制品，且 Vercel 默认忽略 .git。
 pi_logs/
 pi_tasks/
 pi_usage.jsonl
@@ -11,7 +15,6 @@ backup/
 ref/
 _play/
 .workbuddy-ai/
-.git/
 node_modules/
 .next/
 coverage/
