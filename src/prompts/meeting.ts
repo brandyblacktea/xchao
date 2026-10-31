@@ -1,3 +1,5 @@
+import { speechOnly } from "@/lib/chat/stage-directions";
+
 import {
   formatNpcPower,
   type NpcChatPersona,
@@ -96,7 +98,14 @@ export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
     "3. 建议、分歧、待办都只是意见；不得写成已拨款、已任免、已调兵、已结案或已推进一旬。",
     "4. 不得引入上下文没有的新数字、日期、钱粮、兵力或进度；确需引用时只照抄原文。",
     "5. 内容雅正，可含蓄暧昧，不得露骨；只用游戏内时日。",
-    "6. 只输出这一次发言的台词，不输出 JSON、纪要、系统说明或括号旁白。",
+    "6. 只输出这一次发言；可以带**本角色自己的**动作与心理活动：动作写在全角圆括号里（如「（拱手）」），"
+      + "心理活动写在〔〕里（如「〔此事恐怕难成〕」）；每次发言最多各一处，每处不超过约 30 字。"
+      + "除这两种标记外，不输出 JSON、纪要、系统说明或其他括号旁白。",
+    "7. 动作与心理活动都只写本角色自己：不替皇上或其他参会者做动作、不揣写别人的心思；"
+      + "动作不得宣称已办成任何事；心理活动可以有偏见、可以误判，但不得出现上下文没有的新数字、日期、钱粮、兵力，"
+      + "也不得编造未记载的事实；内容雅正。",
+    "输出格式：台词（动作）〔心理活动〕；动作与心理活动都可省略，省略时只写台词。"
+      + "示例：「臣以为当先核账。（拱手）〔户部这账恐怕不好看〕」不要解释格式，不要用 JSON。",
   );
   return lines.join("\n");
 }
@@ -114,7 +123,7 @@ export function meetingSpeechUser(ctx: MeetingSpeechContext): string {
       participant.post ? `- ${participant.name}（${participant.post}）` : `- ${participant.name}`,
     ),
     ...identityLines(ctx),
-    "【本场会议已有发言（仅会议可见）】",
+    "【本场会议已有发言（仅会议可见；别人的心理活动不会给你，只有台词与动作）】",
   ];
   if (ctx.history.length === 0) {
     lines.push("（尚无发言）");
@@ -124,7 +133,8 @@ export function meetingSpeechUser(ctx: MeetingSpeechContext): string {
     }
   }
   lines.push(
-    `【此刻】轮到你在第 ${ctx.roundNo} 轮发言。请直接以${p.name}的口吻说这一句，只输出台词。`,
+    `【此刻】轮到你在第 ${ctx.roundNo} 轮发言。请直接以${p.name}的口吻说这一句；`
+    + "按会议规则的格式输出台词（可带最多一处动作与一处心理活动），不要输出其它内容。",
   );
   return lines.join("\n");
 }
@@ -147,9 +157,10 @@ export function meetingSummaryUser(ctx: MeetingSummaryContext): string {
       participant.post ? `- ${participant.name}（${participant.post}）` : `- ${participant.name}`,
     ),
     "【本场发言（唯一事实来源；sourceMessageIds 只能填这些 ID）】",
+    // 纪要与决议只看台词：即便调用方漏了投影，这里也再兜一层，动作与心理活动都不进纪要。
     ...ctx.speeches.map(
       (speech) =>
-        `[${speech.messageId} · 第${speech.roundNo}轮] ${speech.speaker}：${speech.body}`,
+        `[${speech.messageId} · 第${speech.roundNo}轮] ${speech.speaker}：${speechOnly(speech.body)}`,
     ),
     "【输出格式】严格 JSON：",
     JSON.stringify(

@@ -85,3 +85,28 @@ export function stageSegmentsToText(segments: StageSegment[]): string {
     })
     .join("");
 }
+
+/**
+ * 去掉心理活动，保留台词与动作（会议中「别人」的发言要这样喂给模型，SPEC §4.9 会议款）。
+ *
+ * 动作是众人看得见的举止，可以留；心理活动是私密的，不能给别的参会者看。
+ * 只重建解析得出的片段，未闭合/空标记等识别不了的符号仍按台词原样保留，不吞字。
+ */
+export function stripInnerVoice(body: string): string {
+  return parseStageDirections(body)
+    .filter((segment) => segment.kind !== "inner")
+    .map((segment) => (segment.kind === "action" ? `（${segment.text}）` : segment.text))
+    .join("");
+}
+
+/**
+ * 只保留台词（会议纪要与角色记忆用，SPEC §4.9 会议款）。
+ *
+ * 动作与心理活动都不进入纪要/记忆；其余识别不了的符号按台词原样保留，不吞字。
+ */
+export function speechOnly(body: string): string {
+  return parseStageDirections(body)
+    .filter((segment) => segment.kind === "speech")
+    .map((segment) => segment.text)
+    .join("");
+}
