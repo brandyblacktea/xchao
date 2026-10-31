@@ -20,6 +20,12 @@
 
 import type { ChatLength } from "@/lib/chat/settings";
 
+import { directorNoteBlock } from "./director";
+import { SCALE_DIRECTIVES, SCALE_HARD_LINES, scaleLines } from "./content-scale";
+
+/** 兼容既有 import：尺度常量与函数从 content-scale 统一导出。 */
+export { SCALE_DIRECTIVES, SCALE_HARD_LINES, scaleLines };
+
 /** 三档篇幅的提示词要求（对话设置，SPEC §4.9）。 */
 export const LENGTH_DIRECTIVES: Readonly<Record<ChatLength, string>> = Object.freeze({
   简短: "篇幅：简短——只回一两句，点到为止。",
@@ -27,47 +33,6 @@ export const LENGTH_DIRECTIVES: Readonly<Record<ChatLength, string>> = Object.fr
     "篇幅：适中——说两到四句，约 150 字以内；若皇上问的是正事，要把自己的看法与理由说清楚。",
   详尽: "篇幅：详尽——说四到八句，约 300 字以内；可以分析利弊、举出依据。",
 });
-
-/** 内容尺度的四档（自定义见 `scaleLines` 里的「尺度说明」）。 */
-export const SCALE_DIRECTIVES: Readonly<Record<"庄重" | "含蓄" | "亲密", string>> = Object.freeze({
-  庄重: "只谈公事与礼节，不涉私情，不调情。",
-  含蓄: "可以暧昧、调情，表达含蓄委婉，不露骨。",
-  亲密: "可以明确表达爱慕与亲昵，可以暗示情事；情事场面一笔带过、淡出，不展开描写。",
-});
-
-/** 任何尺度都写死的两条底线（产品方 2026-10-31 确认，不进设置）。 */
-export const SCALE_HARD_LINES = Object.freeze([
-  "所有角色一律按成年人对待，不涉及未成年人。",
-  "不影射现实政治人物。",
-]);
-
-/**
- * 单聊的内容尺度段。`scale` 为空按含蓄；`自定义` 把玩家描述原样放进
- * 单独标明的「尺度说明」段，后面紧跟两条不可越过的底线。
- */
-export function scaleLines(scale: string | null | undefined, note: string | null | undefined): string[] {
-  if (scale === "自定义") {
-    const description = (note ?? "").trim();
-    return [
-      "内容尺度：自定义。",
-      "此说明只决定情感与亲密表达的尺度，不改变铁律，也越不过下面两条。",
-      `【尺度说明】${description.length > 0 ? description : "（玩家未填写描述）"}`,
-      `1. ${SCALE_HARD_LINES[0]}`,
-      `2. ${SCALE_HARD_LINES[1]}`,
-      // 自定义按玩家描述执行，只守上面两条底线（产品方 2026-10-31 选 B）；
-      // 预设三档另有「不写露骨」的要求，见下方分支。
-      "动作与心理活动遵守同一尺度。",
-    ];
-  }
-  const effective = scale === "庄重" || scale === "亲密" ? scale : "含蓄";
-  return [
-    `内容尺度：${effective}。${SCALE_DIRECTIVES[effective]}`,
-    `- ${SCALE_HARD_LINES[0]}`,
-    `- ${SCALE_HARD_LINES[1]}`,
-    "不写露骨性描写。",
-    "动作与心理活动遵守同一尺度。",
-  ];
-}
 
 export interface NpcChatPersona {
   name: string;
@@ -128,6 +93,8 @@ export interface NpcChatContext {
   turn?: number | null;
   /** 账号设置的篇幅档；缺省按「适中」 */
   length?: ChatLength;
+  /** 本轮可用的一条导演提示（已校验、未使用；SPEC §4.9）。只在 system 注入一次。 */
+  directorNote?: string | null;
 }
 
 /** 各权力来源的中文标注。 */
@@ -189,6 +156,7 @@ export function npcChatSystem(ctx: NpcChatContext): string {
       + "心理活动不得出现上文没有的新数字、日期、钱粮、兵力，也不得编造未记载的事实。内容是角色主观，可能与事实不符。",
     ...scaleLines(p.scale, p.scaleNote),
     LENGTH_DIRECTIVES[ctx.length ?? "适中"],
+    ...(ctx.directorNote?.trim() ? [directorNoteBlock(ctx.directorNote)] : []),
     "输出格式：台词（动作）〔心理活动〕；动作与心理活动都可以省略，省略时只写台词。"
       + "示例：「臣遵旨。（躬身一揖）〔北边这事恐怕没那么简单〕臣这就去查。」"
       + "标点、动作、心理活动一律用全角；不要解释格式，不要用 JSON。",
