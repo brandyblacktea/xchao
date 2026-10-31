@@ -25,8 +25,21 @@ import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver";
 
 import { callEngine, type EngineResult } from "./client";
-import { dirToPayload, loadDir, payloadToDir, sha256, writeDir, type Tx } from "./dir";
+import {
+  dirToPayload,
+  listDirEntries,
+  loadDir,
+  loadFiles,
+  payloadToDir,
+  sha256,
+  writeDir,
+  writeDirDelta,
+  type Tx,
+} from "./dir";
+import { computeDirDelta, selectEnginePathsForTransport } from "./transport-delta";
 import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
+
+export { executeUndo, type ExecuteUndoInput, type ExecuteUndoResult } from "@/app/api/saves/[id]/undo/route";
 
 /**
  * 结算编排：**行锁 → 取档 → 跑引擎 → 落库**，全程一个事务。
@@ -74,6 +87,8 @@ export interface RunOutcome {
   ledgerVersion?: number;
   /** 本次执行绑定的规则制品标识（T03/T04） */
   artifactId?: string;
+  /** 本次执行生成的最新起居注行（供 submitEdict 避免重复全量读库） */
+  logLine?: string | null;
 }
 
 /** 只有 0（成功）与 5（已推进、世外待票拟）会写档；其余退出码一律不落库。 */
@@ -103,20 +118,25 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
       throw err;
     }
 
-    // 2) 取整份目录
-    const before = await loadDir(tx, opts.saveId);
-    assertReadOnlyVersionGate(before);
-    const binding = readVersionBindingFromDir(before);
+    // 2) 轻量元数据发现 + 按需加载（方案 §2.2 / §3.2）
+    const isUndo = opts.argv[0] === "undo";
+    const existingEntries = await listDirEntries(tx, opts.saveId);
+    const { pathsToLoad, pathsToSend, latestBackup } = selectEnginePathsForTransport(existingEntries, {
+      kind: opts.kind,
+      isUndo,
+    });
+    const loadedFiles = await loadFiles(tx, opts.saveId, pathsToLoad);
+    assertReadOnlyVersionGate(loadedFiles);
+    const binding = readVersionBindingFromDir(loadedFiles);
     const artifactId = opts.artifactId ?? binding?.artifactId;
 
-    const isUndo = opts.argv[0] === "undo";
     // **引擎 undo 前**先确定它要消费哪份备份、这份备份由哪次落库生成。
     // 此时备份还在库里；调用之后引擎会删掉它。
     const undoSource = isUndo
-      ? await resolveUndoSource(tx, opts.saveId, row.userId, before, row.version)
+      ? await resolveUndoSource(tx, opts.saveId, row.userId, loadedFiles, row.version)
       : null;
-    const payload = dirToPayload(trimForTransport(before));
-    const hasOrgExt = worldHasOrgExt(before["world.json"]);
+    const payload = dirToPayload(Object.fromEntries(pathsToSend.map((p) => [p, loadedFiles[p]!])));
+    const hasOrgExt = worldHasOrgExt(loadedFiles["world.json"]);
     const redeliveryKind: RedeliveryKind | null = hasOrgExt && ["act", "open", "tick"].includes(opts.argv[0] ?? "")
       ? (opts.argv[0] as RedeliveryKind)
       : null;
@@ -137,22 +157,30 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
     const persisted = PERSIST_CODES.has(result.code) && result.files !== null;
     let dirtyOnError = false;
     let receipt: ActionReceipt | null = null;
+    let logLine: string | null = null;
 
     if (persisted) {
-      const after = mergeBackups(before, payloadToDir(result.files!));
+      const returnedFiles = payloadToDir(result.files!);
       // 启用组织扩展的 act/open/tick：引擎按旧职务名写的收件行撤回，按 org_ext 重投。
       // 无扩展时这个函数不碰目录（字节不变）。
       if (redeliveryKind) {
-        await redeliverEngineEvents({ before, after, stdout: result.stdout, kind: redeliveryKind });
+        await redeliverEngineEvents({ before: loadedFiles, after: returnedFiles, stdout: result.stdout, kind: redeliveryKind });
       }
       // `undo` 是唯一的“回退”入口：它把最近一次备份原样恢复（那份备份由受控
       // 流程写入，org_ext/roster 本身一致）。其余引擎写入仍须过只读闸。
-      if (!isUndo && orgWriteBlocked(before["world.json"], after["world.json"])) {
+      if (!isUndo && orgWriteBlocked(loadedFiles["world.json"], returnedFiles["world.json"])) {
         return { code: 3, stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，任职/职权变更须通过后续受控流程" }),
           stderr: "", ms: result.ms, version: row.version, persisted: false };
       }
-      await writeDir(tx, opts.saveId, after);
-      const autoOn = worldAutoOn(after["world.json"]);
+      const delta = computeDirDelta({
+        existingEntries,
+        sentPaths: pathsToSend,
+        returnedFiles,
+        isUndo,
+        latestBackup,
+      });
+      await writeDirDelta(tx, opts.saveId, delta);
+      const autoOn = worldAutoOn(returnedFiles["world.json"]);
       const newVersion = row.version + 1;
       await tx
         .update(save)
@@ -164,12 +192,12 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
         })
         .where(eq(save.id, opts.saveId));
 
-      const afterWorld = JSON.parse(after["world.json"]!.toString("utf8")) as Record<string, any>;
-      const beforeWorld = before["world.json"]
-        ? (JSON.parse(before["world.json"]!.toString("utf8")) as Record<string, any>)
+      const afterWorld = JSON.parse(returnedFiles["world.json"]!.toString("utf8")) as Record<string, any>;
+      const beforeWorld = loadedFiles["world.json"]
+        ? (JSON.parse(loadedFiles["world.json"]!.toString("utf8")) as Record<string, any>)
         : null;
-      const createdBackups = changedBackupPaths(before, after);
-      const removedBackups = removedBackupPaths(before, after);
+      const createdBackups = changedBackupPaths(existingEntries, delta);
+      const removedBackups = removedBackupPaths(existingEntries, delta);
 
       // ── 操作台账（审阅 A-1/A-2）──
       // 撤销按「实际恢复的备份来源」定位，不按撤销前 save.version 猜。
@@ -216,9 +244,15 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
         turnBefore: Number(beforeWorld?.["turn"] ?? 0),
         turnAfter: Number(afterWorld["turn"] ?? 0),
       });
+
+      const logBuf = returnedFiles["log.md"] ?? loadedFiles["log.md"];
+      if (logBuf) {
+        const lines = logBuf.toString("utf8").split("\n").map((l) => l.trim()).filter(Boolean);
+        logLine = lines.at(-1) ?? null;
+      }
     } else if (result.files) {
       // 报错却改了档：记下来（不影响返回，落库仍然不做）
-      dirtyOnError = digestChanged(before, payloadToDir(result.files));
+      dirtyOnError = digestChanged(loadedFiles, payloadToDir(result.files));
     }
 
     return {
@@ -232,6 +266,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
       receipt,
       ledgerVersion: persisted ? row.version + 1 : undefined,
       artifactId: artifactId ?? undefined,
+      logLine,
     };
 }
 

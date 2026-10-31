@@ -23,6 +23,9 @@ vi.mock("@/engine-client/client", async (importOriginal) => {
       // 模拟引擎执行成功：若传了 world.json 则回传更新后的 world.json 与 log.md
       const files: Record<string, string> = {};
       if (call.files["world.json"]) {
+        if (call.argv[0] === "act") {
+          files["backups/world-0005.json"] = call.files["world.json"];
+        }
         const w = JSON.parse(Buffer.from(call.files["world.json"], "base64").toString("utf8"));
         w.turn = (w.turn ?? 0) + 1;
         files["world.json"] = Buffer.from(JSON.stringify(w)).toString("base64");
