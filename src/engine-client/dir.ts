@@ -67,6 +67,35 @@ export async function listDirPaths(db: Db | Tx, saveId: string): Promise<{ path:
     .where(eq(saveFile.saveId, saveId));
 }
 
+/** 存档内单条文件的轻量元数据摘要（绝对不查询 content 字段） */
+export interface DirEntry {
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+/** 显式增量写入载荷契约 */
+export interface DirDelta {
+  /** 需要新增或就地更新的文件字典（路径 → 二进制字节） */
+  upserts: DirMap;
+  /** 必须显式删除的相对路径数组 */
+  deletes?: string[];
+}
+
+/**
+ * 只取目录元数据清单（路径 + 大小 + sha256），不取 content 大字段。
+ */
+export async function listDirEntries(db: Db | Tx, saveId: string): Promise<DirEntry[]> {
+  return db
+    .select({
+      path: saveFile.path,
+      size: saveFile.size,
+      sha256: saveFile.sha256,
+    })
+    .from(saveFile)
+    .where(eq(saveFile.saveId, saveId));
+}
+
 /** 转成引擎传输用的 base64 表。 */
 export function dirToPayload(dir: DirMap): EngineFiles {
   const out: EngineFiles = {};
@@ -110,6 +139,59 @@ export async function writeDir(tx: Tx, saveId: string, dir: DirMap): Promise<voi
   }
 
   await syncWorldState(tx, saveId, dir);
+}
+
+/**
+ * 显式增量写回：仅更新 upserts 中的文件（sha256 相同则跳过），仅删除 deletes 中的路径。
+ * 未在 upserts 或 deletes 中提及的既有文件 100% 原样保留。
+ */
+export async function writeDirDelta(tx: Tx, saveId: string, delta: DirDelta): Promise<void> {
+  const { upserts, deletes = [] } = delta;
+
+  // 1. 安全前置检查：严禁同一路径既在 upserts 又在 deletes
+  const deleteSet = new Set(deletes);
+  for (const path of Object.keys(upserts)) {
+    if (deleteSet.has(path)) {
+      throw new Error(`DirDelta 冲突：路径 ${path} 同时存在于 upserts 和 deletes`);
+    }
+  }
+
+  // 2. 仅针对 upserts 中涉及的路径查验既有哈希（按需查哈希，不扫全表）
+  const upsertPaths = Object.keys(upserts);
+  const existingMap = new Map<string, string>();
+  if (upsertPaths.length > 0) {
+    const existing = await tx
+      .select({ path: saveFile.path, sha256: saveFile.sha256 })
+      .from(saveFile)
+      .where(and(eq(saveFile.saveId, saveId), inArray(saveFile.path, upsertPaths)));
+    for (const r of existing) existingMap.set(r.path, r.sha256);
+  }
+
+  // 3. 按需执行写入（哈希相同跳过）
+  for (const [filePath, buf] of Object.entries(upserts)) {
+    const digest = sha256(buf);
+    if (existingMap.get(filePath) === digest) continue;
+    await tx
+      .insert(saveFile)
+      .values({ saveId, path: filePath, content: buf, size: buf.length, sha256: digest })
+      .onConflictDoUpdate({
+        target: [saveFile.saveId, saveFile.path],
+        set: { content: buf, size: buf.length, sha256: digest, updatedAt: sql`now()` },
+      });
+  }
+
+  // 4. 显式删除（按名单精确删除，严禁隐式全表差集）
+  const deleteList = Array.from(deleteSet);
+  if (deleteList.length > 0) {
+    await tx
+      .delete(saveFile)
+      .where(and(eq(saveFile.saveId, saveId), inArray(saveFile.path, deleteList)));
+  }
+
+  // 5. world_state 投影同步：仅当 upserts 中包含 world.json 时触发更新
+  if (upserts["world.json"]) {
+    await syncWorldState(tx, saveId, upserts);
+  }
 }
 
 /** `world.json` → `world_state` 投影。目录里没有 world.json 时（如 init 之前）跳过。 */
