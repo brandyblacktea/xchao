@@ -33,7 +33,8 @@ export type ExecutionDomain =
   | "dispatch"
   | "undo"
   | "save-create"
-  | "import";
+  | "import"
+  | "drafts";
 
 /**
  * 经办主体与任职标识（Actor & Appointment Identity）。

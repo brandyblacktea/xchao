@@ -930,14 +930,39 @@ describe("4. 撤销后重试（Retry after undo）与快照联动", () => {
     expect(replayBody.data.voided).toBe(true);
     expect(replayBody.data.voidedReasonKind).toBe("ledger");
 
-    // 切片二 D-08: event_log 表中该行 voided 仍为 false
+    // 切片二 D-08 修复：event_log 表中被撤动作的行同步标记 voided = true
     const [logRow] = await db.select().from(eventLog).where(eq(eventLog.saveId, f.id));
-    expect(logRow!.voided).toBe(false);
+    expect(logRow!.voided).toBe(true);
   }, 60_000);
 
-  it.todo(
-    "[TODO T04-Slice2 D-08] POST /undo 在 markRestoredFrom 同事务内将对应被撤动作的 event_log 行标记为 voided=true",
-  );
+  it("[已修复 T04-Slice2 D-08] POST /undo 在 markRestoredFrom 同事务内将对应被撤动作的 event_log 行标记为 voided=true", async () => {
+    const f = await createSaveFixture();
+    const edictKey = crypto.randomUUID();
+    const payload = {
+      argv: ["act", "--type", "拨款", "--target", "太仆寺", "--amount", "5", "--actor", "温若兰"],
+      text: "拨银五万两予太仆寺",
+    };
+
+    const res1 = await postEdicts(
+      jsonRequest(`http://local/api/saves/${f.id}/edicts`, payload, edictKey),
+      idParams(f.id),
+    );
+    expect((await res1.json()).ok).toBe(true);
+
+    const [beforeUndo] = await db.select().from(eventLog).where(eq(eventLog.saveId, f.id));
+    expect(beforeUndo).toBeDefined();
+    expect(beforeUndo!.voided).toBe(false);
+
+    const undoRes = await postUndo(
+      jsonRequest(`http://local/api/saves/${f.id}/undo`, {}, crypto.randomUUID()),
+      idParams(f.id),
+    );
+    expect((await undoRes.json()).ok).toBe(true);
+
+    const [afterUndo] = await db.select().from(eventLog).where(eq(eventLog.saveId, f.id));
+    expect(afterUndo).toBeDefined();
+    expect(afterUndo!.voided).toBe(true);
+  }, 60_000);
 });
 
 // ============================================================================

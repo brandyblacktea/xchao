@@ -6,6 +6,10 @@ import {
   scopedIdempotencyKey,
   withIdempotencyTx,
 } from "@/engine-client/run";
+import {
+  resolveArtifactExecutionRef,
+  type ExecutionEnvelope,
+} from "@/engine-client/envelope";
 import { dispatchInSaveTx } from "@/engine-client/dispatch";
 import { readOrg } from "@/lib/org/load";
 import { replayVerdict } from "@/lib/org/changes/replay-guard";
@@ -41,7 +45,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const key = idempotencyKey(request);
   if (!key) return fail(2, "写接口必须带 Idempotency-Key", 400);
 
-  let body: { mode?: unknown; slot?: unknown; seed?: unknown };
+  let body: {
+    mode?: unknown;
+    slot?: unknown;
+    seed?: unknown;
+    expectedVersion?: unknown;
+    expectedSaveVersion?: unknown;
+  };
   try {
     body = (await request.json()) as typeof body;
   } catch {
@@ -52,27 +62,66 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const slot = typeof body.slot === "string" ? body.slot : undefined;
   if (mode === "tick" && !slot) return fail(2, "tick 须给 slot（YYYY-MM-DD，或 slots 节律的 YYYY-MM-DD@早）", 400);
   const seed = typeof body.seed === "number" && Number.isInteger(body.seed) ? body.seed : undefined;
+  const expectedVersion = typeof body.expectedVersion === "number"
+    ? body.expectedVersion
+    : typeof body.expectedSaveVersion === "number"
+      ? body.expectedSaveVersion
+      : undefined;
 
   // 派单的组织状态必须先存在
   const org = await readOrg(id, auth.user.id);
   if (!org?.ext) return fail(3, "该存档尚未启用组织扩展，派单需要组织权威", 200);
 
   try {
+    const artifactRef = resolveArtifactExecutionRef(row);
+    const scopedKey = scopedIdempotencyKey("dispatch", auth.user.id, id, key);
     const fingerprint = payloadFingerprint({
       saveId: id,
       domain: "dispatch",
       mode,
       slot: slot ?? null,
       seed: seed ?? null,
-      // **不包含 `row.version`**：它由服务端在每次调用时读取，重试时必然已经变了，
-      // 把它算进指纹会让「同键同载荷重试」被判成「异载荷」——那正是幂等要避免的。
-      // 版本冲突由 `dispatchInSaveTx` 自己的 expectedVersion 校验负责，不靠指纹。
+      expectedSaveVersion: expectedVersion ?? null,
     });
+
+    const envelope: ExecutionEnvelope<{
+      type: "org-dispatch";
+      mode: "event" | "tick";
+      slot?: string;
+      seed?: number;
+    }> = {
+      envelopeVersion: "t04-v1",
+      source: "ui-org-dispatch",
+      domain: "dispatch",
+      userId: auth.user.id,
+      userRole: auth.user.role,
+      saveId: id,
+      actor: {
+        kind: "system",
+        engineName: null,
+        characterId: null,
+        appointmentId: null,
+        positionId: null,
+      },
+      action: {
+        type: "org-dispatch",
+        mode,
+        ...(slot ? { slot } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+      },
+      expectedSaveVersion: expectedVersion ?? null,
+      artifactRef,
+      rawIdempotencyKey: key,
+      scopedKey,
+      payloadFingerprint: fingerprint,
+    };
+
     // 幂等记录与派单写档同一事务：崩溃一起回滚，不留 pending/半份。
+    // 锁内先查 withIdempotencyTx 回放，只在新执行时才校验 expectedVersion（修 D-06）
     const { replayed, value } = await getDb().transaction(async (tx) =>
       withIdempotencyTx(
         tx,
-        scopedIdempotencyKey("dispatch", auth.user.id, id, key),
+        envelope.scopedKey,
         auth.user.id,
         async () =>
           dispatchInSaveTx(tx, {
@@ -81,9 +130,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             mode,
             slot,
             seed,
-            expectedVersion: row.version,
+            expectedVersion,
+            idempotencyKey: envelope.scopedKey,
+            artifactId: envelope.artifactRef.artifactId,
           }),
-        fingerprint,
+        envelope.payloadFingerprint,
+        key,
       ),
     );
 

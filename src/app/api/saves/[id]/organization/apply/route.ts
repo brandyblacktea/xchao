@@ -11,6 +11,10 @@ import {
   trimForTransport,
   withIdempotencyTx,
 } from "@/engine-client/run";
+import {
+  resolveArtifactExecutionRef,
+  type ExecutionEnvelope,
+} from "@/engine-client/envelope";
 import { ChangeRejected, VersionConflict, applyEnable } from "@/lib/org/changes/enable";
 import { classifyBatch, CONTEXT_DEPENDENT_OPS, type ChangeOp } from "@/lib/org/changes/classify";
 import {
@@ -151,6 +155,33 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
         const files = await loadDir(tx, id);
         assertReadOnlyVersionGate(files);
+        const artifactRef = resolveArtifactExecutionRef(current, files);
+        const scopedKey = scopedIdempotencyKey("apply", auth.user.id, id, key);
+        const envelope: ExecutionEnvelope<{ type: "org-apply"; ops: ChangeOp[] }> = {
+          envelopeVersion: "t04-v1",
+          source: "ui-org-apply",
+          domain: "apply",
+          userId: auth.user.id,
+          userRole: auth.user.role,
+          saveId: id,
+          actor: {
+            kind: "official",
+            engineName: typeof body.actor === "string" ? body.actor : "沈清漪",
+            characterId: null,
+            appointmentId: null,
+            positionId: null,
+          },
+          action: {
+            type: "org-apply",
+            ops,
+          },
+          expectedSaveVersion: typeof body.expectedSaveVersion === "number" ? body.expectedSaveVersion : null,
+          expectedOrgRevision: typeof expectedOrgRevision === "number" ? expectedOrgRevision : null,
+          artifactRef,
+          rawIdempotencyKey: key,
+          scopedKey,
+          payloadFingerprint: fingerprint,
+        };
 
         const rawWorld = files["world.json"];
         if (!rawWorld) throw new ChangeRejected("该存档还没有 world.json");
@@ -209,7 +240,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             null,
           );
           // 技术启用不推进，但要留恢复点与起居注。
-          const committed = await commitNoAdvance({ files: payloadFiles, world: nextWorld, logLine });
+          const committed = await commitNoAdvance({
+            files: payloadFiles,
+            world: nextWorld,
+            logLine,
+            artifactId: envelope.artifactRef.artifactId,
+            pythonTreeDigest: envelope.artifactRef.pythonTreeDigest,
+          });
           if (committed.code !== 0) throw new ChangeError(committed.stderr || "启用落库失败", committed.code);
           if (!committed.files) throw new ChangeError("启用结算没有返回目录");
           const afterDir = mergeBackups(files, payloadToDir(committed.files));
@@ -217,7 +254,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           afterDir["world.json"] = Buffer.from(JSON.stringify(postWorld, null, 1), "utf8");
 
           await writeDir(tx, id, afterDir);
-          await appendEventLogTx(tx, {
+          const eventLogSeq = await appendEventLogTx(tx, {
             saveId: id,
             line: committed.logLine ?? logLine,
             res: null,
@@ -245,6 +282,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             turnBefore,
             turnAfter: Number(world["turn"] ?? 0),
             backupPaths: createdBackups,
+            eventLogSeq,
+            eventLogSeqs: eventLogSeq != null ? [eventLogSeq] : [],
+            artifactId: envelope.artifactRef.artifactId,
           });
           await recordBackupLinks(tx, auth.user.id, id, current.version + 1, createdBackups, "apply-enable");
           await deleteBackupLinks(tx, id, removedBackups);
@@ -354,6 +394,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
               field: only.op.field,
               value: only.op.value,
               tweaks,
+              artifactId: envelope.artifactRef.artifactId,
+              pythonTreeDigest: envelope.artifactRef.pythonTreeDigest,
             });
             if (settled.code !== 0) throw new ChangeError(settled.stderr || "职权结算失败", settled.code);
             if (!settled.world || !settled.files) throw new ChangeError("职权结算没有返回目录");
@@ -374,6 +416,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
               target: target.name,
               mode: target.mode,
               tweaks,
+              artifactId: envelope.artifactRef.artifactId,
+              pythonTreeDigest: envelope.artifactRef.pythonTreeDigest,
             });
             if (settled.code !== 0) throw new ChangeError(settled.stderr || "任免结算失败", settled.code);
             if (!settled.world || !settled.files) throw new ChangeError("任免结算没有返回目录");
@@ -454,7 +498,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             `组织变更：${opsLabel(ops)}`,
             actor,
           );
-          const committed = await commitNoAdvance({ files: payloadFiles, world: nextWorld, logLine: tweakLog });
+          const committed = await commitNoAdvance({
+            files: payloadFiles,
+            world: nextWorld,
+            logLine: tweakLog,
+            artifactId: envelope.artifactRef.artifactId,
+            pythonTreeDigest: envelope.artifactRef.pythonTreeDigest,
+          });
           if (committed.code !== 0) throw new ChangeError(committed.stderr || "组织变更落库失败", committed.code);
           if (!committed.files) throw new ChangeError("组织变更结算没有返回目录");
           afterDir = mergeBackups(files, payloadToDir(committed.files));
@@ -463,7 +513,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         afterDir["world.json"] = Buffer.from(JSON.stringify(nextWorld, null, 1), "utf8");
 
         await writeDir(tx, id, afterDir);
-        await appendEventLogTx(tx, {
+        const eventLogSeq = await appendEventLogTx(tx, {
           saveId: id,
           line: logLine,
           res: settlementRes,
@@ -490,6 +540,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           turnBefore,
           turnAfter: nextTurn,
           backupPaths: createdBackups,
+          eventLogSeq,
+          eventLogSeqs: eventLogSeq != null ? [eventLogSeq] : [],
+          artifactId: envelope.artifactRef.artifactId,
         });
         await recordBackupLinks(tx, auth.user.id, id, current.version + 1, createdBackups, "apply");
         await deleteBackupLinks(tx, id, removedBackups);
@@ -613,4 +666,38 @@ function renmianTarget(
     return ch ? { name: ch.engineName, mode: "任" } : null;
   }
   return null;
+}
+
+export interface ExecuteOrgApplyInput {
+  userId: string;
+  userRole?: "admin" | "player";
+  saveId: string;
+  ops: ChangeOp[];
+  expectedSaveVersion: number;
+  expectedOrgRevision: number | null;
+  actor?: string;
+  idempotencyKey: string;
+}
+
+export async function executeOrgApply(input: ExecuteOrgApplyInput): Promise<Record<string, any>> {
+  const req = new Request(`http://local/api/saves/${input.saveId}/organization/apply`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "Idempotency-Key": input.idempotencyKey,
+    },
+    body: JSON.stringify({
+      ops: input.ops,
+      expectedSaveVersion: input.expectedSaveVersion,
+      expectedOrgRevision: input.expectedOrgRevision,
+      actor: input.actor,
+    }),
+  });
+  const res = await POST(req, { params: Promise.resolve({ id: input.saveId }) });
+  const body = (await res.json()) as Record<string, any>;
+  return {
+    code: body.code ?? (body.ok ? 0 : 1),
+    ...(body.data ?? {}),
+    error: body.error,
+  };
 }
