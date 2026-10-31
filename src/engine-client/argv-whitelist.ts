@@ -51,11 +51,10 @@ export const ALLOWED_OPEN_FLAGS = new Set([
 ]);
 
 /**
- * roster 子命令允许的旗标白名单。
+ * roster 子命令允许的旗标白名单（zonghui.py 的 roster 仅接受 --by）。
  */
 export const ALLOWED_ROSTER_FLAGS = new Set([
   "--by",
-  "--note",
 ]);
 
 /**
@@ -158,13 +157,21 @@ export function validateEdictArgv(argv: string[]): void {
     if (argv[1] !== "replace") {
       throw new PlayerFacingError(`roster 子命令仅允许 replace 操作`);
     }
+    const oldName = argv[2];
+    const newName = argv[3];
+    if (!oldName || oldName.startsWith("-") || !newName || newName.startsWith("-")) {
+      throw new PlayerFacingError("roster replace 必须提供旧人与新人姓名，且姓名不得以 '-' 开头");
+    }
     for (let i = 4; i < argv.length; i++) {
       const token = argv[i];
       if (!token) continue;
-      if (token.startsWith("--")) {
+      if (token.startsWith("-")) {
         const flagName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
         if (!ALLOWED_ROSTER_FLAGS.has(flagName)) {
           throw new PlayerFacingError(`旗标 "${flagName}" 不在 roster 允许的参数白名单中`);
+        }
+        if (token === flagName && !token.includes("=")) {
+          i++;
         }
       }
     }

@@ -349,6 +349,9 @@ describe("T04 切片一验收场景（§7.1 9项验收 + T03 只读门禁重试�
       { argv: ["act", "--type", "赈灾", "--target", "浙江", "--world", "foo.json"] },
       { argv: ["act", "--type", "赈灾", "--target", "浙江", "--json"] },
       { argv: ["act", "--type", "乡兵出兵", "--target", "浙江"] }, // 非 7 类引擎旨意
+      { argv: ["roster", "replace", "--post", "徐阶"] }, // 第 2 位以 "-" 开头
+      { argv: ["roster", "replace", "严嵩", "--fac"] }, // 第 3 位以 "-" 开头
+      { argv: ["roster", "replace", "严嵩", "徐阶", "--note", "测试"] }, // roster 不支持 --note
     ];
 
     for (const p of badPayloads) {
@@ -364,6 +367,43 @@ describe("T04 切片一验收场景（§7.1 9项验收 + T03 只读门禁重试�
     // 版本零改动
     expect(await versionOf(f.id)).toBe(1);
   }, 60_000);
+
+  it("场景 7.1 (R2 补强单测): roster 白名单严格校验姓名与旗标", () => {
+    // 合法用例
+    expect(() => validateEdictArgv(["roster", "replace", "严嵩", "徐阶"])).not.toThrow();
+    expect(() => validateEdictArgv(["roster", "replace", "严嵩", "徐阶", "--by", "圣旨"])).not.toThrow();
+
+    // 姓名不得以 "-" 开头
+    expect(() => validateEdictArgv(["roster", "replace", "--post", "徐阶"])).toThrow(
+      "必须提供旧人与新人姓名，且姓名不得以 '-' 开头",
+    );
+    expect(() => validateEdictArgv(["roster", "replace", "严嵩", "-x"])).toThrow(
+      "必须提供旧人与新人姓名，且姓名不得以 '-' 开头",
+    );
+
+    // 缺少姓名
+    expect(() => validateEdictArgv(["roster", "replace", "严嵩"])).toThrow(
+      "必须提供旧人与新人姓名，且姓名不得以 '-' 开头",
+    );
+    expect(() => validateEdictArgv(["roster", "replace"])).toThrow(
+      "必须提供旧人与新人姓名，且姓名不得以 '-' 开头",
+    );
+
+    // 不支持非 replace 操作
+    expect(() => validateEdictArgv(["roster", "add", "严嵩"])).toThrow(
+      "roster 子命令仅允许 replace 操作",
+    );
+
+    // 不支持 --note（zonghui.py 无此参数）
+    expect(() => validateEdictArgv(["roster", "replace", "严嵩", "徐阶", "--note", "备忘"])).toThrow(
+      '旗标 "--note" 不在 roster 允许的参数白名单中',
+    );
+
+    // 不支持其他未授权旗标
+    expect(() => validateEdictArgv(["roster", "replace", "严嵩", "徐阶", "--invalid"])).toThrow(
+      '旗标 "--invalid" 不在 roster 允许的参数白名单中',
+    );
+  });
 
   // 8. 跨用户 GET organization/resolve 返回 404
   it("场景 8: 跨用户访问 GET /api/saves/:id/organization/resolve 严格返回 404", async () => {
@@ -403,22 +443,26 @@ print(json.dumps({"cases": cases, "golden": golden}, ensure_ascii=False))
     expect(golden.length).toBeGreaterThanOrEqual(200);
 
     let validatedCount = 0;
+    let validateKindCheckedCount = 0;
 
     // 文本层差分 401 例中产生 argv 的用例（validate & fastpath）
     for (const c of cases) {
       if (c.kind === "validate") {
+        let v: ReturnType<typeof validate> | null = null;
         try {
-          const v = validate(c.input.j, c.input.meta, c.input.edict ?? "", Boolean(c.input.abm));
-          if (["act", "open", "roster", "policy"].includes(v.cmd)) {
-            expect(() => validateEdictArgv(v.argv)).not.toThrow();
-            validatedCount++;
-            const fields = argvToFields(v.argv);
-            const rt = fieldsToArgv(fields, v.cmd);
-            expect(() => validateEdictArgv(rt)).not.toThrow();
-            validatedCount++;
-          }
+          v = validate(c.input.j, c.input.meta, c.input.edict ?? "", Boolean(c.input.abm));
         } catch {
-          // PlayError 为非法输入，不应通过
+          // PlayError 为非法输入，预期抛错跳过（不包住白名单断言，避免断言失败被静默吞掉）
+          continue;
+        }
+        if (v && ["act", "open", "roster", "policy"].includes(v.cmd)) {
+          validateKindCheckedCount++;
+          expect(() => validateEdictArgv(v.argv)).not.toThrow();
+          validatedCount++;
+          const fields = argvToFields(v.argv);
+          const rt = fieldsToArgv(fields, v.cmd);
+          expect(() => validateEdictArgv(rt)).not.toThrow();
+          validatedCount++;
         }
       } else if (c.kind === "fastpath") {
         const view = c.input.view as WorldView;
@@ -487,6 +531,7 @@ print(json.dumps({"cases": cases, "golden": golden}, ensure_ascii=False))
       }
     }
 
+    expect(validateKindCheckedCount).toBeGreaterThanOrEqual(11);
     expect(validatedCount).toBeGreaterThan(500);
   });
 
