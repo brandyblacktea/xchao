@@ -15,6 +15,8 @@ export interface NpcChatPersona {
   name: string;
   /** 角色卡人设；缺省时不编造身世 */
   persona?: string | null;
+  /** 行事风格：办事与进言的倾向（SPEC §4.9，新增字段） */
+  conduct?: string | null;
   /** 口吻 */
   voice?: string | null;
   /** 对皇上的自称 */
@@ -99,6 +101,7 @@ export function npcChatSystem(ctx: NpcChatContext): string {
   if (p.persona?.trim()) lines.push(`人设：${p.persona.trim()}`);
   else lines.push("人设：角色卡未提供；不要自行补写身世、年龄或未记载的关系。");
   if (p.voice?.trim()) lines.push(`口吻：${p.voice.trim()}`);
+  if (p.conduct?.trim()) lines.push(`行事：${p.conduct.trim()}`);
   lines.push(`称谓：对皇上称「${p.selfRef?.trim() || "臣"}」。`);
   if (p.examples?.length) lines.push(`说话示例：${p.examples.slice(0, 3).join("｜")}`);
   if (ctx.date || ctx.turn !== undefined) {

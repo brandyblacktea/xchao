@@ -63,6 +63,16 @@ describe("角色单聊提示词", () => {
     );
   });
 
+  it("「行事」在「口吻」之后输出；行事为空时不输出这一行", () => {
+    const withConduct = npcChatSystem({
+      ...base,
+      persona: { ...base.persona, conduct: "谨慎持重，凡事先请旨" },
+    });
+    expect(withConduct).toContain("行事：谨慎持重，凡事先请旨");
+    expect(withConduct.indexOf("口吻：")).toBeLessThan(withConduct.indexOf("行事："));
+    expect(npcChatSystem(base)).not.toContain("行事：");
+  });
+
   it("缺人设时不编造，明确说未提供", () => {
     const prompt = buildNpcChatPrompt({
       ...base,

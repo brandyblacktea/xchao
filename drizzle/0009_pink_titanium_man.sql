@@ -1,0 +1,1 @@
+ALTER TABLE "npc_card" ADD COLUMN "conduct" text;
