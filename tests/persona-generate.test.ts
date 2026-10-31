@@ -32,6 +32,7 @@ import {
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import * as schema from "@/db/schema";
 import { appUser, conversation, message, npcCard, save, saveFile } from "@/db/schema";
+import { resolvePersonaTargetForGeneration } from "@/lib/chat/persona-generate-target";
 import { resolvePersonaTarget } from "@/lib/chat/persona-store";
 import { parsePersonaDraftOutput } from "@/lib/chat/persona-generate";
 import { PERSONA_LIMITS } from "@/lib/chat/persona-fields";
@@ -445,9 +446,10 @@ describe("幂等：同键回放、改载荷 409、并发只一次", () => {
 
 
 /**
- * R1：旧档（无 org_ext、无 roster）必须用引擎权威默认名册校验人物，
- * 不能接受任意非空姓名。使用真实“旧档 world 字节 + 真实路由 + 真实解析器”，
- * 只把引擎元数据的取法 mock 成固定默认名册（不在测试里另维护生产名单）。
+ * D⑥‴：手动编辑与生成入口使用**不同**的人物解析。
+ * 手动 GET/PUT/DELETE 的旧档无名册分支保留 master 的合法姓名行为、不依赖引擎；
+ * 生成入口（`resolvePersonaTargetForGeneration`）只认权威默认名册/本档 roster_gone。
+ * 测试使用真实旧档 world 字节 + 真实路由/解析器，仅 mock 引擎元数据传输。
  */
 async function makeLegacySave(userId: string, name: string, rosterGone?: string[]): Promise<string> {
   const [row] = await mainDb.insert(save).values({ userId, name, rulesVersion: "test" }).returning();
@@ -509,14 +511,25 @@ describe("R1：旧档（无 org_ext/roster）按权威默认名册校验人物",
     state.userId = userA;
   });
 
-  it("共享解析器对旧档只返回权威名册中的人物，不存在返回 null", async () => {
+  it("手动的旧档解析保留 master 合法姓名行为；生成的严格解析只认权威名册", async () => {
     const legacySave = await makeLegacySave(userA, "解析器旧档");
+    // 手动：旧档无名册允许合法姓名（不依赖引擎、不需要在默认名册里）。
+    expect(await resolvePersonaTarget(legacySave, userA, "任意合法姓名", mainDb)).toEqual({
+      name: "任意合法姓名",
+      stableId: null,
+    });
     expect(await resolvePersonaTarget(legacySave, userA, "顾惜珠", mainDb)).toEqual({
       name: "顾惜珠",
       stableId: null,
     });
-    expect(await resolvePersonaTarget(legacySave, userA, "不存在的人物", mainDb)).toBeNull();
     expect(await resolvePersonaTarget(legacySave, userB, "顾惜珠", mainDb)).toBeNull();
+    // 生成：严格解析，只认默认名册。
+    expect(await resolvePersonaTargetForGeneration(legacySave, userA, "顾惜珠", mainDb)).toEqual({
+      name: "顾惜珠",
+      stableId: null,
+    });
+    expect(await resolvePersonaTargetForGeneration(legacySave, userA, "不存在的人物", mainDb)).toBeNull();
+    expect(await resolvePersonaTargetForGeneration(legacySave, userB, "顾惜珠", mainDb)).toBeNull();
   });
 });
 
@@ -549,28 +562,24 @@ describe("R1/R2：引擎元数据故障、恢复与历史人物入口", () => {
     expect(state.runTask).toHaveBeenCalledTimes(1);
   });
 
-  it("元数据故障不破坏既有手动人设 GET/PUT/DELETE（503 稳定提示，恢复后正常读写）", async () => {
+  it("元数据故障不破坏手动 GET/PUT/DELETE：三个方法仍成功且不依赖引擎", async () => {
     const legacySave = await makeLegacySave(userA, "手动人设旧档");
-    state.fetchEngineMeta.mockRejectedValueOnce(new Error("meta down"));
-    await callPersona("GET", legacySave, { status: 503 });
-    state.fetchEngineMeta.mockRejectedValueOnce(new Error("meta down"));
-    await callPersona("PUT", legacySave, {
-      status: 503,
-      body: { persona: "故障期间不应写入", expectedUpdatedAt: null },
-    });
-    state.fetchEngineMeta.mockRejectedValueOnce(new Error("meta down"));
-    await callPersona("DELETE", legacySave, { status: 503 });
+    state.fetchEngineMeta.mockClear();
+    state.fetchEngineMeta.mockRejectedValue(new Error("meta down"));
 
-    // 恢复后：GET 正常、PUT 能保存、DELETE 恢复默认。
     const before = await callPersona("GET", legacySave);
     expect(before.body.data?.customized).toBe(false);
     const saved = await callPersona("PUT", legacySave, {
-      body: { persona: "恢复后手改的人设", expectedUpdatedAt: before.body.data?.updatedAt ?? null },
+      body: { persona: "故障期间手动保存的人设", expectedUpdatedAt: before.body.data?.updatedAt ?? null },
     });
     expect(saved.body.data?.customized).toBe(true);
-    expect(saved.body.data?.persona).toBe("恢复后手改的人设");
+    expect(saved.body.data?.persona).toBe("故障期间手动保存的人设");
+    const got = await callPersona("GET", legacySave);
+    expect(got.body.data?.customized).toBe(true);
     const reset = await callPersona("DELETE", legacySave);
     expect(reset.body.data?.customized).toBe(false);
+    // 手动解析完全不取引擎元数据。
+    expect(state.fetchEngineMeta).toHaveBeenCalledTimes(0);
   });
 
   it("默认名册外的历史人物（roster_gone）仍可生成与手改；无关姓名仍 404", async () => {
@@ -627,15 +636,23 @@ describe("R1/R2：引擎元数据故障、恢复与历史人物入口", () => {
       size: world.byteLength,
       sha256: "legacy-roster-sha",
     });
-    expect(await resolvePersonaTarget(row!.id, userA, "旧去职", mainDb)).toEqual({
+    // 生成入口：显式 roster 姓名 ∪ roster_gone 历史人物。
+    expect(await resolvePersonaTargetForGeneration(row!.id, userA, "旧去职", mainDb)).toEqual({
       name: "旧去职",
       stableId: null,
     });
-    expect(await resolvePersonaTarget(row!.id, userA, "无关姓名", mainDb)).toBeNull();
+    expect(await resolvePersonaTargetForGeneration(row!.id, userA, "顾惜珠", mainDb)).toEqual({
+      name: "顾惜珠",
+      stableId: null,
+    });
+    expect(await resolvePersonaTargetForGeneration(row!.id, userA, "无关姓名", mainDb)).toBeNull();
+    // 手动入口：显式 roster 规则保持 master 行为（只认 roster 姓名）。
     expect(await resolvePersonaTarget(row!.id, userA, "顾惜珠", mainDb)).toEqual({
       name: "顾惜珠",
       stableId: null,
     });
+    expect(await resolvePersonaTarget(row!.id, userA, "旧去职", mainDb)).toBeNull();
+    expect(await resolvePersonaTarget(row!.id, userA, "无关姓名", mainDb)).toBeNull();
   });
 
   it("跨用户旧档即使元数据故障也返回 404（归属优先），不调用模型", async () => {
@@ -651,5 +668,48 @@ describe("R1/R2：引擎元数据故障、恢复与历史人物入口", () => {
     expect(body.ok).toBe(false);
     expect(state.runTask).toHaveBeenCalledTimes(0);
     state.userId = userA;
+  });
+});
+
+
+describe("D⑥‴：手动写过的假名卡不能成为生成认可的人物证据", () => {
+  it("先手动 PUT 假名（旧档合法姓名）写入 npc_card，再生成同假名仍 404 且模型调用 0", async () => {
+    const legacySave = await makeLegacySave(userA, "假名证据旧档");
+    const before = await callPersona("GET", legacySave, { characterId: "假名甲" });
+    const saved = await callPersona("PUT", legacySave, {
+      characterId: "假名甲",
+      body: { persona: "手动写入的假名人设", expectedUpdatedAt: before.body.data?.updatedAt ?? null },
+    });
+    expect(saved.body.data?.customized).toBe(true);
+    const cards = await mainDb.select().from(npcCard);
+    expect(cards.some((card) => card.saveId === legacySave && card.name === "假名甲")).toBe(true);
+
+    state.runTask.mockClear();
+    await callPost(
+      legacySave,
+      { brief: "外柔内刚" },
+      { characterId: "假名甲", key: "fake-card-generate", status: 404 },
+    );
+    expect(state.runTask).toHaveBeenCalledTimes(0);
+  });
+
+  it("元数据恢复后：真实人物可生成、不存在人物仍 404 且不调模型", async () => {
+    const legacySave = await makeLegacySave(userA, "恢复后校验旧档");
+    state.runTask.mockClear();
+    state.fetchEngineMeta.mockRejectedValueOnce(new Error("meta down"));
+    await callPost(legacySave, { brief: "外柔内刚" }, { key: "recover-503", status: 503 });
+    expect(state.runTask).toHaveBeenCalledTimes(0);
+
+    const real = await callPost(legacySave, { brief: "外柔内刚" }, { key: "recover-real" });
+    expect(real.ok).toBe(true);
+    expect(state.runTask).toHaveBeenCalledTimes(1);
+
+    state.runTask.mockClear();
+    await callPost(
+      legacySave,
+      { brief: "外柔内刚" },
+      { characterId: "不存在的人物", key: "recover-missing", status: 404 },
+    );
+    expect(state.runTask).toHaveBeenCalledTimes(0);
   });
 });

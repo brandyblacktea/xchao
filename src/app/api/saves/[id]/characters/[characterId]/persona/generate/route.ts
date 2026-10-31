@@ -11,7 +11,10 @@ import {
   generatePersonaDraft,
   normalizeBrief,
 } from "@/lib/chat/persona-generate";
-import { PersonaTargetUnavailableError, resolvePersonaTarget } from "@/lib/chat/persona-store";
+import {
+  PersonaTargetUnavailableError,
+  resolvePersonaTargetForGeneration,
+} from "@/lib/chat/persona-generate-target";
 import { IdempotencyConflict, IdempotencyPending } from "@/engine-client/run";
 
 export const runtime = "nodejs";
@@ -40,7 +43,7 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     if ("response" in auth) return auth.response;
 
     const { id, characterId } = await context.params;
-    const target = await resolvePersonaTarget(id, auth.user.id, characterId);
+    const target = await resolvePersonaTargetForGeneration(id, auth.user.id, characterId);
     if (!target) return fail(1, "找不到该人物或存档", 404);
 
     const key = idempotencyKey(request);

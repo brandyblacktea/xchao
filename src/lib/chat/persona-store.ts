@@ -16,7 +16,6 @@
 
 import { and, eq, isNull, sql } from "drizzle-orm";
 
-import { fetchEngineMeta } from "@/ai/meta";
 import { getDb, type Db } from "@/db";
 import { npcCard, save, saveFile } from "@/db/schema";
 import { readOrgExt } from "@/lib/org/schema";
@@ -53,14 +52,6 @@ export class PersonaValidationError extends PersonaError {
   constructor(message: string) {
     super(message, 2, 400);
     this.name = "PersonaValidationError";
-  }
-}
-
-/** 引擎元数据/名册服务暂不可用：不是「人物不存在」，供路由回 503 而不是 404。 */
-export class PersonaTargetUnavailableError extends PersonaError {
-  constructor() {
-    super("人设服务暂不可用，请稍后重试", 1, 503);
-    this.name = "PersonaTargetUnavailableError";
   }
 }
 
@@ -137,15 +128,17 @@ function pgErrorCode(err: unknown): string | undefined {
  * 不泄露「这个存档存在但不属于你」）。旧档没有名册时，姓名来自引擎默认名册，
  * 这里以传入姓名作为卡键（不猜身份、不改档）。
  */
-export async function resolvePersonaTarget(
+/**
+ * 公共前置：核验存档归属（save.id + userId）与 world.json 有效性。
+ *
+ * 手动编辑与生成共用这一段；手动的旧档语义、生成的严格名单各自在后面处理，
+ * 不放一个「strict 默认 false」的宽松布尔参数让新入口误用。
+ */
+export async function loadPersonaWorldContext(
   saveId: string,
   userId: string,
-  key: string,
   db: Db = getDb(),
-): Promise<PersonaTarget | null> {
-  const raw = typeof key === "string" ? key.trim() : "";
-  if (raw.length === 0 || raw.length > 120) return null;
-
+): Promise<Record<string, unknown> | null> {
   const [owned] = await db
     .select({ id: save.id })
     .from(save)
@@ -160,12 +153,35 @@ export async function resolvePersonaTarget(
     .limit(1);
   if (!file) return null;
 
-  let world: Record<string, unknown>;
   try {
-    world = JSON.parse(Buffer.from(file.content).toString("utf8")) as Record<string, unknown>;
+    return JSON.parse(Buffer.from(file.content).toString("utf8")) as Record<string, unknown>;
   } catch {
     return null;
   }
+}
+
+/**
+ * **手动编辑**的人设目标解析（GET/PUT/DELETE 共用）。
+ *
+ * 语义与 master 保持一致（第三轮审阅 R1）：
+ * - 有 org_ext：只认 ext.characters（稳定 ID 或 engineName）；
+ * - 有显式 roster：只认 roster 姓名，不额外接受 roster_gone；
+ * - 旧档既无 org_ext 也无 roster：接受合法长度的姓名（master 原有行为），
+ *   **不依赖引擎在线**——手动读/存/恢复不能因元数据故障而不可用。
+ *
+ * 只有生成入口另走 `resolvePersonaTargetForGeneration` 的严格名单校验。
+ */
+export async function resolvePersonaTarget(
+  saveId: string,
+  userId: string,
+  key: string,
+  db: Db = getDb(),
+): Promise<PersonaTarget | null> {
+  const raw = typeof key === "string" ? key.trim() : "";
+  if (raw.length === 0 || raw.length > 120) return null;
+
+  const world = await loadPersonaWorldContext(saveId, userId, db);
+  if (!world) return null;
 
   const ext = readOrgExt(world);
   if (ext) {
@@ -173,40 +189,17 @@ export async function resolvePersonaTarget(
     return hit ? { name: hit.engineName, stableId: hit.id } : null;
   }
 
-  // 旧引擎 remove 会从 roster 删人，只把姓名留在 roster_gone；人物页仍保留
-  // 这些历史人物入口，所以人设编辑也要允许它们（只允许存档自己列出的名字）。
-  const goneNames = Array.isArray(world["roster_gone"])
-    ? (world["roster_gone"] as unknown[]).filter((name): name is string => typeof name === "string" && name.trim().length > 0)
-    : [];
-
   const roster = world["roster"];
   if (Array.isArray(roster)) {
-    const names = new Set(goneNames);
-    for (const row of roster) {
-      if (row && typeof row === "object" && typeof (row as { name?: unknown }).name === "string") {
-        names.add((row as { name: string }).name);
-      }
-    }
-    return names.has(raw) ? { name: raw, stableId: null } : null;
+    const hit = roster.find((row): boolean => {
+      if (!row || typeof row !== "object") return false;
+      return (row as { name?: unknown }).name === raw;
+    });
+    return hit ? { name: raw, stableId: null } : null;
   }
 
-  // 旧档没有 roster（新局默认世界）：姓名权威来源是引擎默认名册
-  // （`sim.roster_map` 缺字段时的 `sim.ROSTER`）∪ 存档自己的 roster_gone。
-  // 不能凭空维护一份名单，也不能接受任意非空姓名——否则不存在的人物也能
-  // 发起模型调用。roster_gone 是存档内已有的人物入口，不依赖引擎。
-  if (goneNames.includes(raw)) return { name: raw, stableId: null };
-  // 元数据由引擎吐一次并在进程内缓存；取不到时**明确报服务暂不可用**，
-  // 不能伪装成 404（否则既有人设 GET/PUT/DELETE 会被无声当成人物不存在）。
-  let defaultNames: string[] = [];
-  try {
-    const meta = await fetchEngineMeta();
-    defaultNames = meta.rosterDefaults?.length
-      ? meta.rosterDefaults.map((row) => row.name)
-      : Object.keys(meta.roster);
-  } catch {
-    throw new PersonaTargetUnavailableError();
-  }
-  return defaultNames.includes(raw) ? { name: raw, stableId: null } : null;
+  // 旧档无名册：master 原有合法姓名行为；这是档内编辑契约，不是跨租户授权。
+  return { name: raw, stableId: null };
 }
 
 /** 读取当前生效的人设（本存档卡优先，其次全局卡）。 */
