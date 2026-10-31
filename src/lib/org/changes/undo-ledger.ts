@@ -20,7 +20,7 @@
 import { and, eq, inArray, like } from "drizzle-orm";
 
 import { eventLog, idempotency } from "@/db/schema";
-import type { Tx } from "@/engine-client/dir";
+import { sha256, type DirDelta, type DirEntry, type DirMap, type Tx } from "@/engine-client/dir";
 
 import { worldDigest } from "./receipt";
 
@@ -345,28 +345,58 @@ export function latestBackupPath(dir: Record<string, Buffer>): string | null {
   return paths.at(-1) ?? null;
 }
 
-/** 本次落库新生成或内容变化的备份（相对路径）。 */
+function isDirDelta(value: unknown): value is DirDelta {
+  return (
+    typeof value === "object"
+    && value !== null
+    && "upserts" in value
+    && typeof (value as { upserts: unknown }).upserts === "object"
+    && !Buffer.isBuffer((value as { upserts: unknown }).upserts)
+  );
+}
+
+/** 本次落库新生成或内容变化的备份（相对路径）。支持全量 DirMap 或增量 DirDelta / DirEntry[]。 */
 export function changedBackupPaths(
-  before: Record<string, Buffer>,
-  after: Record<string, Buffer>,
+  before: Record<string, Buffer> | DirEntry[],
+  after: Record<string, Buffer> | DirDelta,
 ): string[] {
+  const upserts: DirMap = isDirDelta(after) ? after.upserts : after;
+  const beforeMap = Array.isArray(before)
+    ? new Map(before.map((e) => [e.path, e]))
+    : null;
+  const beforeDir = Array.isArray(before) ? null : before;
+
   const out: string[] = [];
-  for (const path of Object.keys(after)) {
+  for (const path of Object.keys(upserts)) {
     if (!path.startsWith(BACKUPS_DIR) || !path.endsWith(".json")) continue;
-    const prev = before[path];
-    const next = after[path]!;
-    if (!prev || !prev.equals(next)) out.push(path);
+    const next = upserts[path]!;
+    if (beforeDir) {
+      const prev = beforeDir[path];
+      if (!prev || !prev.equals(next)) out.push(path);
+    } else if (beforeMap) {
+      const entry = beforeMap.get(path);
+      if (!entry || entry.sha256 !== sha256(next)) out.push(path);
+    }
   }
   return out.sort((a, b) => backupSortKey(a).localeCompare(backupSortKey(b)));
 }
 
-/** 本次落库后消失的备份（轮转或 undo 消费）。 */
+/** 本次落库后消失的备份（轮转或 undo 消费）。支持全量 DirMap 或增量 DirDelta / DirEntry[]。 */
 export function removedBackupPaths(
-  before: Record<string, Buffer>,
-  after: Record<string, Buffer>,
+  before: Record<string, Buffer> | DirEntry[],
+  after: Record<string, Buffer> | DirDelta,
 ): string[] {
-  return Object.keys(before)
-    .filter((path) => path.startsWith(BACKUPS_DIR) && path.endsWith(".json") && !(path in after))
+  if (isDirDelta(after) && Array.isArray(after.deletes)) {
+    return after.deletes
+      .filter((path) => path.startsWith(BACKUPS_DIR) && path.endsWith(".json"))
+      .sort((a, b) => backupSortKey(a).localeCompare(backupSortKey(b)));
+  }
+  const afterDir: DirMap = isDirDelta(after) ? after.upserts : after;
+  const beforePaths = Array.isArray(before)
+    ? before.map((e) => e.path)
+    : Object.keys(before);
+  return beforePaths
+    .filter((path) => path.startsWith(BACKUPS_DIR) && path.endsWith(".json") && !(path in afterDir))
     .sort((a, b) => backupSortKey(a).localeCompare(backupSortKey(b)));
 }
 

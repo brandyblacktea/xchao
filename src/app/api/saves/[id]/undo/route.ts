@@ -40,11 +40,30 @@ export interface ExecuteUndoResult {
   replayed: boolean;
 }
 
+/**
+ * 核心撤销服务函数：按「实际恢复备份来源」收回成命。
+ *
+ * 撤销走引擎自己的 `undo`（它从 `backups/` 里回退，那是整目录快照的一部分），
+ * 不在 Node 层另建一套回滚逻辑——两套真相迟早对不上。
+ *
+ * `force` 只有管理员能带：自动推进开着时，最近一步是空旬的话引擎会以 3 拒办
+ * （「天时已过，空旬不可收回」），`--force` 才连空旬一并撤回（SPEC §7.2）。
+ * userRole 缺省为 "player"（安全最小权限原则，避免无显式传角色时越权绕过）。
+ *
+ * 旧版 undo 的原始键记录（A-3）与跨版本发布交错边界（A-4）：
+ * - 单事务内先通过 claimLegacyUndoBoundary 占据 raw 键（写入 pending 镜像行）；
+ * - 拦截旧版 pending/已完成记录，防止双撤；
+ * - 成功执行后在同一事务内 completeLegacyUndoBoundary 写回结果；
+ * - 单事务原子性：占据 raw 键、scoped 幂等锁、save 行锁、按需读取、版本门禁、
+ *   引擎执行、writeDirDelta、台账作废与 raw 镜像写回全部收敛在同一个数据库事务内。
+ *   任何异常完整回滚，绝不留下 pending 镜像或半份写入。
+ */
 export async function executeUndo(input: ExecuteUndoInput): Promise<ExecuteUndoResult> {
   const row = await getSave(input.userId, input.saveId);
   if (!row) throw new Error("存档不存在");
 
-  const force = Boolean(input.force && (input.userRole ?? "admin") === "admin");
+  const effectiveRole = input.userRole ?? "player";
+  const force = Boolean(input.force && effectiveRole === "admin");
   const argv = force ? ["undo", "--force"] : ["undo"];
 
   const artifactRef = resolveArtifactExecutionRef(row);
@@ -56,10 +75,10 @@ export async function executeUndo(input: ExecuteUndoInput): Promise<ExecuteUndoR
     source: "ui-undo",
     domain: "undo",
     userId: input.userId,
-    userRole: input.userRole ?? "admin",
+    userRole: effectiveRole,
     saveId: input.saveId,
     actor: {
-      kind: (input.userRole ?? "admin") === "admin" ? "system" : "emperor",
+      kind: effectiveRole === "admin" ? "system" : "emperor",
       engineName: null,
       characterId: null,
       appointmentId: null,

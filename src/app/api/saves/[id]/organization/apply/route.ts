@@ -1,16 +1,15 @@
 import { fetchEngineMeta } from "@/ai/meta";
 import { appendEventLogTx } from "@/ai/edict";
 import { getDb } from "@/db";
-import { dirToPayload, loadDir, payloadToDir, writeDir } from "@/engine-client/dir";
+import { dirToPayload, listDirEntries, loadFiles, payloadToDir, writeDirDelta } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import {
   IdempotencyConflict,
   IdempotencyPending,
-  mergeBackups,
   scopedIdempotencyKey,
-  trimForTransport,
   withIdempotencyTx,
 } from "@/engine-client/run";
+import { computeDirDelta, selectEnginePathsForTransport } from "@/engine-client/transport-delta";
 import {
   resolveArtifactExecutionRef,
   type ExecutionEnvelope,
@@ -153,7 +152,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           .limit(1);
         if (!current) throw new ChangeRejected("存档不存在");
 
-        const files = await loadDir(tx, id);
+        const existingEntries = await listDirEntries(tx, id);
+        const { pathsToLoad, pathsToSend, latestBackup } = selectEnginePathsForTransport(existingEntries, {
+          kind: "apply",
+        });
+        const files = await loadFiles(tx, id, pathsToLoad);
         assertReadOnlyVersionGate(files);
         const artifactRef = resolveArtifactExecutionRef(current, files);
         const scopedKey = scopedIdempotencyKey("apply", auth.user.id, id, key);
@@ -185,8 +188,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
         const rawWorld = files["world.json"];
         if (!rawWorld) throw new ChangeRejected("该存档还没有 world.json");
-        const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, any>;        // 引擎只读它真正会读的东西；旧 backups 不整包传来传去。
-        const payloadFiles = dirToPayload(trimForTransport(files));
+        const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, any>;
+        const payloadFiles = dirToPayload(Object.fromEntries(pathsToSend.map((p) => [p, files[p]!])));
         /**
          * 动作开始前的世界（回执证据要用）。
          *
@@ -249,11 +252,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           });
           if (committed.code !== 0) throw new ChangeError(committed.stderr || "启用落库失败", committed.code);
           if (!committed.files) throw new ChangeError("启用结算没有返回目录");
-          const afterDir = mergeBackups(files, payloadToDir(committed.files));
+          const returnedFiles = payloadToDir(committed.files);
           const postWorld = committed.world ?? nextWorld;
-          afterDir["world.json"] = Buffer.from(JSON.stringify(postWorld, null, 1), "utf8");
+          returnedFiles["world.json"] = Buffer.from(JSON.stringify(postWorld, null, 1), "utf8");
 
-          await writeDir(tx, id, afterDir);
+          const delta = computeDirDelta({
+            existingEntries,
+            sentPaths: pathsToSend,
+            returnedFiles,
+            isUndo: false,
+            latestBackup,
+          });
+          await writeDirDelta(tx, id, delta);
           const eventLogSeq = await appendEventLogTx(tx, {
             saveId: id,
             line: committed.logLine ?? logLine,
@@ -270,8 +280,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
           // 审阅 A-2：回执给了 ledgerVersion，就必须有对应持久台账；
           // 同时把本批新生成的备份绑定到这次落库，供 undo 精确反查恢复来源。
-          const createdBackups = changedBackupPaths(files, afterDir);
-          const removedBackups = removedBackupPaths(files, afterDir);
+          const createdBackups = changedBackupPaths(existingEntries, delta);
+          const removedBackups = removedBackupPaths(existingEntries, delta);
           await recordAction(tx, auth.user.id, {
             saveId: id,
             versionAfter: current.version + 1,
@@ -486,10 +496,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           }));
         }
 
-        let afterDir: Record<string, Buffer>;
+        let returnedFiles: Record<string, Buffer>;
         if (settlementFiles) {
           // 正式动作：目录（含新 backup 与引擎起居注）已由 cmd_act 写好。
-          afterDir = mergeBackups(files, payloadToDir(settlementFiles));
+          returnedFiles = payloadToDir(settlementFiles);
         } else {
           // 微调/换主职：不推进，但备份 + 起居注必须落。
           const tweakLog = logLine ?? orgLogLine(
@@ -507,12 +517,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           });
           if (committed.code !== 0) throw new ChangeError(committed.stderr || "组织变更落库失败", committed.code);
           if (!committed.files) throw new ChangeError("组织变更结算没有返回目录");
-          afterDir = mergeBackups(files, payloadToDir(committed.files));
+          returnedFiles = payloadToDir(committed.files);
           logLine = committed.logLine ?? tweakLog;
         }
-        afterDir["world.json"] = Buffer.from(JSON.stringify(nextWorld, null, 1), "utf8");
+        returnedFiles["world.json"] = Buffer.from(JSON.stringify(nextWorld, null, 1), "utf8");
 
-        await writeDir(tx, id, afterDir);
+        const delta = computeDirDelta({
+          existingEntries,
+          sentPaths: pathsToSend,
+          returnedFiles,
+          isUndo: false,
+          latestBackup,
+        });
+        await writeDirDelta(tx, id, delta);
         const eventLogSeq = await appendEventLogTx(tx, {
           saveId: id,
           line: logLine,
@@ -528,8 +545,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           .where(and(eq(saveTable.id, id), eq(saveTable.userId, auth.user.id)));
 
         // 审阅 A-2：台账必须和世界同事务落；备份绑定供连续 undo 精确反查。
-        const createdBackups = changedBackupPaths(files, afterDir);
-        const removedBackups = removedBackupPaths(files, afterDir);
+        const createdBackups = changedBackupPaths(existingEntries, delta);
+        const removedBackups = removedBackupPaths(existingEntries, delta);
         await recordAction(tx, auth.user.id, {
           saveId: id,
           versionAfter: current.version + 1,

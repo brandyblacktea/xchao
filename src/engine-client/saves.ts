@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { save } from "@/db/schema";
-import { loadDir, writeDir, type Tx } from "@/engine-client/dir";
+import { loadDir, loadFiles, writeDir, type Tx } from "@/engine-client/dir";
 import { runInSave } from "@/engine-client/run";
 
 /**
@@ -71,8 +71,8 @@ export async function getSave(userId: string, id: string) {
 /** 导出：把库里的 `world.json` 原样交回，**不重新序列化**——往返 sha256 才可能一致。 */
 export async function exportWorldText(saveId: string): Promise<string | null> {
   const db = getDb();
-  const dir = await loadDir(db, saveId);
-  return dir["world.json"]?.toString("utf8") ?? null;
+  const files = await loadFiles(db, saveId, ["world.json"]);
+  return files["world.json"]?.toString("utf8") ?? null;
 }
 
 /**

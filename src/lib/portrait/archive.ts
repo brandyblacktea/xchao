@@ -37,7 +37,7 @@ import { and, eq, inArray } from "drizzle-orm";
 
 import { getDb, type Db } from "@/db";
 import { portrait, save, saveFile } from "@/db/schema";
-import { loadDir, sha256, writeDir, type Tx } from "@/engine-client/dir";
+import { listDirPaths, loadDir, sha256, writeDir, type Tx } from "@/engine-client/dir";
 import { readOrgExt, type OrgExt } from "@/lib/org/schema";
 
 /** 归档格式标识。改结构要升版本并保留旧版的读路径。 */
@@ -382,8 +382,8 @@ export function isArchiveMedia(path: string): boolean {
 
 /** 供测试与界面用：某存档的媒体路径列表。 */
 export async function mediaPaths(saveId: string): Promise<string[]> {
-  const dir = await loadDir(getDb(), saveId);
-  return Object.keys(dir).filter(isArchiveMedia);
+  const items = await listDirPaths(getDb(), saveId);
+  return items.map((i) => i.path).filter(isArchiveMedia);
 }
 
 void inArray;

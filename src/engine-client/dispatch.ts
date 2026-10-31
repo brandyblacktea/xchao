@@ -25,8 +25,16 @@ import { getDb } from "@/db";
 import { save } from "@/db/schema";
 import { appendEventLogTx } from "@/ai/edict";
 import { callEngine, type EngineResult } from "@/engine-client/client";
-import { dirToPayload, loadDir, payloadToDir, writeDir, type DirMap, type Tx } from "@/engine-client/dir";
-import { mergeBackups, trimForTransport } from "@/engine-client/run";
+import {
+  dirToPayload,
+  listDirEntries,
+  loadFiles,
+  payloadToDir,
+  writeDirDelta,
+  type DirMap,
+  type Tx,
+} from "@/engine-client/dir";
+import { computeDirDelta, selectEnginePathsForTransport } from "@/engine-client/transport-delta";
 import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { extractEvents, routeOf } from "@/lib/org/engine-events";
@@ -127,18 +135,22 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       throw err;
     }
 
-    const before = await loadDir(tx, opts.saveId);
-    assertReadOnlyVersionGate(before);
-    const binding = readVersionBindingFromDir(before);
+    const existingEntries = await listDirEntries(tx, opts.saveId);
+    const { pathsToLoad, pathsToSend, latestBackup } = selectEnginePathsForTransport(existingEntries, {
+      kind: opts.mode,
+    });
+    const loadedFiles = await loadFiles(tx, opts.saveId, pathsToLoad);
+    assertReadOnlyVersionGate(loadedFiles);
+    const binding = readVersionBindingFromDir(loadedFiles);
     const artifactId = opts.artifactId ?? binding?.artifactId;
-    const payload = dirToPayload(trimForTransport(before));
+    const payload = dirToPayload(Object.fromEntries(pathsToSend.map((p) => [p, loadedFiles[p]!])));
 
-    const beforeWorld = before["world.json"]
-      ? JSON.parse(before["world.json"].toString("utf8")) as { org_ext?: unknown; turn?: number }
+    const beforeWorld = loadedFiles["world.json"]
+      ? JSON.parse(loadedFiles["world.json"].toString("utf8")) as { org_ext?: unknown; turn?: number }
       : {};
     /** 派单前的世界：回执证据要在写入任何东西之前取（复验 B3） */
-    const worldBefore = before["world.json"]
-      ? JSON.parse(before["world.json"].toString("utf8")) as Record<string, any>
+    const worldBefore = loadedFiles["world.json"]
+      ? JSON.parse(loadedFiles["world.json"].toString("utf8")) as Record<string, any>
       : null;
     const argv =
       opts.mode === "event"
@@ -164,8 +176,8 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       };
     }
 
-    const dir = mergeBackups(before, payloadToDir(result.files!));
-    if (orgWriteBlocked(before["world.json"], dir["world.json"])) {
+    const returnedFiles = payloadToDir(result.files!);
+    if (orgWriteBlocked(loadedFiles["world.json"], returnedFiles["world.json"])) {
       return {
         code: 3,
         stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，派单须通过受控流程" }),
@@ -182,7 +194,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       };
     }
 
-    const world = JSON.parse(dir["world.json"]!.toString("utf8")) as Record<string, any>;
+    const world = JSON.parse(returnedFiles["world.json"]!.toString("utf8")) as Record<string, any>;
     const ext = readOrgExt(world);
     const turn = Number(world["turn"] ?? 0);
     const date = String(world["date"] ?? "");
@@ -198,8 +210,8 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     if (opts.mode === "tick" && ext) {
       // tick 的普通文本没有逐旬 res；走与 runInSave 同一条重投：撤旧收件、按 org_ext 重投。
       const redelivered = await redeliverEngineEvents({
-        before,
-        after: dir,
+        before: loadedFiles,
+        after: returnedFiles,
         stdout: result.stdout,
         kind: "tick",
       });
@@ -214,10 +226,17 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       outcome = await planDelivery({ ext, world, stdout: result.stdout, mode: opts.mode, turn, date, cc: opts.cc });
     }
     if (!deliveredByRedelivery && outcome.records.length > 0) {
-      appendInbox(dir, outcome.records);
+      appendInbox(returnedFiles, outcome.records);
     }
 
-    await writeDir(tx, opts.saveId, dir);
+    const delta = computeDirDelta({
+      existingEntries,
+      sentPaths: pathsToSend,
+      returnedFiles,
+      isUndo: false,
+      latestBackup,
+    });
+    await writeDirDelta(tx, opts.saveId, delta);
     await tx
       .update(save)
       .set({ version: sql`${save.version} + 1`, lastKind: opts.mode === "tick" ? "tick" : "admin", updatedAt: sql`now()` })
@@ -225,7 +244,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
 
     // 产生起居注行时在同一事务内写 event_log（修 D-09、R1、P3）
     // 仅比较派单前后的 log.md 取新追加的行，未产生新行（如因旨跳过）则不写；一次推多旬时每行写一条
-    const newLogLines = extractAppendedLogLines(before["log.md"], dir["log.md"]);
+    const newLogLines = extractAppendedLogLines(loadedFiles["log.md"], returnedFiles["log.md"]);
     const eventLogSeqs: number[] = [];
     if (newLogLines.length > 0) {
       const kind = opts.mode === "tick" ? "空旬" : "事件";
@@ -261,8 +280,8 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
 
     // 操作台账（审阅 A-1/A-2）：派单也要能被撤销持久识别。
     // 派单**不改 org_ext**，所以只能靠「这一次落库被撤」来判定，不能靠组织摘要。
-    const createdBackups = changedBackupPaths(before, dir);
-    const removedBackups = removedBackupPaths(before, dir);
+    const createdBackups = changedBackupPaths(existingEntries, delta);
+    const removedBackups = removedBackupPaths(existingEntries, delta);
     const actionKind = opts.mode === "tick" ? "tick" : "dispatch";
     await recordAction(tx, row.userId, {
       saveId: opts.saveId,

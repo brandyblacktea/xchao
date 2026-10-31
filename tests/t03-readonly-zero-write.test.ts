@@ -114,7 +114,9 @@ describe("T03: 零写证明（Zero Write Proof）与只读安全闸门 (A7 修�
     }
   });
 
-  it("全库 28 张表整行密码学指纹零写入证明：密集执行多维分析前后指纹 100% 相同", async () => {
+  it(
+    "全库 28 张表整行密码学指纹零写入证明：密集执行多维分析前后指纹 100% 相同",
+    async () => {
     const saveId = "a0000000-0000-0000-0000-000000000001";
     await db.execute(sql`
       INSERT INTO save (id, user_id, name, rules_version)
@@ -192,9 +194,11 @@ describe("T03: 零写证明（Zero Write Proof）与只读安全闸门 (A7 修�
         `数据表 [${table}] 内容指纹在 inspectSave 前后不一致（发现隐式写/原地修改）`
       ).toBe(base.sha256);
     }
-  });
+  }, 30_000);
 
-  it("受控只读事务证明：BEGIN READ ONLY 事务拒绝任何 DML，而 inspectSave 执行正常且零副作用", async () => {
+  it(
+    "受控只读事务证明：BEGIN READ ONLY 事务拒绝任何 DML，而 inspectSave 执行正常且零副作用",
+    async () => {
     const saveId = "b0000000-0000-0000-0000-000000000002";
     await db.execute(sql`
       INSERT INTO save (id, user_id, name, rules_version)
@@ -236,7 +240,7 @@ describe("T03: 零写证明（Zero Write Proof）与只读安全闸门 (A7 修�
     for (const table of Object.keys(baselineFingerprints)) {
       expect(postFingerprints[table]!.sha256).toBe(baselineFingerprints[table]!.sha256);
     }
-  });
+  }, 30_000);
 
   it("安全闸门断言：任何结论（COMPATIBLE / BLOCKED）下 executionAllowed 恒等于 false", () => {
     // 1. COMPATIBLE

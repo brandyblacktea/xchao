@@ -2,7 +2,7 @@ import { eq, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { eventLog, save } from "@/db/schema";
-import { loadDir, loadFiles, type Tx } from "@/engine-client/dir";
+import { loadFiles, type Tx } from "@/engine-client/dir";
 import { runInSave, type EngineKind } from "@/engine-client/run";
 import { getSave } from "@/engine-client/saves";
 import { updateActionRecord } from "@/lib/org/changes/undo-ledger";
@@ -537,8 +537,9 @@ export async function submitEdict(
 
   const executeInTx = async (tx: Tx) => {
     const out = await runInSave(runOpts, tx);
-    const dir = await loadDir(tx, saveId);
-    const logLine = lastLogLine(dir["log.md"]);
+    const logLine = out.logLine !== undefined
+      ? out.logLine
+      : lastLogLine((await loadFiles(tx, saveId, ["log.md"]))["log.md"]);
 
     // 只在真的推进了才写旬报（报错路径引擎不写档）
     if (out.code !== 0 && out.code !== 5) {

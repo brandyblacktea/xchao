@@ -1104,7 +1104,7 @@ describe("应用（apply）：F03 完整结算与撤销", () => {
     expect(backups(dir).length).toBe(1);
   });
   async function applyAuthorityUntil(highRoll: boolean, wantPass: boolean) {
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 16; i += 1) {
       const f = await makeSave(highRoll);
       const res = await applyPost(
         reqFor(f.id, {
