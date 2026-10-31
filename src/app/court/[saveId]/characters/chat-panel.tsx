@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
-import { chatDraftStorageKey, updateChatEntry } from "@/lib/chat/core";
+import { chatDraftStorageKey, restoreChatDraft, updateChatEntry } from "@/lib/chat/core";
 import { useShowInnerVoice } from "@/lib/chat/use-show-inner-voice";
 import { composerFixedStyle } from "@/lib/ui/mobile-composer";
 import { useMobileComposer } from "@/lib/ui/use-mobile-composer";
@@ -99,6 +99,7 @@ interface Entry {
   data: ChatPayload | null;
   error: string | null;
   sending: boolean;
+  submittedText: string | null;
   retrying: string | null;
 }
 
@@ -108,7 +109,7 @@ interface SystemNotice {
 }
 
 function blankEntry(): Entry {
-  return { loading: true, data: null, error: null, sending: false, retrying: null };
+  return { loading: true, data: null, error: null, sending: false, submittedText: null, retrying: null };
 }
 
 /** 悬浮私聊窗口：负责遮罩、无障碍、滚动锁定与焦点归还；内容由 ChatPanel 渲染。 */
@@ -238,6 +239,8 @@ function ChatPanel({
   const noticeSeq = useRef(0);
   const loaded = useRef<Set<string>>(new Set());
   const composing = useRef(false);
+  const sendingKeys = useRef(new Set<string>());
+  const latestDrafts = useRef<Record<string, string>>({});
   const entry = entries[key] ?? blankEntry();
   const messagesRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
@@ -262,6 +265,7 @@ function ChatPanel({
   }, []);
 
   const writeDraft = useCallback((target: string, value: string) => {
+    latestDrafts.current[target] = value;
     setDrafts((prev) => ({ ...prev, [target]: value }));
     try {
       sessionStorage.setItem(chatDraftStorageKey(saveId, target), value);
@@ -269,6 +273,17 @@ function ChatPanel({
       // 浏览器禁用 storage 时只保留内存草稿；不影响会话本身。
     }
   }, [saveId]);
+
+  // 请求可能在窗口关闭后才失败：优先读取此时的草稿，避免覆盖重新打开后输入的内容。
+  function restoreDraft(target: string, text: string): void {
+    let current = latestDrafts.current[target] ?? "";
+    try {
+      current = sessionStorage.getItem(chatDraftStorageKey(saveId, target)) ?? current;
+    } catch {
+      // 无 storage 时使用最新的内存草稿。
+    }
+    writeDraft(target, restoreChatDraft(text, current));
+  }
 
   const load = useCallback(async (target: string) => {
     update(target, (current) => ({ ...current, loading: true, error: null }));
@@ -336,9 +351,11 @@ function ChatPanel({
 
   async function send(): Promise<void> {
     const text = (drafts[key] ?? "").trim();
-    if (!text || entry.sending) return;
+    if (!text || entry.loading || !entry.data || sendingKeys.current.has(key)) return;
     const idempotency = newKey();
-    update(key, (current) => ({ ...current, sending: true, error: null }));
+    sendingKeys.current.add(key);
+    update(key, (current) => ({ ...current, sending: true, submittedText: text, error: null }));
+    writeDraft(key, "");
     stickToBottom.current = true;
     try {
       const response = await fetch(
@@ -355,24 +372,30 @@ function ChatPanel({
         update(key, (current) => ({
           ...current,
           sending: false,
+          submittedText: null,
           data: body.data!,
           error: body.ok ? null : body.error ?? "角色回复生成失败",
         }));
-        writeDraft(key, "");
       } else {
+        restoreDraft(key, text);
         update(key, (current) => ({
           ...current,
           sending: false,
-          error: body.error ?? "发送失败，草稿已保留",
+          submittedText: null,
+          error: `${body.error ?? "发送失败"}；原文已放回输入框`,
         }));
       }
     } catch (error) {
-      // 网络失败时不清草稿：玩家可以改完再发，避免消息凭空消失。
+      // 尚未拿到服务端记录时撤回临时气泡，并恢复原文；新写的草稿也必须保留。
+      restoreDraft(key, text);
       update(key, (current) => ({
         ...current,
         sending: false,
-        error: error instanceof Error ? error.message : String(error),
+        submittedText: null,
+        error: `${error instanceof Error ? error.message : String(error)}；原文已放回输入框`,
       }));
+    } finally {
+      sendingKeys.current.delete(key);
     }
   }
 
@@ -499,7 +522,7 @@ function ChatPanel({
                   </button>
                 </p>
               )}
-              {!entry.loading && data && data.messages.length === 0 && (
+              {!entry.loading && data && data.messages.length === 0 && !entry.submittedText && (
                 <p className="text-sm text-[var(--color-ink-soft)]">尚无对话。写一句，开始这次召见。</p>
               )}
 
@@ -549,6 +572,14 @@ function ChatPanel({
                     );
                   })}
                 </ul>
+              )}
+
+              {entry.submittedText && (
+                <div className="flex justify-end" data-testid="chat-submitted-message">
+                  <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/15 px-3 py-2 text-sm leading-6">
+                    {entry.submittedText}
+                  </p>
+                </div>
               )}
 
               {waiting && (

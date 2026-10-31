@@ -102,3 +102,8 @@ export function updateChatEntry<T>(
 ): Record<string, T> {
   return { ...entries, [key]: update(entries[key]) };
 }
+
+/** 发送未取得服务端记录时恢复原文，同时保留等待期间新写的草稿。 */
+export function restoreChatDraft(submitted: string, current: string): string {
+  return current ? `${submitted}\n${current}` : submitted;
+}
