@@ -4,6 +4,13 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { chatDraftStorageKey, updateChatEntry } from "@/lib/chat/core";
+import {
+  browserStorage,
+  readShowInnerVoice,
+  SHOW_INNER_VOICE_EVENT,
+  SHOW_INNER_VOICE_STORAGE_KEY,
+} from "@/lib/chat/display-prefs";
+import { parseStageDirections } from "@/lib/chat/stage-directions";
 import { composerFixedStyle } from "@/lib/ui/mobile-composer";
 import { useMobileComposer } from "@/lib/ui/use-mobile-composer";
 
@@ -231,6 +238,8 @@ function ChatPanel({
   const [entries, setEntries] = useState<Record<string, Entry>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [notices, setNotices] = useState<SystemNotice[]>([]);
+  /** 「显示心声」偏好（默认开启；只影响心理活动的显示，不改消息原文）。 */
+  const [showInnerVoice, setShowInnerVoice] = useState(true);
   const [portraitCollapsed, setPortraitCollapsed] = useState(false);
   const noticeSeq = useRef(0);
   const loaded = useRef<Set<string>>(new Set());
@@ -302,6 +311,25 @@ function ChatPanel({
       return { ...prev, [key]: saved };
     });
   }, [key, saveId, load]);
+
+  // 读取「显示心声」偏好，并监听设置页切换（同页 CustomEvent + 跨标签页 storage）。
+  useEffect(() => {
+    const storage = browserStorage();
+    setShowInnerVoice(readShowInnerVoice(storage));
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key === SHOW_INNER_VOICE_STORAGE_KEY) setShowInnerVoice(readShowInnerVoice(storage));
+    };
+    const onCustom = (event: Event): void => {
+      const detail = (event as CustomEvent<boolean>).detail;
+      if (typeof detail === "boolean") setShowInnerVoice(detail);
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(SHOW_INNER_VOICE_EVENT, onCustom);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(SHOW_INNER_VOICE_EVENT, onCustom);
+    };
+  }, []);
 
   // 只有消息区自己滚，而且只有停在底部（距底 < 40px）时才跟随新消息。
   useEffect(() => {
@@ -577,9 +605,9 @@ function ChatPanel({
                     }
                     return (
                       <li key={message.id} className="flex justify-start">
-                        <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-bl-sm border border-[var(--color-ink-soft)]/20 bg-[var(--color-paper-deep)] px-3 py-2 text-sm leading-6">
-                          {message.body}
-                        </p>
+                        <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-[var(--color-ink-soft)]/20 bg-[var(--color-paper-deep)] px-3 py-2 text-sm leading-6">
+                          <CharacterBubbleBody body={message.body} showInnerVoice={showInnerVoice} />
+                        </div>
                       </li>
                     );
                   })}
@@ -646,6 +674,49 @@ function ChatPanel({
         </div>
       </div>
     </>
+  );
+}
+
+/**
+ * 角色气泡正文：按 SPEC §4.9「动作与心理活动」分段显示。
+ *
+ * - 台词：正常字（`whitespace-pre-wrap` 保留换行）；
+ * - 动作：浅色小字，保留全角圆括号；
+ * - 心理活动：浅色斜体 + 前置小「心」字；「显示心声」关闭时只隐藏这一段。
+ *
+ * 解析只是显示层：消息原文（含标记）已按原样入库，这里不改写、不重排、不执行。
+ */
+function CharacterBubbleBody({ body, showInnerVoice }: { body: string; showInnerVoice: boolean }) {
+  const segments = parseStageDirections(body);
+  if (segments.length === 0) {
+    return <p className="whitespace-pre-wrap">{body}</p>;
+  }
+  return (
+    <div className="space-y-1">
+      {segments.map((segment, index) => {
+        if (segment.kind === "speech") {
+          return (
+            <p key={`${index}-speech`} className="whitespace-pre-wrap">{segment.text}</p>
+          );
+        }
+        if (segment.kind === "action") {
+          return (
+            <p key={`${index}-action`} data-stage="action"
+              className="whitespace-pre-wrap text-xs leading-5 text-[var(--color-ink-soft)]">
+              （{segment.text}）
+            </p>
+          );
+        }
+        if (!showInnerVoice) return null;
+        return (
+          <p key={`${index}-inner`} data-stage="inner"
+            className="whitespace-pre-wrap text-xs italic leading-5 text-[var(--color-gold)]">
+            <span className="mr-1 not-italic" aria-hidden="true">心</span>
+            〔{segment.text}〕
+          </p>
+        );
+      })}
+    </div>
   );
 }
 
