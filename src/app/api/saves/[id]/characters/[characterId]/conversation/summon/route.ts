@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
  *
  * 显式「再次召见」：同一会话内召见段 +1。
  *
- * 每次召见最多 6 轮（SPEC §4.9）；满 6 轮后玩家必须显式走这里，不能自动续聊。
+ * 历史兼容入口：允许主动另起召见段，但继续交谈无需调用本接口（SPEC §4.9）。
  * `expectedSummonNo` 用来防止双击把召见段多加一次。
  */
 export async function POST(

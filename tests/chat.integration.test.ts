@@ -24,7 +24,6 @@ import { loadDir, writeDir } from "@/engine-client/dir";
 import {
   ChatIdempotencyConflict,
   ChatPendingError,
-  ChatRoundLimitError,
   getOrCreateConversation,
   retryFailedReply,
   sendPlayerMessage,
@@ -40,7 +39,7 @@ import { seedOrgExt } from "@/lib/org/seed";
  * - 跨用户/跨存档拒绝；
  * - 同一人物兼任多部门仍同一会话；
  * - 同键同载荷回放、同键异载荷拒绝；
- * - 6 轮上限与显式再次召见；
+ * - 超过旧上限连续发送与历史召见段兼容；
  * - 失败回复单独重试，不重发玩家消息、不推进存档；
  * - 未配 npc_chat 时保留玩家消息并返回设置入口。
  */
@@ -308,35 +307,33 @@ describe("发送、幂等与轮数", () => {
     expect(rows.find((m) => m.role === "player")!.body).toBe("第一句");
   });
 
-  it("一次召见满 6 轮后拒绝发送；显式再次召见后同一会话继续", async () => {
-    const a = await makeSave("轮数");
-    for (let i = 1; i <= 6; i += 1) {
+  it("同一会话连续超过 6 轮无需再次召见，重放不重复调用模型", async () => {
+    const a = await makeSave("轮数不限");
+    let conversationId: string | undefined;
+    for (let i = 1; i <= 8; i += 1) {
       const out = await sendPlayerMessage({
         saveId: a.id, userId: owner, key: a.characterId, text: `第${i}轮`, idempotencyKey: `round-${i}`,
       });
-      expect(out.rounds.used).toBe(i);
+      conversationId ??= out.conversation.id;
+      expect(out.conversation.id).toBe(conversationId);
+      expect(out.rounds).toMatchObject({ summonNo: 1, used: i, limit: null, canSend: true, mustSummonAgain: false });
+      expect(out.messages).toHaveLength(i * 2);
     }
-    const sixth = await getOrCreateConversation(a.id, owner, a.characterId);
-    expect(sixth!.rounds.mustSummonAgain).toBe(true);
-    expect(state.runTask).toHaveBeenCalledTimes(6);
-
-    await expect(sendPlayerMessage({
-      saveId: a.id, userId: owner, key: a.characterId, text: "第七轮", idempotencyKey: "round-7",
-    })).rejects.toBeInstanceOf(ChatRoundLimitError);
-    expect(state.runTask).toHaveBeenCalledTimes(6);
+    expect(state.runTask).toHaveBeenCalledTimes(8);
+    const replay = await sendPlayerMessage({
+      saveId: a.id, userId: owner, key: a.characterId, text: "第7轮", idempotencyKey: "round-7",
+    });
+    expect(replay.conversation.id).toBe(conversationId);
+    expect(replay.rounds.used).toBe(8);
+    expect(replay.messages).toHaveLength(16);
+    expect(state.runTask).toHaveBeenCalledTimes(8);
 
     const next = await startNewSummon({
       saveId: a.id, userId: owner, key: a.characterId, expectedSummonNo: 1,
     });
-    expect(next.conversation.id).toBe(sixth!.conversation.id);
-    expect(next.conversation.summonNo).toBe(2);
-    expect(next.rounds).toMatchObject({ summonNo: 2, used: 0, canSend: true });
-
-    const seventh = await sendPlayerMessage({
-      saveId: a.id, userId: owner, key: a.characterId, text: "第七轮", idempotencyKey: "round-7",
-    });
-    expect(seventh.rounds).toMatchObject({ summonNo: 2, used: 1, canSend: true });
-    expect(seventh.messages).toHaveLength(14);
+    expect(next.conversation.id).toBe(conversationId);
+    expect(next.rounds).toMatchObject({ summonNo: 2, used: 0, canSend: true, mustSummonAgain: false });
+    expect(next.messages).toHaveLength(16);
   });
 });
 

@@ -395,7 +395,7 @@ export const conversation = pgTable(
     /** active=进行中；paused=暂停；ended=结束；canceled=取消；closed=旧兼容值 */
     status: text("status").notNull().default("active"),
     /**
-     * 当前召见段（从 1 开始）。同一会话内连续 6 轮后，玩家显式「再次召见」才 +1。
+     * 当前召见段（从 1 开始）。保留历史分段；单聊轮数不限，续聊无需增加段号。
      *
      * SPEC §4.9 的「每日 20 轮」仍是待确认草案：本期**不实现每日上限**，
      * 也不在这里写死任何每日数值。

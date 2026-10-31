@@ -2,7 +2,7 @@
  * 角色单聊的纯逻辑（P2-1）。
  *
  * 这里不查库、不调模型，只放能在单测里直接验证的规则：
- * - 一次召见的轮数上限与「再次召见」判定；
+ * - 一次召见的轮数统计（不设上限）；
  * - 会话稳定键（同一人物兼任多部门仍同一个会话）；
  * - 玩家消息的规范化与长度上限；
  * - 幂等载荷指纹的比较。
@@ -10,9 +10,6 @@
  * **每日上限不在本期实现。** SPEC §4.9 的「每日 20 轮」仍是待确认草案，
  * 所以这里没有 `DAILY_LIMIT` 之类的常量，也不拿一个猜的数值充数。
  */
-
-/** 每次召见最多 6 轮（SPEC §4.9）。 */
-export const SUMMON_ROUND_LIMIT = 6;
 
 /** 一条玩家消息的长度上限。只限制输入，不改变对话语义。 */
 export const CHAT_TEXT_MAX_LENGTH = 4000;
@@ -23,7 +20,8 @@ export const CHAT_HISTORY_LIMIT = 12;
 export interface RoundState {
   summonNo: number;
   used: number;
-  limit: number;
+  /** null 表示不限轮数；保留字段供旧客户端兼容。 */
+  limit: number | null;
   canSend: boolean;
   mustSummonAgain: boolean;
 }
@@ -36,19 +34,13 @@ export interface RoundState {
  */
 export function roundState(summonNo: number, used: number): RoundState {
   const safeUsed = Number.isFinite(used) && used > 0 ? Math.floor(used) : 0;
-  const reached = safeUsed >= SUMMON_ROUND_LIMIT;
   return {
     summonNo: Number.isFinite(summonNo) && summonNo > 0 ? Math.floor(summonNo) : 1,
     used: safeUsed,
-    limit: SUMMON_ROUND_LIMIT,
-    canSend: !reached,
-    mustSummonAgain: reached,
+    limit: null,
+    canSend: true,
+    mustSummonAgain: false,
   };
-}
-
-/** 是否需要玩家先点「再次召见」。 */
-export function isRoundLimitReached(used: number): boolean {
-  return roundState(1, used).mustSummonAgain;
 }
 
 /** 本段下一轮的轮号（1-based）。 */
