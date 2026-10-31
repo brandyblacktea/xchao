@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { apiUser, fail, ok } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
-import { PERSONA_LIMITS } from "@/lib/chat/persona-fields";
+import { PERSONA_LIMITS, PERSONA_SCALES } from "@/lib/chat/persona-fields";
 import {
   PersonaError,
   loadPersonaSnapshot,
@@ -46,6 +46,14 @@ const putBodySchema = z.strictObject({
     .array(z.string().max(PERSONA_LIMITS.example, `每组示例对话最多 ${PERSONA_LIMITS.example} 字`))
     .max(PERSONA_LIMITS.examplesMax, `示例对话最多 ${PERSONA_LIMITS.examplesMax} 组`)
     .optional(),
+  /** 内容尺度（SPEC §3.7／§4.9）：四档，空 = 含蓄 */
+  scale: z.enum(PERSONA_SCALES, { message: "尺度只能是庄重／含蓄／亲密／自定义" }).nullable().optional(),
+  /** 「自定义」档的玩家描述，最长 300 字 */
+  scaleNote: z
+    .string()
+    .max(PERSONA_LIMITS.scaleNote, `尺度说明最多 ${PERSONA_LIMITS.scaleNote} 字`)
+    .nullable()
+    .optional(),
   /** 读取时拿到的生效卡更新时间；没有卡时为 null。用于防止并发覆盖。 */
   expectedUpdatedAt: z
     .string()
@@ -66,6 +74,8 @@ function serialize(saveId: string, target: PersonaTarget, snapshot: PersonaSnaps
     voice: snapshot.values.voice,
     selfRef: snapshot.values.selfRef,
     examples: snapshot.values.examples,
+    scale: snapshot.values.scale,
+    scaleNote: snapshot.values.scaleNote,
     /** 本存档是否已有自己的卡（false = 正在用全局默认） */
     customized: snapshot.customized,
     /** 生效卡更新时间；PUT 时原样带回，用于并发校验 */

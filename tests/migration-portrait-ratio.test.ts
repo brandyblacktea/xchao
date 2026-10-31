@@ -319,7 +319,14 @@ describe("R17-7 旧 0008 错标副本：重算入口与正常 migrator 都能恢
     };
     const when0008 = journal.entries.find((entry) => entry.tag.startsWith("0008_"))!.when;
     const when0009 = journal.entries.find((entry) => entry.tag.startsWith("0009_"))!.when;
+    const when0010 = journal.entries.find((entry) => entry.tag.startsWith("0010_"))!.when;
+    // 回退 0009（conduct）与 0010（scale 两列 + user_chat_setting），
+    // 否则 migrator 会因更新的迁移记录跳过修订版 0008。
     await db.execute(`alter table npc_card drop column conduct`);
+    await db.execute(`alter table npc_card drop column scale_note`);
+    await db.execute(`alter table npc_card drop column scale`);
+    await db.execute(`drop table user_chat_setting`);
+    await db.execute(`delete from drizzle.__drizzle_migrations where created_at = ${when0010}`);
     await db.execute(`delete from drizzle.__drizzle_migrations where created_at = ${when0009}`);
     await db.execute(
       `update drizzle.__drizzle_migrations set created_at = ${1793246130780} where created_at = ${when0008}`,

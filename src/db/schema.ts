@@ -251,9 +251,54 @@ export const npcCard = pgTable(
     selfRef: text("self_ref"),
     examples: jsonb("examples").notNull().default(sql`'[]'::jsonb`),
     tts: boolean("tts").notNull().default(false),
+    /**
+     * 内容尺度（SPEC §3.7／§4.9「角色尺度」）：庄重／含蓄／亲密／自定义。
+     * 空 = 含蓄（默认，即原 §3.7 标准）；只影响情感与亲密表达，不改数值与铁律。
+     */
+    scale: text("scale"),
+    /** 「自定义」档的玩家描述，最长 300 字；由接口校验长度 */
+    scaleNote: text("scale_note"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [unique("npc_card_save_name_key").on(t.saveId, t.name)],
+  (t) => [
+    unique("npc_card_save_name_key").on(t.saveId, t.name),
+    check(
+      "npc_card_scale_check",
+      sql`${t.scale} is null or ${t.scale} in ('庄重','含蓄','亲密','自定义')`,
+    ),
+    check(
+      "npc_card_scale_note_check",
+      sql`${t.scaleNote} is null or char_length(${t.scaleNote}) <= 300`,
+    ),
+  ],
+);
+
+/**
+ * 对话设置（SPEC §4.9「对话设置」）。
+ *
+ * **每个账号一行**，对本账号所有存档生效；没有记录时一律按默认值
+ * （适中 / 24 / 平衡）处理，不在迁移里给所有用户插行。
+ * 只影响对话的篇幅、记忆条数与用词语气，不改任何数值。
+ */
+export const userChatSetting = pgTable(
+  "user_chat_setting",
+  {
+    userId: uuid("user_id")
+      .primaryKey()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    /** 篇幅：简短／适中／详尽 */
+    length: text("length").notNull().default("适中"),
+    /** 每次对话带最近多少条消息：12／24／40 */
+    historyLimit: integer("history_limit").notNull().default(24),
+    /** 用词：稳重／平衡／多变（对应温度 0.5／0.7／0.9） */
+    tone: text("tone").notNull().default("平衡"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check("user_chat_setting_length_check", sql`${t.length} in ('简短','适中','详尽')`),
+    check("user_chat_setting_history_limit_check", sql`${t.historyLimit} in (12,24,40)`),
+    check("user_chat_setting_tone_check", sql`${t.tone} in ('稳重','平衡','多变')`),
+  ],
 );
 
 export const npcMemory = pgTable(

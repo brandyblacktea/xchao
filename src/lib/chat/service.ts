@@ -7,6 +7,7 @@ import { conversation, message } from "@/db/schema";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { hasRoute as realHasRoute, runTask as realRunTask } from "@/ai/runTask";
 import { loadNpcPersona } from "@/lib/chat/persona";
+import { TONE_TEMPERATURE, loadChatSettings, type ChatSettings } from "@/lib/chat/settings";
 import { readCharacter } from "@/lib/org/load";
 import {
   buildNpcChatPrompt,
@@ -17,7 +18,6 @@ import {
 } from "@/prompts/npc-chat";
 
 import {
-  CHAT_HISTORY_LIMIT,
   characterConversationKey,
   normalizeChatText,
   roundState,
@@ -421,6 +421,8 @@ export async function sendPlayerMessage(
   const fingerprint = chatFingerprint(text);
   const conv = await ensureDirectConversation(profile);
   const db = getDb();
+  // 对话设置按账号读取：篇幅、记忆条数、用词温度（SPEC §4.9「对话设置」）。
+  const settings = await loadChatSettings(db, input.userId);
   const generationToken = randomUUID();
   const generationLease = leaseFromNow();
 
@@ -544,7 +546,7 @@ export async function sendPlayerMessage(
       .set({ version: sql`${conversation.version} + 1`, updatedAt: sql`now()` })
       .where(eq(conversation.id, row.id));
 
-    const history = await loadHistory(tx, row.id, input.userId, replySeq);
+    const history = await loadHistory(tx, row.id, input.userId, replySeq, settings.historyLimit);
     return { row, player, reply, history, replayed: false };
   });
 
@@ -574,7 +576,7 @@ export async function sendPlayerMessage(
   const reply = prepared.reply;
   if (!reply) throw new ChatError("角色回复占位缺失，请重试");
 
-  const generation = await generateReply(profile, prepared.history, deps);
+  const generation = await generateReply(profile, prepared.history, settings, deps);
 
   const finalized = await finalizeGeneration({
     replyId: reply.id,
@@ -627,6 +629,7 @@ export async function retryFailedReply(
   await recoverStaleGenerations(input.saveId, input.userId);
   const conv = await ensureDirectConversation(profile);
   const db = getDb();
+  const settings = await loadChatSettings(db, input.userId);
 
   const claimed = await db.transaction(async (tx) => {
     const [row] = await tx
@@ -711,7 +714,7 @@ export async function retryFailedReply(
         );
     }
 
-    const history = await loadHistory(tx, row.id, input.userId, reply.seq);
+    const history = await loadHistory(tx, row.id, input.userId, reply.seq, settings.historyLimit);
     return { row, reply: next, player: player ?? null, history, already: false };
   });
 
@@ -731,7 +734,7 @@ export async function retryFailedReply(
     };
   }
 
-  const generation = await generateReply(profile, claimed.history, deps);
+  const generation = await generateReply(profile, claimed.history, settings, deps);
 
   const finalized = await finalizeGeneration({
     replyId: claimed.reply.id,
@@ -940,6 +943,7 @@ async function loadHistory(
   conversationId: string,
   userId: string,
   beforeSeq: number,
+  historyLimit: number,
 ): Promise<MessageRow[]> {
   const rows = await tx
     .select()
@@ -954,7 +958,7 @@ async function loadHistory(
       ),
     )
     .orderBy(desc(message.seq))
-    .limit(CHAT_HISTORY_LIMIT);
+    .limit(historyLimit);
   return rows.reverse();
 }
 
@@ -980,6 +984,7 @@ type Generation =
 async function generateReply(
   profile: ChatCharacterProfile,
   historyRows: MessageRow[],
+  settings: ChatSettings,
   deps: ChatDeps,
 ): Promise<Generation> {
   let modelConfigured = false;
@@ -1012,12 +1017,15 @@ async function generateReply(
       history,
       date: profile.date,
       turn: profile.turn,
+      length: settings.length,
     };
     const prompt = buildNpcChatPrompt(ctx);
     const out = await deps.runTask({
       taskKey: "npc_chat",
       system: prompt.system,
       user: prompt.user,
+      // 用词档 → 温度（0.5／0.7／0.9）；只影响对话发言，纪要/解析等任务不动。
+      temperature: TONE_TEMPERATURE[settings.tone],
       saveId: profile.saveId,
       userId: profile.userId,
     });

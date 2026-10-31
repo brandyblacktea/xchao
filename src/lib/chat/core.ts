@@ -14,9 +14,6 @@
 /** 一条玩家消息的长度上限。只限制输入，不改变对话语义。 */
 export const CHAT_TEXT_MAX_LENGTH = 4000;
 
-/** 提示词里带最近多少条消息（玩家与角色都算）。 */
-export const CHAT_HISTORY_LIMIT = 12;
-
 export interface RoundState {
   summonNo: number;
   used: number;

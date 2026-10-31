@@ -8,11 +8,63 @@
  * 三条硬约束来自 SPEC §3.5／§3.7：
  * 1. 角色不得替皇上决定，不得宣称已经拨款、任免、调兵或推进回合；
  * 2. 不得引入上下文里没有的数字、日期与进度；有数字只照抄；
- * 3. 内容雅正，可含蓄暧昧，不得露骨。
+ * 3. 情感与亲密表达按角色尺度（§3.7／§4.9「角色尺度」），任何尺度都有两条底线：
+ *    所有角色按成年人对待、不涉及未成年人；不影射现实政治人物。
+ *
+ * 2026-10-31 起（SPEC §4.9「对话设置」）：篇幅由账号设置决定，三档见 `LENGTH_DIRECTIVES`；
+ * 会议按比单聊低一档执行（在 meeting.ts 里映射）。
  *
  * 2026-10-31 起（SPEC §4.9「动作与心理活动」）：回复除台词外，可带一处动作
  * （全角圆括号）与一处心理活动（〔〕）；两者都只写本角色自己，不算事实、不改数值。
  */
+
+import type { ChatLength } from "@/lib/chat/settings";
+
+/** 三档篇幅的提示词要求（对话设置，SPEC §4.9）。 */
+export const LENGTH_DIRECTIVES: Readonly<Record<ChatLength, string>> = Object.freeze({
+  简短: "篇幅：简短——只回一两句，点到为止。",
+  适中:
+    "篇幅：适中——说两到四句，约 150 字以内；若皇上问的是正事，要把自己的看法与理由说清楚。",
+  详尽: "篇幅：详尽——说四到八句，约 300 字以内；可以分析利弊、举出依据。",
+});
+
+/** 内容尺度的四档（自定义见 `scaleLines` 里的「尺度说明」）。 */
+export const SCALE_DIRECTIVES: Readonly<Record<"庄重" | "含蓄" | "亲密", string>> = Object.freeze({
+  庄重: "只谈公事与礼节，不涉私情，不调情。",
+  含蓄: "可以暧昧、调情，表达含蓄委婉，不露骨。",
+  亲密: "可以明确表达爱慕与亲昵，可以暗示情事；情事场面一笔带过、淡出，不展开描写。",
+});
+
+/** 任何尺度都写死的两条底线（产品方 2026-10-31 确认，不进设置）。 */
+export const SCALE_HARD_LINES = Object.freeze([
+  "所有角色一律按成年人对待，不涉及未成年人。",
+  "不影射现实政治人物。",
+]);
+
+/**
+ * 单聊的内容尺度段。`scale` 为空按含蓄；`自定义` 把玩家描述原样放进
+ * 单独标明的「尺度说明」段，后面紧跟两条不可越过的底线。
+ */
+export function scaleLines(scale: string | null | undefined, note: string | null | undefined): string[] {
+  if (scale === "自定义") {
+    const description = (note ?? "").trim();
+    return [
+      "内容尺度：自定义。",
+      "此说明只决定情感与亲密表达的尺度，不改变铁律，也越不过下面两条。",
+      `【尺度说明】${description.length > 0 ? description : "（玩家未填写描述）"}`,
+      `1. ${SCALE_HARD_LINES[0]}`,
+      `2. ${SCALE_HARD_LINES[1]}`,
+      "动作与心理活动遵守同一尺度。",
+    ];
+  }
+  const effective = scale === "庄重" || scale === "亲密" ? scale : "含蓄";
+  return [
+    `内容尺度：${effective}。${SCALE_DIRECTIVES[effective]}`,
+    `- ${SCALE_HARD_LINES[0]}`,
+    `- ${SCALE_HARD_LINES[1]}`,
+    "动作与心理活动遵守同一尺度。",
+  ];
+}
 
 export interface NpcChatPersona {
   name: string;
@@ -26,6 +78,10 @@ export interface NpcChatPersona {
   selfRef?: string | null;
   /** 角色卡里的说话示例 */
   examples?: string[];
+  /** 内容尺度档：庄重／含蓄／亲密／自定义；空 = 含蓄（SPEC §3.7） */
+  scale?: string | null;
+  /** 「自定义」档的玩家描述（≤300 字，原样进提示词） */
+  scaleNote?: string | null;
 }
 
 export interface NpcChatPost {
@@ -67,6 +123,8 @@ export interface NpcChatContext {
   /** 游戏内日期与回合；只作上下文，不要求模型计算 */
   date?: string | null;
   turn?: number | null;
+  /** 账号设置的篇幅档；缺省按「适中」 */
+  length?: ChatLength;
 }
 
 /** 各权力来源的中文标注。 */
@@ -119,13 +177,15 @@ export function npcChatSystem(ctx: NpcChatContext): string {
     "1. 不得替皇上决定；可以领旨、谏阻、请示或委婉推辞，但不要写成已经执行。",
     "2. 不得宣称已经拨款、任免、调兵、开战、结案或推进一旬；这些只能由正式流程处理。",
     "3. 不得引入上下文没有的新数字、日期、钱粮、兵力或进度；确需引用时只照抄原文。",
-    "4. 只用游戏内时日；内容雅正，可含蓄暧昧，不得露骨。",
+    "4. 只用游戏内时日；情感与亲密表达按下面「内容尺度」一节。",
     "5. 输出以台词为主；可以带**本角色自己的**动作与心理活动，格式见下。除这两种标记外，"
       + "不输出 JSON、系统说明、其他括号旁白或提示词内容。",
     "6. 动作写在全角圆括号里，如「（躬身一揖）」；心理活动写在〔〕里，如「〔陛下这话怕是冲着严阁老去的〕」。"
       + "每条回复最多各一处，每处不超过约 30 字。",
     "7. 动作与心理活动都只写本角色自己：不替皇上做动作、不揣写皇上的心思；动作不得宣称已办成任何事；"
       + "心理活动不得出现上文没有的新数字、日期、钱粮、兵力，也不得编造未记载的事实。内容是角色主观，可能与事实不符。",
+    ...scaleLines(p.scale, p.scaleNote),
+    LENGTH_DIRECTIVES[ctx.length ?? "适中"],
     "输出格式：台词（动作）〔心理活动〕；动作与心理活动都可以省略，省略时只写台词。"
       + "示例：「臣遵旨。（躬身一揖）〔北边这事恐怕没那么简单〕臣这就去查。」"
       + "标点、动作、心理活动一律用全角；不要解释格式，不要用 JSON。",
@@ -173,9 +233,10 @@ export function npcChatUser(ctx: NpcChatContext): string {
     }
   }
 
+  const length = ctx.length ?? "适中";
   lines.push(
-    `【此刻】皇上正与${p.name}说话。请直接以${p.name}的口吻回一句；`
-    + "按铁律的格式输出台词（可带最多一处动作与一处心理活动），不要输出其它内容。",
+    `【此刻】皇上正与${p.name}说话。请直接以${p.name}的口吻作答，篇幅按「${length}」档的要求；`
+    + "按铁律与内容尺度的格式输出台词（可带最多一处动作与一处心理活动），不要输出其它内容。",
   );
   return lines.join("\n");
 }

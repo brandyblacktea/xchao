@@ -24,6 +24,8 @@ interface PersonaPayload {
   voice: string | null;
   selfRef: string | null;
   examples: string[];
+  scale: string | null;
+  scaleNote: string | null;
   customized: boolean;
   updatedAt: string | null;
   defaults: {
@@ -32,6 +34,8 @@ interface PersonaPayload {
     voice: string | null;
     selfRef: string | null;
     examples: string[];
+    scale: string | null;
+    scaleNote: string | null;
   };
 }
 
@@ -41,7 +45,24 @@ interface Props {
   characterId: string;
 }
 
-const EMPTY_FORM = { persona: "", conduct: "", voice: "", selfRef: "", examples: [] as string[] };
+const EMPTY_FORM = {
+  persona: "",
+  conduct: "",
+  voice: "",
+  selfRef: "",
+  examples: [] as string[],
+  scale: null as string | null,
+  scaleNote: "",
+};
+
+/** 四档内容尺度（SPEC §3.7／§4.9）。 */
+const SCALE_OPTIONS = ["庄重", "含蓄", "亲密", "自定义"] as const;
+const SCALE_HINTS: Record<string, string> = {
+  庄重: "只谈公事与礼节，不涉私情，不调情",
+  含蓄: "默认；可以暧昧、调情，表达含蓄委婉，不露骨",
+  亲密: "可以明确表达爱慕与亲昵，可以暗示情事；情事一笔带过、淡出",
+  自定义: "用一段话描述该角色的尺度（不超过 300 字）",
+};
 
 export function PersonaEditor({ saveId, characterId }: Props) {
   const [form, setForm] = useState(EMPTY_FORM);
@@ -61,6 +82,8 @@ export function PersonaEditor({ saveId, characterId }: Props) {
       voice: data.voice ?? "",
       selfRef: data.selfRef ?? "",
       examples: data.examples.length > 0 ? data.examples : [],
+      scale: data.scale,
+      scaleNote: data.scaleNote ?? "",
     });
     setCustomized(data.customized);
     setUpdatedAt(data.updatedAt);
@@ -107,6 +130,8 @@ export function PersonaEditor({ saveId, characterId }: Props) {
           voice: form.voice,
           selfRef: form.selfRef,
           examples: form.examples,
+          scale: form.scale,
+          scaleNote: form.scale === "自定义" ? form.scaleNote : null,
           expectedUpdatedAt: updatedAt,
         }),
       });
@@ -287,6 +312,51 @@ export function PersonaEditor({ saveId, characterId }: Props) {
               </ul>
             )}
           </div>
+
+          <fieldset className="space-y-2 text-xs text-[var(--color-ink-soft)]">
+            <legend>尺度</legend>
+            <p className="text-[var(--color-ink-soft)]/80">
+              只影响情感与亲密表达，不改变铁律、不改任何数值。会议发言一律按含蓄封顶。
+            </p>
+            {SCALE_OPTIONS.map((option) => (
+              <label key={option} className="flex items-start gap-2 text-sm">
+                <input
+                  type="radio"
+                  name="scale"
+                  value={option}
+                  checked={(form.scale ?? "含蓄") === option}
+                  onChange={() => setForm((prev) => ({ ...prev, scale: option }))}
+                  disabled={disabled}
+                  className="mt-1"
+                />
+                <span>
+                  <span>{option}</span>
+                  {SCALE_HINTS[option] ? (
+                    <span className="ml-1 text-[var(--color-ink-soft)]/80">（{SCALE_HINTS[option]}）</span>
+                  ) : null}
+                </span>
+              </label>
+            ))}
+            {form.scale === "自定义" ? (
+              <div>
+                <textarea
+                  value={form.scaleNote}
+                  onChange={(event) => setForm((prev) => ({ ...prev, scaleNote: event.target.value }))}
+                  maxLength={PERSONA_LIMITS.scaleNote}
+                  rows={3}
+                  placeholder="例如：只在私下相处时亲昵，不当众失态；情感表达克制，不写露骨细节"
+                  className="mt-1 block w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-3 py-1.5 text-sm outline-none focus:border-[var(--color-gold)]"
+                  disabled={disabled}
+                />
+                <p className="mt-1 text-right text-xs text-[var(--color-ink-soft)]/80">
+                  {form.scaleNote.length} / {PERSONA_LIMITS.scaleNote}
+                </p>
+              </div>
+            ) : null}
+            <p className="text-xs text-[var(--color-ink-soft)]/80">
+              任何尺度都不能越过：所有角色一律按成年人对待、不涉及未成年人；不影射现实政治人物。
+            </p>
+          </fieldset>
         </div>
       )}
 

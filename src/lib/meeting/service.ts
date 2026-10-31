@@ -14,6 +14,7 @@ import {
 import { hasRoute as realHasRoute, runTask as realRunTask } from "@/ai/runTask";
 import { characterConversationKey } from "@/lib/chat/core";
 import { loadNpcPersona } from "@/lib/chat/persona";
+import { TONE_TEMPERATURE, loadChatSettings } from "@/lib/chat/settings";
 import { loadChatCharacter, type ChatCharacterProfile } from "@/lib/chat/service";
 import { readOrg, type OrgReadResult } from "@/lib/org/load";
 import {
@@ -1209,6 +1210,7 @@ async function generateSpeechText(
       })),
       prepared.participant.characterId,
     );
+    const settings = await loadChatSettings(getDb(), prepared.meeting.userId);
     const prompt = buildMeetingSpeechPrompt({
       persona: await loadNpcPersona(getDb(), prepared.meeting.saveId, current.name),
       posts: current.posts,
@@ -1222,11 +1224,14 @@ async function generateSpeechText(
       roundNo: prepared.round.roundNo,
       date: current.date,
       turn: current.turn,
+      length: settings.length,
     });
     const out = await deps.runTask({
       taskKey: "npc_chat",
       system: prompt.system,
       user: prompt.user,
+      // 会议发言同样用账号设置的用词温度；会议纪要/其它任务不动。
+      temperature: TONE_TEMPERATURE[settings.tone],
       saveId: prepared.meeting.saveId,
       userId: prepared.meeting.userId,
     });
