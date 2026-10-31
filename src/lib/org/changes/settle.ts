@@ -17,6 +17,7 @@ import path from "node:path";
 import type { EngineFiles } from "@/engine-client/client";
 import { engineTransport } from "@/engine-client/client";
 import { engineChildEnv } from "@/engine-client/child-env";
+import { resolveArtifactExecution } from "@/lib/versioning/manifest";
 
 export interface SettlementResult {
   code: number;
@@ -44,17 +45,30 @@ async function call(payload: Record<string, unknown>): Promise<SettlementResult>
     return (await res.json()) as SettlementResult;
   }
 
+  const appDir = process.cwd();
+  const artifactId = payload.artifactId as string | undefined;
+  const { artifact, artifactDir } = resolveArtifactExecution(artifactId, appDir);
+  if (payload.pythonTreeDigest && payload.pythonTreeDigest !== artifact.pythonTreeDigest) {
+    throw new Error(`pythonTreeDigest 不匹配：期望 ${payload.pythonTreeDigest}，制品清单为 ${artifact.pythonTreeDigest}`);
+  }
+
   const code = [
     "import sys, json",
-    `sys.path.insert(0, ${JSON.stringify(path.join(process.cwd(), "api", "org"))})`,
+    `sys.path.insert(0, ${JSON.stringify(path.join(artifactDir, "api", "org"))})`,
+    `sys.path.insert(0, ${JSON.stringify(artifactDir)})`,
     "import authority_change as m",
     "print(json.dumps(m.op(json.loads(sys.stdin.read())), ensure_ascii=False))",
   ].join("\n");
   // 白名单环境（复验 B5 第 3 条）：只放运行必需项
   const env = engineChildEnv();
+  const pythonPathParts = [artifactDir, path.join(artifactDir, "api", "org")];
+  if (env.PYTHONPATH) {
+    pythonPathParts.push(...env.PYTHONPATH.split(path.delimiter).filter((p) => p !== appDir));
+  }
+  env.PYTHONPATH = pythonPathParts.join(path.delimiter);
 
   const out = await new Promise<string>((resolve, reject) => {
-    const child = spawn(process.env.PYTHON_BIN ?? "python3", ["-c", code], { env });
+    const child = spawn(process.env.PYTHON_BIN ?? "python3", ["-c", code], { env, cwd: artifactDir });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
@@ -88,6 +102,8 @@ export interface SettleFormalInput {
    * `orderAuthorityOps` 决定（先建路由 lead，再改其 co/lvl/up）。
    */
   tweaks?: { field: string; value: unknown }[];
+  artifactId?: string;
+  pythonTreeDigest?: string | null;
 }
 
 /** 正式动作：真实 `cmd_act`（成行或封驳都推进一旬）。 */
@@ -100,6 +116,8 @@ export async function commitNoAdvance(input: {
   files: EngineFiles;
   world: Record<string, any>;
   logLine: string;
+  artifactId?: string;
+  pythonTreeDigest?: string | null;
 }): Promise<SettlementResult> {
   return call({ org_op: "commit_no_advance", ...input });
 }

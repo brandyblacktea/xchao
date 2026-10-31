@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { fetchEngineMeta } from "@/ai/meta";
 import { getDb } from "@/db";
 import { save } from "@/db/schema";
-import { loadDir } from "@/engine-client/dir";
+import { loadFiles } from "@/engine-client/dir";
 import { activeAppointments, resolveCharacterAuthority, resolveActionAuthority, type CharacterAuthority, type ActionAuthority } from "./authority";
 import { buildOrgView, legacyDepartment, type OrgView, type RosterRow, type MemberView } from "./view";
 import { projectToLegacyRoster, type ProjectionResult } from "./projection";
@@ -21,7 +21,7 @@ export async function readOrg(saveId: string, userId: string): Promise<OrgReadRe
   const db = getDb();
   const [row] = await db.select().from(save).where(and(eq(save.id, saveId), eq(save.userId, userId))).limit(1);
   if (!row) return null;
-  const dir = await loadDir(db, saveId);
+  const dir = await loadFiles(db, saveId, ["world.json"]);
   if (!dir["world.json"]) return null;
   const world = JSON.parse(dir["world.json"].toString("utf8")) as Record<string, any>;
   const turn = Number(world.turn ?? 0);

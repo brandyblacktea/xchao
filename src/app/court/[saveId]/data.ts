@@ -2,7 +2,7 @@ import { and, desc, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { eventLog, save, worldState } from "@/db/schema";
-import { loadDir } from "@/engine-client/dir";
+import { loadFiles } from "@/engine-client/dir";
 import type { OrgView } from "@/lib/org/view";
 import { readOrg } from "@/lib/org/load";
 
@@ -121,7 +121,7 @@ export async function loadCourt(saveId: string, userId: string): Promise<CourtDa
     .limit(1);
   if (!row) return null;
 
-  const dir = await loadDir(db, saveId);
+  const dir = await loadFiles(db, saveId, ["world.json"]);
   const raw = dir["world.json"];
   if (!raw) return null;
   const w = JSON.parse(raw.toString("utf8")) as Record<string, any>;

@@ -9,6 +9,7 @@ import {
   uploadPortrait,
 } from "@/lib/portrait/store";
 import { apiUser, fail, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -43,7 +44,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     return ok({ portraits: await listPortraits(id, auth.user.id) });
   } catch (err) {
     if (err instanceof PortraitError) return fail(err.code, err.message, err.code === 404 ? 404 : 200);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "GET /api/saves/:id/portraits" });
   }
 }
 
@@ -136,6 +137,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return fail(2, `不认识的 op：${op || "(空)"}（只认 select / delete / suggest）`, 400);
   } catch (err) {
     if (err instanceof PortraitError) return fail(err.code, err.message, err.code === 404 ? 404 : err.code === 2 ? 400 : 200);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves/:id/portraits" });
   }
 }

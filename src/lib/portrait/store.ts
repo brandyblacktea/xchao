@@ -19,7 +19,7 @@ import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { portrait, save, saveFile } from "@/db/schema";
-import { loadDir, sha256 } from "@/engine-client/dir";
+import { loadFiles, sha256 } from "@/engine-client/dir";
 import { readOrgExt } from "@/lib/org/schema";
 import {
   isPortraitRatio,
@@ -166,7 +166,7 @@ export async function resolveCharacterKey(
   // 调用方已经读过 world 时直接用，省一次目录读取（也是为了不在事务里开新连接）
   let ext = world ? readOrgExt(world) : null;
   if (!world) {
-    const dir = await loadDir(getDb(), saveId);
+    const dir = await loadFiles(getDb(), saveId, ["world.json"]);
     const rawWorld = dir["world.json"];
     if (!rawWorld) return { key: raw, aliases: [] };
     ext = readOrgExt(JSON.parse(rawWorld.toString("utf8")) as Record<string, any>);
@@ -482,7 +482,7 @@ export async function portraitKeySet(
   saveId: string,
   characterKey: string,
 ): Promise<{ stableKey: string; keys: string[] }> {
-  const dir = await loadDir(getDb(), saveId);
+  const dir = await loadFiles(getDb(), saveId, ["world.json"]);
   const rawWorld = dir["world.json"];
   const world = rawWorld ? (JSON.parse(rawWorld.toString("utf8")) as Record<string, any>) : null;
   const ext = world ? readOrgExt(world) : null;

@@ -1,4 +1,5 @@
 import { apiUser, fail, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 import { getSave } from "@/engine-client/saves";
 import {
   ExportSessionError,
@@ -23,7 +24,7 @@ export async function GET(
     return ok(await getExportManifest(id, auth.user.id, sessionId));
   } catch (err) {
     if (err instanceof ExportSessionError) return fail(err.code, err.message, err.httpStatus);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "GET /api/saves/:id/export/sessions/:sessionId" });
   }
 }
 
@@ -41,6 +42,6 @@ export async function DELETE(
     return ok(await cancelExportSession(id, auth.user.id, sessionId));
   } catch (err) {
     if (err instanceof ExportSessionError) return fail(err.code, err.message, err.httpStatus);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "DELETE /api/saves/:id/export/sessions/:sessionId" });
   }
 }

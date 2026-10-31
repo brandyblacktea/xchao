@@ -43,6 +43,16 @@ describe("会议发言提示词", () => {
     expect(prompt.user).toContain("第 2 轮");
   });
 
+  it("发言提示词带「行事」且位于「口吻」之后；行事为空时不输出", () => {
+    const withConduct = buildMeetingSpeechPrompt({
+      ...speech,
+      persona: { ...speech.persona, conduct: "守成，凡事请旨" },
+    });
+    expect(withConduct.system).toContain("行事：守成，凡事请旨");
+    expect(withConduct.system.indexOf("口吻：")).toBeLessThan(withConduct.system.indexOf("行事："));
+    expect(buildMeetingSpeechPrompt(speech).system).not.toContain("行事：");
+  });
+
   it("明确只含会议可见材料，不把私聊带入，也不写死模型 ID", () => {
     const prompt = buildMeetingSpeechPrompt(speech);
     expect(prompt.system).toContain("不把私聊");

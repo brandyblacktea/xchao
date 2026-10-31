@@ -2,9 +2,15 @@ import { desc, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { save, worldState } from "@/db/schema";
-import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
+import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 import { createSave } from "@/engine-client/saves";
-import { IdempotencyPending, withIdempotency } from "@/engine-client/run";
+import {
+  IdempotencyConflict,
+  IdempotencyPending,
+  scopedIdempotencyKey,
+  withIdempotencyTx,
+} from "@/engine-client/run";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -47,13 +53,35 @@ export async function POST(request: Request) {
     return fail(2, "请求体不是合法 JSON", 400);
   }
 
+  const scopedKey = scopedIdempotencyKey("save-create", auth.user.id, "global", key);
+  const fp = payloadFingerprint({
+    domain: "save-create",
+    name: body.name ?? "新朝",
+    diff: body.diff,
+    bal: body.bal,
+    preset: body.preset,
+  });
+
   try {
-    const { replayed, value } = await withIdempotency(key, auth.user.id, () =>
-      createSave(auth.user.id, { name: body.name ?? "新朝", diff: body.diff, bal: body.bal, preset: body.preset }),
-    );
+    const { replayed, value } = await getDb().transaction(async (tx) => {
+      return withIdempotencyTx(
+        tx,
+        scopedKey,
+        auth.user.id,
+        () =>
+          createSave(
+            auth.user.id,
+            { name: body.name ?? "新朝", diff: body.diff, bal: body.bal, preset: body.preset },
+            tx,
+          ),
+        fp,
+        key,
+      );
+    });
     return ok({ ...value, replayed });
   } catch (err) {
+    if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves" });
   }
 }

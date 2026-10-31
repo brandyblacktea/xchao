@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 
 import type { Db } from "@/db";
 import { saveFile, worldState } from "@/db/schema";
@@ -32,6 +32,39 @@ export async function loadDir(db: Db | Tx, saveId: string): Promise<DirMap> {
   const out: DirMap = {};
   for (const row of rows) out[row.path] = toBuffer(row.content);
   return out;
+}
+
+/**
+ * 只读取**指定路径**的文件内容（只读路径专用）。
+ *
+ * 与 `loadDir` 的区别：`loadDir` 一次取整个档案目录；很多只读页面其实只要
+ * `world.json` 或 `log.md`，却会把 `backups/`（每份还带 ABM `.npz`）、
+ * `portraits/` 图片、`abm_state.npz` 一起从数据库拖出来——这是 Neon 流量
+ * 超额的主因。这里只 select 调用方点名的路径，不会读到别的大字段。
+ *
+ * 返回形状与 `loadDir` 一致（路径 → 字节）；点名但库里没有的路径不会出现在表里。
+ */
+export async function loadFiles(db: Db | Tx, saveId: string, paths: string[]): Promise<DirMap> {
+  if (paths.length === 0) return {};
+  const rows = await db
+    .select({ path: saveFile.path, content: saveFile.content })
+    .from(saveFile)
+    .where(and(eq(saveFile.saveId, saveId), inArray(saveFile.path, paths)));
+  const out: DirMap = {};
+  for (const row of rows) out[row.path] = toBuffer(row.content);
+  return out;
+}
+
+/**
+ * 只取目录**清单**（路径 + 大小），不取 `content`。
+ *
+ * 快照列表这类只读路径只需要知道有哪些备份文件、多大，不需要读文件正文。
+ */
+export async function listDirPaths(db: Db | Tx, saveId: string): Promise<{ path: string; size: number }[]> {
+  return db
+    .select({ path: saveFile.path, size: saveFile.size })
+    .from(saveFile)
+    .where(eq(saveFile.saveId, saveId));
 }
 
 /** 转成引擎传输用的 base64 表。 */

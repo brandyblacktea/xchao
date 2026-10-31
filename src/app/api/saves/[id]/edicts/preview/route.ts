@@ -1,6 +1,7 @@
 import { getSave } from "@/engine-client/saves";
 import { previewEdict } from "@/ai/edict";
 import { apiUser, fail, ok } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -32,6 +33,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   try {
     return ok(await previewEdict(auth.user.id, id, text));
   } catch (err) {
-    return fail(1, err instanceof Error ? err.message : String(err));
+    return failFromError(err, { code: 1, area: "POST /api/saves/:id/edicts/preview" });
   }
 }

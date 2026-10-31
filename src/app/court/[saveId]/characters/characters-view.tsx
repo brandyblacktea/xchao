@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   FAC_CN, departmentUnits, filterUnits, memberNames, membersOf, unitKey,
   type MemberView, type OrgUnit, type OrgView,
@@ -15,13 +15,14 @@ import {
   moveDepartmentTo,
   type DepartmentOrders,
 } from "@/lib/org/order";
-import { ChatPanel } from "./chat-panel";
+import { ChatDialog } from "./chat-panel";
 import { MeetingCreatePanel } from "./meeting-create";
 import { MeetingPanel } from "./meeting-panel";
 import type { MeetingData, MeetingOption } from "./meeting-types";
 import { ROLE_GROUPS, isRoleGroup, roleGroup, type RoleGroup } from "@/lib/org/groups";
 import { ClickablePortrait, usePortraitLibrary } from "./portrait-view";
 import { PortraitManager } from "./portrait-manager";
+import { PersonaEditor } from "./persona-editor";
 
 /** 组织浏览、单聊与会议；选中岗位携带部门上下文，同人所有任职仍关联同一详情。 */
 export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgView; initialGroup?: string; saveId: string }) {
@@ -30,6 +31,8 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [selected, setSelected] = useState<{ name: string; group: string } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  /** 悬浮私聊窗口的目标人物；null 表示未打开。 */
+  const [chatTarget, setChatTarget] = useState<{ name: string; characterId?: string; post?: string } | null>(null);
   /**
    * 立绘版本：形象管理里切换/上传后自增，让**人物详情的大立绘**也重新取。
    * 不加这个状态时，切换后大图要刷新页面才变——页面验收抓到过。
@@ -293,16 +296,26 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
           <MeetingPanel key={meetingId} saveId={saveId} meetingId={meetingId}
             onChanged={() => void refreshMeetings()} />
         ) : member ? <>
-          <MemberCard saveId={saveId} member={member} allPosts={allPosts} portraitVersion={portraitVersion}
+          <MemberCard key={member.characterId ?? member.name} saveId={saveId} member={member} allPosts={allPosts} portraitVersion={portraitVersion}
             onPortraitChanged={() => setPortraitVersion((v) => v + 1)}
+            onOpenChat={() => setChatTarget({ name: member.name, characterId: member.characterId, post: member.post })}
             authority={view.authorities?.get(member.name)} unitNames={new Map(view.units.flatMap((u) => u.id ? [[u.id, u.name] as const] : []))} />
           <PortraitManager saveId={saveId} characterKey={member.characterId ?? member.name} name={member.name}
             version={portraitVersion} onChanged={() => setPortraitVersion((v) => v + 1)} />
         </> : (
-          <p className="text-sm text-[var(--color-ink-soft)]">请选择一位角色开始单聊，或在左栏召开会议。</p>
+          <p className="text-sm text-[var(--color-ink-soft)]">请选择一位角色查看详情（点立绘或「召见」打开悬浮私聊窗口），或在左栏召开会议。</p>
         )}
       </section>
     </div>
+    {chatTarget && (
+      <ChatDialog
+        saveId={saveId}
+        characterId={chatTarget.characterId}
+        name={chatTarget.name}
+        post={chatTarget.post}
+        onClose={() => setChatTarget(null)}
+      />
+    )}
     </div>
   );
 }
@@ -369,103 +382,109 @@ function DepartmentGroup({
 }
 
 /**
- * 人物区（SPEC §3.9 + 产品方 2026-10-29 明确要求）：
+ * 人物区（SPEC §3.9 + 2026-10-31 悬浮私聊窗口条文第 9 条）：
  *
- * > 点击角色聊天时，**立绘与聊天框同高**；桌面立绘在左、完整聊天面板（含输入区）在右。
+ * 桌面「立绘左、人物详情右」；手机「立绘在上、可收起，详情在下」。
+ * 原来嵌在右栏的聊天已改为**悬浮私聊窗口**（chat-panel.tsx 的 ChatDialog）：
+ * 点立绘或人物详情里的「召见（对话）」都打开同一个窗口、同一份会话与草稿；
+ * 左侧部门列表仍用来选人看详情。会议仍在原位置（条文第 9 条末）。
  *
- * 三条实现要点（对应审阅 F1）：
- * 1. **桌面并列同高**：`lg:grid-cols-[立绘|聊天]` + `lg:items-stretch`，两栏都是
- *    `h-full`，聊天面板内部用 `flex-col` 让消息区吃剩余高度并 `overflow-y-auto`。
- *    这样「上下对齐、同高」，长消息只在消息区内滚动，不把整页撑长。
- * 2. **手机上下布局、立绘可收起**：`< lg` 时是一栏；立绘上方有「收起立绘」按钮，
- *    收起后只剩姓名与聊天入口（§4.9「无立绘时保留名字／聊天按钮入口」）。
- * 3. **图片保持 2:3 不拉伸**：比例仍只从 `PORTRAIT_ASPECT_CSS` 来。
- *
- * 人物资料（任职、职权）放在聊天面板**下方**，不再挤进立绘右侧——
- * 那是审阅指出的「只把人物资料放在图旁边」。
+ * 图片保持 2:3 不拉伸（比例仍只从 `PORTRAIT_ASPECT_CSS` 来）。
  */
-function MemberCard({ saveId, member, allPosts, authority, unitNames, portraitVersion, onPortraitChanged }: { saveId: string; member: MemberView; allPosts: MemberView[]; authority?: CharacterAuthority; unitNames: Map<string, string>; portraitVersion: number; onPortraitChanged: () => void }) {
+function MemberCard({
+  saveId, member, allPosts, authority, unitNames, portraitVersion, onPortraitChanged, onOpenChat,
+}: {
+  saveId: string;
+  member: MemberView;
+  allPosts: MemberView[];
+  authority?: CharacterAuthority;
+  unitNames: Map<string, string>;
+  portraitVersion: number;
+  onPortraitChanged: () => void;
+  onOpenChat: () => void;
+}) {
   const { current } = usePortraitLibrary(saveId, member.characterId ?? member.name, portraitVersion);
   void onPortraitChanged;
   /** 手机上立绘是否收起（桌面恒显示，收起按钮只在窄屏出现） */
   const [portraitCollapsed, setPortraitCollapsed] = useState(false);
-  const chatRef = useRef<HTMLDivElement | null>(null);
-  return <div>
-    <div className="grid gap-4 lg:h-[30rem] lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)] lg:items-stretch">
-      {/* 立绘栏：桌面与右侧聊天面板**同高同顶**；手机可收起。
-          顶部不加标题行——那会让两栏的 top 差 28px（审阅量出来的）。
-          「收起立绘」按钮绝对定位到图上方，不占布局高度。 */}
-      <div className={`relative min-w-0 lg:h-full ${portraitCollapsed ? "hidden lg:block" : "block"}`}>
-        <div className="flex flex-col gap-1 lg:h-full">
-          {/*
-            桌面：图片撑满整栏高度（`lg:h-full`），宽度由 2:3 算出 —— 与右侧聊天面板**同顶同高**。
-            服装/表情/状态那行只在窄屏显示：桌面留着它会让左栏比右栏矮 19px（量过）。
-          */}
-          <div className="relative flex h-full items-start justify-center">
-            <ClickablePortrait
-              saveId={saveId}
-              portrait={current}
-              name={member.name}
-              crop="full"
-              heightDriven
-              className="lg:h-full"
-              onChat={() => chatRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
-            />
-            <button type="button" onClick={() => setPortraitCollapsed(true)}
-              aria-expanded={!portraitCollapsed}
-              className="absolute right-0 top-0 border border-[var(--color-gold)]/40 bg-[var(--color-paper)] px-1.5 py-0.5 text-[10px] text-[var(--color-ink-soft)] lg:hidden">
-              收起立绘
-            </button>
-          </div>
-          <p className="text-center text-[10px] text-[var(--color-ink-soft)] lg:hidden">
-            {current ? `${current.outfit} · ${current.expression} · ${current.state}` : "暂无立绘，显示姓名占位"}
-          </p>
-        </div>
-      </div>
-      {/* 聊天栏：桌面同高，消息区内部滚动 */}
-      <div ref={chatRef} className="min-w-0 lg:h-full lg:min-h-0">
-        {portraitCollapsed && (
-          <button type="button" onClick={() => setPortraitCollapsed(false)}
-            className="mb-2 text-xs text-[var(--color-gold)] underline lg:hidden">
-            展开立绘
+  const [editingPersona, setEditingPersona] = useState(false);
+  return <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)] lg:items-start">
+    {/* 立绘栏：点击即打开悬浮私聊窗口（无立绘时占位块仍可点） */}
+    <div className={`relative min-w-0 ${portraitCollapsed ? "hidden lg:block" : "block"}`}>
+      <div className="flex flex-col gap-1">
+        <div className="relative flex items-start justify-center">
+          <ClickablePortrait
+            saveId={saveId}
+            portrait={current}
+            name={member.name}
+            crop="full"
+            onChat={onOpenChat}
+          />
+          <button type="button" onClick={() => setPortraitCollapsed(true)}
+            aria-expanded={!portraitCollapsed}
+            className="absolute right-0 top-0 border border-[var(--color-gold)]/40 bg-[var(--color-paper)] px-1.5 py-0.5 text-[10px] text-[var(--color-ink-soft)] lg:hidden">
+            收起立绘
           </button>
-        )}
-        <ChatPanel saveId={saveId} characterId={member.characterId} name={member.name} post={member.post}
-          className="lg:h-full" scrollBody />
+        </div>
+        <p className="text-center text-[10px] text-[var(--color-ink-soft)] lg:hidden">
+          {current ? `${current.outfit} · ${current.expression} · ${current.state}` : "暂无立绘，显示姓名占位"}
+        </p>
       </div>
     </div>
+
+    {/* 人物详情：原右栏聊天改到这里 */}
     <div className="min-w-0">
-    <h2 className="text-xl font-semibold tracking-[0.1em]">{member.name}</h2>
-    <p className="mt-1 text-sm text-[var(--color-ink-soft)]">
-      {member.fac ? `派系：${Object.hasOwn(FAC_CN, member.fac) ? FAC_CN[member.fac] : member.fac} · ` : ""}{roleGroup({ name: member.department, parent: member.org }) === "其他" ? member.org : roleGroup({ name: member.department, parent: member.org })} · {member.post}
-      {member.gone && <span className="ml-2 text-[var(--color-cinnabar)]">已去职</span>}
-    </p>
-    <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">任职与身份</h3>
-    <ul className="mt-2 divide-y divide-[var(--color-gold)]/20 border-y border-[var(--color-gold)]/20">
-      {allPosts.map((post) => <li key={JSON.stringify([post.org, post.department, post.post])}
-        className="flex flex-wrap items-baseline justify-between gap-2 py-2 text-sm">
-        <span>{post.post}{post.displayOnly && <span className="ml-2 text-xs text-[var(--color-gold)]">预设宫廷身份</span>}</span>
-        <span className="text-xs text-[var(--color-ink-soft)]">{post.org} · 分管 {post.fen}
-          {post.since === undefined ? " · 任职起：未知" : ` · 起于第 ${post.since} 回合`}</span>
-      </li>)}
-    </ul>
-    <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">可办事项</h3>
-    {authority ? <div className="mt-2 text-sm text-[var(--color-ink-soft)]">
-      <p>组织版本 {authority.orgRevision} · 第 {authority.turn} 回合；事项执行前仍需核验范围、额度和审批。</p>
-      <ul className="mt-2 space-y-2">{authority.powers.map((p, i) => <li key={`${p.sourceId}-${p.powerId}-${i}`}>
-        {p.actions.join("／")} · 来源 {p.basis || (p.source === "position" ? allPosts.find((post) => post.positionId === p.sourceId)?.post || "岗位常设权力" : "专项授权")} · 组织范围 {p.unitScope.map((id) => id === "*" ? "全部组织" : unitNames.get(id) ?? "待核验组织").join("／")}
-        {p.limitAmount !== undefined && ` · 上限 ${p.limitAmount}${p.limitUnit ?? "（单位待核对）"}`}
-      </li>)}</ul>
-      {[...authority.unconfigured, ...authority.conflicts].map((reason) => <p key={reason}>{reason}</p>)}
-      {!authority.powers.length && !authority.unconfigured.length && <p>当前没有已确认可用的授权。</p>}
-    </div> : <p className="mt-2 border-l-2 border-[var(--color-gold)]/50 pl-3 text-sm text-[var(--color-ink-soft)]">
-      职权与授权清单尚未接入，此页只读展示身份，不授予新的办事权限。
-    </p>}
-    <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">立绘</h3>
-    <p className="mt-2 text-sm text-[var(--color-ink-soft)]">
-      点击立绘即可开始单聊；同一人物兼任多个部门仍进入同一个会话。
-      在聊天区下方可上传、切换与管理形象（比例须为宽:高 = 2:3）。
-    </p>
+      {portraitCollapsed && (
+        <button type="button" onClick={() => setPortraitCollapsed(false)}
+          className="mb-2 text-xs text-[var(--color-gold)] underline lg:hidden">
+          展开立绘
+        </button>
+      )}
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-xl font-semibold tracking-[0.1em]">{member.name}</h2>
+        <button type="button" onClick={onOpenChat} data-testid="open-chat"
+          className="border border-[var(--color-gold)] px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
+          召见（对话）
+        </button>
+      </div>
+      <button type="button" aria-expanded={editingPersona}
+        onClick={() => setEditingPersona((open) => !open)}
+        className="mt-3 border border-[var(--color-gold)]/40 px-3 py-1.5 text-sm hover:border-[var(--color-gold)]">
+        {editingPersona ? "收起人设编辑" : "编辑人设"}
+      </button>
+      {editingPersona && <div className="mt-3">
+        <PersonaEditor saveId={saveId} characterId={member.characterId ?? member.name} />
+      </div>}
+      <p className="mt-1 text-sm text-[var(--color-ink-soft)]">
+        {member.fac ? `派系：${Object.hasOwn(FAC_CN, member.fac) ? FAC_CN[member.fac] : member.fac} · ` : ""}{roleGroup({ name: member.department, parent: member.org }) === "其他" ? member.org : roleGroup({ name: member.department, parent: member.org })} · {member.post}
+        {member.gone && <span className="ml-2 text-[var(--color-cinnabar)]">已去职</span>}
+      </p>
+      <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">任职与身份</h3>
+      <ul className="mt-2 divide-y divide-[var(--color-gold)]/20 border-y border-[var(--color-gold)]/20">
+        {allPosts.map((post) => <li key={JSON.stringify([post.org, post.department, post.post])}
+          className="flex flex-wrap items-baseline justify-between gap-2 py-2 text-sm">
+          <span>{post.post}{post.displayOnly && <span className="ml-2 text-xs text-[var(--color-gold)]">预设宫廷身份</span>}</span>
+          <span className="text-xs text-[var(--color-ink-soft)]">{post.org} · 分管 {post.fen}
+            {post.since === undefined ? " · 任职起：未知" : ` · 起于第 ${post.since} 回合`}</span>
+        </li>)}
+      </ul>
+      <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">可办事项</h3>
+      {authority ? <div className="mt-2 text-sm text-[var(--color-ink-soft)]">
+        <p>组织版本 {authority.orgRevision} · 第 {authority.turn} 回合；事项执行前仍需核验范围、额度和审批。</p>
+        <ul className="mt-2 space-y-2">{authority.powers.map((p, i) => <li key={`${p.sourceId}-${p.powerId}-${i}`}>
+          {p.actions.join("／")} · 来源 {p.basis || (p.source === "position" ? allPosts.find((post) => post.positionId === p.sourceId)?.post || "岗位常设权力" : "专项授权")} · 组织范围 {p.unitScope.map((id) => id === "*" ? "全部组织" : unitNames.get(id) ?? "待核验组织").join("／")}
+          {p.limitAmount !== undefined && ` · 上限 ${p.limitAmount}${p.limitUnit ?? "（单位待核对）"}`}
+        </li>)}</ul>
+        {[...authority.unconfigured, ...authority.conflicts].map((reason) => <p key={reason}>{reason}</p>)}
+        {!authority.powers.length && !authority.unconfigured.length && <p>当前没有已确认可用的授权。</p>}
+      </div> : <p className="mt-2 border-l-2 border-[var(--color-gold)]/50 pl-3 text-sm text-[var(--color-ink-soft)]">
+        职权与授权清单尚未接入，此页只读展示身份，不授予新的办事权限。
+      </p>}
+      <h3 className="mt-5 text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">立绘</h3>
+      <p className="mt-2 text-sm text-[var(--color-ink-soft)]">
+        点击立绘或「召见（对话）」打开悬浮私聊窗口；同一人物兼任多个部门仍进入同一个会话。
+        在详情下方可上传、切换与管理形象（比例须为宽:高 = 2:3）。
+      </p>
     </div>
   </div>;
 }

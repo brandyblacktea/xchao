@@ -1,5 +1,5 @@
 import { getDb } from "@/db";
-import { loadDir } from "@/engine-client/dir";
+import { loadFiles } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import { apiUser, fail, ok } from "@/lib/api";
 
@@ -20,7 +20,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   const row = await getSave(auth.user.id, id);
   if (!row) return fail(1, "存档不存在", 404);
 
-  const dir = await loadDir(getDb(), id);
+  const dir = await loadFiles(getDb(), id, ["world.json"]);
   const raw = dir["world.json"];
   if (!raw) return fail(1, "该存档还没有 world.json", 404);
 

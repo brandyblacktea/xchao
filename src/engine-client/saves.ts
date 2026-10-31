@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { save } from "@/db/schema";
-import { loadDir, writeDir } from "@/engine-client/dir";
+import { loadDir, writeDir, type Tx } from "@/engine-client/dir";
 import { runInSave } from "@/engine-client/run";
 
 /**
@@ -19,8 +19,8 @@ export interface CreateSaveInput {
   preset?: "none" | "daily" | "tri";
 }
 
-export async function createSave(userId: string, input: CreateSaveInput) {
-  const db = getDb();
+export async function createSave(userId: string, input: CreateSaveInput, existingTx?: Tx) {
+  const db = existingTx ?? getDb();
   const name = input.name?.trim() || "新朝";
 
   const [row] = await db
@@ -35,7 +35,7 @@ export async function createSave(userId: string, input: CreateSaveInput) {
 
   try {
     // `init` 会自己写 world.json / log.md；目录是空的，正好验证「引擎造档」这条路
-    const out = await runInSave({ saveId: row.id, userId, argv: ["init"], kind: "admin" });
+    const out = await runInSave({ saveId: row.id, userId, argv: ["init"], kind: "admin" }, existingTx);
     if (out.code !== 0) throw new Error(`初始化失败（退出码 ${out.code}）：${out.stdout || out.stderr}`);
 
     if (input.diff && input.diff !== "常例") {
@@ -44,7 +44,9 @@ export async function createSave(userId: string, input: CreateSaveInput) {
     }
     return { id: row.id, name, version: out.version };
   } catch (err) {
-    await db.delete(save).where(eq(save.id, row.id)); // 建不起来就别留半截存档
+    if (!existingTx) {
+      await db.delete(save).where(eq(save.id, row.id)); // 建不起来就别留半截存档
+    }
     throw err;
   }
 }

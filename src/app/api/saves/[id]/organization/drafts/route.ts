@@ -3,8 +3,15 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { save } from "@/db/schema";
 import { getSave } from "@/engine-client/saves";
+import {
+  IdempotencyConflict,
+  IdempotencyPending,
+  scopedIdempotencyKey,
+  withIdempotencyTx,
+} from "@/engine-client/run";
 import { classifyBatch, classifyOp, type ChangeOp } from "@/lib/org/changes/classify";
-import { apiUser, fail, ok } from "@/lib/api";
+import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
+import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,7 +36,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const row = await getSave(auth.user.id, id);
   if (!row) return fail(1, "存档不存在", 404);
 
-  let body: { ops?: unknown; note?: unknown };
+  let body: {
+    ops?: unknown;
+    note?: unknown;
+    expectedSaveVersion?: unknown;
+    expectedVersion?: unknown;
+  };
   try {
     body = (await request.json()) as typeof body;
   } catch {
@@ -47,36 +59,91 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     try {
       classifyOp(raw as ChangeOp);
     } catch (err) {
-      return fail(2, err instanceof Error ? err.message : String(err), 400);
+      return failFromError(err, { code: 2, status: 400, area: "POST /api/saves/:id/organization/drafts" });
     }
     ops.push(raw as ChangeOp);
   }
 
+  const expectedSaveVersion = typeof body.expectedSaveVersion === "number"
+    ? body.expectedSaveVersion
+    : typeof body.expectedVersion === "number"
+      ? body.expectedVersion
+      : null;
+
   // 草稿允许含未定规则的操作（那正是它存在的理由），但摘要要如实标出
   const batch = classifyBatch(ops);
-  const draft = {
-    ops,
-    note: typeof body.note === "string" ? body.note.slice(0, 500) : null,
-    /** 保存时的版本，供 apply 前判断是否已过期 */
-    basedOnSaveVersion: row.version,
-    classification: batch.counts,
-    blocked: batch.blocked,
-    savedAt: new Date().toISOString(),
-  };
+  const key = idempotencyKey(request);
 
-  const db = getDb();
-  await db
-    .update(save)
-    .set({ draftPlan: draft as never, updatedAt: sql`now()` })
-    .where(and(eq(save.id, id), eq(save.userId, auth.user.id)));
+  try {
+    const executeSave = async (tx: Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0]) => {
+      const [current] = await tx
+        .select()
+        .from(save)
+        .where(and(eq(save.id, id), eq(save.userId, auth.user.id)))
+        .for("update")
+        .limit(1);
+      if (!current) throw new Error("存档不存在");
 
-  return ok({
-    saved: true,
-    blocked: batch.blocked,
-    classification: batch.counts,
-    /** 明确告知：草稿不生效 */
-    effective: false,
-  });
+      if (expectedSaveVersion !== null && current.version !== expectedSaveVersion) {
+        const err = new Error(`版本不匹配：库中 ${current.version}，请求 ${expectedSaveVersion}`);
+        err.name = "VersionConflict";
+        throw err;
+      }
+
+      const draft = {
+        ops,
+        note: typeof body.note === "string" ? body.note.slice(0, 500) : null,
+        /** 保存时的版本，供 apply 前判断是否已过期 */
+        basedOnSaveVersion: current.version,
+        classification: batch.counts,
+        blocked: batch.blocked,
+        savedAt: new Date().toISOString(),
+      };
+
+      await tx
+        .update(save)
+        .set({ draftPlan: draft as never, updatedAt: sql`now()` })
+        .where(and(eq(save.id, id), eq(save.userId, auth.user.id)));
+
+      return {
+        saved: true,
+        blocked: batch.blocked,
+        classification: batch.counts,
+        effective: false,
+      };
+    };
+
+    if (key) {
+      const scopedKey = scopedIdempotencyKey("drafts", auth.user.id, id, key);
+      const fingerprint = payloadFingerprint({
+        saveId: id,
+        domain: "drafts",
+        ops,
+        note: typeof body.note === "string" ? body.note.slice(0, 500) : null,
+        expectedSaveVersion,
+      });
+
+      const { replayed, value } = await getDb().transaction(async (tx) =>
+        withIdempotencyTx(
+          tx,
+          scopedKey,
+          auth.user.id,
+          () => executeSave(tx),
+          fingerprint,
+          key,
+        ),
+      );
+      return ok({ ...value, replayed });
+    }
+
+    const value = await getDb().transaction(async (tx) => executeSave(tx));
+    return ok(value);
+  } catch (err) {
+    if (err instanceof Error && err.name === "VersionConflict") return fail(409, err.message, 409);
+    if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
+    if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
+    return failFromError(err, { code: 1, area: "POST /api/saves/:id/organization/drafts" });
+  }
 }
 
 /** 读取当前草稿（供角色页显示「有未完成的方案」）。 */
