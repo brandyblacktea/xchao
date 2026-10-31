@@ -283,15 +283,15 @@ describe("A2–A6: 契约保全、轮转配套、撤销作废与原子回滚 (te
 
     // 推进第 1 次 -> 产生第 10 份备份 (world-0010)
     await db.transaction((tx) =>
-      dispatchInSaveTx(tx, { saveId, userId: ownerId, mode: "tick" })
+      dispatchInSaveTx(tx, { saveId, userId: ownerId, mode: "tick", slot: "1522-04-02" })
     );
     // 推进第 2 次 -> 产生第 11 份备份 (world-0011)，触发轮转，删除最旧的 world-0001.json 与 world-0001.npz
     await db.transaction((tx) =>
-      dispatchInSaveTx(tx, { saveId, userId: ownerId, mode: "tick" })
+      dispatchInSaveTx(tx, { saveId, userId: ownerId, mode: "tick", slot: "1522-04-03" })
     );
     // 推进第 3 次 -> 产生第 12 份备份 (world-0012)，再次轮转，删除 world-0002.json 与 world-0002.npz
     await db.transaction((tx) =>
-      dispatchInSaveTx(tx, { saveId, userId: ownerId, mode: "tick" })
+      dispatchInSaveTx(tx, { saveId, userId: ownerId, mode: "tick", slot: "1522-04-04" })
     );
 
     const currentEntries = await listDirEntries(db, saveId);
