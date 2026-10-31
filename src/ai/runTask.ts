@@ -205,6 +205,27 @@ export async function runTask(input: TaskInput): Promise<TaskOutput> {
   );
 }
 
+/**
+ * 模型路由可用性的三态（D⑥″ R3）：
+ * - configured：至少一条路由能解出 provider 与 key；
+ * - not_configured：确实没有可用配置（没有路由/模型、没填 key）；
+ * - config_error：读配置或解钥失败（DB 异常、APP_SECRET 变更等），可重试。
+ *
+ * 只回状态，不泄漏任何配置细节；不改变 `runTask` 的主/备选择逻辑。
+ */
+export type RouteAvailability = "configured" | "not_configured" | "config_error";
+
+export async function routeAvailability(taskKey: TaskKey): Promise<RouteAvailability> {
+  try {
+    const { primary, fallback, keyBroken } = await resolveRoute(taskKey);
+    if (primary || fallback) return "configured";
+    if (keyBroken) return "config_error";
+    return "not_configured";
+  } catch {
+    return "config_error";
+  }
+}
+
 /** 配置是否可用（设置页与降级判定用）。只回布尔，不泄漏任何细节。 */
 export async function hasRoute(taskKey: TaskKey): Promise<boolean> {
   try {

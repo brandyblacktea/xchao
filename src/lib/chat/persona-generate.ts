@@ -14,8 +14,9 @@
 
 import { extractJson } from "@/ai/openai-compatible";
 import {
-  hasRoute as realHasRoute,
+  routeAvailability as realRouteAvailability,
   runTask as realRunTask,
+  type RouteAvailability,
   type TaskInput,
   type TaskOutput,
 } from "@/ai/runTask";
@@ -39,8 +40,12 @@ export class PersonaGenerateValidationError extends Error {
   }
 }
 
-/** 失败原因：客户端据此区分「去配置」「可重试」「输出无效」，不暴露服务商原文。 */
-export type PersonaGenerateFailureReason = "not_configured" | "model_failed" | "invalid_output";
+/** 失败原因：客户端据此区分「去配置」「配置异常」「可重试」「输出无效」，不暴露服务商原文。 */
+export type PersonaGenerateFailureReason =
+  | "not_configured"
+  | "config_unavailable"
+  | "model_failed"
+  | "invalid_output";
 
 /** 没有配置「角色对话」主/备模型（唯一需要引导去设置页的情况）。 */
 export class PersonaGenerateNotConfiguredError extends Error {
@@ -48,6 +53,15 @@ export class PersonaGenerateNotConfiguredError extends Error {
   constructor() {
     super("请先配置「角色对话」模型");
     this.name = "PersonaGenerateNotConfiguredError";
+  }
+}
+
+/** 模型配置读取/解密异常（可重试；不等于「没配」，不引导重填 key）。 */
+export class PersonaGenerateConfigError extends Error {
+  readonly reason: PersonaGenerateFailureReason = "config_unavailable";
+  constructor() {
+    super("模型配置暂不可用，请稍后重试或检查设置");
+    this.name = "PersonaGenerateConfigError";
   }
 }
 
@@ -112,7 +126,7 @@ export function parsePersonaDraftOutput(raw: string): PersonaDraft {
 }
 
 export type PersonaGenerateRunTask = (input: TaskInput) => Promise<TaskOutput>;
-export type PersonaGenerateHasRoute = () => Promise<boolean>;
+export type PersonaGenerateRouteAvailability = () => Promise<RouteAvailability>;
 
 export interface GeneratePersonaDraftInput {
   saveId: string;
@@ -127,8 +141,8 @@ export interface GeneratePersonaDraftInput {
   db?: Db;
   /** 可注入 runTask，便于测试；默认现有主备路由 */
   runTask?: PersonaGenerateRunTask;
-  /** 可注入「是否已配置 npc_chat 路由」，用于区分未配置与调用失败 */
-  hasRoute?: PersonaGenerateHasRoute;
+  /** 可注入路由可用性三态，用于区分未配置 / 配置异常 / 调用失败 */
+  routeAvailability?: PersonaGenerateRouteAvailability;
 }
 
 /**
@@ -143,7 +157,7 @@ export async function generatePersonaDraft(
   }
   const db = input.db ?? getDb();
   const runTask = input.runTask ?? realRunTask;
-  const hasRoute = input.hasRoute ?? (() => realHasRoute("npc_chat"));
+  const checkRoute = input.routeAvailability ?? (() => realRouteAvailability("npc_chat"));
   const fingerprint = payloadFingerprint({
     domain: "persona-generate",
     saveId: input.saveId,
@@ -163,7 +177,9 @@ export async function generatePersonaDraft(
     async () => {
       // 先区分「没配模型」与「配了但调用失败」：前者给设置入口，后者给重试；
       // 两者都只返回稳定安全提示，不透传服务商响应/异常。
-      if (!(await hasRoute())) throw new PersonaGenerateNotConfiguredError();
+      const availability = await checkRoute();
+      if (availability === "not_configured") throw new PersonaGenerateNotConfiguredError();
+      if (availability === "config_error") throw new PersonaGenerateConfigError();
       // 只读当前两段草稿作参考；不拼私聊、不拼世界文件、不写库。
       const snapshot = await loadPersonaSnapshot(input.saveId, input.characterName, db);
       const prompt = buildPersonaGeneratePrompt({

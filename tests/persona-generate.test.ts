@@ -8,7 +8,7 @@ const state = vi.hoisted(() => ({
   db: null as unknown,
   userId: "",
   runTask: vi.fn(),
-  hasRoute: vi.fn(),
+  routeAvailability: vi.fn(),
   fetchEngineMeta: vi.fn(),
 }));
 
@@ -17,10 +17,18 @@ vi.mock("@/lib/api", async (original) => ({
   ...(await original<typeof import("@/lib/api")>()),
   apiUser: async () => ({ user: { id: state.userId } }),
 }));
-vi.mock("@/ai/runTask", () => ({ runTask: state.runTask, hasRoute: state.hasRoute }));
+vi.mock("@/ai/runTask", () => ({
+  runTask: state.runTask,
+  routeAvailability: state.routeAvailability,
+}));
 vi.mock("@/ai/meta", () => ({ fetchEngineMeta: state.fetchEngineMeta }));
 
 import { POST } from "@/app/api/saves/[id]/characters/[characterId]/persona/generate/route";
+import {
+  DELETE as personaDelete,
+  GET as personaGet,
+  PUT as personaPut,
+} from "@/app/api/saves/[id]/characters/[characterId]/persona/route";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import * as schema from "@/db/schema";
 import { appUser, conversation, message, npcCard, save, saveFile } from "@/db/schema";
@@ -95,8 +103,8 @@ afterAll(async () => {
 beforeEach(async () => {
   state.userId = userA;
   state.runTask.mockReset();
-  state.hasRoute.mockReset();
-  state.hasRoute.mockResolvedValue(true);
+  state.routeAvailability.mockReset();
+  state.routeAvailability.mockResolvedValue("configured");
   state.fetchEngineMeta.mockReset();
   state.fetchEngineMeta.mockResolvedValue({
     rosterDefaults: [
@@ -154,6 +162,43 @@ async function callPost(
   );
   expect(response.status).toBe(options.status ?? 200);
   return (await response.json()) as GenerateResponse;
+}
+
+async function callPersona(
+  method: "GET" | "PUT" | "DELETE",
+  saveId: string,
+  options: { characterId?: string; body?: unknown; status?: number } = {},
+): Promise<{
+  status: number;
+  body: { ok: boolean; error?: string; data?: { customized?: boolean; persona?: string | null; updatedAt?: string | null } };
+}> {
+  const init: RequestInit =
+    method === "GET"
+      ? {}
+      : {
+          method,
+          headers: { "content-type": "application/json" },
+          ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+        };
+  const response =
+    method === "GET"
+      ? await personaGet(new Request("http://localhost/api/persona"), routeParams(saveId, options.characterId ?? "顾惜珠"))
+      : method === "PUT"
+        ? await personaPut(
+            new Request("http://localhost/api/persona", init),
+            routeParams(saveId, options.characterId ?? "顾惜珠"),
+          )
+        : await personaDelete(
+            new Request("http://localhost/api/persona", init),
+            routeParams(saveId, options.characterId ?? "顾惜珠"),
+          );
+  const body = (await response.json()) as {
+    ok: boolean;
+    error?: string;
+    data?: { customized?: boolean; persona?: string | null; updatedAt?: string | null };
+  };
+  expect(response.status).toBe(options.status ?? 200);
+  return { status: response.status, body };
 }
 
 describe("生成提示词（独立文件）", () => {
@@ -267,7 +312,7 @@ describe("接口：合法生成与只产生草稿", () => {
   });
 
   it("未配置模型：稳定提示 + 只引导设置页，不调用 runTask、不伪造结果", async () => {
-    state.hasRoute.mockResolvedValueOnce(false);
+    state.routeAvailability.mockResolvedValueOnce("not_configured");
     const body = await callPost(saveA, { brief: "外柔内刚" }, { key: "d6-nomodel" });
     expect(body.ok).toBe(false);
     expect(body.code).toBe(4);
@@ -275,6 +320,17 @@ describe("接口：合法生成与只产生草稿", () => {
     expect((body as GenerateResponse & { data?: { reason?: string } }).data?.reason).toBe("not_configured");
     expect(state.runTask).toHaveBeenCalledTimes(0);
     expect(await mainDb.select().from(npcCard)).toHaveLength(1);
+  });
+
+  it("配置读取/解密异常：稳定提示 + 可重试，不误报未配置、不调用 runTask", async () => {
+    state.routeAvailability.mockResolvedValueOnce("config_error");
+    const body = await callPost(saveA, { brief: "外柔内刚" }, { key: "d6-config-broken" });
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe(4);
+    expect(body.error).toBe("模型配置暂不可用，请稍后重试或检查设置");
+    expect((body as GenerateResponse & { data?: { reason?: string } }).data?.reason).toBe("config_unavailable");
+    expect(body.error).not.toContain("未配置");
+    expect(state.runTask).toHaveBeenCalledTimes(0);
   });
 
   it("服务商错误带敏感占位：只返回稳定提示，不透传响应正文/异常，可重试", async () => {
@@ -393,9 +449,16 @@ describe("幂等：同键回放、改载荷 409、并发只一次", () => {
  * 不能接受任意非空姓名。使用真实“旧档 world 字节 + 真实路由 + 真实解析器”，
  * 只把引擎元数据的取法 mock 成固定默认名册（不在测试里另维护生产名单）。
  */
-async function makeLegacySave(userId: string, name: string): Promise<string> {
+async function makeLegacySave(userId: string, name: string, rosterGone?: string[]): Promise<string> {
   const [row] = await mainDb.insert(save).values({ userId, name, rulesVersion: "test" }).returning();
-  const world = Buffer.from(JSON.stringify({ turn: 3, date: "嘉靖元年三月中旬" }), "utf8");
+  const world = Buffer.from(
+    JSON.stringify({
+      turn: 3,
+      date: "嘉靖元年三月中旬",
+      ...(rosterGone ? { roster_gone: rosterGone } : {}),
+    }),
+    "utf8",
+  );
   await mainDb.insert(saveFile).values({
     saveId: row!.id,
     path: "world.json",
@@ -454,5 +517,139 @@ describe("R1：旧档（无 org_ext/roster）按权威默认名册校验人物",
     });
     expect(await resolvePersonaTarget(legacySave, userA, "不存在的人物", mainDb)).toBeNull();
     expect(await resolvePersonaTarget(legacySave, userB, "顾惜珠", mainDb)).toBeNull();
+  });
+});
+
+
+/**
+ * D⑥″ R1/R2：元数据故障 / 恢复 / 历史人物（roster_gone）/ 既有手动人设
+ * GET/PUT/DELETE 的真实路由回归。
+ */
+describe("R1/R2：引擎元数据故障、恢复与历史人物入口", () => {
+  it("元数据故障：真实人物返回 503（不是 404），不调模型，不泄露内部错误；恢复后可生成", async () => {
+    const legacySave = await makeLegacySave(userA, "元数据故障旧档");
+    state.runTask.mockClear();
+    state.fetchEngineMeta.mockRejectedValueOnce(new Error("engine meta network down sk-live-SECRET"));
+
+    const failed = await callPost(
+      legacySave,
+      { brief: "外柔内刚" },
+      { key: "legacy-meta-down", status: 503 },
+    );
+    expect(failed.ok).toBe(false);
+    expect(failed.error).toBe("人设服务暂不可用，请稍后重试");
+    expect(JSON.stringify(failed)).not.toContain("sk-live-SECRET");
+    expect(JSON.stringify(failed)).not.toContain("engine meta");
+    expect((failed as GenerateResponse & { data?: { reason?: string } }).data?.reason).toBe("service_unavailable");
+    expect(state.runTask).toHaveBeenCalledTimes(0);
+
+    // 恢复：同一旧档、真实默认人物
+    const recovered = await callPost(legacySave, { brief: "外柔内刚" }, { key: "legacy-meta-back" });
+    expect(recovered.ok).toBe(true);
+    expect(state.runTask).toHaveBeenCalledTimes(1);
+  });
+
+  it("元数据故障不破坏既有手动人设 GET/PUT/DELETE（503 稳定提示，恢复后正常读写）", async () => {
+    const legacySave = await makeLegacySave(userA, "手动人设旧档");
+    state.fetchEngineMeta.mockRejectedValueOnce(new Error("meta down"));
+    await callPersona("GET", legacySave, { status: 503 });
+    state.fetchEngineMeta.mockRejectedValueOnce(new Error("meta down"));
+    await callPersona("PUT", legacySave, {
+      status: 503,
+      body: { persona: "故障期间不应写入", expectedUpdatedAt: null },
+    });
+    state.fetchEngineMeta.mockRejectedValueOnce(new Error("meta down"));
+    await callPersona("DELETE", legacySave, { status: 503 });
+
+    // 恢复后：GET 正常、PUT 能保存、DELETE 恢复默认。
+    const before = await callPersona("GET", legacySave);
+    expect(before.body.data?.customized).toBe(false);
+    const saved = await callPersona("PUT", legacySave, {
+      body: { persona: "恢复后手改的人设", expectedUpdatedAt: before.body.data?.updatedAt ?? null },
+    });
+    expect(saved.body.data?.customized).toBe(true);
+    expect(saved.body.data?.persona).toBe("恢复后手改的人设");
+    const reset = await callPersona("DELETE", legacySave);
+    expect(reset.body.data?.customized).toBe(false);
+  });
+
+  it("默认名册外的历史人物（roster_gone）仍可生成与手改；无关姓名仍 404", async () => {
+    const legacySave = await makeLegacySave(userA, "历史人物旧档", ["旧去职"]);
+    state.runTask.mockClear();
+
+    const generated = await callPost(
+      legacySave,
+      { brief: "外柔内刚" },
+      { characterId: "旧去职", key: "legacy-gone-generate" },
+    );
+    expect(generated.ok).toBe(true);
+    expect(state.runTask).toHaveBeenCalledTimes(1);
+    expect((state.runTask.mock.calls[0]![0] as { user: string }).user).toContain("旧去职");
+
+    state.runTask.mockClear();
+    await callPost(
+      legacySave,
+      { brief: "外柔内刚" },
+      { characterId: "无关姓名", key: "legacy-unrelated", status: 404 },
+    );
+    expect(state.runTask).toHaveBeenCalledTimes(0);
+
+    // 既有手动人设入口也能读写历史人物。
+    const saved = await callPersona("PUT", legacySave, {
+      characterId: "旧去职",
+      body: { persona: "历史人物的人设", expectedUpdatedAt: null },
+    });
+    expect(saved.body.data?.persona).toBe("历史人物的人设");
+    const got = await callPersona("GET", legacySave, { characterId: "旧去职" });
+    expect(got.body.data?.customized).toBe(true);
+    const reset = await callPersona("DELETE", legacySave, { characterId: "旧去职" });
+    expect(reset.body.data?.customized).toBe(false);
+  });
+
+  it("有 roster 的旧档同样保留 roster_gone 历史人物；未列出的姓名拒绝", async () => {
+    const [row] = await mainDb
+      .insert(save)
+      .values({ userId: userA, name: "有 roster 的旧档", rulesVersion: "test" })
+      .returning();
+    const world = Buffer.from(
+      JSON.stringify({
+        turn: 3,
+        date: "嘉靖元年三月中旬",
+        roster: [{ name: "顾惜珠", post: "户部", fac: "neige", org: "朝廷", fen: "钱粮", since: 0 }],
+        roster_gone: ["旧去职"],
+      }),
+      "utf8",
+    );
+    await mainDb.insert(saveFile).values({
+      saveId: row!.id,
+      path: "world.json",
+      content: world,
+      size: world.byteLength,
+      sha256: "legacy-roster-sha",
+    });
+    expect(await resolvePersonaTarget(row!.id, userA, "旧去职", mainDb)).toEqual({
+      name: "旧去职",
+      stableId: null,
+    });
+    expect(await resolvePersonaTarget(row!.id, userA, "无关姓名", mainDb)).toBeNull();
+    expect(await resolvePersonaTarget(row!.id, userA, "顾惜珠", mainDb)).toEqual({
+      name: "顾惜珠",
+      stableId: null,
+    });
+  });
+
+  it("跨用户旧档即使元数据故障也返回 404（归属优先），不调用模型", async () => {
+    const legacySave = await makeLegacySave(userA, "跨用户元数据旧档");
+    state.userId = userB;
+    state.runTask.mockClear();
+    state.fetchEngineMeta.mockRejectedValueOnce(new Error("meta down"));
+    const body = await callPost(
+      legacySave,
+      { brief: "外柔内刚" },
+      { key: "legacy-cross-meta", status: 404 },
+    );
+    expect(body.ok).toBe(false);
+    expect(state.runTask).toHaveBeenCalledTimes(0);
+    state.userId = userA;
   });
 });

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { apiUser, fail, idempotencyKey, ok } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
 import {
+  PersonaGenerateConfigError,
   PersonaGenerateModelError,
   PersonaGenerateNotConfiguredError,
   PersonaGenerateOutputError,
@@ -10,7 +11,7 @@ import {
   generatePersonaDraft,
   normalizeBrief,
 } from "@/lib/chat/persona-generate";
-import { resolvePersonaTarget } from "@/lib/chat/persona-store";
+import { PersonaTargetUnavailableError, resolvePersonaTarget } from "@/lib/chat/persona-store";
 import { IdempotencyConflict, IdempotencyPending } from "@/engine-client/run";
 
 export const runtime = "nodejs";
@@ -69,9 +70,16 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     });
     return ok({ persona: draft.persona, conduct: draft.conduct, replayed });
   } catch (error) {
+    // 引擎元数据/名册服务暂不可用 ≠ 人物不存在：503 + 可重试，不调用模型。
+    if (error instanceof PersonaTargetUnavailableError) {
+      return fail(1, error.message, 503, { reason: "service_unavailable" });
+    }
     if (error instanceof PersonaGenerateValidationError) return fail(2, error.message, 400);
     // 稳定安全提示 + reason：只有未配置才引导设置页；不返回服务商响应/异常原文。
     if (error instanceof PersonaGenerateNotConfiguredError) {
+      return fail(4, error.message, 200, { reason: error.reason });
+    }
+    if (error instanceof PersonaGenerateConfigError) {
       return fail(4, error.message, 200, { reason: error.reason });
     }
     if (error instanceof PersonaGenerateModelError) {

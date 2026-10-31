@@ -56,6 +56,14 @@ export class PersonaValidationError extends PersonaError {
   }
 }
 
+/** 引擎元数据/名册服务暂不可用：不是「人物不存在」，供路由回 503 而不是 404。 */
+export class PersonaTargetUnavailableError extends PersonaError {
+  constructor() {
+    super("人设服务暂不可用，请稍后重试", 1, 503);
+    this.name = "PersonaTargetUnavailableError";
+  }
+}
+
 export class PersonaConflictError extends PersonaError {
   constructor(message = "人设已被修改，请重新读取后再保存") {
     super(message, 409, 409);
@@ -165,19 +173,30 @@ export async function resolvePersonaTarget(
     return hit ? { name: hit.engineName, stableId: hit.id } : null;
   }
 
+  // 旧引擎 remove 会从 roster 删人，只把姓名留在 roster_gone；人物页仍保留
+  // 这些历史人物入口，所以人设编辑也要允许它们（只允许存档自己列出的名字）。
+  const goneNames = Array.isArray(world["roster_gone"])
+    ? (world["roster_gone"] as unknown[]).filter((name): name is string => typeof name === "string" && name.trim().length > 0)
+    : [];
+
   const roster = world["roster"];
   if (Array.isArray(roster)) {
-    const hit = roster.find((row): boolean => {
-      if (!row || typeof row !== "object") return false;
-      return (row as { name?: unknown }).name === raw;
-    });
-    return hit ? { name: raw, stableId: null } : null;
+    const names = new Set(goneNames);
+    for (const row of roster) {
+      if (row && typeof row === "object" && typeof (row as { name?: unknown }).name === "string") {
+        names.add((row as { name: string }).name);
+      }
+    }
+    return names.has(raw) ? { name: raw, stableId: null } : null;
   }
 
-  // 旧档没有 roster（新局默认世界）：姓名的权威来源是引擎默认名册
-  // （`sim.roster_map` 缺字段时的 `sim.ROSTER`），不能凭空维护一份名单，
-  // 也不能接受任意非空姓名——否则不存在的人物也能发起模型调用。
-  // 元数据由引擎吐一次并在进程内缓存；取不到时 fail closed（404）。
+  // 旧档没有 roster（新局默认世界）：姓名权威来源是引擎默认名册
+  // （`sim.roster_map` 缺字段时的 `sim.ROSTER`）∪ 存档自己的 roster_gone。
+  // 不能凭空维护一份名单，也不能接受任意非空姓名——否则不存在的人物也能
+  // 发起模型调用。roster_gone 是存档内已有的人物入口，不依赖引擎。
+  if (goneNames.includes(raw)) return { name: raw, stableId: null };
+  // 元数据由引擎吐一次并在进程内缓存；取不到时**明确报服务暂不可用**，
+  // 不能伪装成 404（否则既有人设 GET/PUT/DELETE 会被无声当成人物不存在）。
   let defaultNames: string[] = [];
   try {
     const meta = await fetchEngineMeta();
@@ -185,7 +204,7 @@ export async function resolvePersonaTarget(
       ? meta.rosterDefaults.map((row) => row.name)
       : Object.keys(meta.roster);
   } catch {
-    return null;
+    throw new PersonaTargetUnavailableError();
   }
   return defaultNames.includes(raw) ? { name: raw, stableId: null } : null;
 }
