@@ -71,6 +71,13 @@
       "when": 1793408835682,
       "tag": "0009_pink_titanium_man",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1793431998585,
+      "tag": "0010_clumsy_smasher",
+      "breakpoints": true
     }
   ]
 }

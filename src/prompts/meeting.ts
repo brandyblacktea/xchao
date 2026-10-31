@@ -1,11 +1,30 @@
 import { speechOnly } from "@/lib/chat/stage-directions";
 
+import type { ChatLength } from "@/lib/chat/settings";
+
 import {
   formatNpcPower,
+  LENGTH_DIRECTIVES,
+  scaleLines,
   type NpcChatPersona,
   type NpcChatPost,
   type NpcChatPower,
 } from "./npc-chat";
+
+/** 会议发言按比单聊低一档（SPEC §4.9「对话设置」）：一轮有多人发言。 */
+export function meetingLength(length: ChatLength): ChatLength {
+  if (length === "详尽") return "适中";
+  if (length === "适中") return "简短";
+  return "简短";
+}
+
+/**
+ * 会议是一轮多人发言的朝堂公开场合，尺度一律按「含蓄」封顶：
+ * 角色设为亲密或自定义时按含蓄处理，庄重照旧。
+ */
+export function meetingScale(scale: string | null | undefined): "庄重" | "含蓄" {
+  return scale === "庄重" ? "庄重" : "含蓄";
+}
 
 /**
  * 会议发言与纪要的提示词模板（P2-2，SPEC §4.13／§5.7）。
@@ -37,6 +56,8 @@ export interface MeetingSpeechContext {
   roundNo: number;
   date?: string | null;
   turn?: number | null;
+  /** 账号设置的篇幅档；会议内部再降一档 */
+  length?: ChatLength;
 }
 
 export interface MeetingSummaryContext {
@@ -97,13 +118,15 @@ export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
     "2. 不得替皇上决定，不得代表其他参会者拍板，不得宣称已经执行。",
     "3. 建议、分歧、待办都只是意见；不得写成已拨款、已任免、已调兵、已结案或已推进一旬。",
     "4. 不得引入上下文没有的新数字、日期、钱粮、兵力或进度；确需引用时只照抄原文。",
-    "5. 内容雅正，可含蓄暧昧，不得露骨；只用游戏内时日。",
+    "5. 只用游戏内时日；情感与亲密表达按下面「内容尺度」一节（会议一律按含蓄封顶）。",
     "6. 只输出这一次发言；可以带**本角色自己的**动作与心理活动：动作写在全角圆括号里（如「（拱手）」），"
       + "心理活动写在〔〕里（如「〔此事恐怕难成〕」）；每次发言最多各一处，每处不超过约 30 字。"
       + "除这两种标记外，不输出 JSON、纪要、系统说明或其他括号旁白。",
     "7. 动作与心理活动都只写本角色自己：不替皇上或其他参会者做动作、不揣写别人的心思；"
       + "动作不得宣称已办成任何事；心理活动可以有偏见、可以误判，但不得出现上下文没有的新数字、日期、钱粮、兵力，"
       + "也不得编造未记载的事实；内容雅正。",
+    ...scaleLines(meetingScale(p.scale), null),
+    LENGTH_DIRECTIVES[meetingLength(ctx.length ?? "适中")],
     "输出格式：台词（动作）〔心理活动〕；动作与心理活动都可省略，省略时只写台词。"
       + "示例：「臣以为当先核账。（拱手）〔户部这账恐怕不好看〕」不要解释格式，不要用 JSON。",
   );
@@ -132,9 +155,10 @@ export function meetingSpeechUser(ctx: MeetingSpeechContext): string {
       lines.push(`[${speech.messageId} · 第${speech.roundNo}轮] ${speech.speaker}：${speech.body}`);
     }
   }
+  const effectiveLength = meetingLength(ctx.length ?? "适中");
   lines.push(
-    `【此刻】轮到你在第 ${ctx.roundNo} 轮发言。请直接以${p.name}的口吻说这一句；`
-    + "按会议规则的格式输出台词（可带最多一处动作与一处心理活动），不要输出其它内容。",
+    `【此刻】轮到你在第 ${ctx.roundNo} 轮发言。请直接以${p.name}的口吻作这一次发言，篇幅按「${effectiveLength}」档的要求；`
+    + "按会议规则与内容尺度的格式输出台词（可带最多一处动作与一处心理活动），不要输出其它内容。",
   );
   return lines.join("\n");
 }

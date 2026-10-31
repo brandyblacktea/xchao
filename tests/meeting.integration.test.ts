@@ -18,7 +18,7 @@ vi.mock("@/ai/runTask", () => ({ runTask: state.runTask, hasRoute: state.hasRout
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { GET as meetingGet } from "@/app/api/saves/[id]/meetings/[meetingId]/route";
 import { POST as meetingCreatePost } from "@/app/api/saves/[id]/meetings/route";
-import { appUser, meetingRound, meetingSummary, message, resolutionDraft, save } from "@/db/schema";
+import { appUser, meetingRound, meetingSummary, message, resolutionDraft, save, userChatSetting } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { loadDir, writeDir } from "@/engine-client/dir";
 import { sendPlayerMessage } from "@/lib/chat/service";
@@ -64,8 +64,9 @@ afterAll(async () => {
   await client.close();
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   state.user = { id: owner };
+  await db.delete(userChatSetting);
   state.runTask.mockReset();
   state.hasRoute.mockReset();
   state.hasRoute.mockResolvedValue(true);
@@ -702,5 +703,33 @@ describe("配额：会议每轮限制", () => {
     });
     expect(next.startedRound.roundNo).toBe(2);
     expect(next.startedRound.maxCalls).toBe(2);
+  });
+});
+
+
+/**
+ * 对话设置也作用于会议发言（SPEC §4.9）：用词温度与降一档篇幅。
+ */
+describe("对话设置：会议发言的温度与篇幅", () => {
+  it("用词多变传 0.9；详尽档在会议降为适中篇幅", async () => {
+    await db.insert(userChatSetting).values({
+      userId: owner,
+      length: "详尽",
+      historyLimit: 24,
+      tone: "多变",
+    });
+    const a = await makeSave("会议设置");
+    const meeting = await makeMeeting(a, ["顾惜珠", "秦惊鸿"]);
+    const started = await startMeetingRound({ meetingId: meeting.meeting.id, userId: owner, saveId: a.id });
+    await generateNextSpeech({
+      meetingId: meeting.meeting.id,
+      userId: owner,
+      saveId: a.id,
+      roundNo: started.startedRound.roundNo,
+    });
+    const call = state.runTask.mock.calls[0]![0] as { temperature?: number; system: string };
+    expect(call.temperature).toBe(0.9);
+    expect(call.system).toContain("篇幅：适中");
+    expect(call.system).not.toContain("篇幅：详尽");
   });
 });

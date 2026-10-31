@@ -18,7 +18,7 @@ vi.mock("@/ai/runTask", () => ({ runTask: state.runTask, hasRoute: state.hasRout
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { GET as conversationGet } from "@/app/api/saves/[id]/characters/[characterId]/conversation/route";
 import { POST as messagesPost } from "@/app/api/saves/[id]/characters/[characterId]/conversation/messages/route";
-import { appUser, conversation, message, save } from "@/db/schema";
+import { appUser, conversation, message, save, userChatSetting } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { loadDir, writeDir } from "@/engine-client/dir";
 import {
@@ -64,8 +64,9 @@ afterAll(async () => {
   await client.close();
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   state.user = { id: owner };
+  await db.delete(userChatSetting);
   state.runTask.mockReset();
   state.hasRoute.mockReset();
   state.hasRoute.mockResolvedValue(true);
@@ -571,5 +572,83 @@ describe("F09：生成中断、租约与迟到尝试", () => {
     expect(finalPlayer.status).toBe("done");
     expect(finalReply.generationAttempt).toBe(2);
     expect(finalReply.generationToken).not.toBe(replyRow!.generationToken);
+  });
+});
+
+
+/**
+ * 对话设置接入（SPEC §4.9）：
+ * - 用词档的温度真的传到 runTask（0.5／0.7／0.9）；
+ * - 篇幅档真的写进提示词；
+ * - 记忆条数按设置改变带进提示词的历史条数（12／24／40）。
+ */
+describe("对话设置：篇幅、温度与历史条数", () => {
+  async function setChatSettings(input: { length: "简短" | "适中" | "详尽"; historyLimit: 12 | 24 | 40; tone: "稳重" | "平衡" | "多变" }) {
+    await db
+      .insert(userChatSetting)
+      .values({ userId: owner, ...input })
+      .onConflictDoUpdate({
+        target: userChatSetting.userId,
+        set: input,
+      });
+  }
+
+  it("默认（未设置）按 适中/24/平衡：温度 0.7，提示词是适中篇幅", async () => {
+    const a = await makeSave("设置默认");
+    await sendPlayerMessage({ saveId: a.id, userId: owner, key: a.characterId, text: "在吗", idempotencyKey: "settings-default" });
+    const call = state.runTask.mock.calls[0]![0] as { temperature?: number; system: string };
+    expect(call.temperature).toBe(0.7);
+    expect(call.system).toContain("篇幅：适中");
+  });
+
+  it("用词多变传 0.9、详尽档写进提示词；稳重传 0.5", async () => {
+    await setChatSettings({ length: "详尽", historyLimit: 24, tone: "多变" });
+    const a = await makeSave("设置多变");
+    await sendPlayerMessage({ saveId: a.id, userId: owner, key: a.characterId, text: "说说利弊", idempotencyKey: "settings-0" });
+    const first = state.runTask.mock.calls[0]![0] as { temperature?: number; system: string };
+    expect(first.temperature).toBe(0.9);
+    expect(first.system).toContain("篇幅：详尽");
+
+    state.runTask.mockClear();
+    await setChatSettings({ length: "简短", historyLimit: 24, tone: "稳重" });
+    await sendPlayerMessage({ saveId: a.id, userId: owner, key: a.characterId, text: "简单说", idempotencyKey: "settings-1" });
+    const second = state.runTask.mock.calls[0]![0] as { temperature?: number; system: string };
+    expect(second.temperature).toBe(0.5);
+    expect(second.system).toContain("篇幅：简短");
+  });
+
+  it("记忆条数 12：只带最近 12 条；改成 40 后带得更多", async () => {
+    await setChatSettings({ length: "适中", historyLimit: 12, tone: "平衡" });
+    const a = await makeSave("设置历史");
+    await sendPlayerMessage({ saveId: a.id, userId: owner, key: a.characterId, text: "起始", idempotencyKey: "hist-0" });
+
+    const [conv] = await db.select().from(conversation).where(eq(conversation.saveId, a.id));
+    const rows = Array.from({ length: 20 }, (_, index) => ({
+      conversationId: conv!.id,
+      userId: owner,
+      saveId: a.id,
+      role: "player" as const,
+      characterId: null,
+      body: `旧${index + 3}`,
+      seq: index + 3,
+      summonNo: conv!.summonNo,
+      roundNo: 1,
+      idempotencyKey: `old-${index + 3}`,
+      status: "done" as const,
+    }));
+    await db.insert(message).values(rows);
+
+    state.runTask.mockClear();
+    await sendPlayerMessage({ saveId: a.id, userId: owner, key: a.characterId, text: "现在", idempotencyKey: "hist-1" });
+    const limited = state.runTask.mock.calls[0]![0] as { user: string };
+    // 新玩家消息 seq=23，reply=24；最近 12 条 = seq 12..23，即旧12 及以后。
+    expect(limited.user).toContain("皇上：旧12");
+    expect(limited.user).not.toContain("皇上：旧11");
+
+    await setChatSettings({ length: "适中", historyLimit: 40, tone: "平衡" });
+    state.runTask.mockClear();
+    await sendPlayerMessage({ saveId: a.id, userId: owner, key: a.characterId, text: "再往前看", idempotencyKey: "hist-2" });
+    const wider = state.runTask.mock.calls[0]![0] as { user: string };
+    expect(wider.user).toContain("皇上：旧3");
   });
 });
