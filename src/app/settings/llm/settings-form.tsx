@@ -71,6 +71,7 @@ export const TASK_LABEL: Record<string, string> = {
   npc_chat: "角色对话（玩家找角色聊天）",
   npc_reply: "角色回奏（剧情中的应答）",
   meeting_summary: "会议纪要（发言整理与决议候选）",
+  story_interpret: "传口谕（口谕解析与草稿起草）",
 };
 
 export interface DeleteImpactRoute {

@@ -45,6 +45,7 @@ export const TASK_KEYS = [
   "npc_chat",
   "npc_reply",
   "meeting_summary",
+  "story_interpret",
 ] as const;
 export type TaskKey = (typeof TASK_KEYS)[number];
 
