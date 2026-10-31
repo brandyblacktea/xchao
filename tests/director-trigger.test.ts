@@ -47,32 +47,43 @@ describe("shouldRunDirector：每 N 轮", () => {
 });
 
 describe("shouldRunDirector：连续三轮玩家回复不足 8 字", () => {
-  it("最近三轮都短 → 触发；任一轮达到 8 字 → 不触发", () => {
-    expect(shouldRunDirector(input({ recentPlayerLengths: [100, 7, 7, 7] }))).toBe(true);
-    expect(shouldRunDirector(input({ recentPlayerLengths: [100, 7, 7, 8] }))).toBe(false);
-    expect(shouldRunDirector(input({ recentPlayerLengths: [1, 2, 3] }))).toBe(true);
+  it("最近三轮都短且已过满 3 轮 → 触发；任一轮达到 8 字 → 不触发", () => {
+    expect(shouldRunDirector(input({ turnsSinceLast: 3, recentPlayerLengths: [100, 7, 7, 7] }))).toBe(true);
+    expect(shouldRunDirector(input({ turnsSinceLast: 3, recentPlayerLengths: [100, 7, 7, 8] }))).toBe(false);
+    expect(shouldRunDirector(input({ turnsSinceLast: 3, recentPlayerLengths: [1, 2, 3] }))).toBe(true);
+  });
+
+  it("停滞分支要求三条短消息都在上一次触发之后：turnsSinceLast 0/1/2 不触发，满 3 才触发", () => {
+    const shortThree = [7, 7, 7];
+    for (const turnsSinceLast of [0, 1, 2]) {
+      expect(
+        shouldRunDirector(input({ turnsSinceLast, recentPlayerLengths: shortThree })),
+        `turnsSinceLast=${turnsSinceLast} 时不应触发停滞`,
+      ).toBe(false);
+    }
+    expect(shouldRunDirector(input({ turnsSinceLast: 3, recentPlayerLengths: shortThree }))).toBe(true);
   });
 
   it("不足三轮的短消息不触发停滞", () => {
-    expect(shouldRunDirector(input({ recentPlayerLengths: [] }))).toBe(false);
-    expect(shouldRunDirector(input({ recentPlayerLengths: [3, 3] }))).toBe(false);
+    expect(shouldRunDirector(input({ turnsSinceLast: 2, recentPlayerLengths: [] }))).toBe(false);
+    expect(shouldRunDirector(input({ turnsSinceLast: 2, recentPlayerLengths: [3, 3] }))).toBe(false);
   });
 });
 
 describe("shouldRunDirector：关闭 / 已有未用提示 / 会议", () => {
   it("开关关闭一律不触发（即使满 N 轮或停滞）", () => {
     expect(shouldRunDirector(input({ enabled: false, turnsSinceLast: 100 }))).toBe(false);
-    expect(shouldRunDirector(input({ enabled: false, recentPlayerLengths: [1, 1, 1] }))).toBe(false);
+    expect(shouldRunDirector(input({ enabled: false, turnsSinceLast: 3, recentPlayerLengths: [1, 1, 1] }))).toBe(false);
   });
 
   it("已有未使用提示一律不触发", () => {
     expect(shouldRunDirector(input({ hasUnusedNote: true, turnsSinceLast: 100 }))).toBe(false);
-    expect(shouldRunDirector(input({ hasUnusedNote: true, recentPlayerLengths: [1, 1, 1] }))).toBe(false);
+    expect(shouldRunDirector(input({ hasUnusedNote: true, turnsSinceLast: 3, recentPlayerLengths: [1, 1, 1] }))).toBe(false);
   });
 
   it("会议场景一律不触发", () => {
     expect(shouldRunDirector(input({ scene: "meeting", turnsSinceLast: 100 }))).toBe(false);
-    expect(shouldRunDirector(input({ scene: "meeting", recentPlayerLengths: [1, 1, 1] }))).toBe(false);
+    expect(shouldRunDirector(input({ scene: "meeting", turnsSinceLast: 3, recentPlayerLengths: [1, 1, 1] }))).toBe(false);
     expect(shouldRunDirector(input({ scene: "meeting", everyN: 4, turnsSinceLast: 100 }))).toBe(false);
   });
 });
