@@ -34,6 +34,7 @@ import {
   type MeetingSummaryItem,
   type MeetingSummaryOutput,
 } from "./core";
+import { historyForSpeaker, summarySpeeches } from "./stage-views";
 
 /**
  * 会议服务层（P2-2）。
@@ -1194,15 +1195,20 @@ async function generateSpeechText(
       name: p.characterName,
       post: asArray<MeetingPost>(p.posts)[0]?.post ?? null,
     }));
-    const history: MeetingVisibleSpeech[] = prepared.history.map((row) => ({
-      messageId: row.id,
-      roundNo: row.roundNo,
-      speaker:
-        prepared.participants.find((p) => p.characterId === row.characterId)?.characterName
-        ?? row.characterId
-        ?? "未知",
-      body: row.body,
-    }));
+    // 心声是私密的：别人发言里的〔〕去掉，只留台词与动作；自己的发言原样保留（SPEC §4.9 会议款）。
+    const history: MeetingVisibleSpeech[] = historyForSpeaker(
+      prepared.history.map((row) => ({
+        messageId: row.id,
+        roundNo: row.roundNo,
+        speaker:
+          prepared.participants.find((p) => p.characterId === row.characterId)?.characterName
+          ?? row.characterId
+          ?? "未知",
+        characterId: row.characterId,
+        body: row.body,
+      })),
+      prepared.participant.characterId,
+    );
     const prompt = buildMeetingSpeechPrompt({
       persona: await loadNpcPersona(getDb(), prepared.meeting.saveId, current.name),
       posts: current.posts,
@@ -1627,12 +1633,16 @@ export async function generateMeetingSummary(
       name: p.characterName,
       post: asArray<MeetingPost>(p.posts)[0]?.post ?? null,
     })),
-    speeches: speeches.map((speech) => ({
-      messageId: speech.id,
-      roundNo: speech.roundNo,
-      speaker: (speech.characterId ? nameById.get(speech.characterId) : undefined) ?? "未知",
-      body: speech.body,
-    })),
+    // 纪要与决议只看台词：动作与心理活动都不进书记官的输入（SPEC §4.9 会议款）。
+    speeches: summarySpeeches(
+      speeches.map((speech) => ({
+        messageId: speech.id,
+        roundNo: speech.roundNo,
+        speaker: (speech.characterId ? nameById.get(speech.characterId) : undefined) ?? "未知",
+        characterId: speech.characterId,
+        body: speech.body,
+      })),
+    ),
   };
 
   const configured = await deps.hasRoute("meeting_summary");

@@ -3,6 +3,9 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
+import { useShowInnerVoice } from "@/lib/chat/use-show-inner-voice";
+
+import { StageTextBody } from "./stage-text";
 import type {
   MeetingData,
   MeetingMessageData,
@@ -47,6 +50,8 @@ export function MeetingPanel({
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [namedId, setNamedId] = useState("");
+  /** 「显示心声」与单聊共用同一份偏好；关掉只隐藏心理活动，动作照常显示。 */
+  const showInnerVoice = useShowInnerVoice();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -373,7 +378,8 @@ export function MeetingPanel({
           {data.rounds.map((round) => (
             <RoundBlock key={round.id} round={round}
               messages={data.messages.filter((m) => m.roundNo === round.roundNo)}
-              onRetry={(id) => void retrySpeech(id)} busy={busy} />
+              onRetry={(id) => void retrySpeech(id)} busy={busy}
+              showInnerVoice={showInnerVoice} />
           ))}
         </div>
       </section>
@@ -439,11 +445,13 @@ function RoundBlock({
   messages,
   onRetry,
   busy,
+  showInnerVoice,
 }: {
   round: MeetingRoundData;
   messages: MeetingMessageData[];
   onRetry: (id: string) => void;
   busy: string | null;
+  showInnerVoice: boolean;
 }) {
   return (
     <div>
@@ -472,7 +480,13 @@ function RoundBlock({
                 </button>
               </div>
             ) : (
-              <p className="mt-1 whitespace-pre-wrap border-l-2 border-[var(--color-gold)]/35 pl-2 leading-6">{message.body}</p>
+              <div className="mt-1 border-l-2 border-[var(--color-gold)]/35 pl-2 leading-6">
+                {message.role === "character" ? (
+                  <StageTextBody body={message.body} showInnerVoice={showInnerVoice} />
+                ) : (
+                  <p className="whitespace-pre-wrap">{message.body}</p>
+                )}
+              </div>
             )}
           </li>
         ))}
