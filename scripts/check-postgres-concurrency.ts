@@ -25,10 +25,10 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 import { getDb } from "../src/db";
-import { eventLog, save } from "../src/db/schema";
+import { eventLog, npcCard, save } from "../src/db/schema";
 import { appendEventLog, submitEdict } from "../src/ai/edict";
 import { executeOrgApply } from "../src/app/api/saves/[id]/organization/apply/route";
 import { dispatchInSaveTx } from "../src/engine-client/dispatch";
@@ -36,6 +36,8 @@ import { executeUndo } from "../src/app/api/saves/[id]/undo/route";
 import { seedOrgExt } from "../src/lib/org/seed";
 import type { OrgExt } from "../src/lib/org/schema";
 import { writeDir } from "../src/engine-client/dir";
+
+import { PersonaConflictError, loadPersonaSnapshot, savePersonaSnapshot } from "../src/lib/chat/persona-store";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
@@ -265,6 +267,63 @@ async function checkMixedConcurrency(): Promise<void> {
   check("被撤销动作的起居注行已在真 Postgres 中标记 voided", voidedLogs.length > 0, `voided 行数=${voidedLogs.length}`);
 }
 
+/**
+ * 5. 人设保存的毫秒乐观锁（PR #40 审阅缺陷）。
+ *
+ * `persona-store` 用 `updated_at` 做乐观锁。drizzle 读出的 Date 只有毫秒，
+ * Postgres `now()` 是微秒：若直接等值比较，真 PG 上第二次保存起一律命中 0 行、
+ * 被误判成并发冲突。这条在真 PG 上连续保存三次（每次用上一次返回的时间戳），
+ * 再拿第一次的旧时间戳保存必须 409——PGlite 下测不出这个缺陷，这里才是闸。
+ */
+async function checkPersonaRepeatedSave(): Promise<void> {
+  const db = getDb();
+  const saveId = await newSave("人设连续保存");
+  const name = "顾惜珠";
+
+  let snapshot = await loadPersonaSnapshot(saveId, name, db);
+  const firstUpdatedAt = snapshot.updatedAt;
+  check("人设：初始没有本存档卡", !snapshot.customized, `updatedAt=${snapshot.updatedAt}`);
+
+  for (let round = 1; round <= 3; round += 1) {
+    // 每轮间隔几毫秒，确保三次写入的毫秒时间戳不同（过期时间戳用例才有意义）。
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    snapshot = await savePersonaSnapshot({
+      saveId,
+      name,
+      patch: { persona: `第 ${round} 次编辑` },
+      expectedUpdatedAt: snapshot.updatedAt,
+      db,
+    });
+    check(
+      `人设：第 ${round} 次连续保存成功（用上一次返回的时间戳）`,
+      snapshot.customized && snapshot.values.persona === `第 ${round} 次编辑`,
+      `updatedAt=${snapshot.updatedAt}`,
+    );
+  }
+
+  const [card] = await db
+    .select()
+    .from(npcCard)
+    .where(and(eq(npcCard.saveId, saveId), eq(npcCard.name, name)));
+  check("人设：最终只保留一张本存档卡", Boolean(card) && card!.persona === "第 3 次编辑", `persona=${card?.persona}`);
+
+  const conflict = await savePersonaSnapshot({
+    saveId,
+    name,
+    patch: { persona: "过期时间戳覆盖" },
+    expectedUpdatedAt: firstUpdatedAt,
+    db,
+  }).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  check(
+    "人设：过期时间戳保存返回冲突（409）",
+    conflict instanceof PersonaConflictError,
+    conflict instanceof Error ? conflict.name : String(conflict),
+  );
+}
+
 async function main(): Promise<void> {
   if (!process.env.DATABASE_URL) {
     skip("真 Postgres 并发检查", "未配 DATABASE_URL（PGlite 是单连接，验不出行锁；见文件头用法）");
@@ -284,6 +343,7 @@ async function main(): Promise<void> {
   await checkSeqConcurrency();
   await checkOrgApplyRace();
   await checkMixedConcurrency();
+  await checkPersonaRepeatedSave();
 
   const failed = rows.filter((r) => !r.ok);
   console.log("");

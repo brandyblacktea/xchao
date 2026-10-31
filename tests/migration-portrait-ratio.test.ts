@@ -311,8 +311,18 @@ describe("R17-7 旧 0008 错标副本：重算入口与正常 migrator 都能恢
     // 旧副本的迁移记录时间戳比修订版 journal 的 when 早，drizzle 会重跑 0008。
     await markAsOld0008Misclassification(db);
     await db.execute(`drop function portrait_ratio_ok(numeric, numeric)`);
+    // 模拟“旧副本停在 0008、尚未跑 0009”：把 0008 的迁移记录时间改早，并回退
+    // 0009 的记录与它加的列（否则 migrator 会因 0009 记录比 0008 新而跳过 0008，
+    // 直接重跑 0009 又会撞重复列）。断言不变，只把「旧副本」模拟完整。
+    const journal = JSON.parse(await readFile(path.join(process.cwd(), "drizzle", "meta", "_journal.json"), "utf8")) as {
+      entries: { tag: string; when: number }[];
+    };
+    const when0008 = journal.entries.find((entry) => entry.tag.startsWith("0008_"))!.when;
+    const when0009 = journal.entries.find((entry) => entry.tag.startsWith("0009_"))!.when;
+    await db.execute(`alter table npc_card drop column conduct`);
+    await db.execute(`delete from drizzle.__drizzle_migrations where created_at = ${when0009}`);
     await db.execute(
-      `update drizzle.__drizzle_migrations set created_at = 1793246130781 where created_at = 1793272011261`,
+      `update drizzle.__drizzle_migrations set created_at = ${1793246130780} where created_at = ${when0008}`,
     );
     await migrate(db, { migrationsFolder: path.join(process.cwd(), "drizzle") });
     rows = await portraitRows(db);
@@ -324,7 +334,7 @@ describe("R17-7 旧 0008 错标副本：重算入口与正常 migrator 都能恢
     const fnAfterMigrate = await db.execute<{ ok: boolean }>(`select portrait_ratio_ok(600, 1000) as ok`);
     expect(fnAfterMigrate.rows[0]!.ok).toBe(false);
     const applied = await db.execute<{ count: number }>(
-      `select count(*)::int as count from drizzle.__drizzle_migrations where created_at = 1793272011261`,
+      `select count(*)::int as count from drizzle.__drizzle_migrations where created_at = ${when0008}`,
     );
     expect(applied.rows[0]!.count).toBeGreaterThanOrEqual(1);
   }, 90_000);
