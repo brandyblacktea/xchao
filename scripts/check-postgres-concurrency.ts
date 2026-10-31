@@ -32,7 +32,12 @@ import { eventLog, npcCard, save, tickRun } from "../src/db/schema";
 import { appendEventLog, submitEdict } from "../src/ai/edict";
 import { executeOrgApply } from "../src/app/api/saves/[id]/organization/apply/route";
 import { dispatchInSaveTx } from "../src/engine-client/dispatch";
-import { acquireTickRun, recordTickRunError, SlotConflictError } from "../src/engine-client/tick-run";
+import {
+  acquireTickRun,
+  recordPostRollbackTickRunError,
+  recordTickRunError,
+  SlotConflictError,
+} from "../src/engine-client/tick-run";
 import { executeUndo } from "../src/app/api/saves/[id]/undo/route";
 import { seedOrgExt } from "../src/lib/org/seed";
 import type { OrgExt } from "../src/lib/org/schema";
@@ -427,6 +432,24 @@ async function checkTickRunErrorRetryAndNoOverwrite(): Promise<void> {
     "完成槽不可覆盖：已完成的槽不可被重新抢占",
     !acquireAttempt.ok && acquireAttempt.reason === "already_completed",
     `ok=${acquireAttempt.ok}, reason=${!acquireAttempt.ok ? acquireAttempt.reason : ""}`,
+  );
+
+  // 5. 别人的 running 状态不可被独立 error 补记覆盖（收口契约）
+  const runningSlot = "1522-01-09";
+  await db.insert(tickRun).values({
+    saveId: id,
+    slot: runningSlot,
+    status: "running",
+  });
+  await recordPostRollbackTickRunError(db, id, runningSlot, crypto.randomUUID(), "尝试覆盖别人的 running");
+  const [rowAfterRunningAttempt] = await db
+    .select()
+    .from(tickRun)
+    .where(and(eq(tickRun.saveId, id), eq(tickRun.slot, runningSlot)));
+  check(
+    "独立 error 补记不可覆盖并发者的 running 状态",
+    rowAfterRunningAttempt?.status === "running",
+    `status=${rowAfterRunningAttempt?.status}`,
   );
 }
 

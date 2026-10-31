@@ -12,10 +12,11 @@ import {
 } from "@/engine-client/envelope";
 import {
   dispatchInSaveTx,
+  type DispatchContext,
   InvalidSlotError,
   SlotConflictError,
 } from "@/engine-client/dispatch";
-import { recordTickRunError } from "@/engine-client/tick-run";
+import { recordPostRollbackTickRunError } from "@/engine-client/tick-run";
 import { readOrg } from "@/lib/org/load";
 import { replayVerdict } from "@/lib/org/changes/replay-guard";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
@@ -76,6 +77,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const org = await readOrg(id, auth.user.id);
   if (!org?.ext) return fail(3, "该存档尚未启用组织扩展，派单需要组织权威", 200);
 
+  const dispatchContext: DispatchContext = {};
   try {
     const artifactRef = resolveArtifactExecutionRef(row);
     const scopedKey = scopedIdempotencyKey("dispatch", auth.user.id, id, key);
@@ -137,6 +139,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             expectedVersion,
             idempotencyKey: envelope.scopedKey,
             artifactId: envelope.artifactRef.artifactId,
+            context: dispatchContext,
           }),
         envelope.payloadFingerprint,
         key,
@@ -167,9 +170,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (err instanceof SlotConflictError) return fail(409, err.message, 409);
     if (err instanceof InvalidSlotError) return fail(2, err.message, 400);
     if (err instanceof Error && err.name === "VersionConflict") return fail(409, err.message, 409);
-    if (mode === "tick" && slot) {
+    if (mode === "tick" && dispatchContext.resolvedSlot && dispatchContext.slotAcquired) {
       try {
-        await recordTickRunError(getDb(), id, slot, crypto.randomUUID(), (err as Error).message);
+        await recordPostRollbackTickRunError(
+          getDb(),
+          id,
+          dispatchContext.resolvedSlot,
+          crypto.randomUUID(),
+          (err as Error).message,
+        );
       } catch {
         // 记录小事务失败不覆盖原异常
       }

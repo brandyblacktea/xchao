@@ -56,13 +56,23 @@ import type { OrgExt } from "@/lib/org/schema";
 import {
   acquireTickRun,
   completeTickRun,
+  getTickOutcomeForSlot,
   hasByteChanges,
   InvalidSlotError,
+  markTickRunErrorInTx,
   parseTickOutcome,
+  recordPostRollbackTickRunError,
   recordTickRunError,
   resolveTickSlot,
   SlotConflictError,
 } from "./tick-run";
+
+export interface DispatchContext {
+  /** 锁内推导并规范化后的实际槽名 */
+  resolvedSlot?: string;
+  /** 是否已通过所有前置门禁并成功抢占为 running */
+  slotAcquired?: boolean;
+}
 
 export interface DispatchOptions {
   saveId: string;
@@ -80,6 +90,8 @@ export interface DispatchOptions {
   idempotencyKey?: string | null;
   timeout?: number;
   artifactId?: string;
+  /** 调度执行上下文（记录锁内解析槽与抢占状态，供异常回滚后可靠补记） */
+  context?: DispatchContext;
 }
 
 export interface DispatchResult {
@@ -127,18 +139,21 @@ const PERSIST_CODES = new Set([0, 5]);
 
 export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchResult> {
   const db = getDb();
+  const context: DispatchContext = opts.context ?? {};
+  opts.context = context;
   try {
     return await db.transaction((tx) => dispatchInSaveTx(tx, opts));
   } catch (err) {
     if (
       opts.mode === "tick" &&
-      opts.slot &&
+      context.resolvedSlot &&
+      context.slotAcquired &&
       !(err instanceof InvalidSlotError) &&
       !(err instanceof SlotConflictError)
     ) {
       const incidentId = crypto.randomUUID();
       try {
-        await recordTickRunError(db, opts.saveId, opts.slot, incidentId, (err as Error).message);
+        await recordPostRollbackTickRunError(db, opts.saveId, context.resolvedSlot, incidentId, (err as Error).message);
       } catch (logErr) {
         console.error("记录 tick_run error 失败:", redactLog(logErr, ambientSecrets()));
       }
@@ -189,6 +204,9 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       resolvedSlot = slotResolution.slot;
       // 把推导出的规范化 slot 同步回 opts，便于外部调用方/异常捕获
       opts.slot = resolvedSlot;
+      if (opts.context) {
+        opts.context.resolvedSlot = resolvedSlot;
+      }
 
       // 槽位原子抢占（在主事务中执行，方案 §3.2）
       const acquire = await acquireTickRun(tx, opts.saveId, resolvedSlot);
@@ -220,6 +238,10 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
           eventLogSeqs: [],
         };
       }
+
+      if (opts.context) {
+        opts.context.slotAcquired = true;
+      }
     }
 
     const argv =
@@ -232,7 +254,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     if (!persisted) {
       if (opts.mode === "tick" && resolvedSlot) {
         const incidentId = crypto.randomUUID();
-        await recordTickRunError(tx, opts.saveId, resolvedSlot, incidentId, (result.stderr || result.stdout).trim());
+        await markTickRunErrorInTx(tx, opts.saveId, resolvedSlot, incidentId, (result.stderr || result.stdout).trim());
       }
       return {
         code: result.code,
@@ -255,7 +277,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     if (orgWriteBlocked(loadedFiles["world.json"], returnedFiles["world.json"])) {
       if (opts.mode === "tick" && resolvedSlot) {
         const incidentId = crypto.randomUUID();
-        await recordTickRunError(tx, opts.saveId, resolvedSlot, incidentId, "组织扩展处于只读阶段");
+        await markTickRunErrorInTx(tx, opts.saveId, resolvedSlot, incidentId, "组织扩展处于只读阶段");
       }
       return {
         code: 3,
@@ -271,6 +293,48 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         turn: 0,
         orgRevision: null,
         slot: resolvedSlot,
+      };
+    }
+
+    // ── 审阅 R1：可靠识别真实引擎文件零变化 ──
+    // 若引擎自身回包相对于送入目录完全无任何字节改动（如 _tick_done 命中），
+    // 严禁走重投抹空历史 recs，严禁写回 save_file，严禁虚增 save.version 与台账。
+    const engineHasChanges = hasByteChanges(loadedFiles, returnedFiles, []);
+    if (!engineHasChanges) {
+      if (opts.mode === "tick" && resolvedSlot) {
+        const legacyOutcome = getTickOutcomeForSlot(
+          loadedFiles["ticks.jsonl"] ?? returnedFiles["ticks.jsonl"],
+          resolvedSlot,
+          result.stdout,
+        );
+        await completeTickRun(tx, opts.saveId, resolvedSlot, {
+          status: legacyOutcome.status,
+          turnFrom: legacyOutcome.turn ?? Number(worldBefore?.["turn"] ?? 0),
+          turnTo: legacyOutcome.turn ?? Number(worldBefore?.["turn"] ?? 0),
+          woke: legacyOutcome.woke,
+        });
+      }
+      return {
+        code: result.code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        ms: result.ms,
+        version: row.version,
+        persisted: false,
+        events: [],
+        records: [],
+        failures: [],
+        skipped: [
+          {
+            kind: "slot_already_taken",
+            reason: `槽位 ${resolvedSlot} 此前已完成，未重推、未写档`,
+          },
+        ],
+        turn: Number(worldBefore?.["turn"] ?? 0),
+        orgRevision: worldBefore ? readOrgExt(worldBefore)?.revision ?? null : null,
+        org_anchor: orgAnchor(worldBefore),
+        slot: resolvedSlot,
+        eventLogSeqs: [],
       };
     }
 

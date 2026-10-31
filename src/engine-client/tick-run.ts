@@ -198,7 +198,7 @@ export async function completeTickRun(
   saveId: string,
   slot: string,
   info: {
-    status: "done" | "skip_edict";
+    status: "done" | "skip_edict" | "missed";
     turnFrom?: number | null;
     turnTo?: number | null;
     woke?: unknown;
@@ -216,27 +216,63 @@ export async function completeTickRun(
 }
 
 /**
- * 推进失败时记录 error 状态（独立小事务或主事务失败分支使用 · 方案 §3.2）。
+ * 主事务内部将本次 running 槽位标记为 error（事务提交时生效）。
  *
- * 铁律：只能将 running 或 error 更新为 error，绝对不能覆盖 done 或 skip_edict！
+ * 仅用于主事务未发生异常、但引擎返回非持久化代码（rc !== 0 或 files === null）时。
+ * 此时本事务持有该槽位的 running 状态，直接在 tx 内更新为 error。
  */
-export async function recordTickRunError(
+export async function markTickRunErrorInTx(
+  tx: Tx,
+  saveId: string,
+  slot: string,
+  incidentId: string,
+  errorSummary?: string,
+): Promise<void> {
+  console.error(
+    redactLog(
+      JSON.stringify({
+        level: "error",
+        tag: "tick_run_error_in_tx",
+        incidentId,
+        saveId,
+        slot,
+        summary: (errorSummary ?? "推进执行异常").slice(0, 300),
+        at: new Date().toISOString(),
+      }),
+    ),
+  );
+
+  await tx.execute(sql`
+    UPDATE tick_run
+    SET status = 'error'
+    WHERE save_id = ${saveId} AND slot = ${slot} AND status = 'running';
+  `);
+}
+
+/**
+ * 主事务回滚后，在独立小事务中补记 error 状态（审阅 R2 返修）。
+ *
+ * 铁律（收口契约）：
+ * 1. 因为主事务已完整回滚，主事务插入的 running 行已被抹去；
+ * 2. 此处只能插入新 error 行，或在冲突时更新原有的 error 行；
+ * 3. 绝对不能覆盖任何人的 running 状态（若有并发抢占者），更绝对不能覆盖已完成（done / skip_edict）的槽位！
+ */
+export async function recordPostRollbackTickRunError(
   dbOrTx: Tx | import("@/db").Db,
   saveId: string,
   slot: string,
   incidentId: string,
   errorSummary?: string,
 ): Promise<void> {
-  // 脱敏结构化日志（携带全局 incidentId，符合 src/lib/api-error.ts 规范，不写任何敏感配置）
   console.error(
     redactLog(
       JSON.stringify({
         level: "error",
-        tag: "tick_run_error",
+        tag: "tick_run_error_post_rollback",
         incidentId,
         saveId,
         slot,
-        summary: (errorSummary ?? "推进执行异常").slice(0, 300),
+        summary: (errorSummary ?? "主事务回滚后补记推进异常").slice(0, 300),
         at: new Date().toISOString(),
       }),
     ),
@@ -247,9 +283,11 @@ export async function recordTickRunError(
     VALUES (${saveId}, ${slot}, 'error', NOW())
     ON CONFLICT (save_id, slot)
     DO UPDATE SET status = 'error'
-    WHERE tick_run.status IN ('running', 'error');
+    WHERE tick_run.status = 'error';
   `);
 }
+
+export const recordTickRunError = recordPostRollbackTickRunError;
 
 /**
  * 差分变化断言（纯函数 · 方案 §2.2 / §3.3）。
@@ -265,9 +303,11 @@ export function hasByteChanges(
   returnedFiles: DirMap,
   deletes: string[] = [],
 ): boolean {
-  if (deletes.length > 0) return true;
+  const effectiveDeletes = deletes.filter((d) => d !== ".auto.lock");
+  if (effectiveDeletes.length > 0) return true;
 
   for (const [p, buf] of Object.entries(returnedFiles)) {
+    if (p === ".auto.lock") continue;
     const beforeBuf = loadedFiles[p];
     if (!beforeBuf) return true; // 新增文件（如备份、收件箱新文件）
     if (Buffer.compare(buf, beforeBuf) !== 0) return true; // 内容修改
@@ -277,18 +317,27 @@ export function hasByteChanges(
 }
 
 export interface TickOutcome {
+  status: "done" | "skip_edict" | "missed";
   isSkipEdict: boolean;
   isNonAdvanceDay: boolean;
+  isMissed: boolean;
+  turn?: number;
   woke: string[];
 }
 
 /**
- * 从引擎输出与 ticks.jsonl 解析推进场景与叫醒名单。
+ * 从 ticks.jsonl（优先匹配指定 slot，未传则倒序取最新）与 stdout 解析推进场景与状态。
  */
-export function parseTickOutcome(stdout: string, ticksBuffer?: Buffer): TickOutcome {
+export function getTickOutcomeForSlot(
+  ticksBuffer: Buffer | undefined,
+  slot?: string,
+  stdout = "",
+): TickOutcome {
   const result: TickOutcome = {
+    status: "done",
     isSkipEdict: false,
     isNonAdvanceDay: false,
+    isMissed: false,
     woke: [],
   };
 
@@ -298,37 +347,60 @@ export function parseTickOutcome(stdout: string, ticksBuffer?: Buffer): TickOutc
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
-    const lastLineRaw = lines[lines.length - 1];
-    if (lastLineRaw) {
+
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
       try {
-        const lastRec = JSON.parse(lastLineRaw) as Record<string, any>;
-        if (lastRec["r"] === "已由旨意推进") {
-          result.isSkipEdict = true;
-        } else if (lastRec["r"] === "非推进日") {
-          result.isNonAdvanceDay = true;
-        }
-        if (Array.isArray(lastRec["wake"])) {
-          result.woke = lastRec["wake"].map(String);
+        const row = JSON.parse(lines[i]!) as Record<string, any>;
+        if (!slot || row["slot"] === slot) {
+          if (row["r"] === "已由旨意推进") {
+            result.status = "skip_edict";
+            result.isSkipEdict = true;
+          } else if (row["r"] === "非推进日") {
+            result.status = "done";
+            result.isNonAdvanceDay = true;
+          } else if (row["r"] === "缺") {
+            result.status = "missed";
+            result.isMissed = true;
+          } else {
+            result.status = "done";
+          }
+          if (typeof row["turn"] === "number") {
+            result.turn = row["turn"];
+          }
+          if (Array.isArray(row["wake"])) {
+            result.woke = row["wake"].map(String);
+          }
+          return result;
         }
       } catch {
-        // ticks.jsonl 单行解析失败，退回文本匹配
+        // 单行解析失败继续往前找
       }
     }
   }
 
-  if (!result.isSkipEdict && (stdout.includes("已奉旨推进") || stdout.includes("已由旨意推进") || stdout.includes("不再空推"))) {
+  if (
+    stdout.includes("已奉旨推进") ||
+    stdout.includes("已由旨意推进") ||
+    stdout.includes("不再空推")
+  ) {
+    result.status = "skip_edict";
     result.isSkipEdict = true;
-  }
-  if (!result.isNonAdvanceDay && stdout.includes("非推进日")) {
+  } else if (stdout.includes("非推进日")) {
+    result.status = "done";
     result.isNonAdvanceDay = true;
   }
 
-  if (result.woke.length === 0) {
-    const m = /唤醒谁:\s*([^\n]+)/.exec(stdout);
-    if (m && m[1] && m[1].trim() !== "无") {
-      result.woke = m[1].split(/[、,，\s]+/).filter((x) => x.length > 0);
-    }
+  const m = /唤醒谁:\s*([^\n]+)/.exec(stdout);
+  if (m && m[1] && m[1].trim() !== "无") {
+    result.woke = m[1].split(/[、,，\s]+/).filter((x) => x.length > 0);
   }
 
   return result;
+}
+
+/**
+ * 从引擎输出与 ticks.jsonl 解析推进场景与叫醒名单（兼容既有调用点）。
+ */
+export function parseTickOutcome(stdout: string, ticksBuffer?: Buffer): TickOutcome {
+  return getTickOutcomeForSlot(ticksBuffer, undefined, stdout);
 }
