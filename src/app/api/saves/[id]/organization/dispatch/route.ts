@@ -10,7 +10,13 @@ import {
   resolveArtifactExecutionRef,
   type ExecutionEnvelope,
 } from "@/engine-client/envelope";
-import { dispatchInSaveTx } from "@/engine-client/dispatch";
+import {
+  dispatchInSaveTx,
+  type DispatchContext,
+  InvalidSlotError,
+  SlotConflictError,
+} from "@/engine-client/dispatch";
+import { recordPostRollbackTickRunError } from "@/engine-client/tick-run";
 import { readOrg } from "@/lib/org/load";
 import { replayVerdict } from "@/lib/org/changes/replay-guard";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
@@ -60,7 +66,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const mode = body.mode === "tick" ? "tick" : body.mode === "event" ? "event" : null;
   if (!mode) return fail(2, "mode 只能是 event 或 tick", 400);
   const slot = typeof body.slot === "string" ? body.slot : undefined;
-  if (mode === "tick" && !slot) return fail(2, "tick 须给 slot（YYYY-MM-DD，或 slots 节律的 YYYY-MM-DD@早）", 400);
   const seed = typeof body.seed === "number" && Number.isInteger(body.seed) ? body.seed : undefined;
   const expectedVersion = typeof body.expectedVersion === "number"
     ? body.expectedVersion
@@ -72,6 +77,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const org = await readOrg(id, auth.user.id);
   if (!org?.ext) return fail(3, "该存档尚未启用组织扩展，派单需要组织权威", 200);
 
+  const dispatchContext: DispatchContext = {};
   try {
     const artifactRef = resolveArtifactExecutionRef(row);
     const scopedKey = scopedIdempotencyKey("dispatch", auth.user.id, id, key);
@@ -133,6 +139,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             expectedVersion,
             idempotencyKey: envelope.scopedKey,
             artifactId: envelope.artifactRef.artifactId,
+            context: dispatchContext,
           }),
         envelope.payloadFingerprint,
         key,
@@ -160,7 +167,22 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (err instanceof ReadOnlyVersionGateError) return makeReadOnlyVersionGateResponse(err);
     if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
+    if (err instanceof SlotConflictError) return fail(409, err.message, 409);
+    if (err instanceof InvalidSlotError) return fail(2, err.message, 400);
     if (err instanceof Error && err.name === "VersionConflict") return fail(409, err.message, 409);
+    if (mode === "tick" && dispatchContext.resolvedSlot && dispatchContext.slotAcquired) {
+      try {
+        await recordPostRollbackTickRunError(
+          getDb(),
+          id,
+          dispatchContext.resolvedSlot,
+          crypto.randomUUID(),
+          (err as Error).message,
+        );
+      } catch {
+        // 记录小事务失败不覆盖原异常
+      }
+    }
     return failFromError(err, { code: 1, area: "POST /api/saves/:id/organization/dispatch" });
   }
 }
