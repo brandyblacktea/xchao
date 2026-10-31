@@ -13,7 +13,8 @@ import type { Verdict } from "./apply";
  * 在 TS 重写一遍必然分叉——这是项目里反复吃亏的那类事（文本层缓存键、库指纹）。
  *
  * 两条传输，与 `engine-client` 同口径：
- * - `http`：打 `xchao-engine` 项目（线上）；
+ * - `http`：POST 到 `xchao-engine` 的 `/api/engine`，payload 带 `org_op`，由引擎宿主
+ *   在进程内分派给 `api/org/authority_change.py` 的 `op()`（不再单独部署该文件为函数）；
  * - 本地：直接起 Python 子进程（开发）。
  */
 export interface JudgeApplyResult {
@@ -77,7 +78,7 @@ async function callEngine<T>(payload: Record<string, unknown>): Promise<T> {
   if (engineTransport() === "http") {
     const base = (process.env.ENGINE_BASE_URL ?? "").replace(/\/+$/, "");
     const token = process.env.ENGINE_TOKEN ?? "";
-    const res = await fetch(`${base}/api/org/authority_change`, {
+    const res = await fetch(`${base}/api/engine`, {
       method: "POST",
       headers: {
         "content-type": "application/json",

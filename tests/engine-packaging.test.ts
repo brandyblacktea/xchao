@@ -11,7 +11,7 @@ import { computePythonTreeDigest, loadEngineManifest } from "../src/lib/versioni
 import { CURRENT_TS_ADAPTER_ID, verifyTsAdapter } from "../src/lib/versioning/ts-adapters";
 
 /**
- * 引擎函数的打包清单。
+ * 引擎函数的打包清单与「只部署一个 Python 函数」。
  *
  * 这是上线前发现的一处真事故：`vercel.json` 的 `includeFiles` 原本只列了九个
  * Python 文件，**没有 `play.py`**。而 W3 新加的 `open_op: "check"` 会走到
@@ -20,16 +20,22 @@ import { CURRENT_TS_ADAPTER_ID, verifyTsAdapter } from "../src/lib/versioning/ts
  * `ModuleNotFoundError: No module named 'play'`，而健康检查只列前九个文件、
  * 照样报 `engineFilesOk: true`。
  *
- * 所以这两处必须一起守住：打包清单里有写、健康检查里有查。
+ * 所以这几处必须一起守住：打包清单里有写、健康检查里有查、D④ 之后
+ * `functions` 里只剩 engine 一个函数、`api/org/*.py` 仍随 engine 函数打包。
  */
 
 const ROOT = process.cwd();
+const ENGINE_ENTRY = "api/engine/index.py";
+const ORG_FILES = ["api/org/authority_change.py", "api/org/dispatch.py"];
 
-function getVercelIncludePattern(entry = "api/engine/index.py"): string {
-  const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
-    functions: Record<string, { includeFiles?: string }>;
+function readVercelConfig(): { functions: Record<string, { includeFiles?: string; maxDuration?: number }> } {
+  return JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
+    functions: Record<string, { includeFiles?: string; maxDuration?: number }>;
   };
-  return cfg.functions[entry]?.includeFiles ?? "";
+}
+
+function getVercelIncludePattern(entry = ENGINE_ENTRY): string {
+  return readVercelConfig().functions[entry]?.includeFiles ?? "";
 }
 
 function diagEngineList(): string[] {
@@ -46,6 +52,14 @@ function getArtifactPythonFiles(): string[] {
   return [...m[1]!.matchAll(/"([^"]+\.py)"/g)].map((x) => x[1]!);
 }
 
+/** pyproject.toml 里 Vercel 官方支持的 Python 入口声明（framework preset 用）。 */
+function getPyprojectEntrypoint(): string {
+  const src = readFileSync(path.join(ROOT, "pyproject.toml"), "utf8");
+  const m = /\[tool\.vercel\][\s\S]*?entrypoint\s*=\s*"([^"]+)"/.exec(src);
+  if (!m) throw new Error("pyproject.toml 缺少 [tool.vercel] entrypoint");
+  return m[1]!;
+}
+
 /** 引擎要 import 的全部 Python 模块文件名。 */
 const REQUIRED_FILES = [
   "sim.py",
@@ -60,6 +74,34 @@ const REQUIRED_FILES = [
   "play.py",
 ];
 
+describe("vercel.json 只配置一个 Python 函数", () => {
+  it("functions 里只剩 api/engine/index.py 一个条目，且它是唯一的 Python 函数", () => {
+    const entries = Object.keys(readVercelConfig().functions);
+    expect(entries).toEqual([ENGINE_ENTRY]);
+    const pythonEntries = entries.filter((p) => p.endsWith(".py"));
+    expect(pythonEntries).toHaveLength(1);
+  });
+
+  it("api/org/*.py 不再有自己的 functions 条目（它们只作为被 import 的模块打包）", () => {
+    const entries = Object.keys(readVercelConfig().functions);
+    for (const file of ORG_FILES) {
+      expect(entries, `${file} 不应再是独立函数`).not.toContain(file);
+    }
+  });
+
+  it("pyproject.toml 用 tool.vercel.entrypoint 把 Python 预设的入口指向 engine 函数", () => {
+    expect(getPyprojectEntrypoint()).toBe("api.engine.index:handler");
+  });
+
+  it("entrypoint 的模块路径与 functions 的 key 是同一个文件，且该文件导出 handler", () => {
+    const modulePath = getPyprojectEntrypoint().split(":")[0]!.replace(/\./g, "/") + ".py";
+    expect(modulePath).toBe(ENGINE_ENTRY);
+    expect(Object.keys(readVercelConfig().functions)).toContain(modulePath);
+    const src = readFileSync(path.join(ROOT, modulePath), "utf8");
+    expect(src).toContain("class handler(BaseHTTPRequestHandler)");
+  });
+});
+
 describe("vercel.json 的 includeFiles", () => {
   it("包含引擎要 import 的每一个模块（真实 minimatch 匹配）", () => {
     const pattern = getVercelIncludePattern();
@@ -73,8 +115,15 @@ describe("vercel.json 的 includeFiles", () => {
     expect(minimatch("play.py", pattern)).toBe(true);
   });
 
+  it("api/org 的两个模块仍在 engine 函数的 includeFiles 里（否则 org_op 一调用就 ModuleNotFoundError）", () => {
+    const pattern = getVercelIncludePattern();
+    for (const file of ORG_FILES) {
+      expect(minimatch(file, pattern), `${file} 必须随 engine 函数打包`).toBe(true);
+    }
+  });
+
   it("ARTIFACT_PYTHON_FILES 中的 12 个规则制品文件全部被 api/engine/index.py 的 includeFiles 真实匹配 (R6/R8)", () => {
-    const pattern = getVercelIncludePattern("api/engine/index.py");
+    const pattern = getVercelIncludePattern(ENGINE_ENTRY);
     const artifactFiles = getArtifactPythonFiles();
     expect(artifactFiles.length).toBe(12);
 
@@ -84,7 +133,7 @@ describe("vercel.json 的 includeFiles", () => {
   });
 
   it("engine_manifest.json 必须被 api/engine/index.py 的 includeFiles 真实匹配", () => {
-    const pattern = getVercelIncludePattern("api/engine/index.py");
+    const pattern = getVercelIncludePattern(ENGINE_ENTRY);
     expect(minimatch("engine_manifest.json", pattern)).toBe(true);
   });
 
@@ -112,88 +161,30 @@ describe("健康检查的文件清单", () => {
 });
 
 /**
- * P1b-2 新增的 `api/org/authority_change.py` 也要进打包清单。
+ * `api/org/*.py` 仍是 engine 函数要被 import 的模块，只是不再各自成为函数。
  *
  * 这是 P0 那次 `play.py` 漏打包的同类问题：本地能 import 到，线上函数包里没有，
- * 一调用就 ModuleNotFoundError。所以两件事都要守：
- * ① 该文件在 vercel.json 里有一条 functions 条目；
- * ② 它的 includeFiles 同样含引擎十个模块（它会 import sim）。
+ * 一调用就 ModuleNotFoundError。现在两件事都要守：
+ * ① 它们不再有 functions 条目（D④ 的存储修复）；
+ * ② 它们仍被 engine 的 includeFiles 真实覆盖，并且真的能被 import 出 handler。
  */
-describe("api/org/authority_change.py 的打包", () => {
-  const ENTRY = "api/org/authority_change.py";
-  it("vercel.json 里给这个函数单独配了条目", () => {
-    const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
-      functions?: Record<string, unknown>;
-    };
-    expect(Object.keys(cfg.functions ?? {})).toContain(ENTRY);
-  });
+describe("api/org/*.py 随 engine 函数打包（不再单独成为函数）", () => {
+  for (const entry of ORG_FILES) {
+    it(`${entry} 存在、被 includeFiles 覆盖，且其 import 的引擎模块也在包里`, () => {
+      const pattern = getVercelIncludePattern(ENGINE_ENTRY);
+      expect(() => readFileSync(path.join(ROOT, entry), "utf8")).not.toThrow();
+      expect(minimatch(entry, pattern), `${entry} 未被 engine 的 includeFiles 匹配`).toBe(true);
 
-  it("它的 includeFiles 也含引擎要 import 的全部模块", () => {
-    const pattern = getVercelIncludePattern(ENTRY);
-    const missing = REQUIRED_FILES.filter((f) => !minimatch(f, pattern));
-    expect(missing, `${ENTRY} 的 includeFiles 缺：${missing.join(", ")}`).toEqual([]);
-  });
+      const src = readFileSync(path.join(ROOT, entry), "utf8");
+      const imported = [...src.matchAll(/^import (\w+) as \w+/gm)].map((m) => `${m[1]}.py`);
+      expect(imported.length, "没找到 import 行，正则可能失效").toBeGreaterThan(0);
+      for (const f of imported) {
+        expect(minimatch(f, pattern), `${entry} import 了 ${f} 但没打包`).toBe(true);
+      }
+    });
+  }
 
-  it("该文件确实存在（清单不能指向不存在的文件）", () => {
-    expect(() => readFileSync(path.join(ROOT, ENTRY), "utf8")).not.toThrow();
-  });
-
-  it("它 import 的引擎模块都在清单里", () => {
-    const src = readFileSync(path.join(ROOT, ENTRY), "utf8");
-    const pattern = getVercelIncludePattern(ENTRY);
-    const imported = [...src.matchAll(/^import (\w+) as engine/gm)].map((m) => `${m[1]}.py`);
-    for (const f of imported) {
-      expect(minimatch(f, pattern), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
-    }
-  });
-});
-
-/**
- * P1b-2 的第二个新 Python 模块 `api/org/dispatch.py`（事件抽取接缝）。
- *
- * 与上面同一个坑：它 `import sim` 与 `import auto`，两者都必须在函数包里。
- * 另外它 import 的是 `sim as engine` / `auto as auto_engine`，正则要一并认。
- */
-describe("api/org/dispatch.py 的打包", () => {
-  const ENTRY = "api/org/dispatch.py";
-
-  it("vercel.json 里给这个函数单独配了条目", () => {
-    const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
-      functions?: Record<string, unknown>;
-    };
-    expect(Object.keys(cfg.functions ?? {})).toContain(ENTRY);
-  });
-
-  it("它的 includeFiles 也含引擎要 import 的全部模块", () => {
-    const pattern = getVercelIncludePattern(ENTRY);
-    const missing = REQUIRED_FILES.filter((f) => !minimatch(f, pattern));
-    expect(missing, `${ENTRY} 的 includeFiles 缺：${missing.join(", ")}`).toEqual([]);
-  });
-
-  it("它 import 的引擎模块都在清单里", () => {
-    const src = readFileSync(path.join(ROOT, ENTRY), "utf8");
-    const pattern = getVercelIncludePattern(ENTRY);
-    const imported = [...src.matchAll(/^import (\w+) as \w+/gm)].map((m) => `${m[1]}.py`);
-    expect(imported.length, "没找到 import 行，正则可能失效").toBeGreaterThan(0);
-    for (const f of imported) {
-      expect(minimatch(f, pattern), `${ENTRY} import 了 ${f} 但没打包`).toBe(true);
-    }
-  });
-
-  it("该文件确实存在", () => {
-    expect(() => readFileSync(path.join(ROOT, ENTRY), "utf8")).not.toThrow();
-  });
-});
-
-/**
- * F01：两个组织 Python 模块必须有 Vercel 认的 HTTP 入口。
- *
- * 文件存在、includeFiles 齐，只能证明「打包带上了」，不能证明「能收请求」。
- * 这里直接 import 模块检查 `handler`；真实请求/子进程对拍在
- * `org-http-transport.integration.test.ts`。
- */
-describe("api/org 的 Python 模块导出生产入口", () => {
-  it("authority_change 与 dispatch 都有 handler", () => {
+  it("authority_change 与 dispatch 都还能 import 出 handler", () => {
     const code = [
       "import importlib.util,json",
       "result={}",
@@ -209,20 +200,47 @@ describe("api/org 的 Python 模块导出生产入口", () => {
 });
 
 /**
+ * .vercelignore 的 `.git/` 曾让引擎项目的 Ignored Build Step 失效：
+ * 构建机在跑 `git diff --quiet HEAD^ HEAD -- ...` 之前就把 .git 删掉了，
+ * 命令一律失败 → 每次合并都重建引擎。这里守住「不再排除 .git」，并证明
+ * 它也不会被 includeFiles 带进函数包。
+ */
+describe(".vercelignore 不再排除 .git", () => {
+  const lines = readFileSync(path.join(ROOT, ".vercelignore"), "utf8")
+    .split("\n")
+    .map((l) => l.trim());
+
+  it("没有 .git/ 或 .git 条目", () => {
+    expect(lines).not.toContain(".git/");
+    expect(lines).not.toContain(".git");
+  });
+
+  it("文件里写明了原因：Ignored Build Step 要用 git diff", () => {
+    const text = readFileSync(path.join(ROOT, ".vercelignore"), "utf8");
+    expect(text).toContain("Ignored Build Step");
+    expect(text).toContain("git diff");
+  });
+
+  it("includeFiles 不会把 .git 下的文件打进函数包", () => {
+    const pattern = getVercelIncludePattern();
+    expect(minimatch(".git/config", pattern)).toBe(false);
+    expect(minimatch(".git/FETCH_HEAD", pattern)).toBe(false);
+  });
+});
+
+/**
  * T03 切片二：engine_manifest.json 制品清单完整性与探针自检 (契约 §3.4/§3.5)。
  */
 describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)", { timeout: 60000 }, () => {
-  it("vercel.json 的 functions 包含 engine_manifest.json 与 engine/artifacts/**", () => {
-    const cfg = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8")) as {
-      functions: Record<string, { includeFiles?: string }>;
-    };
-    for (const entry of ["api/engine/index.py", "api/org/authority_change.py", "api/org/dispatch.py"]) {
-      const raw = cfg.functions[entry]?.includeFiles ?? "";
-      expect(raw, `${entry} 必须包含 engine_manifest.json`).toContain("engine_manifest.json");
-      expect(raw, `${entry} 必须包含 engine/artifacts/**`).toContain("engine/artifacts/**");
-      expect(minimatch("engine_manifest.json", raw), `${entry} 真实 glob 必须匹配 engine_manifest.json`).toBe(true);
-      expect(minimatch("engine/artifacts/test.py", raw), `${entry} 真实 glob 必须匹配 engine/artifacts/**`).toBe(true);
+  it("vercel.json 的唯一函数载荷包含 engine_manifest.json 与 engine/artifacts/**，以及 api/org 模块", () => {
+    const raw = getVercelIncludePattern(ENGINE_ENTRY);
+    expect(raw, "必须包含 engine_manifest.json").toContain("engine_manifest.json");
+    expect(raw, "必须包含 engine/artifacts/**").toContain("engine/artifacts/**");
+    for (const file of ORG_FILES) {
+      expect(minimatch(file, raw), `必须打包 ${file}`).toBe(true);
     }
+    expect(minimatch("engine_manifest.json", raw), "真实 glob 必须匹配 engine_manifest.json").toBe(true);
+    expect(minimatch("engine/artifacts/test.py", raw), "真实 glob 必须匹配 engine/artifacts/**").toBe(true);
   });
 
   it("engine_manifest.json 存在且符合 v1 规范", () => {
