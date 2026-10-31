@@ -3,6 +3,8 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import { requestUndo } from "./undo-action";
+
 /**
  * 下旨面板（SPEC §4.3）。
  *
@@ -146,7 +148,7 @@ function formatState(s: Record<string, unknown>): string {
     .join("\n");
 }
 
-export function EdictPanel({ saveId, onDone }: { saveId: string; onDone?: () => void }) {  const router = useRouter();
+export function EdictPanel({ saveId, onDone, canForce = false }: { saveId: string; onDone?: () => void; canForce?: boolean }) {  const router = useRouter();
   const [text, setText] = useState("");
   const [preview, setPreview] = useState<PreviewResult | null>(null);
   const [fields, setFields] = useState<Record<string, string> | null>(null);
@@ -262,24 +264,16 @@ export function EdictPanel({ saveId, onDone }: { saveId: string; onDone?: () => 
     }
   }
 
-  /** 收回成命：走 /undo（它对空旬会以 3 拒办，那条判定在引擎里，别在这边重写）。 */
+  /** 收回成命：与首页按钮共用 `requestUndo`，走同一个 /undo 接口（空旬拒办在引擎里）。 */
   async function doUndo(force = false): Promise<void> {
     setBusy("submit");
     setError(null);
     setResult(null);
     try {
-      const res = await fetch(`/api/saves/${saveId}/undo`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "idempotency-key": `undo-${saveId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        },
-        body: JSON.stringify({ force }),
-      });
-      const body = (await res.json()) as { ok: boolean; code: number; error?: string };
-      if (!body.ok) {
+      const result = await requestUndo(saveId, force);
+      if (!result.ok) {
         // code 3 = 天时已过（自动推进开、最近一步是空旬）——照实显示，不吞
-        setError(body.error ?? "撤销失败");
+        setError(result.error ?? "撤销失败");
         return;
       }
       setPreview(null);
@@ -330,7 +324,9 @@ export function EdictPanel({ saveId, onDone }: { saveId: string; onDone?: () => 
     setEdited(true);
   }
 
-  const canSubmit = Boolean(preview?.argv || fields);
+  // 模型解析失败退回手填时，玩家必须先改动任一字段才能确认下旨；避免把默认字段原样提交。
+  const manualNeedsEdit = preview?.source === "manual" && !edited;
+  const canSubmit = Boolean(preview?.argv || fields) && !manualNeedsEdit;
   return (
     <section className="border border-[var(--color-gold)]/40 bg-[var(--color-paper-deep)]/30 p-4">
       <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">下旨</h2>
@@ -361,6 +357,9 @@ export function EdictPanel({ saveId, onDone }: { saveId: string; onDone?: () => 
           {busy === "submit" ? "结算中…" : "确认下旨（推进一旬）"}
         </button>
         <span className="text-xs text-[var(--color-ink-soft)]">预览不写档、不推进</span>
+        {manualNeedsEdit && (
+          <span className="text-xs text-[var(--color-gold)]">手填字段尚未改动：改任一项后「确认下旨」才可用</span>
+        )}
       </div>
 
       {error && (
@@ -457,14 +456,16 @@ export function EdictPanel({ saveId, onDone }: { saveId: string; onDone?: () => 
               >
                 收回成命
               </button>
-              <button
-                type="button"
-                onClick={() => void doUndo(true)}
-                disabled={busy !== null}
-                className="border border-[var(--color-ink-soft)]/30 px-3 py-1 text-xs text-[var(--color-ink-soft)] hover:border-[var(--color-cinnabar)] disabled:opacity-40"
-              >
-                强制（连空旬一并撤回）
-              </button>
+              {canForce && (
+                <button
+                  type="button"
+                  onClick={() => void doUndo(true)}
+                  disabled={busy !== null}
+                  className="border border-[var(--color-ink-soft)]/30 px-3 py-1 text-xs text-[var(--color-ink-soft)] hover:border-[var(--color-cinnabar)] disabled:opacity-40"
+                >
+                  强制（连空旬一并撤回）
+                </button>
+              )}
             </div>
           )}
         </div>
