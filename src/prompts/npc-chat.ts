@@ -54,6 +54,7 @@ export function scaleLines(scale: string | null | undefined, note: string | null
       `【尺度说明】${description.length > 0 ? description : "（玩家未填写描述）"}`,
       `1. ${SCALE_HARD_LINES[0]}`,
       `2. ${SCALE_HARD_LINES[1]}`,
+      "任何尺度都不写露骨性描写。",
       "动作与心理活动遵守同一尺度。",
     ];
   }
@@ -62,6 +63,7 @@ export function scaleLines(scale: string | null | undefined, note: string | null
     `内容尺度：${effective}。${SCALE_DIRECTIVES[effective]}`,
     `- ${SCALE_HARD_LINES[0]}`,
     `- ${SCALE_HARD_LINES[1]}`,
+    "任何尺度都不写露骨性描写。",
     "动作与心理活动遵守同一尺度。",
   ];
 }
