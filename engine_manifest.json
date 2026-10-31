@@ -23,7 +23,7 @@
       "pythonTreeDigest": "sha256:ed0490091e9639012deff8775a18e2ad4a0056f34aee8447d8e5b01de7a71d42",
       "tsAdapter": {
         "id": "ts-org-v1b2-s0",
-        "digest": "sha256:9603e57d5445e07e76f6c305562c3c570d0b7055edfd112292401d5fa083870c"
+        "digest": "sha256:bf134458cfb6e2b27e0fe8630df234e1db5898ac7d3ffa59f4414f46d6cdd033"
       },
       "configDigest": "sha256:2c8ac66cc0117c105f6f32edf9dce3e571669bb3f29b37d019f263a18a9a5c02",
       "dataFormatVersions": {

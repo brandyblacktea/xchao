@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { eventLog } from "@/db/schema";
@@ -112,15 +112,23 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
         void (async () => {
           if (closed) return;
           try {
-            const rows = await db
-              .select()
+            // 只取推送需要的列：游标过滤下推到 SQL，且不把 `res` 结算 JSON 整段拖出来，
+            // 只取「是否非空」的布尔（它足够决定这行值不值得推）。
+            const fresh = await db
+              .select({
+                seq: eventLog.seq,
+                turn: eventLog.turn,
+                report: eventLog.report,
+                reportSrc: eventLog.reportSrc,
+                line: eventLog.line,
+                hasRes: sql<boolean>`(${eventLog.res} is not null)`,
+              })
               .from(eventLog)
-              .where(eq(eventLog.saveId, id))
-              .orderBy(eventLog.seq);
-            const fresh = rows.filter((r) => r.seq > cursor);
+              .where(and(eq(eventLog.saveId, id), gt(eventLog.seq, cursor)))
+              .orderBy(asc(eventLog.seq));
             for (const r of fresh) {
               // 只有带旬报或结算的行才值得推；参数改动之类推一条空的没意义
-              if (!r.report && !r.res) continue;
+              if (!r.report && !r.hasRes) continue;
               const ok = send("report", {
                 seq: r.seq,
                 turn: r.turn,

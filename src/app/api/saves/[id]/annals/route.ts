@@ -2,7 +2,7 @@ import { asc, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { eventLog } from "@/db/schema";
-import { loadDir } from "@/engine-client/dir";
+import { loadFiles } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import { apiUser, fail, ok } from "@/lib/api";
 
@@ -43,7 +43,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   const to = Number(url.searchParams.get("to") ?? "");
 
   const db = getDb();
-  const dir = await loadDir(db, id);
+  const dir = await loadFiles(db, id, ["log.md"]);
   const log = dir["log.md"]?.toString("utf8") ?? "";
   const lines = log.split("\n").filter((l) => l.trim().length > 0 && !l.startsWith("#"));
 

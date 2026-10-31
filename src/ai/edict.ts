@@ -2,7 +2,7 @@ import { eq, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { eventLog, save } from "@/db/schema";
-import { loadDir, type Tx } from "@/engine-client/dir";
+import { loadDir, loadFiles, type Tx } from "@/engine-client/dir";
 import { runInSave, type EngineKind } from "@/engine-client/run";
 import { getSave } from "@/engine-client/saves";
 import type { ActionReceipt } from "@/lib/org/changes/receipt";
@@ -295,7 +295,8 @@ export function fieldsToArgv(fields: Record<string, string>, route = "act"): str
 }
 
 async function loadWorld(saveId: string): Promise<Record<string, any> | null> {
-  const dir = await loadDir(getDb(), saveId);
+  // 只读预览：只要 world.json；事务内那处 loadDir 仍然保留（writeDir 依赖整目录）。
+  const dir = await loadFiles(getDb(), saveId, ["world.json"]);
   const raw = dir["world.json"];
   if (!raw) return null;
   return JSON.parse(raw.toString("utf8")) as Record<string, any>;
