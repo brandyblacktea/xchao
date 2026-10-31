@@ -18,7 +18,10 @@ export default async function LlmSettingsPage() {
     <main className="mx-auto min-h-dvh max-w-3xl px-5 py-8">
       <header className="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--color-gold)]/40 pb-4">
         <h1 className="text-xl font-semibold tracking-[0.2em]">模型设置</h1>
-        <nav className="flex gap-4 text-sm text-[var(--color-ink-soft)]">
+        <nav className="flex flex-wrap gap-4 text-sm text-[var(--color-ink-soft)]">
+          <Link href="/settings/chat" className="hover:text-[var(--color-gold)]">
+            对话设置
+          </Link>
           <Link href="/" className="hover:text-[var(--color-gold)]">
             回朝堂
           </Link>

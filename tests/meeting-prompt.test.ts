@@ -78,3 +78,57 @@ describe("会议纪要提示词", () => {
     expect(prompt.user).toContain("不是已执行命令");
   });
 });
+
+/**
+ * 会议按对话设置降一档篇幅、按含蓄封顶尺度（SPEC §4.9）。
+ */
+describe("会议篇幅：比单聊低一档", () => {
+  it("详尽→适中、适中→简短、简短不变，默认（未设置）按简短的档位文字", async () => {
+    const { LENGTH_DIRECTIVES } = await import("@/prompts/npc-chat");
+    const cases = [
+      ["详尽", "适中"],
+      ["适中", "简短"],
+      ["简短", "简短"],
+    ] as const;
+    for (const [input, expected] of cases) {
+      const prompt = buildMeetingSpeechPrompt({ ...speech, length: input });
+      expect(prompt.system).toContain(LENGTH_DIRECTIVES[expected]);
+      if (input !== expected) expect(prompt.system).not.toContain(LENGTH_DIRECTIVES[input]);
+      expect(prompt.user).toContain(`篇幅按「${expected}」档的要求`);
+    }
+    const fallback = buildMeetingSpeechPrompt(speech);
+    expect(fallback.system).toContain(LENGTH_DIRECTIVES["简短"]);
+  });
+});
+
+describe("会议尺度：含蓄封顶", () => {
+  it("亲密与自定义都降为含蓄，自定义描述不出现", () => {
+    const note = "私下可以亲昵。";
+    const intimate = buildMeetingSpeechPrompt({
+      ...speech,
+      persona: { ...speech.persona, scale: "亲密" },
+    });
+    expect(intimate.system).toContain("内容尺度：含蓄");
+    expect(intimate.system).not.toContain("内容尺度：亲密");
+    expect(intimate.system).toContain("所有角色一律按成年人对待，不涉及未成年人");
+
+    const custom = buildMeetingSpeechPrompt({
+      ...speech,
+      persona: { ...speech.persona, scale: "自定义", scaleNote: note },
+    });
+    expect(custom.system).toContain("内容尺度：含蓄");
+    expect(custom.system).not.toContain(note);
+    expect(custom.system).not.toContain("【尺度说明】");
+  });
+
+  it("庄重照旧，两条底线始终存在", () => {
+    const reverent = buildMeetingSpeechPrompt({
+      ...speech,
+      persona: { ...speech.persona, scale: "庄重" },
+    });
+    expect(reverent.system).toContain("内容尺度：庄重");
+    expect(reverent.system).toContain("只谈公事与礼节，不涉私情，不调情");
+    expect(reverent.system).toContain("不影射现实政治人物");
+    expect(reverent.system).toContain("动作与心理活动遵守同一尺度");
+  });
+});

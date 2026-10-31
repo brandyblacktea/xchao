@@ -89,6 +89,8 @@ function toValues(card: CardRow | null | undefined): PersonaValues {
     voice: card.voice ?? null,
     selfRef: card.selfRef ?? null,
     examples: parseExamples(card.examples),
+    scale: card.scale ?? null,
+    scaleNote: card.scaleNote ?? null,
   };
 }
 
@@ -201,6 +203,8 @@ export interface PersonaPatch {
   voice?: string | null;
   selfRef?: string | null;
   examples?: string[];
+  scale?: string | null;
+  scaleNote?: string | null;
 }
 
 function mergeValues(base: PersonaValues, patch: PersonaPatch): PersonaValues {
@@ -210,6 +214,8 @@ function mergeValues(base: PersonaValues, patch: PersonaPatch): PersonaValues {
     voice: patch.voice !== undefined ? patch.voice : base.voice,
     selfRef: patch.selfRef !== undefined ? patch.selfRef : base.selfRef,
     examples: patch.examples !== undefined ? patch.examples : base.examples,
+    scale: patch.scale !== undefined ? patch.scale : base.scale,
+    scaleNote: patch.scaleNote !== undefined ? patch.scaleNote : base.scaleNote,
   };
 }
 
@@ -220,6 +226,8 @@ export function normalizePatch(patch: {
   voice?: string | null;
   selfRef?: string | null;
   examples?: string[] | null;
+  scale?: string | null;
+  scaleNote?: string | null;
 }): PersonaPatch {
   return {
     ...(patch.persona !== undefined ? { persona: normalizePersonaText(patch.persona) } : {}),
@@ -227,6 +235,11 @@ export function normalizePatch(patch: {
     ...(patch.voice !== undefined ? { voice: normalizePersonaText(patch.voice) } : {}),
     ...(patch.selfRef !== undefined ? { selfRef: normalizePersonaText(patch.selfRef) } : {}),
     ...(patch.examples !== undefined ? { examples: normalizeExamples(patch.examples) } : {}),
+    // 尺度是枚举，不做 trim 之外的规范化；空串视作未填（null）。
+    ...(patch.scale !== undefined
+      ? { scale: patch.scale === null ? null : normalizePersonaText(patch.scale) }
+      : {}),
+    ...(patch.scaleNote !== undefined ? { scaleNote: normalizePersonaText(patch.scaleNote) } : {}),
   };
 }
 
@@ -295,6 +308,8 @@ export async function savePersonaSnapshot(input: {
           voice: merged.voice,
           selfRef: merged.selfRef,
           examples: merged.examples,
+          scale: merged.scale,
+          scaleNote: merged.scaleNote,
           // 首次插入也显式写毫秒值，不依赖默认 now()（避免下一次保存比较不到）。
           updatedAt: sql`date_trunc('milliseconds', now())`,
         });

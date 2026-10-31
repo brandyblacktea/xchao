@@ -24,7 +24,13 @@ export const PERSONA_LIMITS = Object.freeze({
   example: 300,
   /** 示例对话最多几组 */
   examplesMax: 4,
+  /** 「自定义」尺度描述的上限（SPEC §3.7／§4.9） */
+  scaleNote: 300,
 });
+
+/** 内容尺度四档（SPEC §3.7／§4.9「角色尺度」）。 */
+export const PERSONA_SCALES = ["庄重", "含蓄", "亲密", "自定义"] as const;
+export type PersonaScale = (typeof PERSONA_SCALES)[number];
 
 /** 一份人设的五个字段。空字符串在存取时统一规范成 null（示例对话为 []）。 */
 export interface PersonaValues {
@@ -33,6 +39,10 @@ export interface PersonaValues {
   voice: string | null;
   selfRef: string | null;
   examples: string[];
+  /** 内容尺度；空 = 含蓄（默认，即原 §3.7 标准） */
+  scale: string | null;
+  /** 「自定义」档的玩家描述，最长 300 字 */
+  scaleNote: string | null;
 }
 
 /** 空人设：没有角色卡时的生效值。 */
@@ -42,6 +52,8 @@ export const EMPTY_PERSONA: PersonaValues = Object.freeze({
   voice: null,
   selfRef: null,
   examples: [],
+  scale: null,
+  scaleNote: null,
 });
 
 /** 文本字段规范化：trim 后为空视为未填（null）。 */
@@ -91,6 +103,12 @@ export function validatePersonaValues(values: PersonaValues): string | null {
     if (example.length > PERSONA_LIMITS.example) {
       return `每组示例对话最多 ${PERSONA_LIMITS.example} 字`;
     }
+  }
+  if (values.scale !== null && !(PERSONA_SCALES as readonly string[]).includes(values.scale)) {
+    return "尺度只能是庄重／含蓄／亲密／自定义";
+  }
+  if (values.scaleNote !== null && values.scaleNote.length > PERSONA_LIMITS.scaleNote) {
+    return `尺度说明最多 ${PERSONA_LIMITS.scaleNote} 字`;
   }
   return null;
 }

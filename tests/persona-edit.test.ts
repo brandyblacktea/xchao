@@ -129,9 +129,19 @@ interface PersonaResponse {
     voice: string | null;
     selfRef: string | null;
     examples: string[];
+    scale: string | null;
+    scaleNote: string | null;
     customized: boolean;
     updatedAt: string | null;
-    defaults: { persona: string | null; conduct: string | null; voice: string | null; selfRef: string | null; examples: string[] };
+    defaults: {
+      persona: string | null;
+      conduct: string | null;
+      voice: string | null;
+      selfRef: string | null;
+      examples: string[];
+      scale: string | null;
+      scaleNote: string | null;
+    };
   };
 }
 
@@ -524,5 +534,187 @@ describe("迁移 0009：空库与已有数据的库都能跑", () => {
     expect(global.examples).toEqual(["旧示例"]);
     expect(scoped.persona).toBe("旧档人设");
     expect(scoped.conduct).toBeNull();
+  }, 60_000);
+});
+
+
+/**
+ * 角色尺度（SPEC §3.7／§4.9，产品决策 2026-10-31 第一节）。
+ *
+ * 钉住：空=含蓄；四档各自进提示词；自定义描述原样出现且两条底线紧随其后；
+ * 会议按含蓄封顶；300 字上限；恢复默认清空；A 存档不影响 B 存档。
+ */
+describe("角色尺度：四档、自定义描述与会议封顶", () => {
+  it("GET 默认：尺度为空（按含蓄处理），恢复默认后两列为空", async () => {
+    const before = await callGet(fx.saveA);
+    expect(before.data!.scale).toBeNull();
+    expect(before.data!.scaleNote).toBeNull();
+    expect(before.data!.defaults.scale).toBeNull();
+
+    const saved = await callPut(fx.saveA, {
+      scale: "亲密",
+      scaleNote: "这条在非自定义档不会使用",
+      expectedUpdatedAt: before.data!.updatedAt,
+    });
+    expect(saved.ok).toBe(true);
+    expect(saved.data!.scale).toBe("亲密");
+
+    const reset = await callDelete(fx.saveA);
+    expect(reset.data!.scale).toBeNull();
+    expect(reset.data!.scaleNote).toBeNull();
+    expect(await saveCards(fx.saveA)).toHaveLength(0);
+  });
+
+  it("四档各自写入单聊提示词；自定义描述原样出现且两条底线紧随其后", async () => {
+    const before = await callGet(fx.saveA);
+    const note = "只在私下相处时亲昵，不当众失态。";
+    const saved = await callPut(fx.saveA, {
+      scale: "自定义",
+      scaleNote: note,
+      expectedUpdatedAt: before.data!.updatedAt,
+    });
+    expect(saved.data!.scaleNote).toBe(note);
+
+    const persona = await loadNpcPersona(mainDb, fx.saveA, "顾惜珠");
+    const prompt = buildNpcChatPrompt({
+      persona,
+      posts: [],
+      powers: [],
+      history: [],
+      date: "嘉靖元年三月中旬",
+      turn: 3,
+    });
+    expect(prompt.system).toContain("内容尺度：自定义");
+    expect(prompt.system).toContain(`【尺度说明】${note}`);
+    const at = prompt.system.indexOf(note);
+    const adult = prompt.system.indexOf("所有角色一律按成年人对待，不涉及未成年人");
+    const politics = prompt.system.indexOf("不影射现实政治人物");
+    expect(adult).toBeGreaterThan(at);
+    expect(politics).toBeGreaterThan(adult);
+
+    for (const scale of ["庄重", "含蓄", "亲密"] as const) {
+      const current = await callGet(fx.saveA);
+      await callPut(fx.saveA, { scale, scaleNote: null, expectedUpdatedAt: current.data!.updatedAt });
+      const p = await loadNpcPersona(mainDb, fx.saveA, "顾惜珠");
+      const built = buildNpcChatPrompt({ persona: p, posts: [], powers: [], history: [] });
+      expect(built.system).toContain(`内容尺度：${scale}`);
+      expect(built.system).toContain("所有角色一律按成年人对待，不涉及未成年人");
+      expect(built.system).toContain("不影射现实政治人物");
+    }
+  });
+
+  it("会议里亲密与自定义按含蓄封顶，自定义描述不出现", async () => {
+    const before = await callGet(fx.saveA);
+    const note = "私下可以亲昵。";
+    await callPut(fx.saveA, {
+      scale: "自定义",
+      scaleNote: note,
+      expectedUpdatedAt: before.data!.updatedAt,
+    });
+    const persona = await loadNpcPersona(mainDb, fx.saveA, "顾惜珠");
+    const prompt = buildMeetingSpeechPrompt({
+      persona,
+      posts: [],
+      powers: [],
+      unconfigured: [],
+      conflicts: [],
+      topic: "廷议",
+      agenda: null,
+      participants: [{ name: "顾惜珠", post: "户部" }],
+      history: [],
+      roundNo: 1,
+    });
+    expect(prompt.system).toContain("内容尺度：含蓄");
+    expect(prompt.system).not.toContain("内容尺度：自定义");
+    expect(prompt.system).not.toContain(note);
+    expect(prompt.system).not.toContain("【尺度说明】");
+  });
+
+  it("scaleNote 超过 300 字返回 400；非法 scale 返回 400", async () => {
+    const before = await callGet(fx.saveA);
+    await callPut(
+      fx.saveA,
+      { scale: "自定义", scaleNote: "字".repeat(301), expectedUpdatedAt: before.data!.updatedAt },
+      { status: 400 },
+    );
+    const latest = await callGet(fx.saveA);
+    await callPut(
+      fx.saveA,
+      { scale: "很亲密", expectedUpdatedAt: latest.data!.updatedAt },
+      { status: 400 },
+    );
+  });
+
+  it("A 存档的尺度不影响 B 存档（各自本存档卡）", async () => {
+    const beforeA = await callGet(fx.saveA);
+    await callPut(fx.saveA, { scale: "亲密", expectedUpdatedAt: beforeA.data!.updatedAt });
+    const b = await callGet(fx.saveB);
+    expect(b.data!.customized).toBe(false);
+    expect(b.data!.scale).toBeNull();
+    expect(await saveCards(fx.saveB)).toHaveLength(0);
+  });
+});
+
+describe("迁移 0010：user_chat_setting 与 npc_card.scale／scale_note", () => {
+  it("空库跑完全部迁移后，表与列存在且约束生效", async () => {
+    const client = new PGlite();
+    clients.push(client);
+    const db = drizzle(client, { schema });
+    await migrate(db, { migrationsFolder: "drizzle" });
+
+    const settingsCols = await db.execute<{ column_name: string }>(
+      sql`select column_name from information_schema.columns where table_name = 'user_chat_setting' order by ordinal_position`,
+    );
+    expect(settingsCols.rows.map((row) => row.column_name)).toEqual([
+      "user_id",
+      "length",
+      "history_limit",
+      "tone",
+      "updated_at",
+    ]);
+    const scaleCols = await db.execute<{ column_name: string; is_nullable: string }>(
+      sql`select column_name, is_nullable from information_schema.columns
+          where table_name = 'npc_card' and column_name in ('scale','scale_note') order by column_name`,
+    );
+    expect(scaleCols.rows.map((row) => row.column_name)).toEqual(["scale", "scale_note"]);
+    expect(scaleCols.rows.every((row) => row.is_nullable === "YES")).toBe(true);
+
+    const [user] = await db.insert(appUser).values({ email: "chat-setting-mig@test.invalid" }).returning();
+    await expect(
+      db.execute(sql`insert into user_chat_setting (user_id, length) values (${user!.id}::uuid, '超长')`),
+    ).rejects.toThrow();
+    await expect(
+      db.execute(sql`insert into user_chat_setting (user_id, history_limit) values (${user!.id}::uuid, 30)`),
+    ).rejects.toThrow();
+    await expect(
+      db.execute(sql`insert into user_chat_setting (user_id, tone) values (${user!.id}::uuid, '随机')`),
+    ).rejects.toThrow();
+  }, 60_000);
+
+  it("已有数据的库升级 0010：旧角色卡保留，scale 两列为 null；不预插设置行", async () => {
+    const client = new PGlite();
+    clients.push(client);
+    const db = drizzle(client, { schema });
+    await migrate(db, { migrationsFolder: await migrationsUpto(9) });
+
+    const [user] = await db.insert(appUser).values({ email: "persona-scale-mig@test.invalid" }).returning();
+    const [saveRow] = await db.insert(save).values({ userId: user!.id, name: "旧档", rulesVersion: "test" }).returning();
+    await db.execute(sql`insert into npc_card (save_id, name, persona, conduct)
+      values (null, '顾惜珠', '旧全局人设', '旧行事')`);
+    await db.execute(sql`insert into npc_card (save_id, name, persona)
+      values (${saveRow!.id}::uuid, '顾惜珠', '旧档人设')`);
+
+    await migrate(db, { migrationsFolder: "drizzle" });
+
+    const cards = await db.select().from(npcCard).orderBy(npcCard.id);
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card.scale).toBeNull();
+      expect(card.scaleNote).toBeNull();
+    }
+    expect(cards.find((card) => card.saveId === null)!.conduct).toBe("旧行事");
+
+    const settings = await db.select().from(schema.userChatSetting);
+    expect(settings).toHaveLength(0);
   }, 60_000);
 });
