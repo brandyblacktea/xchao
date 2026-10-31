@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildNpcChatPrompt, npcChatSystem, npcChatUser } from "@/prompts/npc-chat";
+import { buildNpcChatPrompt, npcChatSystem, npcChatUser, scaleLines } from "@/prompts/npc-chat";
 
 /**
  * `npc_chat` 提示词组装（P2-1）。
@@ -159,5 +159,24 @@ describe("单聊角色尺度（§3.7）", () => {
     expect(at).toBeGreaterThanOrEqual(0);
     expect(adult).toBeGreaterThan(at);
     expect(politics).toBeGreaterThan(adult);
+  });
+});
+
+describe("自定义尺度按玩家描述执行（产品方 2026-10-31 选 B）", () => {
+  it("自定义档不附加「不写露骨」，但两条底线仍在", () => {
+    const text = scaleLines("自定义", "私下可以热烈直白").join("\n");
+    expect(text).toContain("【尺度说明】私下可以热烈直白");
+    expect(text).not.toContain("露骨");
+    expect(text).toContain("不涉及未成年人");
+    expect(text).toContain("不影射现实政治人物");
+  });
+
+  it("庄重、含蓄、亲密三个预设档都写明不写露骨", () => {
+    for (const scale of ["庄重", "含蓄", "亲密", null]) {
+      const text = scaleLines(scale, null).join("\n");
+      expect(text).toContain("不写露骨性描写");
+      expect(text).toContain("不涉及未成年人");
+      expect(text).toContain("不影射现实政治人物");
+    }
   });
 });
