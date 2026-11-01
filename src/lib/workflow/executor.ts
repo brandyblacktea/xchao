@@ -161,6 +161,48 @@ function extractAndValidateEdictArgv(actionPayload: unknown): string[] {
   return argv;
 }
 
+/** 组织写路径既有默认经手人（与 applyOrganizationTx 未显式给 actor 时的默认值一致）。 */
+const DEFAULT_APPLY_ACTOR = "沈清漪";
+
+/**
+ * 执行类型判定（Contract §3，与执行器既有判定一致）：
+ * `intent_type === "org_change"` 或 `action_payload.ops` 为非空数组 → apply，否则 edict。
+ */
+function deriveExecutionKind(
+  intentType: string | null | undefined,
+  actionPayload: unknown,
+): "edict" | "apply" {
+  const payload = (actionPayload ?? {}) as Record<string, unknown>;
+  const isOrg =
+    intentType === "org_change" ||
+    (Array.isArray(payload.ops) && payload.ops.length > 0);
+  return isOrg ? "apply" : "edict";
+}
+
+/**
+ * R4：确定性派生「有效经手人」（Contract §3）。统一 `trim`，空串视为未提供。
+ *
+ * - edict：固定 `null`——旨意类没有经手官员，请求体 `actor` 不参与指纹；
+ * - apply：`trim(action_payload.actor)` 优先；为空则 `trim(请求体 actor)`；
+ *   仍为空取组织写路径既有默认经手人 `"沈清漪"`。
+ *
+ * 该值**同时**用于执行幂等指纹与 `applyOrganizationTx(..., { actor })`，
+ * 两处不得各算一套（否则指纹绑定的经手人与实际经手人可能不一致）。
+ */
+function deriveEffectiveActor(
+  kind: "edict" | "apply",
+  actionPayload: unknown,
+  requestActor: string | undefined,
+): string | null {
+  if (kind === "edict") return null;
+  const payload = (actionPayload ?? {}) as Record<string, unknown>;
+  const payloadActor = typeof payload.actor === "string" ? payload.actor.trim() : "";
+  if (payloadActor.length > 0) return payloadActor;
+  const trimmedRequestActor = typeof requestActor === "string" ? requestActor.trim() : "";
+  if (trimmedRequestActor.length > 0) return trimmedRequestActor;
+  return DEFAULT_APPLY_ACTOR;
+}
+
 export interface ExecuteApprovedWorkflowInput {
   userId: string;
   userRole?: "admin" | "player";
@@ -227,11 +269,9 @@ export async function executeApprovedWorkflow(
 
   const revision = wfPre.revision;
   const actionPayload = (wfPre.actionPayload ?? {}) as Record<string, any>;
-  const isOrg = Boolean(
-    wfPre.intentType === "org_change" ||
-    (Array.isArray(actionPayload.ops) && actionPayload.ops.length > 0),
-  );
-  const kind: "edict" | "apply" = isOrg ? "apply" : "edict";
+  const kind = deriveExecutionKind(wfPre.intentType, actionPayload);
+  // R4：锁外算一次有效经手人，用于幂等指纹；锁内按锁内载荷复算并核对（见下）
+  const effectiveActor = deriveEffectiveActor(kind, actionPayload, input.actor);
 
   const domain: IdempotencyDomain = kind === "edict" ? "edicts" : "apply";
   const rawKey = `wf:${workflowId}:r${revision}`;
@@ -242,6 +282,8 @@ export async function executeApprovedWorkflow(
     revision,
     approved_payload_fp: wfPre.approvedPayloadFp,
     approved_org_revision: wfPre.approvedOrgRevision,
+    // R4：指纹绑定实际有效经手人（edict 恒 null；apply 为 deriveEffectiveActor 的结果）
+    effective_actor: effectiveActor,
   });
 
   return await getDb().transaction(async (tx) => {
@@ -290,13 +332,16 @@ export async function executeApprovedWorkflow(
         if (wf.revision !== revision) {
           throw new RevisionConflictError(`工作流版本已变更（请求执行时为 r${revision}，当前锁内为 r${wf.revision}）`);
         }
-        const lockedIsOrg = Boolean(
-          wf.intentType === "org_change" ||
-          (Array.isArray((wf.actionPayload as any)?.ops) && (wf.actionPayload as any).ops.length > 0),
-        );
-        const lockedKind: "edict" | "apply" = lockedIsOrg ? "apply" : "edict";
+        const lockedKind = deriveExecutionKind(wf.intentType, wf.actionPayload);
         if (lockedKind !== kind) {
           throw new RevisionConflictError(`工作流执行类型已变更（期望 ${kind}，实际 ${lockedKind}）`);
+        }
+        // R4: 锁内按锁内载荷复算有效经手人，必须与锁外指纹所用值一致；变化即冲突、零写
+        const lockedEffectiveActor = deriveEffectiveActor(lockedKind, wf.actionPayload, input.actor);
+        if (lockedEffectiveActor !== effectiveActor) {
+          throw new RevisionConflictError(
+            `工作流有效经手人已变更（请求执行时为 ${effectiveActor ?? "null"}，锁内为 ${lockedEffectiveActor ?? "null"}）`,
+          );
         }
 
         // fail-closed 退出助手：同事务退回 awaiting_review、清空三项批准快照、正常提交返回 409
@@ -388,13 +433,8 @@ export async function executeApprovedWorkflow(
         } else {
           const payload = (wf.actionPayload ?? {}) as Record<string, any>;
           const ops = (payload.ops ?? []) as ChangeOp[];
-          // 组织执行的主办官员（经手官员）：使用 payload.actor / input.actor，不得传入 approvedBy（如 emperor/admin）
-          const officialActor =
-            typeof payload.actor === "string" && payload.actor.trim().length > 0
-              ? payload.actor.trim()
-              : typeof input.actor === "string" && input.actor.trim().length > 0
-                ? input.actor.trim()
-                : null;
+          // R4：把与指纹同一个有效经手人传给组织写路径，不得再让 apply 内部另取默认
+          // （否则指纹绑定的与实际落账的经手人可能不一致）。
           const applyResult = await applyOrganizationTx(tx, {
             userId,
             userRole,
@@ -402,7 +442,7 @@ export async function executeApprovedWorkflow(
             ops,
             expectedSaveVersion: null,
             expectedOrgRevision: wf.approvedOrgRevision,
-            actor: officialActor,
+            actor: effectiveActor,
             rawIdempotencyKey: scopedKey,
           });
           execOut = applyResult;

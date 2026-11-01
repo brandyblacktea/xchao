@@ -52,9 +52,14 @@ export async function POST(
     return fail(2, "expectedRevision 参数必须为整数", 400);
   }
 
-  if (body.actor !== undefined && (typeof body.actor !== "string" || !body.actor.trim())) {
-    return fail(2, "actor 参数必须为非空字符串", 400);
+  // R4：actor 仅允许字符串；trim 后为空视为「未提供」，不再 400（由执行器按默认经手人归一）
+  if (body.actor !== undefined && typeof body.actor !== "string") {
+    return fail(2, "actor 参数必须为字符串", 400);
   }
+  const requestActor =
+    typeof body.actor === "string" && body.actor.trim().length > 0
+      ? body.actor.trim()
+      : undefined;
 
   try {
     const result = await executeApprovedWorkflow({
@@ -63,7 +68,7 @@ export async function POST(
       saveId: id,
       workflowId,
       expectedRevision: body.expectedRevision as number | undefined,
-      actor: typeof body.actor === "string" ? body.actor.trim() : undefined,
+      actor: requestActor,
     });
 
     if (!result.ok) {

@@ -17,6 +17,7 @@ import { appUser, conversation, governanceWorkflow, message, type GovernanceWork
 import { loadFiles, type Tx } from "@/engine-client/dir";
 import { payloadFingerprint } from "@/lib/api";
 import { speechOnly } from "@/lib/chat/stage-directions";
+import { buildExecutablePayload } from "@/lib/workflow/payload";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
 
 export const WORKFLOW_LIMITS = {
@@ -33,6 +34,20 @@ export function isUuid(val: unknown): val is string {
 
 export function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** 把数据库/驱动返回的 jsonb 值收敛成纯对象（多数驱动已解析为对象，个别场景回字符串）。 */
+function normalizeJsonPayload(v: unknown): Record<string, unknown> | null {
+  if (isPlainObject(v)) return v;
+  if (typeof v === "string") {
+    try {
+      const parsed: unknown = JSON.parse(v);
+      return isPlainObject(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export function validateTitle(title: unknown): string {
@@ -107,8 +122,8 @@ export class InvalidStateError extends WorkflowError {
 }
 
 export class WorkflowValidationError extends WorkflowError {
-  constructor(message: string) {
-    super(message, 2, 400);
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(message, 2, 400, details);
     this.name = "WorkflowValidationError";
   }
 }
@@ -414,6 +429,8 @@ export interface UpdateWorkflowDraftInput {
   title?: string;
   oracleText?: string;
   actionPayload?: Record<string, unknown>;
+  /** R5：结构化执行提案（对象或 null），由服务端确定性构建 argv 后写回 actionPayload。 */
+  proposal?: unknown;
 }
 
 /**
@@ -448,6 +465,14 @@ export async function updateWorkflowDraft(
     throw new RevisionConflictError();
   }
 
+  // R5：直接传 actionPayload 与传 proposal 二选一；同时传 400。
+  if (input.actionPayload !== undefined && input.proposal !== undefined) {
+    throw new WorkflowValidationError("actionPayload 与 proposal 不能同时提供，请二选一");
+  }
+  if (input.proposal !== undefined && input.proposal !== null && !isPlainObject(input.proposal)) {
+    throw new WorkflowValidationError("proposal 必须为纯对象或 null");
+  }
+
   const patch: Record<string, any> = {
     status: "awaiting_review",
     revision: row.revision + 1,
@@ -456,6 +481,18 @@ export async function updateWorkflowDraft(
   if (input.title !== undefined) patch.title = validateTitle(input.title);
   if (input.oracleText !== undefined) patch.oracleText = validateOracleText(input.oracleText, "oracleText");
   if (input.actionPayload !== undefined) patch.actionPayload = validateActionPayload(input.actionPayload);
+  if (input.proposal !== undefined) {
+    // R5：以当前行 actionPayload 为底、proposal 为覆盖，服务端确定性构建可执行载荷。
+    // 构建失败时在此抛出，事务回滚，原行与 revision 均不变。
+    const built = buildExecutablePayload(row.actionPayload, input.proposal);
+    if (!built.ok) {
+      throw new WorkflowValidationError(built.message, {
+        errorCode: built.errorCode,
+        missing: built.missing,
+      });
+    }
+    patch.actionPayload = validateActionPayload(built.actionPayload);
+  }
 
   const [updated] = await tx
     .update(governanceWorkflow)
@@ -536,11 +573,33 @@ export async function reviewWorkflowDraft(
   let approvedPayloadFp: string | null = null;
   let approvedOrgRevision: number | null = null;
   let approvedBy: string | null = null;
+  let approvedActionPayload: Record<string, unknown> | null = null;
 
   if (input.action === "approve") {
+    // R5 批准门禁：必须先在服务端构建/校验出可执行载荷，否则 400 且不写快照、不改状态。
+    // 不在这里补参、不猜金额/人名；执行器只读已批准的 argv/ops。
+    const built = buildExecutablePayload(row.actionPayload);
+    if (!built.ok) {
+      throw new WorkflowValidationError(built.message, {
+        errorCode: built.errorCode,
+        missing: built.missing,
+      });
+    }
+
+    // R5 复审接缝：合法的 proposal 摘要草稿此前只「校验通过」却没有把 argv 落库，
+    // 批准后的 approved actionPayload 仍无 argv，执行必 400。这里把构建结果写回 actionPayload。
+    // jsonb 会重排对象键序：先让 Postgres 在同事务里把即将写入的载荷规范化（只读 SELECT），
+    // 再用规范化后的载荷取指纹——否则内存键序与执行时从库里回读的键序不同，
+    // executor 复算 approved_payload_fp 会误判不符。写库仍只在下方的同一次 UPDATE 完成。
+    const [normalizedRow] = await tx
+      .select({ payload: sql<unknown>`${JSON.stringify(built.actionPayload)}::jsonb` })
+      .from(governanceWorkflow)
+      .where(eq(governanceWorkflow.id, input.workflowId))
+      .limit(1);
+    approvedActionPayload = normalizeJsonPayload(normalizedRow?.payload) ?? built.actionPayload;
     approvedPayloadFp = payloadFingerprint({
       oracleText: row.oracleText,
-      actionPayload: row.actionPayload,
+      actionPayload: approvedActionPayload,
     });
     const loaded = await loadFiles(tx, input.saveId, ["world.json"]);
     let currentOrgRev = 0;
@@ -565,6 +624,8 @@ export async function reviewWorkflowDraft(
       approvedPayloadFp,
       approvedOrgRevision,
       approvedBy,
+      // 批准时同一次 UPDATE 写入构建后的可执行载荷（含 argv、已删旧 ops）；驳回不动载荷。
+      ...(approvedActionPayload ? { actionPayload: approvedActionPayload } : {}),
       updatedAt: sql`now()`,
     })
     .where(

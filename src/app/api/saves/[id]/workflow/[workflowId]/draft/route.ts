@@ -33,6 +33,7 @@ export async function PATCH(
     title?: unknown;
     oracleText?: unknown;
     actionPayload?: unknown;
+    proposal?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
@@ -88,6 +89,18 @@ export async function PATCH(
     actionPayload = body.actionPayload;
   }
 
+  // R5：proposal 与 actionPayload 二选一（同时传 400）；proposal 只接受纯对象或 null。
+  let proposal: unknown;
+  if (body.proposal !== undefined) {
+    if (body.proposal !== null && !isPlainObject(body.proposal)) {
+      return fail(2, "proposal 必须为纯对象或 null", 400);
+    }
+    proposal = body.proposal;
+    if (actionPayload !== undefined) {
+      return fail(2, "actionPayload 与 proposal 不能同时提供，请二选一", 400);
+    }
+  }
+
   const scopedKey = scopedIdempotencyKey("workflow", auth.user.id, id, key);
   const fp = payloadFingerprint({
     workflowId,
@@ -95,6 +108,9 @@ export async function PATCH(
     title: title ?? null,
     oracleText: oracleText ?? null,
     actionPayload: actionPayload ?? null,
+    // proposal 缺省与显式 null 语义不同（null = 明确清空），指纹要能区分。
+    proposalProvided: body.proposal !== undefined,
+    proposal: proposal ?? null,
   });
 
   try {
@@ -112,6 +128,7 @@ export async function PATCH(
             title,
             oracleText,
             actionPayload,
+            proposal,
           }),
         fp,
         key,

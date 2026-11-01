@@ -537,8 +537,13 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
   });
 
   it("验收 7: 御览、驳回与撤回状态机合法/非法状态流转", async () => {
+    // R5 起批准门禁要求载荷可执行：本用例只验状态机，故给合法 argv 载荷（非摘要草稿）。
     state.runTask.mockResolvedValue({
-      text: JSON.stringify({ title: "草稿", detectedIntentType: "oral_edict", actionPayload: {} }),
+      text: JSON.stringify({
+        title: "草稿",
+        detectedIntentType: "oral_edict",
+        actionPayload: { argv: ["act", "--type", "拨款", "--target", "户部", "--amount", "1000"] },
+      }),
       providerName: "mock-model",
       fallback: false,
     });
@@ -730,8 +735,13 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
   });
 
   it("验收 10: 硬边界验证——全程不写世界、不动 save.version、不写 save_file、不持 save 行锁", async () => {
+    // R5 起批准门禁要求载荷可执行：本用例验「批准也不写世界」，故给合法 argv 载荷。
     state.runTask.mockResolvedValue({
-      text: JSON.stringify({ title: "边界验证草稿", detectedIntentType: "oral_edict", actionPayload: {} }),
+      text: JSON.stringify({
+        title: "边界验证草稿",
+        detectedIntentType: "oral_edict",
+        actionPayload: { argv: ["act", "--type", "赏赐", "--target", "边军", "--amount", "1000"] },
+      }),
       providerName: "mock-model",
       fallback: false,
     });

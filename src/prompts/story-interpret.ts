@@ -31,6 +31,13 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
           summary: "治理事项具体内容摘要或执行要点",
           target: "涉及的角色、部门或地区（若无则填 null）",
           details: "拟办具体建议或条款",
+          proposal: {
+            kind: "edict_act（仅当台词明确要求拨款/赏赐/查案时填 'edict_act'；否则整个 proposal 填 null）",
+            type: "拨款/赏赐/查案（只能是这三类之一；无法确定则填 null）",
+            target: "执行对象：人名或机构（必须台词中明确出现；否则填 null，不得推断）",
+            amount: "银两数额：JSON 数字或纯数字字符串（必须台词中明确出现；否则填 null，不得推断）",
+            note: "备注（没有则填 null）",
+          },
         },
       },
       null,
@@ -41,6 +48,8 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
     "2. 标题（title）务必精炼通达，概括圣意要点。",
     "3. 意图类型（detectedIntentType）若无明确其它特定归属，请使用 'oral_edict'。",
     "4. 绝不凭空捏造未提及的银两、粮草或虚构人物；不确定的参数留空或在 summary 中简要说明。",
+    "5. actionPayload.proposal 是供服务端确定性构建可执行命令的结构化提案：kind 首期只能是 'edict_act' 或 null；type 只能是 拨款/赏赐/查案 之一或 null；target、amount 只填台词中已明确出现的信息。",
+    "6. **台词没有出现的金额、人物、机构一律填 null，绝不推断、绝不猜测、绝不补默认值**（例如不得默认内帑/太仓，不得凭常识补人物或金额）；若无法确定动作类型与参数，整个 proposal 填 null。",
   );
   return lines.join("\n");
 }
