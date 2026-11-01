@@ -14,7 +14,8 @@ import { and, eq, ne, sql } from "drizzle-orm";
 
 import { routeAvailability, runTask as realRunTask, type RouteAvailability, type TaskOutput } from "@/ai/runTask";
 import { appUser, conversation, governanceWorkflow, message, type GovernanceWorkflowRow } from "@/db/schema";
-import { type Tx } from "@/engine-client/dir";
+import { loadFiles, type Tx } from "@/engine-client/dir";
+import { payloadFingerprint } from "@/lib/api";
 import { speechOnly } from "@/lib/chat/stage-directions";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
 
@@ -481,11 +482,13 @@ export interface ReviewWorkflowDraftInput {
   workflowId: string;
   expectedRevision: number;
   action: "approve" | "reject";
+  approvedBy?: string;
 }
 
 /**
- * 御览或驳回草稿（契约 §2.4）。
+ * 御览或驳回草稿（契约 §2.4 与 T07 第二切片批准扩展）。
  * 仅允许在 awaiting_review 状态下执行，流转至 approved 或 rejected，revision + 1。
+ * 批准时写入 approved_payload_fp、approved_org_revision、approved_by 三项快照。
  */
 export async function reviewWorkflowDraft(
   tx: Tx,
@@ -515,12 +518,38 @@ export async function reviewWorkflowDraft(
     throw new RevisionConflictError();
   }
 
+  let approvedPayloadFp: string | null = null;
+  let approvedOrgRevision: number | null = null;
+  let approvedBy: string | null = null;
+
+  if (input.action === "approve") {
+    approvedPayloadFp = payloadFingerprint({
+      oracleText: row.oracleText,
+      actionPayload: row.actionPayload,
+    });
+    const loaded = await loadFiles(tx, input.saveId, ["world.json"]);
+    let currentOrgRev = 0;
+    if (loaded["world.json"]) {
+      try {
+        const world = JSON.parse(loaded["world.json"].toString("utf8")) as Record<string, any>;
+        currentOrgRev = world.org_ext?.revision ?? 0;
+      } catch {
+        currentOrgRev = 0;
+      }
+    }
+    approvedOrgRevision = currentOrgRev;
+    approvedBy = input.approvedBy ?? "emperor";
+  }
+
   const targetStatus = input.action === "approve" ? "approved" : "rejected";
   const [updated] = await tx
     .update(governanceWorkflow)
     .set({
       status: targetStatus,
       revision: row.revision + 1,
+      approvedPayloadFp,
+      approvedOrgRevision,
+      approvedBy,
       updatedAt: sql`now()`,
     })
     .where(

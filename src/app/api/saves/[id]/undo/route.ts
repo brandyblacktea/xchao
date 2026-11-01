@@ -18,6 +18,11 @@ import { UndoSourceUnknown } from "@/lib/org/changes/undo-ledger";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
 import { makeReadOnlyVersionGateResponse, ReadOnlyVersionGateError } from "@/lib/versioning/gate";
+import {
+  assertUnknownUndoHasNoExecutedWorkflows,
+  invalidateExecutedWorkflowsTx,
+  UndoExecutedWorkflowUnknownSource,
+} from "@/lib/workflow/executor";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -113,7 +118,13 @@ export async function executeUndo(input: ExecuteUndoInput): Promise<ExecuteUndoR
           argv,
           kind: "admin",
           artifactId: envelope.artifactRef.artifactId,
+          undoPreflight: async (ctx) => {
+            await assertUnknownUndoHasNoExecutedWorkflows(tx, ctx);
+          },
         });
+        if (out.persisted && out.restoredSourceVersion != null) {
+          await invalidateExecutedWorkflowsTx(tx, input.saveId, input.userId, out.restoredSourceVersion);
+        }
         return {
           code: out.code,
           stdout: out.stdout,
@@ -172,6 +183,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (value.code === 0) return ok(value, 0);
     return fail(value.code, (value.stdout || value.stderr).trim().split("\n")[0] ?? "", 200);
   } catch (err) {
+    if (err instanceof UndoExecutedWorkflowUnknownSource) {
+      return fail(3, err.message, 409, { errorCode: err.code });
+    }
     if (err instanceof ReadOnlyVersionGateError) return makeReadOnlyVersionGateResponse(err);
     if (err instanceof UndoSourceUnknown) return fail(3, err.message, 200);
     if (err instanceof LegacyUndoKeyConflict) return fail(3, err.message, 409);

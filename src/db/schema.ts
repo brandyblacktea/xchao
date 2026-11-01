@@ -987,7 +987,7 @@ export const governanceWorkflow = pgTable(
     check("gov_workflow_source_type_check", sql`${t.sourceType} in ('chat', 'meeting')`),
     check(
       "gov_workflow_status_check",
-      sql`${t.status} in ('draft', 'awaiting_review', 'approved', 'rejected', 'withdrawn')`,
+      sql`${t.status} in ('draft', 'awaiting_review', 'approved', 'rejected', 'withdrawn', 'voided')`,
     ),
     uniqueIndex("gov_workflow_oral_decree_unique")
       .on(t.saveId, t.sourceMessageId, t.intentType)

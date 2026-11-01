@@ -66,6 +66,7 @@ export async function POST(
             workflowId,
             expectedRevision: body.expectedRevision as number,
             action: body.action as "approve" | "reject",
+            approvedBy: auth.user.role === "admin" ? "admin" : "emperor",
           }),
         fp,
         key,

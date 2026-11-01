@@ -1,0 +1,448 @@
+/**
+ * T07 第二切片：已批准治理工作流的执行与撤销服务。
+ * 遵循 spec/执行契约_T07第二切片_批准后执行与撤销_2026-10-31.md。
+ *
+ * 核心契约：
+ * 1. 唯一写路径：旨意类调 submitEdict(tx)，组织类调 applyOrganizationTx(tx)，不另建写回通道。
+ * 2. 严格锁序：
+ *    ① withIdempotencyTx（领取幂等键）
+ *    ② SELECT save FOR UPDATE
+ *    ③ SELECT governance_workflow FOR UPDATE
+ *    ④ submitEdict(tx) 或 applyOrganizationTx(tx)
+ *    ⑤ UPDATE governance_workflow SET executed_version/executed_ledger_key，提交
+ * 3. 幂等键与指纹：wf:${workflowId}:r${revision}，域沿用 edicts / apply；撤销后同键回放不得洗白（409 EXECUTION_REVOKED）。
+ * 4. 前置 fail-closed：缺批准快照 / 载荷指纹不符 / 组织 revision 变化同事务退回 awaiting_review 并清空三项快照，提交后映射 409。
+ * 5. 结果只认 out.persisted === true；persisted=false 抛 ExecutionNotPersisted 完整回滚。
+ * 6. 撤销：来源已知按 sourceVersion 在原事务内把受影响已执行工作流置为 voided；来源未知且存在未作废已执行工作流时在 save 锁内、引擎前 409 拒绝零写。
+ */
+
+import { and, eq, gte, isNotNull, ne, sql } from "drizzle-orm";
+import { getDb } from "@/db";
+import { governanceWorkflow, save as saveTable, type GovernanceWorkflowRow } from "@/db/schema";
+import { submitEdict } from "@/ai/edict";
+import { applyOrganizationTx } from "@/app/api/saves/[id]/organization/apply/route";
+import {
+  IdempotencyConflict,
+  IdempotencyPending,
+  scopedIdempotencyKey,
+  withIdempotencyTx,
+  type IdempotencyDomain,
+  type UndoPreflightContext,
+} from "@/engine-client/run";
+import { loadFiles, type Tx } from "@/engine-client/dir";
+import { payloadFingerprint } from "@/lib/api";
+import { ledgerKey } from "@/lib/org/changes/undo-ledger";
+import type { ChangeOp } from "@/lib/org/changes/classify";
+import {
+  isUuid,
+  RevisionConflictError,
+  WorkflowError,
+  WorkflowNotFoundError,
+} from "@/lib/workflow/draft";
+
+// ── 错误类定义 ────────────────────────────────────────────────────────
+
+export class InvalidWorkflowStateError extends WorkflowError {
+  readonly errorCode = "INVALID_STATE";
+  constructor(message = "工作流状态非 approved，不可执行") {
+    super(message, 2, 409, { errorCode: "INVALID_STATE" });
+    this.name = "InvalidWorkflowStateError";
+  }
+}
+
+export class ExecutionNotPersisted extends WorkflowError {
+  readonly errorCode = "EXECUTION_NOT_PERSISTED";
+  constructor(readonly engineCode: number, message = "执行未持久化写回") {
+    super(message, 4, 409, { errorCode: "EXECUTION_NOT_PERSISTED", engineCode });
+    this.name = "ExecutionNotPersisted";
+  }
+}
+
+export class ExecutionRevokedError extends WorkflowError {
+  readonly errorCode = "EXECUTION_REVOKED";
+  constructor(message = "该事项执行已被撤销，不可再次回放") {
+    super(message, 3, 409, { errorCode: "EXECUTION_REVOKED" });
+    this.name = "ExecutionRevokedError";
+  }
+}
+
+export class UndoExecutedWorkflowUnknownSource extends Error {
+  readonly code = "LEGACY_UNDO_SOURCE_UNKNOWN_WITH_EXECUTED_WORKFLOW";
+  readonly httpStatus = 409;
+  constructor(readonly dependencyCount: number) {
+    super(
+      "此步会退回到无法核对来源的旧存档，与已执行的治理事项冲突；" +
+      "本次撤销未执行，世界、备份、台账与治理记录均未改动。",
+    );
+    this.name = "UndoExecutedWorkflowUnknownSource";
+  }
+}
+
+// ── 撤销相关辅助函数 ──────────────────────────────────────────────────
+
+/**
+ * 撤销前置检查（Contract §5）：
+ * 仅当存在备份消费（ctx.restorePath != null）但来源未知（ctx.sourceVersion == null）时，
+ * 检查是否存在未作废（status <> 'voided'）的已执行（executed_version IS NOT NULL）工作流；
+ * 若存在则在 save 锁内、引擎调用前抛错拒绝，实现零副作用完整回滚。
+ */
+export async function assertUnknownUndoHasNoExecutedWorkflows(
+  tx: Tx,
+  ctx: UndoPreflightContext,
+): Promise<void> {
+  if (ctx.restorePath != null && ctx.sourceVersion == null) {
+    const rows = await tx
+      .select({ id: governanceWorkflow.id })
+      .from(governanceWorkflow)
+      .where(
+        and(
+          eq(governanceWorkflow.saveId, ctx.saveId),
+          eq(governanceWorkflow.userId, ctx.userId),
+          isNotNull(governanceWorkflow.executedVersion),
+          ne(governanceWorkflow.status, "voided"),
+        ),
+      );
+    if (rows.length > 0) {
+      throw new UndoExecutedWorkflowUnknownSource(rows.length);
+    }
+  }
+}
+
+/**
+ * 撤销失效函数（Contract §5）：
+ * 来源已知时，在原撤销事务内把 executed_version >= sourceVersion 且 status <> 'voided' 的工作流置为 voided。
+ */
+export async function invalidateExecutedWorkflowsTx(
+  tx: Tx,
+  saveId: string,
+  userId: string,
+  sourceVersion: number,
+): Promise<number> {
+  const updated = await tx
+    .update(governanceWorkflow)
+    .set({
+      status: "voided",
+      updatedAt: sql`now()`,
+    })
+    .where(
+      and(
+        eq(governanceWorkflow.saveId, saveId),
+        eq(governanceWorkflow.userId, userId),
+        isNotNull(governanceWorkflow.executedVersion),
+        gte(governanceWorkflow.executedVersion, sourceVersion),
+        ne(governanceWorkflow.status, "voided"),
+      ),
+    )
+    .returning();
+  return updated.length;
+}
+
+// ── 执行服务 ─────────────────────────────────────────────────────────
+
+export interface ExecuteApprovedWorkflowInput {
+  userId: string;
+  userRole?: "admin" | "player";
+  saveId: string;
+  workflowId: string;
+  expectedRevision?: number;
+}
+
+export type ExecuteApprovedWorkflowResult =
+  | {
+      ok: true;
+      replayed: boolean;
+      workflow: GovernanceWorkflowRow;
+      execution: {
+        code: number;
+        persisted: boolean;
+        version: number;
+        ledgerVersion?: number;
+        [key: string]: unknown;
+      };
+    }
+  | {
+      ok: false;
+      httpStatus: 409;
+      errorCode: string;
+      status: "awaiting_review";
+      message: string;
+    };
+
+/**
+ * 执行已批准的治理工作流（Contract §1~§4）。
+ */
+export async function executeApprovedWorkflow(
+  input: ExecuteApprovedWorkflowInput,
+): Promise<ExecuteApprovedWorkflowResult> {
+  const { userId, saveId, workflowId } = input;
+  const userRole = input.userRole ?? "player";
+
+  if (!isUuid(saveId) || !isUuid(workflowId) || !isUuid(userId)) {
+    throw new WorkflowNotFoundError();
+  }
+
+  // 锁外预查工作流当前状态与类型，推导幂等键与指纹参数
+  const [wfPre] = await getDb()
+    .select()
+    .from(governanceWorkflow)
+    .where(
+      and(
+        eq(governanceWorkflow.id, workflowId),
+        eq(governanceWorkflow.saveId, saveId),
+        eq(governanceWorkflow.userId, userId),
+      ),
+    )
+    .limit(1);
+
+  if (!wfPre) {
+    throw new WorkflowNotFoundError();
+  }
+
+  if (typeof input.expectedRevision === "number" && wfPre.revision !== input.expectedRevision) {
+    throw new RevisionConflictError();
+  }
+
+  const revision = wfPre.revision;
+  const actionPayload = (wfPre.actionPayload ?? {}) as Record<string, any>;
+  const isOrg = Boolean(
+    wfPre.intentType === "org_change" ||
+    (Array.isArray(actionPayload.ops) && actionPayload.ops.length > 0),
+  );
+  const kind: "edict" | "apply" = isOrg ? "apply" : "edict";
+  const domain: IdempotencyDomain = kind === "edict" ? "edicts" : "apply";
+  const rawKey = `wf:${workflowId}:r${revision}`;
+  const scopedKey = scopedIdempotencyKey(domain, userId, saveId, rawKey);
+  const fp = payloadFingerprint({
+    saveId,
+    workflowId,
+    revision,
+    approved_payload_fp: wfPre.approvedPayloadFp,
+    approved_org_revision: wfPre.approvedOrgRevision,
+  });
+
+  return await getDb().transaction(async (tx) => {
+    // ① withIdempotencyTx：领取幂等键（INSERT pending / 同键回放）
+    const outcome = await withIdempotencyTx(
+      tx,
+      scopedKey,
+      userId,
+      async () => {
+        // ② SELECT save FOR UPDATE
+        const [saveRow] = await tx
+          .select()
+          .from(saveTable)
+          .where(and(eq(saveTable.id, saveId), eq(saveTable.userId, userId)))
+          .for("update")
+          .limit(1);
+        if (!saveRow) throw new WorkflowNotFoundError("存档不存在");
+
+        // ③ SELECT governance_workflow FOR UPDATE
+        const [wf] = await tx
+          .select()
+          .from(governanceWorkflow)
+          .where(
+            and(
+              eq(governanceWorkflow.id, workflowId),
+              eq(governanceWorkflow.saveId, saveId),
+              eq(governanceWorkflow.userId, userId),
+            ),
+          )
+          .for("update")
+          .limit(1);
+        if (!wf) throw new WorkflowNotFoundError("工作流草稿不存在");
+
+        // 校验 1: wf.status === "approved"；且未执行；否则 409 INVALID_STATE
+        if (wf.status !== "approved") {
+          throw new InvalidWorkflowStateError(`工作流状态为 ${wf.status}，非 approved 不可执行`);
+        }
+        if (wf.executedVersion != null) {
+          throw new InvalidWorkflowStateError(`工作流（${wf.id}）已于版本 ${wf.executedVersion} 执行，不可重复执行`);
+        }
+
+        // fail-closed 退出助手：同事务退回 awaiting_review、清空三项批准快照、正常提交返回 409
+        const retireToReview = async (errorCode: string, message: string) => {
+          await tx
+            .update(governanceWorkflow)
+            .set({
+              status: "awaiting_review",
+              revision: wf.revision + 1,
+              approvedPayloadFp: null,
+              approvedOrgRevision: null,
+              approvedBy: null,
+              updatedAt: sql`now()`,
+            })
+            .where(eq(governanceWorkflow.id, wf.id));
+
+          return {
+            ok: false as const,
+            httpStatus: 409 as const,
+            errorCode,
+            status: "awaiting_review" as const,
+            message,
+          };
+        };
+
+        // 校验 2: wf.approved_payload_fp、wf.approved_org_revision、wf.approved_by 均非空
+        if (
+          !wf.approvedPayloadFp ||
+          wf.approvedOrgRevision == null ||
+          !wf.approvedBy
+        ) {
+          return await retireToReview(
+            "APPROVAL_SNAPSHOT_MISSING",
+            "工作流批准快照缺失（approved_payload_fp / approved_org_revision / approved_by 缺项），已退回御览",
+          );
+        }
+
+        // 校验 3: 由 wf.oracle_text / wf.action_payload 复算指纹，必须等于 wf.approved_payload_fp
+        const recalculatedFp = payloadFingerprint({
+          oracleText: wf.oracleText,
+          actionPayload: wf.actionPayload,
+        });
+        if (recalculatedFp !== wf.approvedPayloadFp) {
+          return await retireToReview(
+            "PAYLOAD_FINGERPRINT_MISMATCH",
+            "工作流载荷与批准时快照指纹不符，已退回御览",
+          );
+        }
+
+        // 校验 4: 读当前 world.org_ext.revision 与 wf.approved_org_revision 比较
+        const files = await loadFiles(tx, saveId, ["world.json"]);
+        let currentOrgRev = 0;
+        if (files["world.json"]) {
+          try {
+            const w = JSON.parse(files["world.json"].toString("utf8")) as Record<string, any>;
+            currentOrgRev = w.org_ext?.revision ?? 0;
+          } catch {
+            currentOrgRev = 0;
+          }
+        }
+        if (currentOrgRev !== wf.approvedOrgRevision) {
+          return await retireToReview(
+            "ORG_REVISION_CHANGED",
+            `组织版本已变（当前 ${currentOrgRev}，批准时 ${wf.approvedOrgRevision}），已退回御览`,
+          );
+        }
+
+        // ④ 调用写路径：submitEdict 或 applyOrganizationTx
+        let execOut: {
+          code: number;
+          persisted: boolean;
+          version: number;
+          ledgerVersion?: number;
+          [key: string]: unknown;
+        };
+
+        if (kind === "edict") {
+          const payload = wf.actionPayload as Record<string, any>;
+          let argv: string[] = [];
+          if (Array.isArray(payload.argv)) {
+            argv = payload.argv.map(String);
+          } else {
+            argv = ["act"];
+          }
+          const note = typeof payload.note === "string" ? payload.note : wf.oracleText;
+          const edictResult = await submitEdict(userId, saveId, {
+            argv,
+            note,
+            tx,
+            idempotencyKey: scopedKey,
+          });
+          execOut = edictResult;
+        } else {
+          const payload = wf.actionPayload as Record<string, any>;
+          const ops = (payload.ops ?? []) as ChangeOp[];
+          const applyResult = await applyOrganizationTx(tx, {
+            userId,
+            userRole,
+            saveId,
+            ops,
+            expectedSaveVersion: null,
+            expectedOrgRevision: wf.approvedOrgRevision,
+            actor: wf.approvedBy,
+            rawIdempotencyKey: scopedKey,
+          });
+          execOut = applyResult;
+        }
+
+        // 判定 persisted: 只认 out.persisted === true
+        if (!execOut.persisted) {
+          throw new ExecutionNotPersisted(
+            execOut.code,
+            (execOut.report as string) || (execOut.stderr as string) || "执行未持久化写回",
+          );
+        }
+
+        // ⑤ 同事务写 executed_version / executed_ledger_key，提交
+        const lKey = ledgerKey(saveId, execOut.version);
+        const [updatedWf] = await tx
+          .update(governanceWorkflow)
+          .set({
+            executedVersion: execOut.version,
+            executedLedgerKey: lKey,
+            updatedAt: sql`now()`,
+          })
+          .where(eq(governanceWorkflow.id, wf.id))
+          .returning();
+
+        return {
+          ok: true as const,
+          replayed: false,
+          workflow: updatedWf ?? wf,
+          execution: execOut,
+        };
+      },
+      fp,
+      rawKey,
+    );
+
+    // 撤销后的同键回放不得洗白（Contract §3）：
+    // 即使 withIdempotencyTx 判定 replay，也要在同一事务内继续按 ①→②→③ 取 save、governance_workflow 行锁并检查 status
+    if (outcome.replayed) {
+      // Step ②: 取 save 行锁
+      const [saveRow] = await tx
+        .select()
+        .from(saveTable)
+        .where(and(eq(saveTable.id, saveId), eq(saveTable.userId, userId)))
+        .for("update")
+        .limit(1);
+      if (!saveRow) throw new WorkflowNotFoundError("存档不存在");
+
+      // Step ③: 取 workflow 行锁
+      const [wf] = await tx
+        .select()
+        .from(governanceWorkflow)
+        .where(
+          and(
+            eq(governanceWorkflow.id, workflowId),
+            eq(governanceWorkflow.saveId, saveId),
+            eq(governanceWorkflow.userId, userId),
+          ),
+        )
+        .for("update")
+        .limit(1);
+      if (!wf) throw new WorkflowNotFoundError("工作流草稿不存在");
+
+      if (wf.status === "voided") {
+        throw new ExecutionRevokedError();
+      }
+
+      const storedVal = outcome.value as any;
+      if (storedVal && typeof storedVal === "object" && "ok" in storedVal) {
+        return {
+          ...storedVal,
+          replayed: true,
+          workflow: wf,
+        };
+      }
+      return {
+        ok: true as const,
+        replayed: true,
+        workflow: wf,
+        execution: storedVal,
+      };
+    }
+
+    return outcome.value;
+  });
+}
