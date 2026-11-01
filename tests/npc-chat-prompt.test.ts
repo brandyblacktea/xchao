@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { buildNpcChatPrompt, npcChatSystem, npcChatUser, scaleLines } from "@/prompts/npc-chat";
+import {
+  buildNpcChatPrompt,
+  npcChatSystem,
+  npcChatUser,
+  scaleLines,
+  type NpcChatContext,
+} from "@/prompts/npc-chat";
 
 /**
  * `npc_chat` 提示词组装（P2-1）。
@@ -178,5 +184,108 @@ describe("自定义尺度按玩家描述执行（产品方 2026-10-31 选 B）",
       expect(text).toContain("不涉及未成年人");
       expect(text).toContain("不影射现实政治人物");
     }
+  });
+});
+
+/**
+ * 情景主动性（SPEC §3.10.1）：只在提示词层鼓励合适时自然提建议/追问/关切/不同看法，
+ * 不强制每句提问、不越权、不改变动作/心声/篇幅/尺度等既有不变量。
+ */
+describe("单聊情景主动性（SPEC §3.10.1）", () => {
+  it("system 写入主动接话段：可提建议/追问/不同看法，但不强制每句提问", () => {
+    const system = npcChatSystem(base);
+    expect(system).toContain("主动接话（SPEC §3.10.1）");
+    expect(system).toContain("有依据的建议、追问、关切或不同看法");
+    expect(system).toContain("不要每句都提问");
+    expect(system).toContain("不要使用固定句式");
+    expect(system).toContain("不要为了显得主动而凭空制造紧迫事件或新事实");
+    expect(system).toContain("普通闲聊、信息不足或玩家明确不接话时，正常回应即可");
+    expect(system).not.toContain("每句都要提问");
+    expect(system).not.toContain("必须提问");
+  });
+
+  it("主动段保留边界：不替皇上表态/决定、不声称已执行、不改数值或回合", () => {
+    const system = npcChatSystem(base);
+    expect(system).toContain("不替皇上表态、决定或发号施令");
+    expect(system).toContain("不声称已经执行");
+    expect(system).toContain("不改变任何数值或回合");
+    expect(system).toContain("不得编造未记载的人物、职责、数字或日期");
+    expect(system).toContain("建议只是意见");
+    // 既有铁律与动作/心声格式不因新增主动段而改变。
+    expect(system).toContain("不得替皇上决定");
+    expect(system).toContain("动作写在全角圆括号里");
+    expect(system).toContain("心理活动写在〔〕里");
+    expect(system).toContain("每条回复最多各一处");
+  });
+
+  it("最终指令允许合适时自然接话，但不必每句提问", () => {
+    const user = npcChatUser(base);
+    expect(user).toContain("在合适时自然接话");
+    expect(user).toContain("可追问、提建议或表达不同看法");
+    expect(user).toContain("不必每句提问");
+  });
+
+  it("不同身份用各自的职责与职权；主动段不改变可见范围", () => {
+    const military: NpcChatContext = {
+      ...base,
+      persona: { name: "秦惊鸿", persona: "兵部主事，果决。", voice: "简短", selfRef: "臣", examples: [] },
+      posts: [{ post: "兵部", org: "朝廷", fen: "戎政", duty: "掌兵籍" }],
+      powers: [{
+        actions: ["调兵"],
+        source: "position" as const,
+        unitScope: ["京营"],
+        objectScope: ["北虏"],
+        ledger: null,
+        limitAmount: null,
+        limitUnit: null,
+        basis: "兵部常设",
+      }],
+    };
+    const civilPrompt = buildNpcChatPrompt(base);
+    const militaryPrompt = buildNpcChatPrompt(military);
+    expect(civilPrompt.user).toContain("户部");
+    expect(civilPrompt.user).toContain("拨款／查账");
+    expect(militaryPrompt.user).toContain("兵部");
+    expect(militaryPrompt.user).toContain("调兵");
+    expect(militaryPrompt.system).toContain("主动接话（SPEC §3.10.1）");
+    // 各自只带自己的职权，不把另一个人的上下文混进来。
+    expect(militaryPrompt.user).not.toContain("账本 太仓");
+    expect(civilPrompt.user).not.toContain("调兵（来源");
+  });
+
+  it("普通闲聊：不强制追问、不制造紧迫事件，仍保留角色与上下文", () => {
+    const casual = buildNpcChatPrompt({
+      ...base,
+      history: [{ role: "player", body: "今日天气不错。", speaker: "皇上" }],
+    });
+    expect(casual.user).toContain("今日天气不错。");
+    expect(casual.system).toContain("普通闲聊、信息不足或玩家明确不接话时，正常回应即可");
+    expect(casual.system).not.toContain("每次回答都必须提问");
+  });
+
+  it("信息不足时仍以现有职权/人设为限，不因主动而虚构", () => {
+    const sparse = buildNpcChatPrompt({
+      ...base,
+      posts: [],
+      powers: [],
+      history: [{ role: "player", body: "你怎么看？", speaker: "皇上" }],
+    });
+    expect(sparse.user).toContain("当前没有在任岗位");
+    expect(sparse.user).toContain("没有给出已确认可用的授权");
+    expect(sparse.system).toContain("建议只是意见");
+    expect(sparse.system).toContain("不声称已经执行");
+  });
+
+  it("玩家明确拒绝追问时，提示词保留玩家原话与尊重节奏的要求", () => {
+    const refused = buildNpcChatPrompt({
+      ...base,
+      history: [
+        { role: "character", body: "臣有一事想请示。", speaker: "顾惜珠" },
+        { role: "player", body: "不必再问了，先说说账目。", speaker: "皇上" },
+      ],
+    });
+    expect(refused.user).toContain("不必再问了");
+    expect(refused.system).toContain("尊重玩家的节奏与选择");
+    expect(refused.system).toContain("不要每句都提问");
   });
 });

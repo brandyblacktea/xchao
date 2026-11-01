@@ -132,3 +132,59 @@ describe("会议尺度：含蓄封顶", () => {
     expect(reverent.system).toContain("动作与心理活动遵守同一尺度");
   });
 });
+
+/**
+ * 会议情景主动性（SPEC §3.10.1）：鼓励合适时提出有依据的看法/追问/建议，
+ * 但只使用会议可见信息、不替任何人拍板、不强制每轮追问。
+ */
+describe("会议情景主动性（SPEC §3.10.1）", () => {
+  it("system 写入主动发言段，并保持会议可见信息边界", () => {
+    const prompt = buildMeetingSpeechPrompt(speech);
+    expect(prompt.system).toContain("主动发言（SPEC §3.10.1）");
+    expect(prompt.system).toContain("有依据的建议、追问、关切或不同看法");
+    expect(prompt.system).toContain("只使用会议可见信息");
+    expect(prompt.system).toContain("不引入私聊、他人心声或未公开信息");
+    expect(prompt.system).toContain("不替皇上或其他参会者拍板或发号施令");
+    expect(prompt.system).toContain("不声称已经执行");
+    expect(prompt.system).toContain("不改变数值或回合");
+    expect(prompt.system).toContain("不得编造未记载的人物、职责、数字或日期");
+    // 原有会议规则仍在，且没有新增固定追问句式。
+    expect(prompt.system).toContain("只就会议主题与议题发言，不把私聊、私密记忆或场外消息带进来");
+    expect(prompt.system).not.toContain("每轮都必须追问");
+  });
+
+  it("最终指令允许合适时提出看法，但不必每轮追问", () => {
+    const user = buildMeetingSpeechPrompt(speech).user;
+    expect(user).toContain("在合适时对议题自然提出看法、追问或建议");
+    expect(user).toContain("不必每轮追问");
+  });
+
+  it("会议分歧情景：已有不同意见在可见发言里，提示词照实带入且不越权", () => {
+    const divergent = buildMeetingSpeechPrompt({
+      ...speech,
+      history: [
+        { messageId: "m1", roundNo: 1, speaker: "秦惊鸿", body: "臣以为应先调兵。" },
+        { messageId: "m2", roundNo: 1, speaker: "沈清漪", body: "臣以为不可，先核账。" },
+      ],
+    });
+    expect(divergent.user).toContain("秦惊鸿：臣以为应先调兵。");
+    expect(divergent.user).toContain("沈清漪：臣以为不可，先核账。");
+    expect(divergent.system).toContain("建议只是意见");
+    expect(divergent.system).toContain("不替皇上或其他参会者拍板或发号施令");
+    expect(divergent.system).not.toContain("导演提示");
+  });
+
+  it("信息不足/低职权时仍只表达意见，不因主动而虚构事实", () => {
+    const sparse = buildMeetingSpeechPrompt({
+      ...speech,
+      posts: [],
+      powers: [],
+      history: [],
+    });
+    expect(sparse.user).toContain("当前没有在任岗位");
+    expect(sparse.user).toContain("没有给出已确认可用的授权");
+    expect(sparse.system).toContain("建议只是意见");
+    expect(sparse.system).toContain("不声称已经执行");
+    expect(sparse.system).toContain("不要凭空制造新的紧迫事实");
+  });
+});

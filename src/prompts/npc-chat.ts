@@ -22,6 +22,7 @@ import type { ChatLength } from "@/lib/chat/settings";
 
 import { directorNoteBlock } from "./director";
 import { SCALE_DIRECTIVES, SCALE_HARD_LINES, scaleLines } from "./content-scale";
+import { DIRECT_INITIATIVE_LINES } from "./initiative";
 
 /** 兼容既有 import：尺度常量与函数从 content-scale 统一导出。 */
 export { SCALE_DIRECTIVES, SCALE_HARD_LINES, scaleLines };
@@ -154,6 +155,7 @@ export function npcChatSystem(ctx: NpcChatContext): string {
       + "每条回复最多各一处，每处不超过约 30 字。",
     "7. 动作与心理活动都只写本角色自己：不替皇上做动作、不揣写皇上的心思；动作不得宣称已办成任何事；"
       + "心理活动不得出现上文没有的新数字、日期、钱粮、兵力，也不得编造未记载的事实。内容是角色主观，可能与事实不符。",
+    ...DIRECT_INITIATIVE_LINES,
     ...scaleLines(p.scale, p.scaleNote),
     LENGTH_DIRECTIVES[ctx.length ?? "适中"],
     ...(ctx.directorNote?.trim() ? [directorNoteBlock(ctx.directorNote)] : []),
@@ -207,7 +209,8 @@ export function npcChatUser(ctx: NpcChatContext): string {
   const length = ctx.length ?? "适中";
   lines.push(
     `【此刻】皇上正与${p.name}说话。请直接以${p.name}的口吻作答，篇幅按「${length}」档的要求；`
-    + "按铁律与内容尺度的格式输出台词（可带最多一处动作与一处心理活动），不要输出其它内容。",
+    + "按铁律与内容尺度的格式输出台词（可带最多一处动作与一处心理活动）；"
+    + "在合适时自然接话（可追问、提建议或表达不同看法），但不必每句提问，也不要输出其它内容。",
   );
   return lines.join("\n");
 }

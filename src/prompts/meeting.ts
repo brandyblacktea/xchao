@@ -10,6 +10,7 @@ import {
   type NpcChatPost,
   type NpcChatPower,
 } from "./npc-chat";
+import { MEETING_INITIATIVE_LINES } from "./initiative";
 
 /** 会议发言按比单聊低一档（SPEC §4.9「对话设置」）：一轮有多人发言。 */
 export function meetingLength(length: ChatLength): ChatLength {
@@ -125,6 +126,7 @@ export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
     "7. 动作与心理活动都只写本角色自己：不替皇上或其他参会者做动作、不揣写别人的心思；"
       + "动作不得宣称已办成任何事；心理活动可以有偏见、可以误判，但不得出现上下文没有的新数字、日期、钱粮、兵力，"
       + "也不得编造未记载的事实；内容雅正。",
+    ...MEETING_INITIATIVE_LINES,
     ...scaleLines(meetingScale(p.scale), null),
     LENGTH_DIRECTIVES[meetingLength(ctx.length ?? "适中")],
     "输出格式：台词（动作）〔心理活动〕；动作与心理活动都可省略，省略时只写台词。"
@@ -158,7 +160,8 @@ export function meetingSpeechUser(ctx: MeetingSpeechContext): string {
   const effectiveLength = meetingLength(ctx.length ?? "适中");
   lines.push(
     `【此刻】轮到你在第 ${ctx.roundNo} 轮发言。请直接以${p.name}的口吻作这一次发言，篇幅按「${effectiveLength}」档的要求；`
-    + "按会议规则与内容尺度的格式输出台词（可带最多一处动作与一处心理活动），不要输出其它内容。",
+    + "按会议规则与内容尺度的格式输出台词（可带最多一处动作与一处心理活动）；"
+    + "在合适时对议题自然提出看法、追问或建议，但不必每轮追问，也不要输出其它内容。",
   );
   return lines.join("\n");
 }
