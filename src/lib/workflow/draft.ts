@@ -441,8 +441,8 @@ export async function updateWorkflowDraft(
   if (!row) {
     throw new WorkflowNotFoundError();
   }
-  if (row.status === "approved" || row.status === "rejected" || row.status === "withdrawn") {
-    throw new InvalidStateError("当前工作流状态不允许修改草稿");
+  if (row.status !== "draft" && row.status !== "awaiting_review") {
+    throw new InvalidStateError(`当前工作流状态（${row.status}）不允许修改草稿`);
   }
   if (row.revision !== input.expectedRevision) {
     throw new RevisionConflictError();
@@ -466,11 +466,26 @@ export async function updateWorkflowDraft(
         eq(governanceWorkflow.saveId, input.saveId),
         eq(governanceWorkflow.userId, input.userId),
         eq(governanceWorkflow.revision, input.expectedRevision),
+        sql`${governanceWorkflow.status} in ('draft', 'awaiting_review')`,
       ),
     )
     .returning();
 
   if (!updated) {
+    const [current] = await tx
+      .select({ status: governanceWorkflow.status, revision: governanceWorkflow.revision })
+      .from(governanceWorkflow)
+      .where(
+        and(
+          eq(governanceWorkflow.id, input.workflowId),
+          eq(governanceWorkflow.saveId, input.saveId),
+          eq(governanceWorkflow.userId, input.userId),
+        ),
+      );
+    if (!current) throw new WorkflowNotFoundError();
+    if (current.status !== "draft" && current.status !== "awaiting_review") {
+      throw new InvalidStateError(`当前工作流状态（${current.status}）不允许修改草稿`);
+    }
     throw new RevisionConflictError();
   }
   return updated;
@@ -564,6 +579,20 @@ export async function reviewWorkflowDraft(
     .returning();
 
   if (!updated) {
+    const [current] = await tx
+      .select({ status: governanceWorkflow.status, revision: governanceWorkflow.revision })
+      .from(governanceWorkflow)
+      .where(
+        and(
+          eq(governanceWorkflow.id, input.workflowId),
+          eq(governanceWorkflow.saveId, input.saveId),
+          eq(governanceWorkflow.userId, input.userId),
+        ),
+      );
+    if (!current) throw new WorkflowNotFoundError();
+    if (current.status !== "awaiting_review") {
+      throw new InvalidStateError(`当前工作流状态（${current.status}）不允许御览或驳回`);
+    }
     throw new RevisionConflictError();
   }
   return updated;
@@ -621,11 +650,26 @@ export async function withdrawWorkflowDraft(
         eq(governanceWorkflow.saveId, input.saveId),
         eq(governanceWorkflow.userId, input.userId),
         eq(governanceWorkflow.revision, input.expectedRevision),
+        sql`${governanceWorkflow.status} in ('draft', 'awaiting_review')`,
       ),
     )
     .returning();
 
   if (!updated) {
+    const [current] = await tx
+      .select({ status: governanceWorkflow.status, revision: governanceWorkflow.revision })
+      .from(governanceWorkflow)
+      .where(
+        and(
+          eq(governanceWorkflow.id, input.workflowId),
+          eq(governanceWorkflow.saveId, input.saveId),
+          eq(governanceWorkflow.userId, input.userId),
+        ),
+      );
+    if (!current) throw new WorkflowNotFoundError();
+    if (current.status !== "draft" && current.status !== "awaiting_review") {
+      throw new InvalidStateError(`当前工作流状态（${current.status}）不允许撤回`);
+    }
     throw new RevisionConflictError();
   }
   return updated;

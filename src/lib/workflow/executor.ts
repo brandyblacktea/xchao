@@ -30,7 +30,9 @@ import {
   type UndoPreflightContext,
 } from "@/engine-client/run";
 import { loadFiles, type Tx } from "@/engine-client/dir";
+import { validateEdictArgv } from "@/engine-client/argv-whitelist";
 import { payloadFingerprint } from "@/lib/api";
+import { PlayerFacingError } from "@/lib/api-error";
 import { ledgerKey } from "@/lib/org/changes/undo-ledger";
 import type { ChangeOp } from "@/lib/org/changes/classify";
 import {
@@ -38,6 +40,7 @@ import {
   RevisionConflictError,
   WorkflowError,
   WorkflowNotFoundError,
+  WorkflowValidationError,
 } from "@/lib/workflow/draft";
 
 // ── 错误类定义 ────────────────────────────────────────────────────────
@@ -139,12 +142,32 @@ export async function invalidateExecutedWorkflowsTx(
 
 // ── 执行服务 ─────────────────────────────────────────────────────────
 
+function extractAndValidateEdictArgv(actionPayload: unknown): string[] {
+  if (!actionPayload || typeof actionPayload !== "object") {
+    throw new PlayerFacingError("缺少可执行的命令");
+  }
+  const payload = actionPayload as Record<string, unknown>;
+  const rawArgv = payload.argv;
+  if (!Array.isArray(rawArgv) || rawArgv.length === 0) {
+    throw new PlayerFacingError("缺少可执行的命令");
+  }
+  for (const item of rawArgv) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new PlayerFacingError("命令参数必须为非空字符串");
+    }
+  }
+  const argv = rawArgv.map((s) => String(s).trim());
+  validateEdictArgv(argv);
+  return argv;
+}
+
 export interface ExecuteApprovedWorkflowInput {
   userId: string;
   userRole?: "admin" | "player";
   saveId: string;
   workflowId: string;
   expectedRevision?: number;
+  actor?: string;
 }
 
 export type ExecuteApprovedWorkflowResult =
@@ -209,6 +232,7 @@ export async function executeApprovedWorkflow(
     (Array.isArray(actionPayload.ops) && actionPayload.ops.length > 0),
   );
   const kind: "edict" | "apply" = isOrg ? "apply" : "edict";
+
   const domain: IdempotencyDomain = kind === "edict" ? "edicts" : "apply";
   const rawKey = `wf:${workflowId}:r${revision}`;
   const scopedKey = scopedIdempotencyKey(domain, userId, saveId, rawKey);
@@ -257,6 +281,22 @@ export async function executeApprovedWorkflow(
         }
         if (wf.executedVersion != null) {
           throw new InvalidWorkflowStateError(`工作流（${wf.id}）已于版本 ${wf.executedVersion} 执行，不可重复执行`);
+        }
+
+        // R2: 锁内核对版本与类型绑定，防止并发草稿修改并重新批准绕过载荷检查
+        if (typeof input.expectedRevision === "number" && wf.revision !== input.expectedRevision) {
+          throw new RevisionConflictError(`工作流版本冲突（期望 ${input.expectedRevision}，实际 ${wf.revision}）`);
+        }
+        if (wf.revision !== revision) {
+          throw new RevisionConflictError(`工作流版本已变更（请求执行时为 r${revision}，当前锁内为 r${wf.revision}）`);
+        }
+        const lockedIsOrg = Boolean(
+          wf.intentType === "org_change" ||
+          (Array.isArray((wf.actionPayload as any)?.ops) && (wf.actionPayload as any).ops.length > 0),
+        );
+        const lockedKind: "edict" | "apply" = lockedIsOrg ? "apply" : "edict";
+        if (lockedKind !== kind) {
+          throw new RevisionConflictError(`工作流执行类型已变更（期望 ${kind}，实际 ${lockedKind}）`);
         }
 
         // fail-closed 退出助手：同事务退回 awaiting_review、清空三项批准快照、正常提交返回 409
@@ -334,13 +374,9 @@ export async function executeApprovedWorkflow(
         };
 
         if (kind === "edict") {
-          const payload = wf.actionPayload as Record<string, any>;
-          let argv: string[] = [];
-          if (Array.isArray(payload.argv)) {
-            argv = payload.argv.map(String);
-          } else {
-            argv = ["act"];
-          }
+          const payload = (wf.actionPayload ?? {}) as Record<string, any>;
+          // R1: 锁内严格校验 argv 类型与白名单，杜绝任何绕过
+          const argv = extractAndValidateEdictArgv(payload);
           const note = typeof payload.note === "string" ? payload.note : wf.oracleText;
           const edictResult = await submitEdict(userId, saveId, {
             argv,
@@ -350,8 +386,15 @@ export async function executeApprovedWorkflow(
           });
           execOut = edictResult;
         } else {
-          const payload = wf.actionPayload as Record<string, any>;
+          const payload = (wf.actionPayload ?? {}) as Record<string, any>;
           const ops = (payload.ops ?? []) as ChangeOp[];
+          // 组织执行的主办官员（经手官员）：使用 payload.actor / input.actor，不得传入 approvedBy（如 emperor/admin）
+          const officialActor =
+            typeof payload.actor === "string" && payload.actor.trim().length > 0
+              ? payload.actor.trim()
+              : typeof input.actor === "string" && input.actor.trim().length > 0
+                ? input.actor.trim()
+                : null;
           const applyResult = await applyOrganizationTx(tx, {
             userId,
             userRole,
@@ -359,7 +402,7 @@ export async function executeApprovedWorkflow(
             ops,
             expectedSaveVersion: null,
             expectedOrgRevision: wf.approvedOrgRevision,
-            actor: wf.approvedBy,
+            actor: officialActor,
             rawIdempotencyKey: scopedKey,
           });
           execOut = applyResult;
@@ -425,6 +468,15 @@ export async function executeApprovedWorkflow(
 
       if (wf.status === "voided") {
         throw new ExecutionRevokedError();
+      }
+      if (wf.executedVersion == null) {
+        throw new InvalidWorkflowStateError("工作流尚未成功执行");
+      }
+      if (typeof input.expectedRevision === "number" && wf.revision !== input.expectedRevision) {
+        throw new RevisionConflictError(`工作流版本冲突（期望 ${input.expectedRevision}，实际 ${wf.revision}）`);
+      }
+      if (wf.revision !== revision) {
+        throw new RevisionConflictError(`工作流版本已变更（请求执行时为 r${revision}，当前为 r${wf.revision}）`);
       }
 
       const storedVal = outcome.value as any;

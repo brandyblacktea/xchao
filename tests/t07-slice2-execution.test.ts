@@ -28,7 +28,8 @@ vi.mock("@/ai/runTask", () => ({
   routeAvailability: state.routeAvailability,
   TASK_KEYS: ["story_interpret", "parse", "report", "open_parse", "npc_chat"] as const,
 }));
-vi.mock("@/engine-client/client", () => ({
+vi.mock("@/engine-client/client", async (original) => ({
+  ...(await original<typeof import("@/engine-client/client")>()),
   callEngine: state.callEngine,
 }));
 
@@ -48,9 +49,11 @@ import {
   saveFile,
   worldState,
 } from "@/db/schema";
-import { writeDir } from "@/engine-client/dir";
+import { loadFiles, writeDir } from "@/engine-client/dir";
 import { payloadFingerprint } from "@/lib/api";
+import { updateWorkflowDraft } from "@/lib/workflow/draft";
 import { ledgerKey } from "@/lib/org/changes/undo-ledger";
+import { seedOrgExt } from "@/lib/org/seed";
 
 const clients: PGlite[] = [];
 afterEach(async () => {
@@ -211,6 +214,7 @@ describe("T07 第二切片 · 已批准治理工作流的执行与撤销", () =>
     state.fetchEngineMeta.mockResolvedValue({
       rosterFacs: { 沈清漪: "司宝" },
       rosterDefaults: {},
+      cfgSpec: [{ name: "dedup_turns", type: "int", default: 3, min: 0, max: 100 }],
     });
   });
 
@@ -254,7 +258,7 @@ describe("T07 第二切片 · 已批准治理工作流的执行与撤销", () =>
         title: "赏赐边军银两",
         detectedIntentType: "oral_edict",
         actionPayload: {
-          argv: ["act", "赏赐", "边军", "银两", "1000"],
+          argv: ["act", "--type", "赏赐", "--target", "边军", "--amount", "1000"],
           note: "赏赐边军银两",
         },
       }),
@@ -464,7 +468,7 @@ describe("T07 第二切片 · 已批准治理工作流的执行与撤销", () =>
   });
 
   it("验收 4: persisted=false 判定——引擎非持久化回包让事务完整回滚，草稿保持 approved 允许重试", async () => {
-    const payload = { argv: ["act", "无效命令"] };
+    const payload = { argv: ["act", "--type", "拨款", "--target", "太仆寺", "--amount", "999999"] };
     const [wf] = await db
       .insert(governanceWorkflow)
       .values({
@@ -514,7 +518,7 @@ describe("T07 第二切片 · 已批准治理工作流的执行与撤销", () =>
 
   it("验收 5: 来源已知撤销——自动作废受影响工作流（voided），且撤销后同键回放拒绝（409 EXECUTION_REVOKED）", async () => {
     // 1. 创建并执行工作流
-    const payload = { argv: ["act", "推进"] };
+    const payload = { argv: ["act", "--type", "拨款", "--target", "太仆寺", "--amount", "100"] };
     const [wf] = await db
       .insert(governanceWorkflow)
       .values({
@@ -695,5 +699,472 @@ describe("T07 第二切片 · 已批准治理工作流的执行与撤销", () =>
       idParams(fix.saveA, wDraft!.id),
     );
     expect(rCrossUser.status).toBe(404);
+  });
+
+  it("R1 校验（阻断）: 非法下旨命令与受保护旗标拦截（负例）且断言零写", async () => {
+    // 准备基础存档与初始版本
+    const [initialSave] = await db.select().from(save).where(eq(save.id, fix.saveA));
+    const initialVersion = initialSave!.version;
+    const initialFiles = await db.select().from(saveFile).where(eq(saveFile.saveId, fix.saveA));
+
+    const illegalCases = [
+      {
+        desc: "非法子命令 undo 搭配 --force 试图绕过专用撤销预检",
+        argv: ["undo", "--force"],
+        expectedMsg: '子命令 "undo" 不在允许的下旨白名单中',
+      },
+      {
+        desc: "受保护旗标 --force",
+        argv: ["act", "--type", "拨款", "--force"],
+        expectedMsg: "下旨接口严禁传入 --force 旗标",
+      },
+      {
+        desc: "受保护旗标 --world",
+        argv: ["act", "--type", "拨款", "--world=/etc/passwd"],
+        expectedMsg: "--world 由服务端指定，调用方不要传",
+      },
+      {
+        desc: "act 非法类型",
+        argv: ["act", "--type", "非法类型"],
+        expectedMsg: "不在合法类型列表中",
+      },
+      {
+        desc: "act 未知参数旗标",
+        argv: ["act", "--type", "拨款", "--unknown-flag", "1"],
+        expectedMsg: '旗标 "--unknown-flag" 不在 act 允许的参数白名单中',
+      },
+      {
+        desc: "缺少命令参数（空数组）",
+        argv: [],
+        expectedMsg: "缺少可执行的命令",
+      },
+      {
+        desc: "含非字符串元素",
+        argv: [123 as any],
+        expectedMsg: "命令参数必须为非空字符串",
+      },
+    ];
+
+    for (let i = 0; i < illegalCases.length; i++) {
+      const c = illegalCases[i]!;
+      const payload = { argv: c.argv, note: c.desc };
+      const [wf] = await db
+        .insert(governanceWorkflow)
+        .values({
+          saveId: fix.saveA,
+          userId: fix.userA,
+          sourceType: "chat",
+          title: `非法测试 ${i}: ${c.desc}`,
+          oracleText: `口谕 ${i}`,
+          actionPayload: payload,
+          status: "approved",
+          revision: 1,
+          approvedPayloadFp: payloadFingerprint({
+            oracleText: `口谕 ${i}`,
+            actionPayload: payload,
+          }),
+          approvedOrgRevision: 0,
+          approvedBy: "emperor",
+        })
+        .returning();
+
+      const res = await postExecute(
+        jsonRequest(
+          `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/execute`,
+          { expectedRevision: 1 },
+          `r1-neg-${i}`,
+        ),
+        idParams(fix.saveA, wf!.id),
+      );
+
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as any;
+      expect(body.code).toBe(2);
+      expect(body.error).toContain(c.expectedMsg);
+
+      // 断言零写：save.version 不变、save_file 不变、wf.executedVersion 依然为空、status 依然为 approved
+      const [saveNow] = await db.select().from(save).where(eq(save.id, fix.saveA));
+      expect(saveNow!.version).toBe(initialVersion);
+
+      const filesNow = await db.select().from(saveFile).where(eq(saveFile.saveId, fix.saveA));
+      expect(filesNow.length).toBe(initialFiles.length);
+
+      const [wfNow] = await db.select().from(governanceWorkflow).where(eq(governanceWorkflow.id, wf!.id));
+      expect(wfNow!.executedVersion).toBeNull();
+      expect(wfNow!.status).toBe("approved");
+    }
+  });
+
+  it("R1 校验（正例）: 合法 act 与 roster 命令正常执行", async () => {
+    // 正例 1: 合法 act 拨款
+    const payloadAct = {
+      argv: ["act", "--type", "拨款", "--target", "户部", "--amount", "1000"],
+      note: "拔款给户部",
+    };
+    const [wfAct] = await db
+      .insert(governanceWorkflow)
+      .values({
+        saveId: fix.saveA,
+        userId: fix.userA,
+        sourceType: "chat",
+        title: "拨款户部",
+        oracleText: "拨给户部一千两",
+        actionPayload: payloadAct,
+        status: "approved",
+        revision: 1,
+        approvedPayloadFp: payloadFingerprint({
+          oracleText: "拨给户部一千两",
+          actionPayload: payloadAct,
+        }),
+        approvedOrgRevision: 0,
+        approvedBy: "emperor",
+      })
+      .returning();
+
+    state.callEngine.mockResolvedValueOnce({
+      code: 0,
+      stdout: "【旨意结算】拨款户部成功\n",
+      stderr: "",
+      ms: 20,
+      files: mockFiles({
+        "world.json": { turn: 2, date: "1522-01-11", roster: [] },
+        "log.md": "# 嘉靖元年春\n- 拨款户部\n",
+        "backups/world-20261101000000000000-t0001.json": { turn: 1 },
+      }),
+    });
+
+    const resAct = await postExecute(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wfAct!.id}/execute`,
+        { expectedRevision: 1 },
+        "legal-act-key",
+      ),
+      idParams(fix.saveA, wfAct!.id),
+    );
+    expect(resAct.status).toBe(200);
+    const bodyAct = (await resAct.json()) as any;
+    expect(bodyAct.data.ok).toBe(true);
+    expect(bodyAct.data.workflow.executedVersion).toBe(2);
+
+    // 正例 2: 合法 roster replace
+    const payloadRoster = {
+      argv: ["roster", "replace", "严嵩", "徐阶", "--by", "吏部"],
+      note: "替换官员",
+    };
+    const [wfRoster] = await db
+      .insert(governanceWorkflow)
+      .values({
+        saveId: fix.saveA,
+        userId: fix.userA,
+        sourceType: "chat",
+        title: "吏部换人",
+        oracleText: "以徐阶易严嵩",
+        actionPayload: payloadRoster,
+        status: "approved",
+        revision: 1,
+        approvedPayloadFp: payloadFingerprint({
+          oracleText: "以徐阶易严嵩",
+          actionPayload: payloadRoster,
+        }),
+        approvedOrgRevision: 0,
+        approvedBy: "emperor",
+      })
+      .returning();
+
+    state.callEngine.mockResolvedValueOnce({
+      code: 0,
+      stdout: "【旨意结算】以徐阶易严嵩成功\n",
+      stderr: "",
+      ms: 20,
+      files: mockFiles({
+        "world.json": { turn: 3, date: "1522-01-21", roster: [] },
+        "log.md": "# 嘉靖元年春\n- 以徐阶易严嵩\n",
+        "backups/world-20261101000000000001-t0002.json": { turn: 2 },
+      }),
+    });
+
+    const resRoster = await postExecute(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wfRoster!.id}/execute`,
+        { expectedRevision: 1 },
+        "legal-roster-key",
+      ),
+      idParams(fix.saveA, wfRoster!.id),
+    );
+    expect(resRoster.status).toBe(200);
+    const bodyRoster = (await resRoster.json()) as any;
+    expect(bodyRoster.data.ok).toBe(true);
+    expect(bodyRoster.data.workflow.executedVersion).toBe(3);
+  });
+
+  it("R2 阻断: 锁内核对版本与类型绑定，拦截 execute 等待锁时草稿修改或异类型切换", async () => {
+    // 场景 A: 执行等待 save 锁时，草稿被修改并重新批准（版本号变更 r1 -> r3）
+    const initialPayload = {
+      argv: ["act", "--type", "拨款", "--target", "户部", "--amount", "100"],
+    };
+    const [wf] = await db
+      .insert(governanceWorkflow)
+      .values({
+        saveId: fix.saveA,
+        userId: fix.userA,
+        sourceType: "chat",
+        title: "初始方案",
+        oracleText: "初版口谕",
+        actionPayload: initialPayload,
+        status: "approved",
+        revision: 1,
+        approvedPayloadFp: payloadFingerprint({
+          oracleText: "初版口谕",
+          actionPayload: initialPayload,
+        }),
+        approvedOrgRevision: 0,
+        approvedBy: "emperor",
+      })
+      .returning();
+
+    // 模拟并发更新：草稿修改为 r2，重新批准为 r3，载荷改变
+    const newPayload = {
+      argv: ["act", "--type", "拨款", "--target", "兵部", "--amount", "5000"],
+    };
+    await db
+      .update(governanceWorkflow)
+      .set({
+        title: "修改后方案",
+        oracleText: "修改后口谕",
+        actionPayload: newPayload,
+        revision: 3,
+        approvedPayloadFp: payloadFingerprint({
+          oracleText: "修改后口谕",
+          actionPayload: newPayload,
+        }),
+      })
+      .where(eq(governanceWorkflow.id, wf!.id));
+
+    // 旧请求按 expectedRevision: 1 提交执行
+    const resConflict = await postExecute(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/execute`,
+        { expectedRevision: 1 },
+        "r2-exec-key-1",
+      ),
+      idParams(fix.saveA, wf!.id),
+    );
+    expect(resConflict.status).toBe(409);
+    const bodyConflict = (await resConflict.json()) as any;
+    expect(bodyConflict.error).toContain("版本冲突");
+
+    // 场景 B: 异类型切换（从 edict 切换为 org_change）
+    // 假设某请求锁外读取了 edict 类型（revision=3），但并发修改将类型改为 org_change 并提升到 revision 4
+    await db
+      .update(governanceWorkflow)
+      .set({
+        intentType: "org_change",
+        actionPayload: { ops: [{ op: "enable-org-ext" }] },
+        revision: 4,
+        approvedPayloadFp: payloadFingerprint({
+          oracleText: "修改后口谕",
+          actionPayload: { ops: [{ op: "enable-org-ext" }] },
+        }),
+      })
+      .where(eq(governanceWorkflow.id, wf!.id));
+
+    // 旧请求如果以 expectedRevision: 3（即锁外读到的 edict 版本）发起执行，必须在锁内核对版本和类型时拒绝
+    const resTypeSwitch = await postExecute(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/execute`,
+        { expectedRevision: 3 },
+        "r2-exec-key-2",
+      ),
+      idParams(fix.saveA, wf!.id),
+    );
+    expect(resTypeSwitch.status).toBe(409);
+    const bodyTypeSwitch = (await resTypeSwitch.json()) as any;
+    expect(bodyTypeSwitch.error).toContain("版本冲突");
+
+    // 断言数据库未执行
+    const [wfAfter] = await db.select().from(governanceWorkflow).where(eq(governanceWorkflow.id, wf!.id));
+    expect(wfAfter!.executedVersion).toBeNull();
+  });
+
+  it("R3 阻断: voided 状态严禁 PATCH 变回 awaiting_review，原子 CAS 防范并发作废并保留 executedVersion", async () => {
+    // 1. 创建并执行一个工作流，然后模拟撤销将其置为 voided
+    const [wf] = await db
+      .insert(governanceWorkflow)
+      .values({
+        saveId: fix.saveA,
+        userId: fix.userA,
+        sourceType: "chat",
+        title: "已执行事项",
+        oracleText: "已执行台词",
+        actionPayload: { argv: ["act", "--type", "拨款", "--target", "工部", "--amount", "200"] },
+        status: "voided",
+        revision: 3,
+        executedVersion: 2,
+        executedLedgerKey: ledgerKey(fix.saveA, 2),
+      })
+      .returning();
+
+    // 2. 尝试直接 PATCH voided 工作流
+    const resPatchVoided = await patchDraft(
+      patchRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/draft`,
+        {
+          expectedRevision: 3,
+          title: "试图复活作废工作流",
+          oracleText: "新口谕",
+        },
+        "patch-voided-key",
+      ),
+      idParams(fix.saveA, wf!.id),
+    );
+    expect(resPatchVoided.status).toBe(409);
+    const bodyPatchVoided = (await resPatchVoided.json()) as any;
+    expect(bodyPatchVoided.code).toBe(409);
+    expect(bodyPatchVoided.error).toContain("当前工作流状态（voided）不允许修改草稿");
+
+    // 断言数据库记录未被篡改，executedVersion 严格保留
+    const [wfAfterVoided] = await db.select().from(governanceWorkflow).where(eq(governanceWorkflow.id, wf!.id));
+    expect(wfAfterVoided!.status).toBe("voided");
+    expect(wfAfterVoided!.executedVersion).toBe(2);
+    expect(wfAfterVoided!.revision).toBe(3);
+    expect(wfAfterVoided!.title).toBe("已执行事项");
+
+    // 3. 测试其他不可编辑状态（rejected / withdrawn / approved）
+    for (const disallowedStatus of ["rejected", "withdrawn", "approved"] as const) {
+      const [w] = await db
+        .insert(governanceWorkflow)
+        .values({
+          saveId: fix.saveA,
+          userId: fix.userA,
+          sourceType: "chat",
+          title: `状态 ${disallowedStatus} 事项`,
+          oracleText: "口谕",
+          status: disallowedStatus,
+          revision: 1,
+        })
+        .returning();
+
+      const res = await patchDraft(
+        patchRequest(
+          `http://local/api/saves/${fix.saveA}/workflow/${w!.id}/draft`,
+          { expectedRevision: 1, title: "试图修改" },
+          `patch-${disallowedStatus}-key`,
+        ),
+        idParams(fix.saveA, w!.id),
+      );
+      expect(res.status).toBe(409);
+      const b = (await res.json()) as any;
+      expect(b.error).toContain(`当前工作流状态（${disallowedStatus}）不允许修改草稿`);
+    }
+
+    // 4. 并发作废测试：在事务内 updateWorkflowDraft 执行时，若状态并发变为 voided，UPDATE WHERE 匹配 0 行并抛出 InvalidStateError
+    const [wRace] = await db
+      .insert(governanceWorkflow)
+      .values({
+        saveId: fix.saveA,
+        userId: fix.userA,
+        sourceType: "chat",
+        title: "竞态事项",
+        oracleText: "口谕",
+        status: "draft",
+        revision: 1,
+      })
+      .returning();
+
+    // 模拟并发撤销：在更新前瞬间将状态改为 voided
+    await db
+      .update(governanceWorkflow)
+      .set({ status: "voided", executedVersion: 5 })
+      .where(eq(governanceWorkflow.id, wRace!.id));
+
+    // updateWorkflowDraft 调用期望 revision 1，但状态已为 voided
+    await expect(
+      db.transaction(async (tx) =>
+        updateWorkflowDraft(tx, {
+          saveId: fix.saveA,
+          userId: fix.userA,
+          workflowId: wRace!.id,
+          expectedRevision: 1,
+          title: "并发修改",
+        }),
+      ),
+    ).rejects.toThrow("不允许修改草稿");
+  });
+
+  it("Actor 核查与回归: 组织变更执行经手官员使用 actor，严禁传入 approvedBy（如 emperor），保护朝廷花名册与起居注", async () => {
+    // 1. 初始化组织扩展 world.json（播种有效 org_ext，revision 为 0）
+    const roster = [
+      { name: "沈清漪", post: "尚宝司卿", fac: "司宝", org: "朝廷" },
+      { name: "温在衡", post: "兵部尚书", fac: "文官", org: "朝廷" },
+    ];
+    const { ext } = seedOrgExt(fix.saveA, roster);
+    const initialOrgWorld = {
+      turn: 1,
+      date: "1522-01-01",
+      seed: 42,
+      roster,
+      loy: {
+        沈清漪: [80, 80],
+        温在衡: [70, 70],
+      },
+      active: [],
+      org_ext: ext,
+    };
+    await writeDir(db as any, fix.saveA, {
+      "world.json": Buffer.from(JSON.stringify(initialOrgWorld), "utf8"),
+      "log.md": Buffer.from("# 嘉靖元年春\n", "utf8"),
+    });
+
+    // 2. 模拟受控组织变更操作（微调职权参数 dedup_turns）
+    const ops = [{ op: "set-authority" as const, field: "dedup_turns", value: 5 }];
+    const payload = { ops, note: "调整查重周期" };
+    const [wfOrg] = await db
+      .insert(governanceWorkflow)
+      .values({
+        saveId: fix.saveA,
+        userId: fix.userA,
+        sourceType: "chat",
+        title: "调整查重周期草稿",
+        oracleText: "允微调查重周期为五旬",
+        actionPayload: payload,
+        status: "approved",
+        revision: 1,
+        approvedPayloadFp: payloadFingerprint({
+          oracleText: "允微调查重周期为五旬",
+          actionPayload: payload,
+        }),
+        approvedOrgRevision: 0,
+        approvedBy: "emperor", // 批准人是皇帝
+      })
+      .returning();
+
+    // 3. 执行组织工作流
+    const res = await postExecute(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wfOrg!.id}/execute`,
+        { expectedRevision: 1 },
+        "org-actor-exec-key",
+      ),
+      idParams(fix.saveA, wfOrg!.id),
+    );
+    const body = (await res.json()) as any;
+    expect(res.status).toBe(200);
+    expect(body.data.ok).toBe(true);
+
+    // 4. 读出写回的 world.json 与 event_log，断言花名册未被 emperor 污染
+    const [wfAfter] = await db.select().from(governanceWorkflow).where(eq(governanceWorkflow.id, wfOrg!.id));
+    expect(wfAfter!.executedVersion).toBe(2);
+
+    const files = await loadFiles(db as any, fix.saveA, ["world.json"]);
+    expect(files["world.json"]).toBeDefined();
+    const updatedWorld = JSON.parse(files["world.json"]!.toString("utf8"));
+
+    // 关键断言：
+    // ① 花名册/忠诚度表中绝对不能出现 "emperor"
+    expect(updatedWorld.loy["emperor"]).toBeUndefined();
+    // ② 经手官员为朝廷经手大臣 "沈清漪"
+    expect(updatedWorld.loy["沈清漪"]).toBeDefined();
+    // ③ 起居注/回执中记录的经手官员为沈清漪，而非 emperor
+    expect(body.data.execution.logLine).toContain("据：沈清漪");
   });
 });

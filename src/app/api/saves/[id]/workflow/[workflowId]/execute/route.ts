@@ -1,8 +1,13 @@
 import { getSave } from "@/engine-client/saves";
 import { IdempotencyConflict, IdempotencyPending } from "@/engine-client/run";
 import { apiUser, fail, ok } from "@/lib/api";
-import { failFromError } from "@/lib/api-error";
-import { isUuid, RevisionConflictError, WorkflowNotFoundError } from "@/lib/workflow/draft";
+import { failFromError, PlayerFacingError } from "@/lib/api-error";
+import {
+  isUuid,
+  RevisionConflictError,
+  WorkflowNotFoundError,
+  WorkflowValidationError,
+} from "@/lib/workflow/draft";
 import {
   executeApprovedWorkflow,
   ExecutionNotPersisted,
@@ -33,7 +38,7 @@ export async function POST(
   const saveRow = await getSave(auth.user.id, id);
   if (!saveRow) return fail(1, "存档不存在", 404);
 
-  let body: { expectedRevision?: unknown } = {};
+  let body: { expectedRevision?: unknown; actor?: unknown } = {};
   try {
     body = (await request.json().catch(() => ({}))) as typeof body;
   } catch {
@@ -47,6 +52,10 @@ export async function POST(
     return fail(2, "expectedRevision 参数必须为整数", 400);
   }
 
+  if (body.actor !== undefined && (typeof body.actor !== "string" || !body.actor.trim())) {
+    return fail(2, "actor 参数必须为非空字符串", 400);
+  }
+
   try {
     const result = await executeApprovedWorkflow({
       userId: auth.user.id,
@@ -54,6 +63,7 @@ export async function POST(
       saveId: id,
       workflowId,
       expectedRevision: body.expectedRevision as number | undefined,
+      actor: typeof body.actor === "string" ? body.actor.trim() : undefined,
     });
 
     if (!result.ok) {
@@ -70,6 +80,8 @@ export async function POST(
     if (err instanceof InvalidWorkflowStateError) return fail(2, err.message, 409, { errorCode: err.errorCode });
     if (err instanceof ExecutionRevokedError) return fail(3, err.message, 409, { errorCode: err.errorCode });
     if (err instanceof ExecutionNotPersisted) return fail(4, err.message, 409, { errorCode: err.errorCode, engineCode: err.engineCode });
+    if (err instanceof PlayerFacingError) return fail(2, err.message, 400);
+    if (err instanceof WorkflowValidationError) return fail(2, err.message, 400);
     if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);
     if (err instanceof ReadOnlyVersionGateError) return makeReadOnlyVersionGateResponse(err);
