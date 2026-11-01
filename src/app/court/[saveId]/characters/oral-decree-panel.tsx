@@ -46,33 +46,69 @@ export function OralDecreePanel({
 }) {
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+  /** 开始编辑时的 revision：保存必须绑定它；之后列表刷新到新 revision 不能拿旧内容 + 新版本号提交。 */
+  const [editingRevision, setEditingRevision] = useState<number | null>(null);
   const [title, setTitle] = useState("");
   const [oracleText, setOracleText] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
 
   useEffect(() => {
     closeRef.current?.focus();
   }, []);
 
+  // 列表被重新加载（本窗口刷新/另一窗口更新）后，若版本已变化就显式提示冲突；输入保留不动。
+  useEffect(() => {
+    if (editingId === null || editingRevision === null) return;
+    const current = drafts.find((draft) => draft.id === editingId);
+    if (!current || current.revision !== editingRevision) setConflict(true);
+  }, [drafts, editingId, editingRevision]);
+
   function startEdit(draft: WorkflowDraft): void {
     setEditingId(draft.id);
+    setEditingRevision(draft.revision);
     setTitle(draft.title);
     setOracleText(draft.oracleText);
     setLocalError(null);
+    setConflict(false);
   }
 
-  async function saveEdit(draft: WorkflowDraft): Promise<void> {
+  function cancelEdit(): void {
+    setEditingId(null);
+    setEditingRevision(null);
+    setLocalError(null);
+    setConflict(false);
+  }
+
+  async function saveEdit(): Promise<void> {
+    if (editingId === null || editingRevision === null) return;
     const titleError = titleValidationError(title);
     const textError = oracleValidationError(oracleText);
     if (titleError || textError) {
       setLocalError(titleError ?? textError);
       return;
     }
-    const ok = await onUpdate(draft, title.trim(), oracleText.trim());
+    const current = drafts.find((draft) => draft.id === editingId);
+    // 版本变了：不提交、不静默覆盖；保留用户输入，提示冲突。
+    if (!current || current.revision !== editingRevision || !draftActions(current.status).canEdit) {
+      setConflict(true);
+      setLocalError("草稿已更新，请刷新；你的修改仍保留");
+      return;
+    }
+    const ok = await onUpdate(current, title.trim(), oracleText.trim());
     if (ok) {
       setEditingId(null);
+      setEditingRevision(null);
       setLocalError(null);
+      setConflict(false);
     }
+  }
+
+  function rebaseToLatest(current: WorkflowDraft): void {
+    if (!draftActions(current.status).canEdit) return;
+    setEditingRevision(current.revision);
+    setConflict(false);
+    setLocalError(null);
   }
 
   return (
@@ -85,10 +121,16 @@ export function OralDecreePanel({
     >
       <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--color-gold)]/30 px-4 py-3">
         <h2 className="text-base font-medium tracking-widest">口谕草稿</h2>
-        <button ref={closeRef} type="button" onClick={onClose}
+        <div className="flex items-center gap-2">
+          <button type="button" data-testid="oral-refresh" disabled={loading} onClick={onReload}
+            className="border border-[var(--color-gold)]/40 px-2 py-1 text-xs text-[var(--color-ink-soft)] disabled:opacity-40">
+            {loading ? "刷新中…" : "刷新"}
+          </button>
+          <button ref={closeRef} type="button" onClick={onClose}
           className="border border-[var(--color-gold)]/50 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
           关闭
-        </button>
+          </button>
+        </div>
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
@@ -175,13 +217,33 @@ export function OralDecreePanel({
                         <span className="text-[10px] text-[var(--color-ink-soft)]">{oracleText.length}/{WORKFLOW_ORACLE_TEXT_MAX}</span>
                       </label>
                       {localError && <p role="alert" className="text-xs text-[var(--color-cinnabar)]">{localError}</p>}
+
+                      {conflict && (
+                        <div data-testid="oral-edit-conflict"
+                          className="border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
+                          <p>草稿已更新，请刷新；你的修改仍保留。</p>
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            <button type="button" data-testid="oral-edit-reload" disabled={loading} onClick={onReload}
+                              className="border border-[var(--color-gold)]/50 px-2 py-0.5 disabled:opacity-40">
+                              刷新列表
+                            </button>
+                            <button type="button" data-testid="oral-edit-rebase"
+                              disabled={draft.revision === editingRevision || !draftActions(draft.status).canEdit}
+                              onClick={() => rebaseToLatest(draft)}
+                              className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5 disabled:opacity-40">
+                              以最新版本继续编辑（会覆盖对方修改）
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="flex flex-wrap gap-2">
-                        <button type="button" disabled={busy !== null}
-                          onClick={() => void saveEdit(draft)}
+                        <button type="button" data-testid="oral-edit-save" disabled={busy !== null}
+                          onClick={() => void saveEdit()}
                           className="border border-[var(--color-gold)]/60 px-3 py-1 text-sm disabled:opacity-40">
                           {busy === `update:${draft.id}` ? "送审中…" : "保存并送审"}
                         </button>
-                        <button type="button" disabled={busy !== null} onClick={() => setEditingId(null)}
+                        <button type="button" data-testid="oral-edit-cancel" disabled={busy !== null} onClick={cancelEdit}
                           className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-sm disabled:opacity-40">
                           取消
                         </button>
