@@ -36,6 +36,8 @@ vi.mock("@/engine-client/client", async (original) => ({
 import { POST as postOralDecree } from "@/app/api/saves/[id]/workflow/oral-decree/route";
 import { PATCH as patchDraft } from "@/app/api/saves/[id]/workflow/[workflowId]/draft/route";
 import { POST as postReview } from "@/app/api/saves/[id]/workflow/[workflowId]/review/route";
+import { POST as postPayload } from "@/app/api/saves/[id]/workflow/[workflowId]/payload/route";
+import { POST as postConfirm } from "@/app/api/saves/[id]/workflow/[workflowId]/payload/confirm/route";
 import { POST as postExecute } from "@/app/api/saves/[id]/workflow/[workflowId]/execute/route";
 import { POST as postUndo } from "@/app/api/saves/[id]/undo/route";
 import * as schema from "@/db/schema";
@@ -89,6 +91,45 @@ function patchRequest(url: string, body: unknown, key?: string): Request {
     },
     body: JSON.stringify(body),
   });
+}
+
+function plainPostRequest(url: string, body: unknown): Request {
+  return new Request(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** R10：预览 → 确认 拿 token（proposal 已落库时 body 传空）。 */
+async function previewAndConfirm(
+  fix: Fixture,
+  workflowId: string,
+  expectedRevision: number,
+): Promise<{ token: string; previewPayloadFp: string }> {
+  const rPreview = await postPayload(
+    plainPostRequest(
+      `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/payload`,
+      { expectedRevision },
+    ),
+    idParams(fix.saveA, workflowId),
+  );
+  expect(rPreview.status).toBe(200);
+  const bPreview = (await rPreview.json()) as any;
+
+  const rConfirm = await postConfirm(
+    plainPostRequest(
+      `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/payload/confirm`,
+      { expectedRevision, previewPayloadFp: bPreview.data.previewPayloadFp },
+    ),
+    idParams(fix.saveA, workflowId),
+  );
+  expect(rConfirm.status).toBe(200);
+  const bConfirm = (await rConfirm.json()) as any;
+  return {
+    token: bConfirm.data.confirmationToken as string,
+    previewPayloadFp: bConfirm.data.previewPayloadFp as string,
+  };
 }
 
 function mockFiles(files: Record<string, string | object>): Record<string, string> {
@@ -294,12 +335,15 @@ describe("T07 第二切片 · 已批准治理工作流的执行与撤销", () =>
     );
     expect(rPatch.status).toBe(200);
 
+    // R10：批准必须携带确认令牌（预览 → 确认）。
+    const confirmation = await previewAndConfirm(fix, workflowId, 2);
     const rReview = await postReview(
       jsonRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/review`,
         {
           expectedRevision: 2,
           action: "approve",
+          confirmationToken: confirmation.token,
         },
         "review-key-1",
       ),

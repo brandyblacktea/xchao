@@ -2,6 +2,7 @@ import { getSave } from "@/engine-client/saves";
 import { getDb } from "@/db";
 import { apiUser, fail, ok } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
+import { payloadConfirmationFingerprint } from "@/lib/workflow/confirmation";
 import { getWorkflowDraft, isPlainObject, isUuid } from "@/lib/workflow/draft";
 import { buildExecutablePayload } from "@/lib/workflow/payload";
 
@@ -15,7 +16,8 @@ export const dynamic = "force-dynamic";
  * 契约：
  * 1. 只读：不写库、不调模型、不需要幂等键；
  * 2. 鉴权与 `user_id + save_id` 隔离同现有 workflow 路由；
- * 3. 成功返回 `workflowId / revision / kind / preview / actionPayload`，供界面在批准前展示；
+ * 3. 成功返回 `workflowId / revision / kind / preview / actionPayload / previewPayloadFp`，
+ *    供界面在批准前展示；`previewPayloadFp` 必须原样带给 `.../payload/confirm`（R10）；
  * 4. 构建失败回 400 + `errorCode`（PAYLOAD_INCOMPLETE / PAYLOAD_UNSUPPORTED / PAYLOAD_INVALID）
  *    与 `missing`；版本/状态不允许预览回 409（REVISION_CONFLICT / INVALID_STATE）。
  */
@@ -78,12 +80,24 @@ export async function POST(
       });
     }
 
+    // R10：预览同时返回确认指纹。确认接口（.../payload/confirm）拿它核对
+    // 「玩家看到的这份载荷」与「重新构建出的这份载荷」是否仍是同一份。
+    const previewPayloadFp = payloadConfirmationFingerprint({
+      userId: auth.user.id,
+      saveId: id,
+      workflowId,
+      revision: row.revision,
+      oracleText: row.oracleText,
+      actionPayload: built.actionPayload,
+    });
+
     return ok({
       workflowId,
       revision: row.revision,
       kind: built.kind,
       preview: built.preview,
       actionPayload: built.actionPayload,
+      previewPayloadFp,
     });
   } catch (err) {
     return failFromError(err, { code: 1, area: "POST /api/saves/:id/workflow/:workflowId/payload" });

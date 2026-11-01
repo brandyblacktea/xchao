@@ -9,7 +9,7 @@
  * 四个场景（均调用**公开服务函数**，不依赖 executor/draft 的私有实现）：
  *
  * A. execute 锁外预读后阻塞在 save 行锁；期间用真实 `updateWorkflowDraft` +
- *    `reviewWorkflowDraft` 把工作流改到 r3 并重新批准；释放锁后 execute 必须抛
+ *    `reviewWorkflowDraft`（R10 确认令牌）把工作流改到 r3 并重新批准；释放锁后 execute 必须抛
  *    `RevisionConflictError`，且 save.version / world / event_log / 备份 / executed_version
  *    零变化，执行幂等键无残留行。
  * B. 同样阻塞期间直接用 SQL 把工作流切成 `org_change` + `ops`（revision 仍为 1，
@@ -56,7 +56,9 @@ import {
   updateWorkflowDraft,
   withdrawWorkflowDraft,
 } from "../src/lib/workflow/draft";
+import { issuePayloadConfirmation } from "../src/lib/workflow/confirmation";
 import { executeApprovedWorkflow } from "../src/lib/workflow/executor";
+import { buildExecutablePayload } from "../src/lib/workflow/payload";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
@@ -441,6 +443,21 @@ async function scenarioA(): Promise<void> {
         title: "改后方案",
       }),
     );
+    // R10：批准必须携带与当前 revision/载荷绑定的确认令牌。
+    const builtForApproval = buildExecutablePayload(edited.actionPayload);
+    if (!builtForApproval.ok) {
+      throw new Error(
+        `A 场景：修改后的载荷不可执行（${builtForApproval.errorCode}）：${builtForApproval.message}`,
+      );
+    }
+    const approval = issuePayloadConfirmation({
+      userId: DEFAULT_USER,
+      saveId,
+      workflowId,
+      revision: edited.revision,
+      oracleText: edited.oracleText,
+      actionPayload: builtForApproval.actionPayload,
+    });
     const reapproved = await db.transaction((tx) =>
       reviewWorkflowDraft(tx, {
         saveId,
@@ -449,6 +466,7 @@ async function scenarioA(): Promise<void> {
         expectedRevision: 2,
         action: "approve",
         approvedBy: "emperor",
+        confirmationToken: approval.token,
       }),
     );
     check(

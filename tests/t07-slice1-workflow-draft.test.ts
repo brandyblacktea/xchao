@@ -33,6 +33,8 @@ vi.mock("@/ai/runTask", () => ({
 import { POST as postOralDecree } from "@/app/api/saves/[id]/workflow/oral-decree/route";
 import { PATCH as patchDraft } from "@/app/api/saves/[id]/workflow/[workflowId]/draft/route";
 import { POST as postReview } from "@/app/api/saves/[id]/workflow/[workflowId]/review/route";
+import { POST as postPayload } from "@/app/api/saves/[id]/workflow/[workflowId]/payload/route";
+import { POST as postConfirm } from "@/app/api/saves/[id]/workflow/[workflowId]/payload/confirm/route";
 import { POST as postWithdraw } from "@/app/api/saves/[id]/workflow/[workflowId]/withdraw/route";
 import * as schema from "@/db/schema";
 import {
@@ -80,6 +82,42 @@ function patchRequest(url: string, body: unknown, key?: string): Request {
     },
     body: JSON.stringify(body),
   });
+}
+
+function plainPostRequest(url: string, body: unknown): Request {
+  return new Request(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** R10：预览 → 确认 拿 token（草稿载荷已可构建时使用）。 */
+async function previewAndConfirm(
+  fix: Fixture,
+  workflowId: string,
+  expectedRevision: number,
+): Promise<string> {
+  const rPreview = await postPayload(
+    plainPostRequest(
+      `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/payload`,
+      { expectedRevision },
+    ),
+    idParams(fix.saveA, workflowId),
+  );
+  expect(rPreview.status).toBe(200);
+  const bPreview = (await rPreview.json()) as any;
+
+  const rConfirm = await postConfirm(
+    plainPostRequest(
+      `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/payload/confirm`,
+      { expectedRevision, previewPayloadFp: bPreview.data.previewPayloadFp },
+    ),
+    idParams(fix.saveA, workflowId),
+  );
+  expect(rConfirm.status).toBe(200);
+  const bConfirm = (await rConfirm.json()) as any;
+  return bConfirm.data.confirmationToken as string;
 }
 
 function idParams(id: string, workflowId?: string): { params: Promise<{ id: string; workflowId: string }> } {
@@ -514,7 +552,8 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
     );
     expect(rWrongRev.status).toBe(409);
 
-    // 正常修改：状态进入 awaiting_review，revision 变为 2
+    // 正常修改：状态进入 awaiting_review，revision 变为 2。
+    // R9 起「改原文」与「直接带 actionPayload」不能同一 PATCH（防旧 argv 绕过），分两次：
     const rOk = await patchDraft(
       patchRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${wId}/draft`,
@@ -522,7 +561,6 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
           expectedRevision: 1,
           title: "开平价粮仓并赈恤万民谕",
           oracleText: "修订后的圣谕原文",
-          actionPayload: { plan: "A" },
         },
         "patch-ok",
       ),
@@ -534,6 +572,20 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
     expect(bOk.data.revision).toBe(2);
     expect(bOk.data.title).toBe("开平价粮仓并赈恤万民谕");
     expect(bOk.data.oracleText).toBe("修订后的圣谕原文");
+
+    // 第二次 PATCH 只改 actionPayload（原文不变）：CAS 仍严格，revision 变为 3。
+    const rPayload = await patchDraft(
+      patchRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wId}/draft`,
+        { expectedRevision: 2, actionPayload: { plan: "A" } },
+        "patch-payload-only",
+      ),
+      idParams(fix.saveA, wId),
+    );
+    expect(rPayload.status).toBe(200);
+    const bPayload = (await rPayload.json()) as any;
+    expect(bPayload.data.revision).toBe(3);
+    expect(bPayload.data.actionPayload).toEqual({ plan: "A" });
   });
 
   it("验收 7: 御览、驳回与撤回状态机合法/非法状态流转", async () => {
@@ -542,7 +594,7 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
       text: JSON.stringify({
         title: "草稿",
         detectedIntentType: "oral_edict",
-        actionPayload: { argv: ["act", "--type", "拨款", "--target", "户部", "--amount", "1000"] },
+        actionPayload: { argv: ["act", "--type", "赏赐", "--target", "边军", "--amount", "1000"] },
       }),
       providerName: "mock-model",
       fallback: false,
@@ -583,11 +635,12 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
       idParams(fix.saveA, wId),
     );
 
-    // 3. 在 awaiting_review 下御览通过 -> approved
+    // 3. 在 awaiting_review 下御览通过 -> approved（R10：先预览确认，再带 token 批准）
+    const approvalToken = await previewAndConfirm(fix, wId, 2);
     const rApprove = await postReview(
       jsonRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${wId}/review`,
-        { expectedRevision: 2, action: "approve" },
+        { expectedRevision: 2, action: "approve", confirmationToken: approvalToken },
         "approve-ok",
       ),
       idParams(fix.saveA, wId),
@@ -775,10 +828,11 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
       idParams(fix.saveA, wId),
     );
 
+    const boundaryToken = await previewAndConfirm(fix, wId, 2);
     await postReview(
       jsonRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${wId}/review`,
-        { expectedRevision: 2, action: "approve" },
+        { expectedRevision: 2, action: "approve", confirmationToken: boundaryToken },
         "boundary-key-3",
       ),
       idParams(fix.saveA, wId),
@@ -976,14 +1030,14 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
     );
     expect(rPatchPayloadExceed.status).toBe(400);
 
-    // 8. PATCH /draft：合法边界值（80字、1000字、8KB以内对象）正常保存
+    // 8. PATCH /draft：合法边界值（80字标题、8KB以内对象）正常保存。
+    // R9 起改原文不能与 actionPayload 同 PATCH，故先落标题+载荷、再单独改原文。
     const rPatchValid = await patchDraft(
       patchRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${wId}/draft`,
         {
           expectedRevision: 1,
           title: "字".repeat(80),
-          oracleText: "谕".repeat(1000),
           actionPayload: { data: "x".repeat(5000) },
         },
         "patch-valid-boundary",
@@ -991,10 +1045,23 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
       idParams(fix.saveA, wId),
     );
     expect(rPatchValid.status).toBe(200);
-    const updated = ((await rPatchValid.json()) as any).data;
+    const afterPayloadPatch = ((await rPatchValid.json()) as any).data;
+    expect(afterPayloadPatch.title).toBe("字".repeat(80));
+    expect(afterPayloadPatch.revision).toBe(2);
+
+    const rPatchOracle = await patchDraft(
+      patchRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wId}/draft`,
+        { expectedRevision: 2, oracleText: "谕".repeat(1000) },
+        "patch-valid-oracle",
+      ),
+      idParams(fix.saveA, wId),
+    );
+    expect(rPatchOracle.status).toBe(200);
+    const updated = ((await rPatchOracle.json()) as any).data;
     expect(updated.title).toBe("字".repeat(80));
     expect(updated.oracleText).toBe("谕".repeat(1000));
-    expect(updated.revision).toBe(2);
+    expect(updated.revision).toBe(3);
   });
 
   it("验收 13 (R2): 路径与请求体 UUID 格式校验——非法路径回404、非法请求体回400，防止数据库错误变500", async () => {

@@ -37,6 +37,7 @@ import { POST as postOralDecree } from "@/app/api/saves/[id]/workflow/oral-decre
 import { PATCH as patchDraft } from "@/app/api/saves/[id]/workflow/[workflowId]/draft/route";
 import { POST as postReview } from "@/app/api/saves/[id]/workflow/[workflowId]/review/route";
 import { POST as postPayload } from "@/app/api/saves/[id]/workflow/[workflowId]/payload/route";
+import { POST as postConfirm } from "@/app/api/saves/[id]/workflow/[workflowId]/payload/confirm/route";
 import { POST as postExecute } from "@/app/api/saves/[id]/workflow/[workflowId]/execute/route";
 import * as schema from "@/db/schema";
 import {
@@ -95,6 +96,41 @@ function plainPostRequest(url: string, body: unknown): Request {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+}
+
+/**
+ * R10：预览 → 确认 拿 token 的测试助手。
+ * 正常流程下 proposal 已在 PATCH 时落库，`body` 传空即可；需要临时补参时两处传同一份。
+ */
+async function previewAndConfirm(
+  fix: Fixture,
+  workflowId: string,
+  expectedRevision: number,
+  body: Record<string, unknown> = {},
+): Promise<{ token: string; previewPayloadFp: string }> {
+  const rPreview = await postPayload(
+    plainPostRequest(
+      `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/payload`,
+      { expectedRevision, ...body },
+    ),
+    idParams(fix.saveA, workflowId),
+  );
+  expect(rPreview.status).toBe(200);
+  const bPreview = (await rPreview.json()) as any;
+
+  const rConfirm = await postConfirm(
+    plainPostRequest(
+      `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/payload/confirm`,
+      { expectedRevision, previewPayloadFp: bPreview.data.previewPayloadFp, ...body },
+    ),
+    idParams(fix.saveA, workflowId),
+  );
+  expect(rConfirm.status).toBe(200);
+  const bConfirm = (await rConfirm.json()) as any;
+  return {
+    token: bConfirm.data.confirmationToken as string,
+    previewPayloadFp: bConfirm.data.previewPayloadFp as string,
+  };
 }
 
 function mockFiles(files: Record<string, string | object>): Record<string, string> {
@@ -184,48 +220,108 @@ async function createFixture(db: PgliteDatabase<typeof schema>): Promise<Fixture
 
 // ── 纯函数单测：构建器规则 ─────────────────────────────────────────────
 
-describe("T07 R5 · buildExecutablePayload 纯函数规则", () => {
+describe("T07 R7/R8 · buildExecutablePayload 纯函数规则", () => {
   it("拨款/赏赐/查案 均可构建白名单 argv，保留摘要并删除 ops", () => {
-    for (const type of ["拨款", "赏赐", "查案"] as const) {
+    const cases = [
+      {
+        proposal: { kind: "edict_act", type: "拨款", target: " 户部 ", amount: 1000, amount_unit: "两", actor: "温若兰" },
+        type: "拨款",
+        target: "户部",
+        amount: "0.1",
+        actor: "温若兰",
+      },
+      {
+        proposal: { kind: "edict_act", type: "赏赐", target: "边军", amount: 50, amount_unit: "两" },
+        type: "赏赐",
+        target: "边军",
+        amount: "0.005",
+        actor: undefined,
+      },
+      {
+        proposal: { kind: "edict_act", type: "查案", target: "贪墨案", actor: "沈清漪" },
+        type: "查案",
+        target: "贪墨案",
+        amount: undefined,
+        actor: "沈清漪",
+      },
+    ] as const;
+
+    for (const item of cases) {
       const res = buildExecutablePayload(
         { summary: "治理摘要", target: null, details: "拟办细节" },
-        { kind: "edict_act", type, target: " 户部 ", amount: 1000 },
+        item.proposal,
       );
       if (!res.ok) throw new Error(res.message);
       expect(res.kind).toBe("edict");
       expect(res.preview.kind).toBe("edict");
-      expect(res.preview.argv).toEqual(["act", "--type", type, "--target", "户部", "--amount", "1000"]);
-      expect(res.preview.text).toBe(`${type}：对象 户部；金额 1000`);
+      const expectedArgv = ["act", "--type", item.type, "--target", item.target];
+      if (item.amount) expectedArgv.push("--amount", item.amount);
+      if (item.actor) expectedArgv.push("--actor", item.actor);
+      expect(res.preview.argv).toEqual(expectedArgv);
       expect(res.actionPayload.summary).toBe("治理摘要");
       expect(res.actionPayload.details).toBe("拟办细节");
-      expect(res.actionPayload.target).toBe("户部");
-      expect(res.actionPayload.argv).toEqual(res.preview.argv);
+      expect(res.actionPayload.target).toBe(item.target);
+      expect(res.actionPayload.argv).toEqual(expectedArgv);
       expect(res.actionPayload.ops).toBeUndefined();
-      expect(res.actionPayload.proposal).toMatchObject({ kind: "edict_act", type, target: "户部" });
+      expect(res.actionPayload.proposal).toMatchObject({ kind: "edict_act", type: item.type });
     }
   });
 
-  it("amount 接受纯数字字符串并 trim，归一化写入 argv", () => {
+  it("amount 接受纯数字字符串并 trim，按明确单位精确换算成引擎万两", () => {
     const res = buildExecutablePayload(
       {},
-      { kind: "edict_act", type: "赏赐", target: "边军", amount: " 500 " },
+      { kind: "edict_act", type: "赏赐", target: "边军", amount: " 500 ", amount_unit: "两" },
     );
     if (!res.ok) throw new Error(res.message);
-    expect(res.preview.argv).toEqual(["act", "--type", "赏赐", "--target", "边军", "--amount", "500"]);
+    // 500 两 = 0.05 万两（十进制字符串移位）；赏赐缺省主办由引擎按出处默认，不猜人名。
+    expect(res.preview.argv).toEqual(["act", "--type", "赏赐", "--target", "边军", "--amount", "0.05"]);
+    expect(res.preview.input).toEqual({ amount: "500", unit: "两" });
+    expect(res.preview.engine).toEqual({ amount: "0.05", unit: "万两" });
+    expect(res.preview.actor).toBeNull();
+    expect(res.preview.actorSource).toBe("engine_default");
+    expect(res.actionPayload.proposal).toMatchObject({
+      amount: "500",
+      amount_unit: "两",
+      actor: null,
+    });
   });
 
-  it("缺 target / 缺 amount / 无 proposal 均返回 PAYLOAD_INCOMPLETE + missing，不猜", () => {
-    const noTarget = buildExecutablePayload({}, { kind: "edict_act", type: "拨款", target: null, amount: 100 });
+  it("缺 target / 缺 amount / 缺单位 / 缺主办 / 无 proposal 均返回 PAYLOAD_INCOMPLETE + missing，不猜", () => {
+    const noTarget = buildExecutablePayload(
+      {},
+      { kind: "edict_act", type: "拨款", target: null, amount: 100, amount_unit: "两", actor: "温若兰" },
+    );
     if (noTarget.ok) throw new Error("应当失败");
     expect(noTarget.errorCode).toBe("PAYLOAD_INCOMPLETE");
     expect(noTarget.missing).toEqual(["target"]);
     expect(noTarget.message).toBe(PAYLOAD_MESSAGES.MISSING_TARGET);
 
-    const noAmount = buildExecutablePayload({}, { kind: "edict_act", type: "拨款", target: "户部" });
+    const noAmount = buildExecutablePayload(
+      {},
+      { kind: "edict_act", type: "拨款", target: "户部", amount_unit: "两", actor: "温若兰" },
+    );
     if (noAmount.ok) throw new Error("应当失败");
     expect(noAmount.errorCode).toBe("PAYLOAD_INCOMPLETE");
     expect(noAmount.missing).toEqual(["amount"]);
     expect(noAmount.message).toBe(PAYLOAD_MESSAGES.MISSING_AMOUNT);
+
+    const noUnit = buildExecutablePayload(
+      {},
+      { kind: "edict_act", type: "拨款", target: "户部", amount: 100, actor: "温若兰" },
+    );
+    if (noUnit.ok) throw new Error("应当失败");
+    expect(noUnit.errorCode).toBe("PAYLOAD_INCOMPLETE");
+    expect(noUnit.missing).toEqual(["amount_unit"]);
+    expect(noUnit.message).toBe(PAYLOAD_MESSAGES.MISSING_AMOUNT_UNIT);
+
+    const noActor = buildExecutablePayload(
+      {},
+      { kind: "edict_act", type: "拨款", target: "户部", amount: 1000, amount_unit: "两" },
+    );
+    if (noActor.ok) throw new Error("应当失败");
+    expect(noActor.errorCode).toBe("PAYLOAD_INCOMPLETE");
+    expect(noActor.missing).toEqual(["actor"]);
+    expect(noActor.message).toBe(PAYLOAD_MESSAGES.MISSING_ACTOR);
 
     const noProposal = buildExecutablePayload({ summary: "只有摘要" });
     if (noProposal.ok) throw new Error("应当失败");
@@ -237,7 +333,7 @@ describe("T07 R5 · buildExecutablePayload 纯函数规则", () => {
   it("首期不支持的类型返回 PAYLOAD_UNSUPPORTED 并列出支持范围", () => {
     const res = buildExecutablePayload(
       { summary: "任免官员" },
-      { kind: "edict_act", type: "任免", target: "严嵩", amount: 1 },
+      { kind: "edict_act", type: "任免", target: "严嵩", amount: 1, amount_unit: "两", actor: "温若兰" },
     );
     if (res.ok) throw new Error("应当失败");
     expect(res.errorCode).toBe("PAYLOAD_UNSUPPORTED");
@@ -245,16 +341,19 @@ describe("T07 R5 · buildExecutablePayload 纯函数规则", () => {
     expect(res.message).toBe("本切片暂不支持「任免」类动作；当前支持：拨款、赏赐、查案。");
   });
 
-  it("amount 空白/负数/非数字/带单位，target 以 - 开头 → PAYLOAD_INVALID", () => {
+  it("amount 空白/负数/非数字/带单位、target 以 - 开头 → PAYLOAD_INVALID", () => {
     const badAmounts: unknown[] = ["", "   ", -5, 0, "abc", "12万", "1.5两"];
     for (const amount of badAmounts) {
-      const res = buildExecutablePayload({}, { kind: "edict_act", type: "拨款", target: "户部", amount });
+      const res = buildExecutablePayload(
+        {},
+        { kind: "edict_act", type: "拨款", target: "户部", amount, amount_unit: "两", actor: "温若兰" },
+      );
       if (res.ok) throw new Error(`amount=${String(amount)} 应当失败`);
       expect(res.errorCode).toBe("PAYLOAD_INVALID");
     }
     const badTarget = buildExecutablePayload(
       {},
-      { kind: "edict_act", type: "拨款", target: "-force", amount: 100 },
+      { kind: "edict_act", type: "拨款", target: "-force", amount: 100, amount_unit: "两", actor: "温若兰" },
     );
     if (badTarget.ok) throw new Error("应当失败");
     expect(badTarget.errorCode).toBe("PAYLOAD_INVALID");
@@ -265,7 +364,9 @@ describe("T07 R5 · buildExecutablePayload 纯函数规则", () => {
     const fromArgv = buildExecutablePayload({ summary: "旧载荷", argv });
     if (!fromArgv.ok) throw new Error(fromArgv.message);
     expect(fromArgv.kind).toBe("edict");
-    expect(fromArgv.preview.text).toBe("赏赐：对象 边军；金额 1000");
+    // 既有 argv 的 --amount 已按引擎单位（万两）解释，不做二次换算。
+    expect(fromArgv.preview.engine).toEqual({ amount: "1000", unit: "万两" });
+    expect(fromArgv.preview.text).toBe("赏赐：对象 边军；引擎金额 1000 万两；主办 由引擎按出处默认（未指定）");
     expect(fromArgv.actionPayload.argv).toEqual(argv);
 
     const fromOps = buildExecutablePayload({ summary: "组织", ops: [{ op: "enable-org-ext" }] });
@@ -281,32 +382,41 @@ describe("T07 R5 · buildExecutablePayload 纯函数规则", () => {
     const badArgv = buildExecutablePayload({ argv: ["undo", "--force"] });
     if (badArgv.ok) throw new Error("应当失败");
     expect(badArgv.errorCode).toBe("PAYLOAD_INVALID");
+
+    // R8：既有 argv 也校验主办人——拨款缺 --actor 不得放行。
+    const legacyNoActor = buildExecutablePayload({
+      argv: ["act", "--type", "拨款", "--target", "户部", "--amount", "100"],
+    });
+    if (legacyNoActor.ok) throw new Error("拨款缺 actor 应当失败");
+    expect(legacyNoActor.missing).toEqual(["actor"]);
   });
 
   it("R5 复审: 显式非 null override 提案优先于已有 argv/ops（改参数必须生效）", () => {
-    const oldArgv = ["act", "--type", "拨款", "--target", "户部", "--amount", "1000"];
+    const oldArgv = ["act", "--type", "拨款", "--target", "户部", "--amount", "100", "--actor", "温若兰"];
 
     // 已有 argv 时传新 proposal：必须重新构建、覆盖旧 argv（而不是回放旧金额）。
     const overridden = buildExecutablePayload(
       { summary: "旧摘要", argv: oldArgv, note: "旧备注" },
-      { kind: "edict_act", type: "拨款", target: "户部", amount: 2000 },
+      { kind: "edict_act", type: "拨款", target: "户部", amount: 2000, amount_unit: "两", actor: "温若兰" },
     );
     if (!overridden.ok) throw new Error(overridden.message);
-    expect(overridden.preview.argv).toEqual(["act", "--type", "拨款", "--target", "户部", "--amount", "2000"]);
-    expect(overridden.actionPayload.argv).toEqual([
+    expect(overridden.preview.argv).toEqual([
       "act",
       "--type",
       "拨款",
       "--target",
       "户部",
       "--amount",
-      "2000",
+      "0.2",
+      "--actor",
+      "温若兰",
     ]);
+    expect(overridden.actionPayload.argv).toEqual(overridden.preview.argv);
 
-    // 已有合法 ops 时传新 proposal：提案优先，旧 ops 删除。
+    // 已有合法 ops 时传新 proposal：提案优先，旧 ops 删除（赏赐缺省主办）。
     const overrideOps = buildExecutablePayload(
       { summary: "组织变更", ops: [{ op: "enable-org-ext" }] },
-      { kind: "edict_act", type: "赏赐", target: "边军", amount: 100 },
+      { kind: "edict_act", type: "赏赐", target: "边军", amount: 100, amount_unit: "两" },
     );
     if (!overrideOps.ok) throw new Error(overrideOps.message);
     expect(overrideOps.kind).toBe("edict");
@@ -318,7 +428,7 @@ describe("T07 R5 · buildExecutablePayload 纯函数规则", () => {
       "--target",
       "边军",
       "--amount",
-      "100",
+      "0.01",
     ]);
 
     // 不传 override：旧 argv 仍按原样接受（旧客户端兼容）。
@@ -408,8 +518,27 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
     });
   }
 
-  const PROPOSAL = { kind: "edict_act", type: "拨款", target: "户部", amount: 1000 } as const;
-  const EXPECTED_ARGV = ["act", "--type", "拨款", "--target", "户部", "--amount", "1000"];
+  // R7/R8：金额必须带单位（两/万两）、拨款必须明确主办人。
+  const PROPOSAL = {
+    kind: "edict_act",
+    type: "拨款",
+    target: "户部",
+    amount: 1000,
+    amount_unit: "两",
+    actor: "温若兰",
+  } as const;
+  // 构建器落库/返回的 proposal 是归一化形状（amount 为字符串，补齐单位/主办/note）。
+  const PERSISTED_PROPOSAL = {
+    kind: "edict_act",
+    type: "拨款",
+    target: "户部",
+    amount: "1000",
+    amount_unit: "两",
+    actor: "温若兰",
+    note: null,
+  } as const;
+  // 1000 两 = 0.1 万两（引擎单位固定万两）。
+  const EXPECTED_ARGV = ["act", "--type", "拨款", "--target", "户部", "--amount", "0.1", "--actor", "温若兰"];
 
   it("R5-1: story-interpret 返回摘要+proposal 的草稿：摘要保留、proposal 原样落库", async () => {
     const workflowId = await createDraft(
@@ -490,10 +619,12 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
     expect(body.data.revision).toBe(1);
     expect(body.data.kind).toBe("edict");
     expect(body.data.preview.argv).toEqual(EXPECTED_ARGV);
-    expect(body.data.preview.text).toBe("拨款：对象 户部；金额 1000");
+    expect(body.data.preview.text).toBe("拨款：对象 户部；玩家输入 1000 两；引擎金额 0.1 万两；主办 温若兰");
     expect(body.data.actionPayload.argv).toEqual(EXPECTED_ARGV);
     expect(body.data.actionPayload.summary).toBe("拟拨太仓银");
-    expect(body.data.actionPayload.proposal).toMatchObject(PROPOSAL);
+    expect(body.data.actionPayload.proposal).toMatchObject(PERSISTED_PROPOSAL);
+    // R10：预览返回确认指纹，供 .../payload/confirm 核对。
+    expect(typeof body.data.previewPayloadFp).toBe("string");
 
     await expectNoWorldWrites(before);
     const wfAfter = await getWorkflow(workflowId);
@@ -531,7 +662,7 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
     expect(bPatch.data.status).toBe("awaiting_review");
     expect(bPatch.data.revision).toBe(2);
     expect(bPatch.data.actionPayload.argv).toEqual(EXPECTED_ARGV);
-    expect(bPatch.data.actionPayload.proposal).toMatchObject(PROPOSAL);
+    expect(bPatch.data.actionPayload.proposal).toMatchObject(PERSISTED_PROPOSAL);
     expect(bPatch.data.actionPayload.summary).toBe("拟拨太仓银");
     expect(bPatch.data.actionPayload.details).toBe("拨银一千两");
     expect(bPatch.data.actionPayload.ops).toBeUndefined();
@@ -539,10 +670,12 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
     const stored = await getWorkflow(workflowId);
     expect(stored.actionPayload).toEqual(bPatch.data.actionPayload);
 
+    // R10：批准必须携带确认令牌。
+    const confirmation = await previewAndConfirm(fix, workflowId, 2);
     const rApprove = await postReview(
       jsonRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/review`,
-        { expectedRevision: 2, action: "approve" },
+        { expectedRevision: 2, action: "approve", confirmationToken: confirmation.token },
         "r5-4-approve",
       ),
       idParams(fix.saveA, workflowId),
@@ -587,11 +720,12 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
     );
     expect(rPatch.status).toBe(200);
 
-    // 批准（写三项快照）
+    // 预览→确认（R10）→批准（写三项快照）
+    const confirmation = await previewAndConfirm(fix, workflowId, 2);
     const rApprove = await postReview(
       jsonRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/review`,
-        { expectedRevision: 2, action: "approve" },
+        { expectedRevision: 2, action: "approve", confirmationToken: confirmation.token },
         "r5-5-approve",
       ),
       idParams(fix.saveA, workflowId),
@@ -803,10 +937,12 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
       })
       .returning();
 
+    // R10：直接构造的旧载荷也必须先预览确认，才能批准。
+    const confirmation = await previewAndConfirm(fix, row!.id, 1);
     const res = await postReview(
       jsonRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${row!.id}/review`,
-        { expectedRevision: 1, action: "approve" },
+        { expectedRevision: 1, action: "approve", confirmationToken: confirmation.token },
         "r5-9-approve",
       ),
       idParams(fix.saveA, row!.id),
@@ -872,7 +1008,7 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
   });
 
   it("R5-11 (复审接缝): 已有 argv 的待御览行，PATCH 新 proposal 改金额必须覆盖生效", async () => {
-    const oldArgv = ["act", "--type", "拨款", "--target", "户部", "--amount", "1000"];
+    const oldArgv = ["act", "--type", "拨款", "--target", "户部", "--amount", "0.1", "--actor", "温若兰"];
     const [row] = await db
       .insert(governanceWorkflow)
       .values({
@@ -896,7 +1032,10 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
     const rPatch = await patchDraft(
       patchRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${row!.id}/draft`,
-        { expectedRevision: 1, proposal: { kind: "edict_act", type: "拨款", target: "户部", amount: 2000 } },
+        {
+          expectedRevision: 1,
+          proposal: { kind: "edict_act", type: "拨款", target: "户部", amount: 2000, amount_unit: "两", actor: "温若兰" },
+        },
         "r5-11-patch",
       ),
       idParams(fix.saveA, row!.id),
@@ -912,7 +1051,9 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
       "--target",
       "户部",
       "--amount",
-      "2000",
+      "0.2",
+      "--actor",
+      "温若兰",
     ]);
 
     const stored = await getWorkflow(row!.id);
@@ -924,7 +1065,9 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
       "--target",
       "户部",
       "--amount",
-      "2000",
+      "0.2",
+      "--actor",
+      "温若兰",
     ]);
 
     // 再次预览并带新 proposal：必须返回新金额（而不是回放库里的 2000）。
@@ -933,7 +1076,7 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
         `http://local/api/saves/${fix.saveA}/workflow/${row!.id}/payload`,
         {
           expectedRevision: 2,
-          proposal: { kind: "edict_act", type: "拨款", target: "户部", amount: 3000 },
+          proposal: { kind: "edict_act", type: "拨款", target: "户部", amount: 3000, amount_unit: "两", actor: "温若兰" },
         },
       ),
       idParams(fix.saveA, row!.id),
@@ -948,7 +1091,9 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
       "--target",
       "户部",
       "--amount",
-      "3000",
+      "0.3",
+      "--actor",
+      "温若兰",
     ]);
     expect(bPreview.data.actionPayload.argv).toEqual([
       "act",
@@ -957,7 +1102,9 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
       "--target",
       "户部",
       "--amount",
-      "3000",
+      "0.3",
+      "--actor",
+      "温若兰",
     ]);
 
     // 预览零写：库中仍是 2000 / revision 2。
@@ -970,7 +1117,9 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
       "--target",
       "户部",
       "--amount",
-      "2000",
+      "0.2",
+      "--actor",
+      "温若兰",
     ]);
     expect(state.runTask).not.toHaveBeenCalled();
   });
@@ -996,10 +1145,11 @@ describe("T07 R5 · 口谕到可执行载荷闭环（路由 + 持久化）", () 
     expect(beforeApprove.revision).toBe(2);
     expect((beforeApprove.actionPayload as Record<string, unknown>).argv).toBeUndefined();
 
+    const confirmation = await previewAndConfirm(fix, workflowId, 2);
     const rApprove = await postReview(
       jsonRequest(
         `http://local/api/saves/${fix.saveA}/workflow/${workflowId}/review`,
-        { expectedRevision: 2, action: "approve" },
+        { expectedRevision: 2, action: "approve", confirmationToken: confirmation.token },
         "r5-12-approve",
       ),
       idParams(fix.saveA, workflowId),

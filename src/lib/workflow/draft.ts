@@ -17,6 +17,10 @@ import { appUser, conversation, governanceWorkflow, message, type GovernanceWork
 import { loadFiles, type Tx } from "@/engine-client/dir";
 import { payloadFingerprint } from "@/lib/api";
 import { speechOnly } from "@/lib/chat/stage-directions";
+import {
+  PayloadConfirmationError,
+  verifyPayloadConfirmation,
+} from "@/lib/workflow/confirmation";
 import { buildExecutablePayload } from "@/lib/workflow/payload";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
 
@@ -434,8 +438,33 @@ export interface UpdateWorkflowDraftInput {
 }
 
 /**
- * 修改草稿并首次/重新送审（契约 §2.3）。
+ * R9：原文变更后清除旧的可执行字段（argv / ops / proposal），保留 summary/target/details。
+ *
+ * 旧 argv/ops 是「针对旧原文」构建的，原文一变就必须失效；否则玩家改了原文、
+ * 批准时仍会执行旧参数。重新构建只能通过新的 proposal 走确定性构建器。
+ */
+function stripExecutableFields(actionPayload: unknown): Record<string, unknown> {
+  const base = normalizeJsonPayload(actionPayload);
+  if (!base) return {};
+  const stripped: Record<string, unknown> = { ...base };
+  delete stripped.argv;
+  delete stripped.ops;
+  delete stripped.proposal;
+  // note 是旧原文附带的拟办备注；原文变了要一并清掉，执行时改用新的 oracleText 作为原旨，
+  // 不能让旧备注跟着新原文进入起居注。
+  delete stripped.note;
+  return stripped;
+}
+
+/**
+ * 修改草稿并首次/重新送审（契约 §2.3 + R9 原文绑定）。
  * 状态由 draft 或 awaiting_review 流转为 awaiting_review，revision + 1。
+ *
+ * R9：`oracleText`（trim 后）发生变化时——
+ * - 同一 PATCH 直接携带 `actionPayload` → 400 `ORACLE_TEXT_CHANGED_REEXECUTE`；
+ * - 未带新 proposal → 删除旧 argv/ops/proposal，只保留摘要字段；
+ * - 带新 proposal → 以删除可执行字段后的载荷为底重新确定性构建并落库；
+ * - revision 照旧 +1，旧确认 token 因 revision/载荷变化失效。
  */
 export async function updateWorkflowDraft(
   tx: Tx,
@@ -479,19 +508,53 @@ export async function updateWorkflowDraft(
     updatedAt: sql`now()`,
   };
   if (input.title !== undefined) patch.title = validateTitle(input.title);
-  if (input.oracleText !== undefined) patch.oracleText = validateOracleText(input.oracleText, "oracleText");
-  if (input.actionPayload !== undefined) patch.actionPayload = validateActionPayload(input.actionPayload);
-  if (input.proposal !== undefined) {
-    // R5：以当前行 actionPayload 为底、proposal 为覆盖，服务端确定性构建可执行载荷。
-    // 构建失败时在此抛出，事务回滚，原行与 revision 均不变。
-    const built = buildExecutablePayload(row.actionPayload, input.proposal);
-    if (!built.ok) {
-      throw new WorkflowValidationError(built.message, {
-        errorCode: built.errorCode,
-        missing: built.missing,
-      });
+
+  // R9：原文是否变化以 trim 后文本为准（与 validateOracleText 的归一化一致）。
+  let oracleTextChanged = false;
+  if (input.oracleText !== undefined) {
+    const nextOracleText = validateOracleText(input.oracleText, "oracleText");
+    patch.oracleText = nextOracleText;
+    oracleTextChanged = nextOracleText !== row.oracleText.trim();
+  }
+
+  if (oracleTextChanged) {
+    // R9：原文变了，旧 argv/ops 是针对旧原文构建的，绝不允许同一 PATCH 直接带 actionPayload 绕过。
+    if (input.actionPayload !== undefined) {
+      throw new WorkflowValidationError(
+        "原文已变更，不能直接提交 actionPayload；请重新预览并确认拟执行内容",
+        { errorCode: "ORACLE_TEXT_CHANGED_REEXECUTE" },
+      );
     }
-    patch.actionPayload = validateActionPayload(built.actionPayload);
+
+    const strippedBase = stripExecutableFields(row.actionPayload);
+    if (input.proposal !== undefined && input.proposal !== null) {
+      // 给定了新提案：以「删掉旧可执行字段」的载荷为底重新确定性构建并落库。
+      const built = buildExecutablePayload(strippedBase, input.proposal);
+      if (!built.ok) {
+        throw new WorkflowValidationError(built.message, {
+          errorCode: built.errorCode,
+          missing: built.missing,
+        });
+      }
+      patch.actionPayload = validateActionPayload(built.actionPayload);
+    } else {
+      // 没给新提案（含显式 null=清空）：旧 argv/ops/proposal 立即失效，只留摘要。
+      patch.actionPayload = validateActionPayload(strippedBase);
+    }
+  } else {
+    if (input.actionPayload !== undefined) patch.actionPayload = validateActionPayload(input.actionPayload);
+    if (input.proposal !== undefined) {
+      // R5：以当前行 actionPayload 为底、proposal 为覆盖，服务端确定性构建可执行载荷。
+      // 构建失败时在此抛出，事务回滚，原行与 revision 均不变。
+      const built = buildExecutablePayload(row.actionPayload, input.proposal);
+      if (!built.ok) {
+        throw new WorkflowValidationError(built.message, {
+          errorCode: built.errorCode,
+          missing: built.missing,
+        });
+      }
+      patch.actionPayload = validateActionPayload(built.actionPayload);
+    }
   }
 
   const [updated] = await tx
@@ -535,12 +598,20 @@ export interface ReviewWorkflowDraftInput {
   expectedRevision: number;
   action: "approve" | "reject";
   approvedBy?: string;
+  /**
+   * R10：批准必须携带的确认令牌（由 `POST .../payload/confirm` 签发）。
+   * 驳回不需要。缺失/签名不符/过期/claim 不符一律 400 且状态与快照不变。
+   */
+  confirmationToken?: string;
 }
 
 /**
  * 御览或驳回草稿（契约 §2.4 与 T07 第二切片批准扩展）。
  * 仅允许在 awaiting_review 状态下执行，流转至 approved 或 rejected，revision + 1。
  * 批准时写入 approved_payload_fp、approved_org_revision、approved_by 三项快照。
+ *
+ * R10：批准前先构建可执行载荷，再校验确认令牌；令牌绑定「当前行 revision +
+ * oracleText + 构建后的 actionPayload」，因此改原文/提案/载荷或 revision+1 都会失效。
  */
 export async function reviewWorkflowDraft(
   tx: Tx,
@@ -584,6 +655,27 @@ export async function reviewWorkflowDraft(
         errorCode: built.errorCode,
         missing: built.missing,
       });
+    }
+
+    // R10 确认门禁：载荷能构建还不够，必须证明玩家已确认「这一版原文 + 这一份载荷」。
+    // 校验失败在 UPDATE 之前抛出 → 状态、revision、三项批准快照全部不变（零改动）。
+    try {
+      verifyPayloadConfirmation(
+        {
+          userId: input.userId,
+          saveId: input.saveId,
+          workflowId: input.workflowId,
+          revision: row.revision,
+          oracleText: row.oracleText,
+          actionPayload: built.actionPayload,
+        },
+        input.confirmationToken,
+      );
+    } catch (err) {
+      if (err instanceof PayloadConfirmationError) {
+        throw new WorkflowValidationError(err.message, { errorCode: err.errorCode });
+      }
+      throw err;
     }
 
     // R5 复审接缝：合法的 proposal 摘要草稿此前只「校验通过」却没有把 argv 落库，

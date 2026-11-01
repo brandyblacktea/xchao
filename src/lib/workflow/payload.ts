@@ -1,22 +1,35 @@
 /**
- * 治理工作流可执行载荷确定性构建器（T07 第二切片 R5）。
+ * 治理工作流可执行载荷确定性构建器（T07 第二切片 R5 + 第三轮 R7/R8）。
  *
- * 契约：`spec/执行契约_T07第二切片_R5可执行载荷补充_2026-11-01.md`。
+ * 契约：
+ * - `spec/执行契约_T07第二切片_R5可执行载荷补充_2026-11-01.md`
+ * - `spec/执行契约_T07第二切片_R7-R10修订_2026-11-01.md`（§1 R7 金额单位、§2 R8 主办人）
  *
  * 核心规则：
  * 1. **纯函数**：不调模型、不读世界、不写库、不持锁；同样的输入永远得到同样的输出。
  * 2. **摘要保留**：`actionPayload.summary / target / details` 是玩家可读内容，只保留不改写。
  * 3. **确定性映射**：首期只支持 `拨款 / 赏赐 / 查案` 三类旨意 act，映射为白名单内的
- *    `argv = ["act", "--type", … , "--target", … , "--amount", …]`；参数必须由台词/玩家明确给出，
- *    缺失返回 `PAYLOAD_INCOMPLETE` + `missing`，绝不猜金额、人名或机构。
- * 4. **既有载荷**：草稿里已有合法 `argv`（走 `validateEdictArgv`）或结构化 `ops`
- *    （走 `changeOpSchema`）时按原样校验后接受，不强制二次构建；`argv` 与 `ops` 同时出现判非法。
- * 5. 构建出的 `argv` 必须再走既有白名单校验（不另造一套校验）。
+ *    `argv = ["act", "--type", … , "--target", … , ("--amount", …), ("--actor", …)]`；
+ *    参数必须由台词/玩家明确给出，缺失返回 `PAYLOAD_INCOMPLETE` + `missing`，绝不猜金额、单位或人名。
+ * 4. **金额单位（R7）**：冻结引擎 `act --amount` 的单位是**万两**；玩家输入必须带
+ *    `amount_unit`（`"两"` 或 `"万两"`）。两→万两只用十进制字符串移位（除以 10000），
+ *    禁止浮点乘除与科学计数法：50 两 → "0.005"、1000 两 → "0.1"、10000 两 → "1"。
+ *    单位缺失/歧义（如 "万"、空）返回 `PAYLOAD_INCOMPLETE missing ["amount_unit"]`，不猜。
+ *    拨款/查案（给金额时）按引擎 `pay()` 的 r1（0.1 万两）精度实扣，引擎金额必须 ≥0.1
+ *    且最多 1 位小数（即玩家金额为 1000 两的整数倍），否则 `PAYLOAD_INVALID`；
+ *    赏赐保留小数（50 两 = 0.005 万两，由引擎按 0.1 万两进位/结转）。
+ * 5. **主办人（R8）**：proposal.actor 只填台词明确点名者；拨款/查案必须给 `--actor`，
+ *    缺失 `PAYLOAD_INCOMPLETE missing ["actor"]`；赏赐可缺省，由引擎按出处默认
+ *    （内帑→管内帑者，太仓→户部），预览只写「由引擎默认」不猜具体人名。
+ * 6. **既有载荷**：草稿里已有合法 `argv`（走 `validateEdictArgv` 且 act 参数按 R8 校验）
+ *    或结构化 `ops`（走 `changeOpSchema`）时按原样校验后接受；`argv` 与 `ops` 同时出现判非法。
+ *    既有 argv 的 `--amount` 已按引擎单位（万两）解释，不做二次换算。
+ * 7. 构建出的 `argv` 必须再走既有白名单校验（不另造一套校验）。
  */
 
 import { z } from "zod";
 
-import { validateEdictArgv } from "@/engine-client/argv-whitelist";
+import { ALLOWED_ACT_TYPES, validateEdictArgv } from "@/engine-client/argv-whitelist";
 import { PlayerFacingError } from "@/lib/api-error";
 import { changeOpSchema, ChangeValidationError, parseOrThrow } from "@/lib/org/changes/validate";
 
@@ -24,7 +37,17 @@ import { changeOpSchema, ChangeValidationError, parseOrThrow } from "@/lib/org/c
 export const SUPPORTED_ACT_TYPES = ["拨款", "赏赐", "查案"] as const;
 export type SupportedActType = (typeof SUPPORTED_ACT_TYPES)[number];
 
+/** 金额单位：玩家口谕里要么是「两」，要么是「万两」；引擎一律用「万两」。 */
+export const AMOUNT_UNITS = ["两", "万两"] as const;
+export type AmountUnit = (typeof AMOUNT_UNITS)[number];
+
+/** 冻结引擎 `act --amount` 的固定单位。 */
+export const ENGINE_AMOUNT_UNIT = "万两" as const;
+
 export type PayloadErrorCode = "PAYLOAD_INCOMPLETE" | "PAYLOAD_UNSUPPORTED" | "PAYLOAD_INVALID";
+
+/** 主办人来源：payload=提案明确给出；argv=既有 argv 带 --actor；engine_default=赏赐缺省由引擎默认；none=无。 */
+export type ActorSource = "payload" | "argv" | "engine_default" | "none";
 
 /** 面向界面展示的可执行预览。 */
 export interface PayloadPreview {
@@ -32,6 +55,15 @@ export interface PayloadPreview {
   argv?: string[];
   ops?: unknown[];
   text: string;
+  /** 玩家原始输入金额（R7）：单位由 amount_unit 明确给出，不做猜测。 */
+  input?: { amount: string; unit: AmountUnit };
+  /** 引擎实际 `--amount` 金额与单位（固定万两）：已有 argv 时按引擎单位解释。 */
+  engine?: { amount: string; unit: typeof ENGINE_AMOUNT_UNIT };
+  /** 主办人：赏赐缺省为 null（由引擎按出处默认），不猜人名。 */
+  actor?: string | null;
+  actorSource?: ActorSource;
+  /** 金额换算、引擎默认主办等规则说明。 */
+  notes?: string[];
 }
 
 export type BuildExecutablePayloadResult =
@@ -48,13 +80,18 @@ export type BuildExecutablePayloadResult =
       missing: string[];
     };
 
-/** 契约 §5 的面向玩家文案（逐字使用，不改写）。 */
+/** 契约 §5 的面向玩家文案（逐字使用，不改写；R7/R8 新增两条同样逐字使用）。 */
 export const PAYLOAD_MESSAGES = {
   MISSING_TARGET: "尚无明确执行对象：请补充对象（人名或机构），系统不会猜测。",
   MISSING_AMOUNT: "尚无明确金额：请补充银两数额，系统不会猜测。",
+  MISSING_AMOUNT_UNIT: "金额单位不明确（两/万两）：请补充金额单位，系统不会猜测。",
+  MISSING_ACTOR: "尚无明确主办人：请补充主办大臣，系统不会猜测。",
   MISSING_PROPOSAL: "尚未形成可执行方案：请先确认动作类型与参数，系统不会猜测。",
   supported: (type: string) => `本切片暂不支持「${type}」类动作；当前支持：拨款、赏赐、查案。`,
 } as const;
+
+/** 与引擎 `pay()` 的 r1 精度对齐：拨款/查案引擎金额必须 ≥0.1 万两且最多 1 位小数。 */
+const PRECISION_RULE = "拨款/查案按引擎 0.1 万两精度实扣，玩家金额须为 1000 两的整数倍";
 
 function incomplete(message: string, missing: string[]): BuildExecutablePayloadResult {
   return { ok: false, errorCode: "PAYLOAD_INCOMPLETE", message, missing };
@@ -72,24 +109,162 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** 从 argv 中读取旗标值（同时支持 `--flag value` 与 `--flag=value`）。 */
+/** 从 argv 中读取旗标值（同时支持 `--flag value` 与 `--flag=value`）；空串视同未提供。 */
 function flagValue(argv: string[], flag: string): string | undefined {
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === undefined) continue;
-    if (token === flag) return argv[i + 1];
-    if (token.startsWith(`${flag}=`)) return token.slice(flag.length + 1);
+    let raw: string | undefined;
+    if (token === flag) raw = argv[i + 1];
+    else if (token.startsWith(`${flag}=`)) raw = token.slice(flag.length + 1);
+    if (raw === undefined) continue;
+    const text = raw.trim();
+    if (text.length > 0) return text;
   }
   return undefined;
 }
 
-/** 预览文案：参数齐全时与契约 §4.1 示例同形，否则原样列出 argv。 */
-function describeEdictArgv(argv: string[]): string {
-  const type = flagValue(argv, "--type");
-  const target = flagValue(argv, "--target");
-  const amount = flagValue(argv, "--amount");
-  if (type && target && amount) return `${type}：对象 ${target}；金额 ${amount}`;
-  return `旨意：${argv.join(" ")}`;
+/**
+ * 十进制字符串归一化：去掉前导零与小数尾零。
+ * 只接受 `>0` 的十进制（拒绝负数、0、指数、NaN、空白、单位混写）。
+ */
+function canonicalDecimal(raw: unknown): string | null {
+  let text: string;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    text = String(raw);
+    // String(1e-7) === "1e-7"、String(1e21) === "1e+21"：科学计数法不是引擎要的写法，拒绝。
+    if (!/^\d+(?:\.\d+)?$/.test(text)) return null;
+  } else if (typeof raw === "string") {
+    text = raw.trim();
+    if (!/^\d+(?:\.\d+)?$/.test(text)) return null;
+  } else {
+    return null;
+  }
+  // 形如 "0" / "000" / "0.00" 的零值不合法（金额必须 > 0）。
+  if (/^0+(?:\.0+)?$/.test(text)) return null;
+  const dot = text.indexOf(".");
+  const intRaw = dot < 0 ? text : text.slice(0, dot);
+  const fracRaw = dot < 0 ? "" : text.slice(dot + 1);
+  const intPart = intRaw.replace(/^0+/, "") || "0";
+  const fracPart = fracRaw.replace(/0+$/, "");
+  return fracPart ? `${intPart}.${fracPart}` : intPart;
+}
+
+/**
+ * 十进制字符串精确右移 `places` 位（即除以 10^places）。
+ *
+ * 纯字符串移位：不经过 Number/Float，不产生 `1e-3`、`0.30000000000000004`
+ * 这类误差。用于「两 → 万两」（places=4）。
+ */
+export function decimalShiftRight(text: string, places: number): string {
+  const dot = text.indexOf(".");
+  const intRaw = dot < 0 ? text : text.slice(0, dot);
+  const fracRaw = dot < 0 ? "" : text.slice(dot + 1);
+  const digits = (intRaw + fracRaw).replace(/^0+/, "");
+  if (!digits) return "0";
+  const point = digits.length - (fracRaw.length + places);
+  let intPart: string;
+  let fracPart: string;
+  if (point > 0) {
+    intPart = digits.slice(0, point);
+    fracPart = digits.slice(point);
+  } else {
+    intPart = "0";
+    fracPart = "0".repeat(-point) + digits;
+  }
+  const trimmedInt = intPart.replace(/^0+/, "") || "0";
+  const trimmedFrac = fracPart.replace(/0+$/, "");
+  return trimmedFrac ? `${trimmedInt}.${trimmedFrac}` : trimmedInt;
+}
+
+/** 玩家「两」→ 引擎「万两」：只用十进制移位，除以 10000。 */
+export function liangToWanliang(amount: string): string {
+  return decimalShiftRight(amount, 4);
+}
+
+/** 引擎 `pay()` 精度校验：金额 ≥0.1 万两且最多 1 位小数。 */
+function isEnginePrecisionOk(engineAmount: string): boolean {
+  const dot = engineAmount.indexOf(".");
+  const intPart = dot < 0 ? engineAmount : engineAmount.slice(0, dot);
+  const fracPart = dot < 0 ? "" : engineAmount.slice(dot + 1);
+  if (fracPart.length > 1) return false;
+  if (intPart !== "0") return true;
+  // 归一化后的 "0" 不会出现（金额 > 0），剩下的合法情形只有 0.1~0.9。
+  return fracPart.length === 1;
+}
+
+type ParsedAmount =
+  | { ok: true; value: string }
+  | { ok: false; reason: "missing" | "invalid" };
+
+function parseAmount(raw: unknown): ParsedAmount {
+  if (raw === undefined || raw === null) return { ok: false, reason: "missing" };
+  const value = canonicalDecimal(raw);
+  if (value === null) return { ok: false, reason: "invalid" };
+  return { ok: true, value };
+}
+
+type ParsedActor =
+  | { ok: true; value: string }
+  | { ok: false; reason: "missing" | "invalid"; message?: string };
+
+function parseActor(raw: unknown): ParsedActor {
+  if (raw === undefined || raw === null) return { ok: false, reason: "missing" };
+  if (typeof raw !== "string") {
+    return { ok: false, reason: "invalid", message: "主办人必须为字符串，系统不会猜测。" };
+  }
+  const value = raw.trim();
+  if (!value) return { ok: false, reason: "missing" };
+  if (value.startsWith("-")) {
+    return { ok: false, reason: "invalid", message: '主办人不合法：不得以 "-" 开头，系统不会猜测。' };
+  }
+  if (value.length > 40) {
+    return { ok: false, reason: "invalid", message: "主办人长度不能超过 40 字。" };
+  }
+  return { ok: true, value };
+}
+
+function previewText(opts: {
+  type: string;
+  target: string;
+  input?: { amount: string; unit: AmountUnit };
+  engine?: { amount: string; unit: typeof ENGINE_AMOUNT_UNIT };
+  actor: string | null;
+  actorSource: ActorSource;
+}): string {
+  const parts: string[] = [`${opts.type}：对象 ${opts.target}`];
+  if (opts.input) parts.push(`玩家输入 ${opts.input.amount} ${opts.input.unit}`);
+  if (opts.engine) parts.push(`引擎金额 ${opts.engine.amount} 万两`);
+  if (!opts.engine && opts.type === "查案") parts.push("未指定金额");
+  if (opts.actor) parts.push(`主办 ${opts.actor}`);
+  else if (opts.actorSource === "engine_default") parts.push("主办 由引擎按出处默认（未指定）");
+  return parts.join("；");
+}
+
+/** 金额换算/引擎默认主办等规则说明（面向玩家）。 */
+function buildNotes(opts: {
+  type: string;
+  input?: { amount: string; unit: AmountUnit };
+  engine?: { amount: string; unit: typeof ENGINE_AMOUNT_UNIT };
+  actorSource: ActorSource;
+}): string[] {
+  const notes: string[] = [];
+  if (opts.input && opts.engine && opts.input.unit === "两") {
+    notes.push(
+      `金额单位换算：玩家输入 ${opts.input.amount} 两 = 引擎 ${opts.engine.amount} 万两（1 万两 = 10000 两，精确十进制移位，无浮点误差）。`,
+    );
+  }
+  if (opts.type === "赏赐" && opts.engine) {
+    notes.push("赏赐金额由引擎按 0.1 万两进位/结转：不足 0.1 万两的零头记入未扣零头，累计满 0.1 万两再扣。");
+  }
+  if (opts.type === "查案" && !opts.engine) {
+    notes.push("查案未给金额：不指定办案银两（引擎按既有规则处理，系统不猜测金额）。");
+  }
+  if (opts.type === "赏赐" && opts.actorSource === "engine_default") {
+    notes.push("主办人由引擎按出处默认：内帑→管内帑者，太仓→户部；系统不猜具体人名。");
+  }
+  return notes;
 }
 
 function describeOps(ops: unknown[]): string {
@@ -99,25 +274,252 @@ function describeOps(ops: unknown[]): string {
   return `组织变更：${names.join("、")}`;
 }
 
-/**
- * 金额归一化：接受 JSON 数字或纯数字字符串（trim 后），必须 > 0。
- * 不接受「万 / 两」等单位混写，也不做单位换算——单位由引擎既有规则解释。
- */
-function normalizeAmount(raw: unknown): { ok: true; value: string } | { ok: false } {
-  if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw <= 0) return { ok: false };
-    const text = String(raw);
-    // String(1e21) === "1e+21" 这类科学计数法不是引擎要的数量写法，拒绝。
-    return /^\d+(\.\d+)?$/.test(text) ? { ok: true, value: text } : { ok: false };
+/** 校验既有 argv 的 act 语义必需参数（R7/R8），返回归一化后的可执行信息。 */
+function validateExistingAct(argv: string[]):
+  | { ok: false; error: BuildExecutablePayloadResult }
+  | {
+      ok: true;
+      type: SupportedActType;
+      target: string;
+      engineAmount?: string;
+      actor?: string;
+    } {
+  const fail = (error: BuildExecutablePayloadResult) => ({ ok: false as const, error });
+  const typeRaw = flagValue(argv, "--type");
+  if (!typeRaw) {
+    return fail(incomplete("尚无明确动作类型：请补充动作类型，系统不会猜测。", ["type"]));
   }
-  if (typeof raw === "string") {
-    const text = raw.trim();
-    if (!/^\d+$/.test(text)) return { ok: false };
-    // 纯数字但等于 0（如 "000"）不合法。
-    if (Number(text) <= 0) return { ok: false };
-    return { ok: true, value: text };
+  if (!(ALLOWED_ACT_TYPES as ReadonlySet<string>).has(typeRaw)) {
+    return fail(invalid(`动作类型 "${typeRaw}" 不在引擎支持的旨意类型内（拨款、任免、赈灾、出兵、查案、赏赐、募乡兵）。`));
   }
-  return { ok: false };
+  if (!(SUPPORTED_ACT_TYPES as readonly string[]).includes(typeRaw)) {
+    return fail(unsupported(typeRaw));
+  }
+  const type = typeRaw as SupportedActType;
+
+  const targetRaw = flagValue(argv, "--target");
+  if (!targetRaw) return fail(incomplete(PAYLOAD_MESSAGES.MISSING_TARGET, ["target"]));
+  if (targetRaw.startsWith("-")) {
+    return fail(invalid('执行对象不合法：对象不得以 "-" 开头，系统不会猜测。'));
+  }
+
+  const amountRaw = flagValue(argv, "--amount");
+  let engineAmount: string | undefined;
+  if (amountRaw === undefined) {
+    if (type !== "查案") return fail(incomplete(PAYLOAD_MESSAGES.MISSING_AMOUNT, ["amount"]));
+  } else {
+    // 既有 argv 的 --amount 已按引擎单位（万两）解释，不做二次换算。
+    const amount = parseAmount(amountRaw);
+    if (!amount.ok) {
+      return fail(invalid("金额不合法：必须为大于 0 的十进制数字（不带单位、不用指数），系统不换算、不猜测。"));
+    }
+    engineAmount = amount.value;
+    if (type !== "赏赐" && !isEnginePrecisionOk(engineAmount)) {
+      return fail(invalid(`金额精度不合法：${PRECISION_RULE}（引擎金额至少 0.1 万两、最多 1 位小数）。`));
+    }
+  }
+
+  // 复用提案同一套 actor 规则（trim 非空、不以 "-" 开头、≤40 字）。
+  const actorRaw = flagValue(argv, "--actor");
+  const actor = actorRaw === undefined ? undefined : parseActor(actorRaw);
+  if (actorRaw === undefined || (actor && !actor.ok && actor.reason === "missing")) {
+    if (type !== "赏赐") return fail(incomplete(PAYLOAD_MESSAGES.MISSING_ACTOR, ["actor"]));
+  } else if (actor && !actor.ok && actor.reason === "invalid") {
+    return fail(invalid(actor.message ?? "主办人不合法，系统不会猜测。"));
+  }
+
+  return {
+    ok: true,
+    type,
+    target: targetRaw,
+    ...(engineAmount !== undefined ? { engineAmount } : {}),
+    ...(actor && actor.ok ? { actor: actor.value } : {}),
+  };
+}
+
+/** 已有 argv 路径：校验白名单 + R7/R8 语义后接受，并返回 engine/actor 预览字段。 */
+function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): BuildExecutablePayloadResult {
+  if (argv[0] === "act") {
+    const semantic = validateExistingAct(argv);
+    if (!semantic.ok) return semantic.error;
+    try {
+      validateEdictArgv(argv);
+    } catch (err) {
+      const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
+      return invalid(`可执行命令校验未通过：${reason}`);
+    }
+    const { type, target, engineAmount, actor } = semantic;
+    const actorSource: ActorSource = actor ? "argv" : type === "赏赐" ? "engine_default" : "none";
+    const engine = engineAmount !== undefined ? { amount: engineAmount, unit: ENGINE_AMOUNT_UNIT } : undefined;
+    const notes = buildNotes({ type, engine, actorSource });
+    return {
+      ok: true,
+      kind: "edict",
+      actionPayload: { ...base, argv },
+      preview: {
+        kind: "edict",
+        argv,
+        text: previewText({ type, target, engine, actor: actor ?? null, actorSource }),
+        ...(engine ? { engine } : {}),
+        actor: actor ?? null,
+        actorSource,
+        ...(notes.length ? { notes } : {}),
+      },
+    };
+  }
+
+  try {
+    validateEdictArgv(argv);
+  } catch (err) {
+    const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
+    return invalid(`可执行命令校验未通过：${reason}`);
+  }
+  return {
+    ok: true,
+    kind: "edict",
+    actionPayload: { ...base, argv },
+    preview: { kind: "edict", argv, text: `旨意：${argv.join(" ")}` },
+  };
+}
+
+/** 结构化提案路径：确定性构建 argv（R7 金额单位 + R8 主办人）。 */
+function buildFromProposal(
+  base: Record<string, unknown>,
+  proposal: Record<string, unknown>,
+): BuildExecutablePayloadResult {
+  const rawKind = proposal.kind;
+  if (rawKind === undefined || rawKind === null || (typeof rawKind === "string" && !rawKind.trim())) {
+    return incomplete(PAYLOAD_MESSAGES.MISSING_PROPOSAL, ["proposal"]);
+  }
+  if (typeof rawKind !== "string") {
+    return invalid("提案类型 kind 必须为字符串。");
+  }
+  const kind = rawKind.trim();
+  if (kind !== "edict_act") {
+    return unsupported(kind);
+  }
+
+  const rawType = proposal.type;
+  if (rawType === undefined || rawType === null || (typeof rawType === "string" && !rawType.trim())) {
+    return incomplete(PAYLOAD_MESSAGES.MISSING_PROPOSAL, ["proposal"]);
+  }
+  if (typeof rawType !== "string") {
+    return invalid("动作类型必须为字符串。");
+  }
+  const type = rawType.trim();
+  if (!(ALLOWED_ACT_TYPES as ReadonlySet<string>).has(type)) {
+    return invalid(`动作类型 "${type}" 不在引擎支持的旨意类型内（拨款、任免、赈灾、出兵、查案、赏赐、募乡兵）。`);
+  }
+  if (!(SUPPORTED_ACT_TYPES as readonly string[]).includes(type)) {
+    return unsupported(type);
+  }
+  const actType = type as SupportedActType;
+
+  const rawTarget = proposal.target;
+  if (rawTarget === undefined || rawTarget === null || (typeof rawTarget === "string" && !rawTarget.trim())) {
+    return incomplete(PAYLOAD_MESSAGES.MISSING_TARGET, ["target"]);
+  }
+  if (typeof rawTarget !== "string") {
+    return invalid("执行对象必须为字符串。");
+  }
+  const target = rawTarget.trim();
+  if (target.startsWith("-")) {
+    // 防 argv 注入：以 "-" 开头的对象会被引擎解析成旗标。
+    return invalid('执行对象不合法：对象不得以 "-" 开头，系统不会猜测。');
+  }
+
+  // ── R7 金额与单位 ────────────────────────────────────────────────
+  const amount = parseAmount(proposal.amount);
+  const amountRequired = actType !== "查案";
+  if (!amount.ok && amount.reason === "missing" && amountRequired) {
+    return incomplete(PAYLOAD_MESSAGES.MISSING_AMOUNT, ["amount"]);
+  }
+  if (!amount.ok && amount.reason === "invalid") {
+    return invalid(
+      "金额不合法：必须为大于 0 的十进制数字（不允许负数、0、指数、空值或单位混写），系统不换算、不猜测。",
+    );
+  }
+
+  let input: { amount: string; unit: AmountUnit } | undefined;
+  let engine: { amount: string; unit: typeof ENGINE_AMOUNT_UNIT } | undefined;
+  if (amount.ok) {
+    const rawUnit = proposal.amount_unit;
+    // 单位缺失/歧义（"万"、空、非两/万两）一律不猜，明确要求补单位。
+    const unit: AmountUnit | null =
+      rawUnit === "两" || rawUnit === "万两" ? rawUnit : null;
+    if (unit === null) {
+      return incomplete(PAYLOAD_MESSAGES.MISSING_AMOUNT_UNIT, ["amount_unit"]);
+    }
+    const engineAmount = unit === "两" ? liangToWanliang(amount.value) : amount.value;
+    if (actType !== "赏赐" && !isEnginePrecisionOk(engineAmount)) {
+      return invalid(`金额精度不合法：${PRECISION_RULE}（引擎金额至少 0.1 万两、最多 1 位小数）。`);
+    }
+    input = { amount: amount.value, unit };
+    engine = { amount: engineAmount, unit: ENGINE_AMOUNT_UNIT };
+  }
+
+  // ── R8 主办人 ────────────────────────────────────────────────────
+  const actor = parseActor(proposal.actor);
+  if (!actor.ok && actor.reason === "invalid") {
+    return invalid(actor.message ?? "主办人不合法，系统不会猜测。");
+  }
+  if (!actor.ok && actor.reason === "missing" && actType !== "赏赐") {
+    return incomplete(PAYLOAD_MESSAGES.MISSING_ACTOR, ["actor"]);
+  }
+  const actorValue = actor.ok ? actor.value : null;
+  const actorSource: ActorSource = actorValue ? "payload" : "engine_default";
+
+  const argv = ["act", "--type", actType, "--target", target];
+  if (engine) argv.push("--amount", engine.amount);
+  if (actorValue) argv.push("--actor", actorValue);
+
+  try {
+    validateEdictArgv(argv);
+  } catch (err) {
+    const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
+    return invalid(`可执行命令校验未通过：${reason}`);
+  }
+
+  const proposalNote =
+    typeof proposal.note === "string" && proposal.note.trim() ? proposal.note.trim() : null;
+  const existingNote = typeof base.note === "string" && base.note.trim() ? base.note.trim() : null;
+  const note = proposalNote ?? existingNote;
+
+  // 合并写回：保留 summary/target/details 等摘要字段，写入 argv/note/proposal，
+  // 并删除旧 argv/旧 ops（以新构建结果为准，覆盖旧参数）。
+  const merged: Record<string, unknown> = { ...base };
+  delete merged.ops;
+  delete merged.argv;
+  merged.argv = argv;
+  merged.note = note;
+  merged.proposal = {
+    kind: "edict_act",
+    type: actType,
+    target,
+    // 归一化后的玩家输入金额（字符串，保留玩家单位）；查案未给金额时为 null。
+    amount: input ? input.amount : null,
+    amount_unit: input ? input.unit : null,
+    actor: actorValue,
+    note: proposalNote,
+  };
+  if (merged.target === undefined || merged.target === null) merged.target = target;
+
+  const notes = buildNotes({ type: actType, input, engine, actorSource });
+  return {
+    ok: true,
+    kind: "edict",
+    actionPayload: merged,
+    preview: {
+      kind: "edict",
+      argv,
+      text: previewText({ type: actType, target, input, engine, actor: actorValue, actorSource }),
+      ...(input ? { input } : {}),
+      ...(engine ? { engine } : {}),
+      actor: actorValue,
+      actorSource,
+      ...(notes.length ? { notes } : {}),
+    },
+  };
 }
 
 /**
@@ -164,18 +566,7 @@ export function buildExecutablePayload(
           }
           argv.push(item.trim());
         }
-        try {
-          validateEdictArgv(argv);
-        } catch (err) {
-          const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
-          return invalid(`可执行命令校验未通过：${reason}`);
-        }
-        return {
-          ok: true,
-          kind: "edict",
-          actionPayload: { ...base, argv },
-          preview: { kind: "edict", argv, text: describeEdictArgv(argv) },
-        };
+        return acceptExistingArgv(base, argv);
       }
       // argv 为空数组视同未提供，继续尝试 ops / proposal。
     }
@@ -212,89 +603,5 @@ export function buildExecutablePayload(
     return invalid("可执行提案必须为纯对象（非 null、非数组），系统不会猜测。");
   }
 
-  const rawKind = proposal.kind;
-  if (rawKind === undefined || rawKind === null || (typeof rawKind === "string" && !rawKind.trim())) {
-    return incomplete(PAYLOAD_MESSAGES.MISSING_PROPOSAL, ["proposal"]);
-  }
-  if (typeof rawKind !== "string") {
-    return invalid("提案类型 kind 必须为字符串。");
-  }
-  const kind = rawKind.trim();
-  if (kind !== "edict_act") {
-    return unsupported(kind);
-  }
-
-  const rawType = proposal.type;
-  if (rawType === undefined || rawType === null || (typeof rawType === "string" && !rawType.trim())) {
-    return incomplete(PAYLOAD_MESSAGES.MISSING_PROPOSAL, ["proposal"]);
-  }
-  if (typeof rawType !== "string") {
-    return invalid("动作类型必须为字符串。");
-  }
-  const type = rawType.trim();
-  if (!(SUPPORTED_ACT_TYPES as readonly string[]).includes(type)) {
-    return unsupported(type);
-  }
-
-  const rawTarget = proposal.target;
-  if (rawTarget === undefined || rawTarget === null || (typeof rawTarget === "string" && !rawTarget.trim())) {
-    return incomplete(PAYLOAD_MESSAGES.MISSING_TARGET, ["target"]);
-  }
-  if (typeof rawTarget !== "string") {
-    return invalid("执行对象必须为字符串。");
-  }
-  const target = rawTarget.trim();
-  if (target.startsWith("-")) {
-    // 防 argv 注入：以 "-" 开头的对象会被引擎解析成旗标。
-    return invalid('执行对象不合法：对象不得以 "-" 开头，系统不会猜测。');
-  }
-
-  const rawAmount = proposal.amount;
-  if (rawAmount === undefined || rawAmount === null) {
-    return incomplete(PAYLOAD_MESSAGES.MISSING_AMOUNT, ["amount"]);
-  }
-  const normalizedAmount = normalizeAmount(rawAmount);
-  if (!normalizedAmount.ok) {
-    return invalid(
-      "金额不合法：必须为大于 0 的数字（单位由引擎既有规则解释，系统不换算、不猜测）。",
-    );
-  }
-  const amountText = normalizedAmount.value;
-
-  const argv = ["act", "--type", type, "--target", target, "--amount", amountText];
-  try {
-    validateEdictArgv(argv);
-  } catch (err) {
-    const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
-    return invalid(`可执行命令校验未通过：${reason}`);
-  }
-
-  const proposalNote =
-    typeof proposal.note === "string" && proposal.note.trim() ? proposal.note.trim() : null;
-  const existingNote = typeof base.note === "string" && base.note.trim() ? base.note.trim() : null;
-  const note = proposalNote ?? existingNote;
-
-  // 5. 合并写回：保留 summary/target/details 等摘要字段，写入 argv/note/proposal，
-  //    并删除旧 argv/旧 ops（显式 override 时以新构建结果为准，覆盖旧参数）。
-  const merged: Record<string, unknown> = { ...base };
-  delete merged.ops;
-  delete merged.argv;
-  merged.argv = argv;
-  merged.note = note;
-  merged.proposal = {
-    kind: "edict_act",
-    type,
-    target,
-    // 数字输入保留数字形态，字符串输入保留归一化后的字符串，便于界面原样回显。
-    amount: typeof rawAmount === "number" ? rawAmount : amountText,
-    note: proposalNote,
-  };
-  if (merged.target === undefined || merged.target === null) merged.target = target;
-
-  return {
-    ok: true,
-    kind: "edict",
-    actionPayload: merged,
-    preview: { kind: "edict", argv, text: `${type}：对象 ${target}；金额 ${amountText}` },
-  };
+  return buildFromProposal(base, proposal);
 }
