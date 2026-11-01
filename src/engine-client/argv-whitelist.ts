@@ -78,6 +78,152 @@ export const PROTECTED_FLAGS = new Set([
 ]);
 
 /**
+ * act 的单值旗标集合：`--text` 是 store_true 开关，不算单值旗标。
+ * 严格解析时只有这些旗标允许出现一次并取值。
+ */
+const SINGLE_VALUE_ACT_FLAGS: ReadonlySet<string> = new Set(
+  [...ALLOWED_ACT_FLAGS].filter((flag) => flag !== "--text"),
+);
+
+/**
+ * act 严格解析结果（R11）。
+ *
+ * - `argv`：归一化后的 canonical argv（`--flag=value` 拆成 `--flag value` 两个 token，
+ *   保留原出现顺序），可直接交给引擎 `submitEdict`；
+ * - `values`：单值旗标 → 值（`--text` 不在此表）；
+ * - `text`：是否出现 `--text`（store_true）。
+ */
+export interface ParsedActArgv {
+  argv: string[];
+  values: Map<string, string>;
+  text: boolean;
+}
+
+/**
+ * 严格的 act argv 解析（T07 第二切片第四轮 R11）。
+ *
+ * 背景：冻结引擎用 Python argparse 解析 act，**重复旗标取最后一个**；而网页端原先
+ * 按「第一个值」解释（`flagValue` first-wins）。两边口径不同时，预览/确认内容会与
+ * 实际执行不一致（如 `--amount 0.1 --amount 0.05` 预览 0.1、真实引擎按 0.05 扣），
+ * 并可绕过 R7 精度与 R8 主办人门禁。因此 act argv 在构建/批准/执行前必须走这里：
+ *
+ * 1. 先 `validateEdictArgv(argv)`：受保护旗标、子命令/act 旗标白名单、`--type`
+ *    合法类型等**既有错误消息逐字保留**；
+ * 2. act 只允许「长选项 + 值」序列，支持 `--flag value` 与 `--flag=value` 两种写法；
+ * 3. **任何旗标重复一律拒绝**（含两种写法混用、同值重复、`--text` 重复），绝不
+ *    last-wins 或 first-wins；
+ * 4. 缺值（结尾、后接 `--flag`/`-x`/`--`）、`--flag=` 空值、`--text=xxx` → 拒绝；
+ * 5. 裸位置参数、`--`、单个 `-`、短选项、argparse 缩写（如 `--tar`）→ 拒绝；
+ * 6. 返回 canonical argv（`=value` 拆成两个 token）与 `values` Map。
+ *
+ * 抛出 PlayerFacingError，在路由外层统一映射为 HTTP 400 (code: 2)。
+ */
+export function parseActArgvStrict(argv: string[]): ParsedActArgv {
+  // 1) 复用既有的下旨校验：受保护旗标 / 子命令白名单 / act 旗标白名单 / --type。
+  //    这些既有报错文案（如「--world 由服务端指定」「--type 不在合法类型列表中」）
+  //    在这一步原样抛出，R11 只在其后追加「结构严格性」错误。
+  validateEdictArgv(argv);
+
+  const cmd = argv[0];
+  if (cmd !== "act") {
+    throw new PlayerFacingError(`严格解析仅支持 act 子命令（收到 "${cmd ?? ""}"）`);
+  }
+
+  const canonical: string[] = ["act"];
+  const values = new Map<string, string>();
+  let text = false;
+
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === undefined) continue;
+
+    if (token === "--") {
+      throw new PlayerFacingError(
+        'act 命令不接受 "--" 分隔符：act 只允许 "--旗标 值" 序列',
+      );
+    }
+
+    if (!token.startsWith("--")) {
+      if (token === "" || token.trim().length === 0) {
+        throw new PlayerFacingError("act 命令不接受空参数：act 只允许 \"--旗标 值\" 序列");
+      }
+      if (token.startsWith("-")) {
+        throw new PlayerFacingError(
+          `短选项 "${token}" 不允许：act 只接受长选项（--type/--target/…）`,
+        );
+      }
+      throw new PlayerFacingError(
+        `act 命令不接受位置参数 "${token}"：act 只允许 "--旗标 值" 序列`,
+      );
+    }
+
+    const eq = token.indexOf("=");
+    const flag = eq < 0 ? token : token.slice(0, eq);
+
+    // --text 是 store_true：只允许裸 --text 出现一次，不接受 `--text=...`。
+    if (flag === "--text") {
+      if (eq >= 0) {
+        throw new PlayerFacingError(
+          "--text 是开关（store_true），不接受值；请单独写 --text",
+        );
+      }
+      if (text) {
+        throw new PlayerFacingError(
+          '旗标 "--text" 重复出现：act 严格拒绝重复旗标，避免预览/确认与实际执行不一致',
+        );
+      }
+      text = true;
+      canonical.push("--text");
+      continue;
+    }
+
+    if (!SINGLE_VALUE_ACT_FLAGS.has(flag)) {
+      // validateEdictArgv 已按白名单挡住未知旗标（含 argparse 缩写）；这里兜底。
+      throw new PlayerFacingError(`旗标 "${flag}" 不在 act 允许的参数白名单中`);
+    }
+    if (values.has(flag)) {
+      throw new PlayerFacingError(
+        `旗标 "${flag}" 重复出现：act 严格拒绝重复旗标，避免预览/确认与实际执行不一致`,
+      );
+    }
+
+    let rawValue: string;
+    if (eq >= 0) {
+      rawValue = token.slice(eq + 1);
+    } else {
+      const next = argv[i + 1];
+      if (next === undefined) {
+        throw new PlayerFacingError(`旗标 "${flag}" 缺少值：act 只允许 "--旗标 值" 序列`);
+      }
+      if (next.startsWith("-")) {
+        throw new PlayerFacingError(
+          `旗标 "${flag}" 缺少值：下一个 token "${next}" 以 "-" 开头，会被引擎当作选项`,
+        );
+      }
+      rawValue = next;
+      i++;
+    }
+
+    const value = rawValue.trim();
+    if (value.length === 0) {
+      throw new PlayerFacingError(`旗标 "${flag}" 的值为空：act 不接受空值`);
+    }
+    if (value.startsWith("-")) {
+      // canonical 形式是 `--flag value` 两个 token；以 "-" 开头的值会被 argparse
+      // 当成新选项，执行时必然与预览不同，故一律拒绝（含 --flag=-x 写法）。
+      throw new PlayerFacingError(
+        `旗标 "${flag}" 的值 "${value}" 不得以 "-" 开头（会被引擎当作选项）`,
+      );
+    }
+
+    values.set(flag, value);
+    canonical.push(flag, value);
+  }
+
+  return { argv: canonical, values, text };
+}
+
+/**
  * 下旨命令白名单与受保护旗标拦截（T04 切片一 · 修 D-04）。
  *
  * 在入锁前校验 argv：
@@ -87,6 +233,7 @@ export const PROTECTED_FLAGS = new Set([
  * 4. 严禁未在白名单中的参数旗标。
  *
  * 抛出 PlayerFacingError，在路由外层统一映射为 HTTP 400 (code: 2)。
+ * （R11：act 的结构严格性——重复旗标、缺值、位置参数等——见 `parseActArgvStrict`。）
  */
 export function validateEdictArgv(argv: string[]): void {
   if (!Array.isArray(argv) || argv.length === 0) {

@@ -30,7 +30,7 @@ import {
   type UndoPreflightContext,
 } from "@/engine-client/run";
 import { loadFiles, type Tx } from "@/engine-client/dir";
-import { validateEdictArgv } from "@/engine-client/argv-whitelist";
+import { parseActArgvStrict, validateEdictArgv } from "@/engine-client/argv-whitelist";
 import { payloadFingerprint } from "@/lib/api";
 import { PlayerFacingError } from "@/lib/api-error";
 import { ledgerKey } from "@/lib/org/changes/undo-ledger";
@@ -157,6 +157,14 @@ function extractAndValidateEdictArgv(actionPayload: unknown): string[] {
     }
   }
   const argv = rawArgv.map((s) => String(s).trim());
+  // R11 防御纵深：批准前的构建器已用 parseActArgvStrict 拒绝重复/畸形旗标；
+  // 执行前（锁内、引擎前）再严格解析一次，并统一把 canonical argv 交给引擎。
+  // 这样即使库里有绕过构建器的旧行（或批准后被篡改），也不会出现
+  // 「预览/确认解释的是第一个值、真实 argparse 用的是最后一个值」的分歧。
+  if (argv[0] === "act") {
+    return parseActArgvStrict(argv).argv;
+  }
+  // 非 act 子命令（open/roster/policy）保持既有白名单校验。
   validateEdictArgv(argv);
   return argv;
 }

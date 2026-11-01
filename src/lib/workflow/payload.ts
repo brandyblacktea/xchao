@@ -21,15 +21,25 @@
  * 5. **主办人（R8）**：proposal.actor 只填台词明确点名者；拨款/查案必须给 `--actor`，
  *    缺失 `PAYLOAD_INCOMPLETE missing ["actor"]`；赏赐可缺省，由引擎按出处默认
  *    （内帑→管内帑者，太仓→户部），预览只写「由引擎默认」不猜具体人名。
- * 6. **既有载荷**：草稿里已有合法 `argv`（走 `validateEdictArgv` 且 act 参数按 R8 校验）
- *    或结构化 `ops`（走 `changeOpSchema`）时按原样校验后接受；`argv` 与 `ops` 同时出现判非法。
+ * 6. **既有载荷**：草稿里已有合法 `argv`（act 走 `parseActArgvStrict` 严格解析，
+ *    白名单/受保护旗标沿用既有错误消息，且 act 参数按 R7/R8 校验）或结构化 `ops`
+ *    （走 `changeOpSchema`）时校验后接受；`argv` 与 `ops` 同时出现判非法。
  *    既有 argv 的 `--amount` 已按引擎单位（万两）解释，不做二次换算。
- * 7. 构建出的 `argv` 必须再走既有白名单校验（不另造一套校验）。
+ * 7. **禁 first-wins / 重复旗标（R11）**：真实 Python argparse 对重复旗标取**最后一个**，
+ *    网页端不得再用「取第一个值」解释（否则预览/确认与实际执行不一致，可绕过 R7/R8）。
+ *    act 一律走 `parseActArgvStrict`：任何重复/缺值/位置参数等畸形一律 `PAYLOAD_INVALID`；
+ *    预览与 `actionPayload.argv` 统一使用其返回的 canonical argv。
+ * 8. 构建出的 `argv` 必须再走 `parseActArgvStrict`（不另造一套校验）。
  */
 
 import { z } from "zod";
 
-import { ALLOWED_ACT_TYPES, validateEdictArgv } from "@/engine-client/argv-whitelist";
+import {
+  ALLOWED_ACT_TYPES,
+  parseActArgvStrict,
+  validateEdictArgv,
+  type ParsedActArgv,
+} from "@/engine-client/argv-whitelist";
 import { PlayerFacingError } from "@/lib/api-error";
 import { changeOpSchema, ChangeValidationError, parseOrThrow } from "@/lib/org/changes/validate";
 
@@ -107,21 +117,6 @@ function invalid(message: string): BuildExecutablePayloadResult {
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-/** 从 argv 中读取旗标值（同时支持 `--flag value` 与 `--flag=value`）；空串视同未提供。 */
-function flagValue(argv: string[], flag: string): string | undefined {
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i];
-    if (token === undefined) continue;
-    let raw: string | undefined;
-    if (token === flag) raw = argv[i + 1];
-    else if (token.startsWith(`${flag}=`)) raw = token.slice(flag.length + 1);
-    if (raw === undefined) continue;
-    const text = raw.trim();
-    if (text.length > 0) return text;
-  }
-  return undefined;
 }
 
 /**
@@ -274,8 +269,13 @@ function describeOps(ops: unknown[]): string {
   return `组织变更：${names.join("、")}`;
 }
 
-/** 校验既有 argv 的 act 语义必需参数（R7/R8），返回归一化后的可执行信息。 */
-function validateExistingAct(argv: string[]):
+/**
+ * 校验既有 argv 的 act 语义必需参数（R7/R8），返回归一化后的可执行信息。
+ *
+ * R11：值一律取 `parseActArgvStrict` 的 `values`（每个旗标在 strict 解析中已保证
+ * 只出现一次），**不得**再按 first-wins 扫描 argv。
+ */
+function validateExistingAct(parsed: ParsedActArgv):
   | { ok: false; error: BuildExecutablePayloadResult }
   | {
       ok: true;
@@ -285,7 +285,7 @@ function validateExistingAct(argv: string[]):
       actor?: string;
     } {
   const fail = (error: BuildExecutablePayloadResult) => ({ ok: false as const, error });
-  const typeRaw = flagValue(argv, "--type");
+  const typeRaw = parsed.values.get("--type");
   if (!typeRaw) {
     return fail(incomplete("尚无明确动作类型：请补充动作类型，系统不会猜测。", ["type"]));
   }
@@ -297,13 +297,13 @@ function validateExistingAct(argv: string[]):
   }
   const type = typeRaw as SupportedActType;
 
-  const targetRaw = flagValue(argv, "--target");
+  const targetRaw = parsed.values.get("--target");
   if (!targetRaw) return fail(incomplete(PAYLOAD_MESSAGES.MISSING_TARGET, ["target"]));
   if (targetRaw.startsWith("-")) {
     return fail(invalid('执行对象不合法：对象不得以 "-" 开头，系统不会猜测。'));
   }
 
-  const amountRaw = flagValue(argv, "--amount");
+  const amountRaw = parsed.values.get("--amount");
   let engineAmount: string | undefined;
   if (amountRaw === undefined) {
     if (type !== "查案") return fail(incomplete(PAYLOAD_MESSAGES.MISSING_AMOUNT, ["amount"]));
@@ -320,7 +320,7 @@ function validateExistingAct(argv: string[]):
   }
 
   // 复用提案同一套 actor 规则（trim 非空、不以 "-" 开头、≤40 字）。
-  const actorRaw = flagValue(argv, "--actor");
+  const actorRaw = parsed.values.get("--actor");
   const actor = actorRaw === undefined ? undefined : parseActor(actorRaw);
   if (actorRaw === undefined || (actor && !actor.ok && actor.reason === "missing")) {
     if (type !== "赏赐") return fail(incomplete(PAYLOAD_MESSAGES.MISSING_ACTOR, ["actor"]));
@@ -337,17 +337,21 @@ function validateExistingAct(argv: string[]):
   };
 }
 
-/** 已有 argv 路径：校验白名单 + R7/R8 语义后接受，并返回 engine/actor 预览字段。 */
+/** 已有 argv 路径：严格解析（R11）+ R7/R8 语义校验后接受，预览/载荷统一用 canonical argv。 */
 function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): BuildExecutablePayloadResult {
   if (argv[0] === "act") {
-    const semantic = validateExistingAct(argv);
-    if (!semantic.ok) return semantic.error;
+    let parsed: ParsedActArgv;
     try {
-      validateEdictArgv(argv);
+      // 重复旗标（真实 argparse 是 last-wins）、缺值、位置参数等一律拒绝——
+      // 否则预览/确认解释的参数可能与真实执行不一致。
+      parsed = parseActArgvStrict(argv);
     } catch (err) {
       const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
       return invalid(`可执行命令校验未通过：${reason}`);
     }
+    const semantic = validateExistingAct(parsed);
+    if (!semantic.ok) return semantic.error;
+    const canonicalArgv = parsed.argv;
     const { type, target, engineAmount, actor } = semantic;
     const actorSource: ActorSource = actor ? "argv" : type === "赏赐" ? "engine_default" : "none";
     const engine = engineAmount !== undefined ? { amount: engineAmount, unit: ENGINE_AMOUNT_UNIT } : undefined;
@@ -355,10 +359,10 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
     return {
       ok: true,
       kind: "edict",
-      actionPayload: { ...base, argv },
+      actionPayload: { ...base, argv: canonicalArgv },
       preview: {
         kind: "edict",
-        argv,
+        argv: canonicalArgv,
         text: previewText({ type, target, engine, actor: actor ?? null, actorSource }),
         ...(engine ? { engine } : {}),
         actor: actor ?? null,
@@ -473,8 +477,11 @@ function buildFromProposal(
   if (engine) argv.push("--amount", engine.amount);
   if (actorValue) argv.push("--actor", actorValue);
 
+  // R11：构建出的 argv 也必须过严格解析（防将来构建器改动引入重复/畸形旗标）；
+  // 以解析返回的 canonical argv 落库与预览，保证「构建结果 == 批准时 == 执行时」。
+  let canonicalArgv: string[];
   try {
-    validateEdictArgv(argv);
+    canonicalArgv = parseActArgvStrict(argv).argv;
   } catch (err) {
     const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
     return invalid(`可执行命令校验未通过：${reason}`);
@@ -490,7 +497,7 @@ function buildFromProposal(
   const merged: Record<string, unknown> = { ...base };
   delete merged.ops;
   delete merged.argv;
-  merged.argv = argv;
+  merged.argv = canonicalArgv;
   merged.note = note;
   merged.proposal = {
     kind: "edict_act",
@@ -511,7 +518,7 @@ function buildFromProposal(
     actionPayload: merged,
     preview: {
       kind: "edict",
-      argv,
+      argv: canonicalArgv,
       text: previewText({ type: actType, target, input, engine, actor: actorValue, actorSource }),
       ...(input ? { input } : {}),
       ...(engine ? { engine } : {}),
