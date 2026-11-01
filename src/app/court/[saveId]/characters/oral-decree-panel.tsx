@@ -26,6 +26,8 @@ export function OralDecreePanel({
   loading,
   busy,
   failure,
+  loadError,
+  onReload,
   onClose,
   onUpdate,
   onWithdraw,
@@ -35,6 +37,8 @@ export function OralDecreePanel({
   loading: boolean;
   busy: string | null;
   failure: WorkflowFailureInfo | null;
+  loadError: WorkflowFailureInfo | null;
+  onReload: () => void;
   onClose: () => void;
   onUpdate: (draft: WorkflowDraft, title: string, oracleText: string) => Promise<boolean>;
   onWithdraw: (draft: WorkflowDraft) => Promise<boolean>;
@@ -92,6 +96,22 @@ export function OralDecreePanel({
           只起草、不执行；草稿不写起居注、不改世界数值。修改即送审（进入待御览）。
         </p>
 
+        {loadError && (
+          <div role="alert" data-testid="oral-load-error"
+            className="mt-3 border-l-2 border-[var(--color-cinnabar)] pl-3 text-sm text-[var(--color-cinnabar)]">
+            <p>{loadError.message}</p>
+            <button
+              type="button"
+              data-testid="oral-reload"
+              disabled={loading}
+              onClick={onReload}
+              className="mt-1 border border-[var(--color-cinnabar)]/50 px-2 py-0.5 text-xs disabled:opacity-40"
+            >
+              {loading ? "重新加载中…" : "重新加载"}
+            </button>
+          </div>
+        )}
+
         {failure && (
           <div role="alert" className="mt-3 border-l-2 border-[var(--color-cinnabar)] pl-3 text-sm text-[var(--color-cinnabar)]">
             <p>{failure.message}</p>
@@ -104,11 +124,13 @@ export function OralDecreePanel({
           </div>
         )}
 
-        {loading ? (
+        {loading && drafts.length === 0 ? (
           <p className="mt-4 text-sm text-[var(--color-ink-soft)]">正在读取口谕草稿…</p>
-        ) : drafts.length === 0 ? (
+        ) : null}
+        {!loading && !loadError && drafts.length === 0 ? (
           <p className="mt-4 text-sm text-[var(--color-ink-soft)]">尚无口谕草稿。可对自己已发送的消息点「传口谕」。</p>
-        ) : (
+        ) : null}
+        {drafts.length > 0 ? (
           <ul className="mt-3 space-y-3">
             {drafts.map((draft) => {
               const actions = draftActions(draft.status);
@@ -193,7 +215,7 @@ export function OralDecreePanel({
               );
             })}
           </ul>
-        )}
+        ) : null}
       </div>
     </div>
   );

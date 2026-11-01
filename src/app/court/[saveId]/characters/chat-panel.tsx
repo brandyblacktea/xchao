@@ -538,7 +538,7 @@ function ChatPanel({
             )
           ) : null}
           <button type="button" ref={oralButtonRef}
-            onClick={() => { oral.clearFailure(); setOralOpen(true); }}
+            onClick={() => { setOralOpen(true); }}
             data-testid="open-oral-decrees"
             className="border border-[var(--color-gold)]/50 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
             口谕草稿{oral.drafts.length > 0 ? `（${oral.drafts.length}）` : ""}
@@ -638,7 +638,6 @@ function ChatPanel({
                                 disabled={oral.busy !== null}
                                 onClick={() => {
                                   if (existingOral) {
-                                    oral.clearFailure();
                                     setOralOpen(true);
                                   } else {
                                     void createOralFor(message.id);
@@ -756,6 +755,8 @@ function ChatPanel({
           loading={oral.loading}
           busy={oral.busy}
           failure={oral.failure}
+          loadError={oral.loadError}
+          onReload={() => void oral.reload()}
           onClose={() => { setOralOpen(false); oralButtonRef.current?.focus(); }}
           onUpdate={async (draft, title, oracleText) => (await oral.update(draft, title, oracleText)).ok}
           onWithdraw={async (draft) => (await oral.withdraw(draft)).ok}
