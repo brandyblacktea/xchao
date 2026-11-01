@@ -749,20 +749,20 @@ function ChatPanel({
           </div>
         </div>
       </div>
-      {oralOpen && (
-        <OralDecreePanel
-          drafts={oral.drafts}
-          loading={oral.loading}
-          busy={oral.busy}
-          failure={oral.failure}
-          loadError={oral.loadError}
-          onReload={() => void oral.reload()}
-          onClose={() => { setOralOpen(false); oralButtonRef.current?.focus(); }}
-          onUpdate={async (draft, title, oracleText) => (await oral.update(draft, title, oracleText)).ok}
-          onWithdraw={async (draft) => (await oral.withdraw(draft)).ok}
-          onReject={async (draft) => (await oral.reject(draft)).ok}
-        />
-      )}
+      <OralDecreePanel
+        open={oralOpen}
+        conversationId={entry.data?.conversation.id ?? ""}
+        drafts={oral.drafts}
+        loading={oral.loading}
+        busy={oral.busy}
+        failure={oral.failure}
+        loadError={oral.loadError}
+        onReload={() => void oral.reload()}
+        onClose={() => { setOralOpen(false); oralButtonRef.current?.focus(); }}
+        onUpdate={async (draft, title, oracleText) => (await oral.update(draft, title, oracleText)).ok}
+        onWithdraw={async (draft) => (await oral.withdraw(draft)).ok}
+        onReject={async (draft) => (await oral.reject(draft)).ok}
+      />
       {wardrobeOpen && (
         <ChatWardrobe
           saveId={saveId}

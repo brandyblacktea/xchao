@@ -104,6 +104,12 @@ describe("编辑 revision 绑定", () => {
     startEdit(view);
     fireEvent.change(view.getByTestId("oral-edit-title"), { target: { value: "第一次" } });
     fireEvent.click(view.getByTestId("oral-edit-cancel"));
+    // 有未保存内容：先确认，取消则继续保留
+    expect(view.getByTestId("oral-discard-confirm")).toBeTruthy();
+    fireEvent.click(view.getByTestId("oral-discard-continue"));
+    expect((view.getByTestId("oral-edit-title") as HTMLInputElement).value).toBe("第一次");
+    fireEvent.click(view.getByTestId("oral-edit-cancel"));
+    fireEvent.click(view.getByTestId("oral-discard-confirm-button"));
     expect(view.queryByTestId("oral-edit-title")).toBeNull();
 
     // 列表在这期间刷新到 r4；重新打开编辑应绑定 r4。
