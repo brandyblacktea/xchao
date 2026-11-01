@@ -85,6 +85,13 @@
       "when": 1793458526083,
       "tag": "0011_t07_workflow_draft",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1793460000000,
+      "tag": "0012_t07_workflow_voided",
+      "breakpoints": true
     }
   ]
 }

@@ -3,12 +3,16 @@ import { getDb } from "@/db";
 import { IdempotencyConflict, IdempotencyPending, scopedIdempotencyKey, withIdempotencyTx } from "@/engine-client/run";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
+import { PAYLOAD_CONFIRMATION_TOKEN_MAX_LENGTH } from "@/lib/workflow/confirmation";
 import { isUuid, reviewWorkflowDraft, WorkflowError } from "@/lib/workflow/draft";
 
 /**
  * POST /api/saves/:id/workflow/:workflowId/review
  * 御览或驳回草稿（T07 切片一 · 契约 §2.4）。
  * revision CAS 校验；不写世界、不加 save.version、不写 save_file。
+ *
+ * R10：`action=approve` 必须携带 `confirmationToken`（来自 `.../payload/confirm`）；
+ * 缺失/非法一律 400 且状态、revision、批准快照不变。`action=reject` 不需要令牌。
  */
 export async function POST(
   request: Request,
@@ -31,6 +35,7 @@ export async function POST(
   let body: {
     expectedRevision?: unknown;
     action?: unknown;
+    confirmationToken?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
@@ -44,6 +49,26 @@ export async function POST(
 
   if (body.action !== "approve" && body.action !== "reject") {
     return fail(2, "action 参数必须为 'approve' 或 'reject'", 400);
+  }
+
+  // R10：approve 的确认令牌只做形态上限校验；缺失/过期/不符由 reviewWorkflowDraft
+  // 在构建载荷之后统一返回 400 + CONFIRMATION_*（保证「构建失败优先」的既有语义）。
+  // reject 不需要令牌：即使客户端带了旧令牌也忽略，不因令牌形态挡掉驳回。
+  let confirmationToken: string | undefined;
+  if (body.action === "approve" && body.confirmationToken !== undefined) {
+    if (
+      typeof body.confirmationToken !== "string" ||
+      body.confirmationToken.trim().length === 0 ||
+      body.confirmationToken.length > PAYLOAD_CONFIRMATION_TOKEN_MAX_LENGTH
+    ) {
+      return fail(
+        2,
+        `confirmationToken 必须为非空字符串且长度不超过 ${PAYLOAD_CONFIRMATION_TOKEN_MAX_LENGTH}`,
+        400,
+        { errorCode: "CONFIRMATION_INVALID" },
+      );
+    }
+    confirmationToken = body.confirmationToken;
   }
 
   const scopedKey = scopedIdempotencyKey("workflow", auth.user.id, id, key);
@@ -66,6 +91,9 @@ export async function POST(
             workflowId,
             expectedRevision: body.expectedRevision as number,
             action: body.action as "approve" | "reject",
+            approvedBy: auth.user.role === "admin" ? "admin" : "emperor",
+            // 令牌不参与幂等指纹：同键重试由既有幂等回放兜住，令牌本身绑定 revision+载荷。
+            confirmationToken,
           }),
         fp,
         key,

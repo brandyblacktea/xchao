@@ -53,6 +53,14 @@ import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/vers
 
 export type EngineKind = "act" | "open" | "tick" | "book" | "admin" | "import";
 
+export interface UndoPreflightContext {
+  saveId: string;
+  userId: string;
+  currentVersion: number;          // 锁内的 save.version
+  restorePath: string | null;      // 本次 undo 将消费的最新备份；null = 无备份
+  sourceVersion: number | null;    // resolveUndoSource 的解析结果；null = 未知
+}
+
 export interface RunOptions {
   saveId: string;
   /** 所属用户；给了就与 saveId 一起过滤（写接口必须带）。 */
@@ -66,6 +74,8 @@ export interface RunOptions {
   artifactId?: string;
   /** 触发本次运行的幂等键（用于写入操作台账） */
   idempotencyKey?: string | null;
+  /** 仅撤销使用：resolveUndoSource 之后、callEngine 之前，在 save 锁内调用 */
+  undoPreflight?: (ctx: UndoPreflightContext) => Promise<void>;
 }
 
 export interface RunOutcome {
@@ -87,6 +97,8 @@ export interface RunOutcome {
   artifactId?: string;
   /** 本次执行生成的最新起居注行（供 submitEdict 避免重复全量读库） */
   logLine?: string | null;
+  /** 仅撤销且持久化时返回：本次撤销消费的备份所对应的台账版本 */
+  restoredSourceVersion?: number | null;
 }
 
 /** 只有 0（成功）与 5（已推进、世外待票拟）会写档；其余退出码一律不落库。 */
@@ -133,6 +145,16 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
     const undoSource = isUndo
       ? await resolveUndoSource(tx, opts.saveId, row.userId, loadedFiles, row.version)
       : null;
+
+    if (isUndo && opts.undoPreflight) {
+      await opts.undoPreflight({
+        saveId: opts.saveId,
+        userId: row.userId,
+        currentVersion: row.version,
+        restorePath: undoSource?.restorePath ?? null,
+        sourceVersion: undoSource?.sourceVersion ?? null,
+      });
+    }
     const payload = dirToPayload(Object.fromEntries(pathsToSend.map((p) => [p, loadedFiles[p]!])));
     const hasOrgExt = worldHasOrgExt(loadedFiles["world.json"]);
     const redeliveryKind: RedeliveryKind | null = hasOrgExt && ["act", "open", "tick"].includes(opts.argv[0] ?? "")
@@ -265,6 +287,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
       ledgerVersion: persisted ? row.version + 1 : undefined,
       artifactId: artifactId ?? undefined,
       logLine,
+      restoredSourceVersion: isUndo && persisted ? (undoSource?.sourceVersion ?? null) : undefined,
     };
 }
 

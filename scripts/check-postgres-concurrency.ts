@@ -28,7 +28,7 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 
 import { getDb } from "../src/db";
-import { eventLog, npcCard, save, tickRun } from "../src/db/schema";
+import { eventLog, governanceWorkflow, npcCard, save, tickRun } from "../src/db/schema";
 import { appendEventLog, submitEdict } from "../src/ai/edict";
 import { executeOrgApply } from "../src/app/api/saves/[id]/organization/apply/route";
 import { dispatchInSaveTx } from "../src/engine-client/dispatch";
@@ -42,6 +42,13 @@ import { executeUndo } from "../src/app/api/saves/[id]/undo/route";
 import { seedOrgExt } from "../src/lib/org/seed";
 import type { OrgExt } from "../src/lib/org/schema";
 import { writeDir } from "../src/engine-client/dir";
+import { payloadFingerprint } from "../src/lib/api";
+import { ledgerKey } from "../src/lib/org/changes/undo-ledger";
+import {
+  executeApprovedWorkflow,
+  ExecutionRevokedError,
+  UndoExecutedWorkflowUnknownSource,
+} from "../src/lib/workflow/executor";
 
 import { PersonaConflictError, loadPersonaSnapshot, savePersonaSnapshot } from "../src/lib/chat/persona-store";
 
@@ -538,6 +545,176 @@ async function checkTickRunTxRollbackZeroHalfWrite(): Promise<void> {
   );
 }
 
+/**
+ * 10. T07 切片二：已批准治理工作流的执行与撤销并发检查。
+ */
+async function checkWorkflowExecutionAndUndo(): Promise<void> {
+  const db = getDb();
+  const { id } = await newSaveWithWorld("真Postgres-工作流并发执行与撤销");
+
+  // 1. 插入一个 approved 旨意类工作流
+  const payload = {
+    argv: ["act", "--type", "拨款", "--target", "太仆寺", "--amount", "10", "--actor", "温若兰"],
+  };
+  const fp = payloadFingerprint({
+    oracleText: "加赏边军百两",
+    actionPayload: payload,
+  });
+  const [wf] = await db
+    .insert(governanceWorkflow)
+    .values({
+      saveId: id,
+      userId: DEFAULT_USER,
+      sourceType: "chat",
+      title: "加赏边军案",
+      oracleText: "加赏边军百两",
+      actionPayload: payload,
+      status: "approved",
+      revision: 1,
+      approvedPayloadFp: fp,
+      approvedOrgRevision: 0,
+      approvedBy: "emperor",
+    })
+    .returning();
+
+  // 2. 真实多连接并发执行同一工作流（使用同一 workflowId + revision，推导出同一幂等键）
+  const [res1, res2] = await Promise.all([
+    executeApprovedWorkflow({
+      userId: DEFAULT_USER,
+      saveId: id,
+      workflowId: wf!.id,
+      expectedRevision: 1,
+    }),
+    executeApprovedWorkflow({
+      userId: DEFAULT_USER,
+      saveId: id,
+      workflowId: wf!.id,
+      expectedRevision: 1,
+    }),
+  ]);
+
+  const [afterSave] = await db.select().from(save).where(eq(save.id, id));
+  const [afterWf] = await db
+    .select()
+    .from(governanceWorkflow)
+    .where(eq(governanceWorkflow.id, wf!.id));
+
+  const oneExecutedOneReplayed =
+    res1.ok &&
+    res2.ok &&
+    ((!res1.replayed && res2.replayed) || (res1.replayed && !res2.replayed));
+
+  check(
+    "工作流并发执行：两并发请求仅一次生效，另一份安全回放",
+    Boolean(oneExecutedOneReplayed),
+    `res1.replayed=${(res1 as any).replayed}, res2.replayed=${(res2 as any).replayed}`,
+  );
+  check(
+    "工作流执行落库：save.version 仅 +1 且 workflow 写入 executed_version 与 executed_ledger_key",
+    afterSave?.version === 2 &&
+      afterWf?.executedVersion === 2 &&
+      afterWf?.executedLedgerKey === ledgerKey(id, 2) &&
+      afterWf?.status === "approved",
+    `version=${afterSave?.version}, executedVersion=${afterWf?.executedVersion}, ledgerKey=${afterWf?.executedLedgerKey}`,
+  );
+
+  // 3. 来源已知撤销：调用 executeUndo 回退上一步
+  const undoRes = await executeUndo({
+    userId: DEFAULT_USER,
+    saveId: id,
+    idempotencyKey: crypto.randomUUID(),
+  });
+  const [undoWf] = await db
+    .select()
+    .from(governanceWorkflow)
+    .where(eq(governanceWorkflow.id, wf!.id));
+  const [undoSave] = await db.select().from(save).where(eq(save.id, id));
+
+  check(
+    "工作流来源已知撤销：受影响工作流在撤销事务内自动置为 voided",
+    undoRes.code === 0 && undoSave?.version === 3 && undoWf?.status === "voided",
+    `undoCode=${undoRes.code}, version=${undoSave?.version}, wfStatus=${undoWf?.status}`,
+  );
+
+  // 4. 撤销后同键回放不得洗白：必须抛出 ExecutionRevokedError
+  let revokedReplayRejected = false;
+  try {
+    await executeApprovedWorkflow({
+      userId: DEFAULT_USER,
+      saveId: id,
+      workflowId: wf!.id,
+      expectedRevision: 1,
+    });
+  } catch (err) {
+    if (err instanceof ExecutionRevokedError) {
+      revokedReplayRejected = true;
+    }
+  }
+
+  check(
+    "撤销后同键回放保护：voided 状态拦截回放并抛出 ExecutionRevokedError（409 EXECUTION_REVOKED）",
+    revokedReplayRejected,
+    `rejected=${revokedReplayRejected}`,
+  );
+
+  // 5. 来源未知撤销前置检查：未作废已执行工作流阻断未知来源撤销（零写）
+  // 插入第二个已执行工作流（未作废），与未知来源备份产生冲突
+  const [wf2] = await db
+    .insert(governanceWorkflow)
+    .values({
+      saveId: id,
+      userId: DEFAULT_USER,
+      sourceType: "chat",
+      title: "待阻断工作流",
+      oracleText: "旨意",
+      actionPayload: {},
+      status: "approved",
+      executedVersion: 1,
+      executedLedgerKey: ledgerKey(id, 1),
+    })
+    .returning();
+
+  // 写入一份未绑定的旧格式备份文件，模拟未知 sourceVersion 的旧备份
+  await db.transaction((tx) =>
+    writeDir(tx, id, {
+      "backups/world-20261020000000000000-t0001.json": Buffer.from(
+        JSON.stringify({ turn: 1, date: "1522-01-01" }),
+        "utf8",
+      ),
+    }),
+  );
+
+  const [saveBeforeBlock] = await db.select().from(save).where(eq(save.id, id));
+  let unknownUndoBlocked = false;
+  let blockedError = "";
+  try {
+    await executeUndo({
+      userId: DEFAULT_USER,
+      saveId: id,
+      idempotencyKey: crypto.randomUUID(),
+    });
+  } catch (err: any) {
+    if (err instanceof UndoExecutedWorkflowUnknownSource) {
+      unknownUndoBlocked = true;
+      blockedError = err.code;
+    }
+  }
+
+  const [saveAfterBlock] = await db.select().from(save).where(eq(save.id, id));
+  const [wf2AfterBlock] = await db
+    .select()
+    .from(governanceWorkflow)
+    .where(eq(governanceWorkflow.id, wf2!.id));
+
+  check(
+    "来源未知撤销前置检查：存在未作废已执行工作流时拒办零写（409 LEGACY_UNDO_SOURCE_UNKNOWN_WITH_EXECUTED_WORKFLOW）",
+    unknownUndoBlocked &&
+      saveAfterBlock?.version === saveBeforeBlock?.version &&
+      wf2AfterBlock?.status === "approved",
+    `blocked=${unknownUndoBlocked}, code=${blockedError}, version=${saveAfterBlock?.version}, wfStatus=${wf2AfterBlock?.status}`,
+  );
+}
+
 async function main(): Promise<void> {
   if (!process.env.DATABASE_URL) {
     skip("真 Postgres 并发检查", "未配 DATABASE_URL（PGlite 是单连接，验不出行锁；见文件头用法）");
@@ -562,6 +739,7 @@ async function main(): Promise<void> {
   await checkTickRunErrorRetryAndNoOverwrite();
   await checkActAndTickMixedConcurrency();
   await checkTickRunTxRollbackZeroHalfWrite();
+  await checkWorkflowExecutionAndUndo();
 
   const failed = rows.filter((r) => !r.ok);
   console.log("");
