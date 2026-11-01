@@ -4,12 +4,15 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { chatDraftStorageKey, restoreChatDraft, updateChatEntry } from "@/lib/chat/core";
+import { useOralDecrees } from "@/lib/workflow/use-oral-decrees";
+import type { WorkflowFailureInfo } from "@/lib/workflow/ui";
 import { useShowInnerVoice } from "@/lib/chat/use-show-inner-voice";
 import { composerFixedStyle } from "@/lib/ui/mobile-composer";
 import { chatEscapeTarget } from "@/lib/ui/chat-overlay-escape";
 import { useMobileComposer } from "@/lib/ui/use-mobile-composer";
 
 import { ChatWardrobe } from "./chat-wardrobe";
+import { OralDecreePanel } from "./oral-decree-panel";
 import { PortraitImage, usePortraitLibrary } from "./portrait-view";
 import { StageTextBody } from "./stage-text";
 
@@ -241,15 +244,19 @@ function ChatPanel({
   /** 立绘放大层：叠加在对话窗之上，Esc 先关它、再关对话窗。 */
   const [zoomOpen, setZoomOpen] = useState(false);
   const [wardrobeOpen, setWardrobeOpen] = useState(false);
+  const [oralOpen, setOralOpen] = useState(false);
+  const [oralMessageErrors, setOralMessageErrors] = useState<Record<string, WorkflowFailureInfo>>({});
   const portraitButtonRef = useRef<HTMLButtonElement | null>(null);
   const zoomCloseRef = useRef<HTMLButtonElement | null>(null);
   const wardrobeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const oralButtonRef = useRef<HTMLButtonElement | null>(null);
   const noticeSeq = useRef(0);
   const loaded = useRef<Set<string>>(new Set());
   const composing = useRef(false);
   const sendingKeys = useRef(new Set<string>());
   const latestDrafts = useRef<Record<string, string>>({});
   const entry = entries[key] ?? blankEntry();
+  const oral = useOralDecrees(saveId, entry.data?.conversation.id ?? null);
   const messagesRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
   const chatBlockRef = useRef<HTMLDivElement | null>(null);
@@ -346,25 +353,28 @@ function ChatPanel({
   // 放大层/换装面板打开时，Esc 在 window 捕获阶段先按顺序关闭它们（放大层 → 换装面板），
   // 阻止对话窗的 Esc 关闭；两者都关掉后，下一次 Esc 才轮到对话窗。
   useEffect(() => {
-    if (!zoomOpen && !wardrobeOpen) return;
+    if (!zoomOpen && !wardrobeOpen && !oralOpen) return;
     if (zoomOpen) zoomCloseRef.current?.focus();
     function onKeyDown(event: KeyboardEvent): void {
       if (event.key !== "Escape") return;
-      const target = chatEscapeTarget(zoomOpen, wardrobeOpen);
-      if (target === "dialog") return; // 两层都没开：交给 ChatDialog 关对话窗
+      const target = chatEscapeTarget(zoomOpen, wardrobeOpen, oralOpen);
+      if (target === "dialog") return; // 各层都关了：交给 ChatDialog 关对话窗
       event.preventDefault();
       event.stopPropagation();
       if (target === "zoom") {
         setZoomOpen(false);
         portraitButtonRef.current?.focus();
-      } else {
+      } else if (target === "wardrobe") {
         setWardrobeOpen(false);
         wardrobeButtonRef.current?.focus();
+      } else {
+        setOralOpen(false);
+        oralButtonRef.current?.focus();
       }
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [zoomOpen, wardrobeOpen]);
+  }, [zoomOpen, wardrobeOpen, oralOpen]);
 
   function closeZoom(): void {
     setZoomOpen(false);
@@ -374,6 +384,21 @@ function ChatPanel({
   function closeWardrobe(): void {
     setWardrobeOpen(false);
     wardrobeButtonRef.current?.focus();
+  }
+
+  async function createOralFor(messageId: string): Promise<void> {
+    const characterKey = data?.conversation.characterId ?? key;
+    const result = await oral.create(characterKey, messageId);
+    if (result.ok) {
+      setOralMessageErrors((prev) => {
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+      setOralOpen(true);
+    } else if (result.info) {
+      setOralMessageErrors((prev) => ({ ...prev, [messageId]: result.info! }));
+    }
   }
 
   // 打开窗口时焦点进入输入框（条文第 9 条）。输入框要等会话数据回来才挂载，
@@ -512,6 +537,12 @@ function ChatPanel({
               </Link>
             )
           ) : null}
+          <button type="button" ref={oralButtonRef}
+            onClick={() => { oral.clearFailure(); setOralOpen(true); }}
+            data-testid="open-oral-decrees"
+            className="border border-[var(--color-gold)]/50 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
+            口谕草稿{oral.drafts.length > 0 ? `（${oral.drafts.length}）` : ""}
+          </button>
           <button type="button" ref={wardrobeButtonRef} onClick={() => setWardrobeOpen(true)}
             data-testid="open-wardrobe"
             className="border border-[var(--color-gold)]/50 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
@@ -592,11 +623,43 @@ function ChatPanel({
                       return null;
                     }
                     if (message.role === "player") {
+                      const existingOral = message.status === "done" ? oral.findForMessage(message.id) : undefined;
+                      const oralError = oralMessageErrors[message.id] ?? null;
                       return (
-                        <li key={message.id} className="flex justify-end">
+                        <li key={message.id} className="flex flex-col items-end gap-1">
                           <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/15 px-3 py-2 text-sm leading-6 [overflow-wrap:anywhere]">
                             {message.body}
                           </p>
+                          {message.status === "done" && (
+                            <div className="flex max-w-[85%] flex-wrap items-center justify-end gap-2 text-xs">
+                              <button
+                                type="button"
+                                data-testid={`oral-action-${message.id}`}
+                                disabled={oral.busy !== null}
+                                onClick={() => {
+                                  if (existingOral) {
+                                    oral.clearFailure();
+                                    setOralOpen(true);
+                                  } else {
+                                    void createOralFor(message.id);
+                                  }
+                                }}
+                                className="border border-[var(--color-gold)]/50 px-2 py-0.5 text-[var(--color-ink-soft)] hover:text-[var(--color-gold)] disabled:opacity-40"
+                              >
+                                {oral.busy === `create:${message.id}` ? "解析中…" : existingOral ? "查看口谕" : "传口谕"}
+                              </button>
+                              {oralError && (
+                                <span role="alert" className="text-[var(--color-cinnabar)]">
+                                  {oralError.message}
+                                  {oralError.kind === "not_configured" && (
+                                    <Link href={oralError.settingsPath ?? settingsPath} className="ml-1 underline">
+                                      设置 → 模型
+                                    </Link>
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </li>
                       );
                     }
@@ -687,6 +750,18 @@ function ChatPanel({
           </div>
         </div>
       </div>
+      {oralOpen && (
+        <OralDecreePanel
+          drafts={oral.drafts}
+          loading={oral.loading}
+          busy={oral.busy}
+          failure={oral.failure}
+          onClose={() => { setOralOpen(false); oralButtonRef.current?.focus(); }}
+          onUpdate={async (draft, title, oracleText) => (await oral.update(draft, title, oracleText)).ok}
+          onWithdraw={async (draft) => (await oral.withdraw(draft)).ok}
+          onReject={async (draft) => (await oral.reject(draft)).ok}
+        />
+      )}
       {wardrobeOpen && (
         <ChatWardrobe
           saveId={saveId}

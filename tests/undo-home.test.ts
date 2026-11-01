@@ -44,12 +44,15 @@ describe("收回成命不需要模型路由", () => {
     expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ force: false });
   });
 
-  it("强制撤销把 force 传给同一个接口", async () => {
-    vi.stubGlobal("fetch", async () => {
+  it("强制撤销把 force=true 传给同一个接口", async () => {
+    let sent: RequestInit | undefined;
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      sent = init;
       return new Response(JSON.stringify({ ok: true, code: 0 }), { status: 200 });
     });
     const result = await requestUndo("save-1", true);
     expect(result.ok).toBe(true);
+    expect(JSON.parse(String(sent?.body))).toEqual({ force: true });
   });
 
   it("引擎拒办（空旬「天时已过」）原样带回 code 与错误文案", async () => {

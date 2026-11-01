@@ -1,0 +1,200 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
+
+import type { WorkflowDraft } from "@/lib/workflow/client";
+import {
+  draftActions,
+  oracleValidationError,
+  titleValidationError,
+  WORKFLOW_ORACLE_TEXT_MAX,
+  WORKFLOW_TITLE_MAX,
+  workflowStatusLabel,
+  type WorkflowFailureInfo,
+} from "@/lib/workflow/ui";
+
+/**
+ * 对话窗「口谕草稿」栏（C⑩）。
+ *
+ * 只起草、不执行：本期没有任何「御览通过 / 批准」入口；待御览卡片写
+ * 「待御览（承办功能上线后可批准）」。修改会送审（草稿/待御览→待御览），
+ * 撤回（草稿/待御览→已撤回）；驳回仅待御览。
+ */
+export function OralDecreePanel({
+  drafts,
+  loading,
+  busy,
+  failure,
+  onClose,
+  onUpdate,
+  onWithdraw,
+  onReject,
+}: {
+  drafts: WorkflowDraft[];
+  loading: boolean;
+  busy: string | null;
+  failure: WorkflowFailureInfo | null;
+  onClose: () => void;
+  onUpdate: (draft: WorkflowDraft, title: string, oracleText: string) => Promise<boolean>;
+  onWithdraw: (draft: WorkflowDraft) => Promise<boolean>;
+  onReject: (draft: WorkflowDraft) => Promise<boolean>;
+}) {
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [title, setTitle] = useState("");
+  const [oracleText, setOracleText] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    closeRef.current?.focus();
+  }, []);
+
+  function startEdit(draft: WorkflowDraft): void {
+    setEditingId(draft.id);
+    setTitle(draft.title);
+    setOracleText(draft.oracleText);
+    setLocalError(null);
+  }
+
+  async function saveEdit(draft: WorkflowDraft): Promise<void> {
+    const titleError = titleValidationError(title);
+    const textError = oracleValidationError(oracleText);
+    if (titleError || textError) {
+      setLocalError(titleError ?? textError);
+      return;
+    }
+    const ok = await onUpdate(draft, title.trim(), oracleText.trim());
+    if (ok) {
+      setEditingId(null);
+      setLocalError(null);
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="口谕草稿"
+      data-testid="oral-decree-panel"
+      className="absolute inset-0 z-40 flex flex-col bg-[var(--color-paper)]"
+    >
+      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--color-gold)]/30 px-4 py-3">
+        <h2 className="text-base font-medium tracking-widest">口谕草稿</h2>
+        <button ref={closeRef} type="button" onClick={onClose}
+          className="border border-[var(--color-gold)]/50 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
+          关闭
+        </button>
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+        <p className="text-xs leading-6 text-[var(--color-ink-soft)]">
+          只起草、不执行；草稿不写起居注、不改世界数值。修改即送审（进入待御览）。
+        </p>
+
+        {failure && (
+          <div role="alert" className="mt-3 border-l-2 border-[var(--color-cinnabar)] pl-3 text-sm text-[var(--color-cinnabar)]">
+            <p>{failure.message}</p>
+            {failure.kind === "not_configured" && failure.settingsPath && (
+              <Link href={failure.settingsPath} className="mt-1 inline-block underline">
+                设置 → 模型
+              </Link>
+            )}
+            {failure.kind === "retryable" && <p className="mt-1 text-xs">可重试：按钮已恢复。</p>}
+          </div>
+        )}
+
+        {loading ? (
+          <p className="mt-4 text-sm text-[var(--color-ink-soft)]">正在读取口谕草稿…</p>
+        ) : drafts.length === 0 ? (
+          <p className="mt-4 text-sm text-[var(--color-ink-soft)]">尚无口谕草稿。可对自己已发送的消息点「传口谕」。</p>
+        ) : (
+          <ul className="mt-3 space-y-3">
+            {drafts.map((draft) => {
+              const actions = draftActions(draft.status);
+              const editing = editingId === draft.id;
+              return (
+                <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
+                  className="border border-[var(--color-gold)]/30 p-3 text-sm">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <p className="font-medium">{draft.title}</p>
+                    <span className="text-xs text-[var(--color-gold)]">{workflowStatusLabel(draft.status)}</span>
+                  </div>
+                  <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--color-ink-soft)]">
+                    {draft.oracleText}
+                  </p>
+                  {draft.status === "awaiting_review" && (
+                    <p className="mt-1 text-xs text-[var(--color-ink-soft)]">待御览（承办功能上线后可批准）</p>
+                  )}
+
+                  {editing ? (
+                    <div className="mt-3 space-y-2">
+                      <label className="block text-xs">
+                        标题（最多 {WORKFLOW_TITLE_MAX} 字）
+                        <input
+                          value={title}
+                          maxLength={WORKFLOW_TITLE_MAX}
+                          onChange={(e) => setTitle(e.target.value)}
+                          data-testid="oral-edit-title"
+                          className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
+                        />
+                        <span className="text-[10px] text-[var(--color-ink-soft)]">{title.length}/{WORKFLOW_TITLE_MAX}</span>
+                      </label>
+                      <label className="block text-xs">
+                        口谕原文（最多 {WORKFLOW_ORACLE_TEXT_MAX} 字）
+                        <textarea
+                          value={oracleText}
+                          maxLength={WORKFLOW_ORACLE_TEXT_MAX}
+                          rows={4}
+                          onChange={(e) => setOracleText(e.target.value)}
+                          data-testid="oral-edit-text"
+                          className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
+                        />
+                        <span className="text-[10px] text-[var(--color-ink-soft)]">{oracleText.length}/{WORKFLOW_ORACLE_TEXT_MAX}</span>
+                      </label>
+                      {localError && <p role="alert" className="text-xs text-[var(--color-cinnabar)]">{localError}</p>}
+                      <div className="flex flex-wrap gap-2">
+                        <button type="button" disabled={busy !== null}
+                          onClick={() => void saveEdit(draft)}
+                          className="border border-[var(--color-gold)]/60 px-3 py-1 text-sm disabled:opacity-40">
+                          {busy === `update:${draft.id}` ? "送审中…" : "保存并送审"}
+                        </button>
+                        <button type="button" disabled={busy !== null} onClick={() => setEditingId(null)}
+                          className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-sm disabled:opacity-40">
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {actions.canEdit && (
+                        <button type="button" disabled={busy !== null} onClick={() => startEdit(draft)}
+                          className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs disabled:opacity-40">
+                          修改
+                        </button>
+                      )}
+                      {actions.canWithdraw && (
+                        <button type="button" disabled={busy !== null}
+                          onClick={() => void onWithdraw(draft)}
+                          className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs disabled:opacity-40">
+                          {busy === `withdraw:${draft.id}` ? "撤回中…" : "撤回"}
+                        </button>
+                      )}
+                      {actions.canReject && (
+                        <button type="button" disabled={busy !== null}
+                          onClick={() => void onReject(draft)}
+                          className="border border-[var(--color-cinnabar)]/50 px-3 py-1 text-xs text-[var(--color-cinnabar)] disabled:opacity-40">
+                          {busy === `reject:${draft.id}` ? "驳回中…" : "驳回"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
