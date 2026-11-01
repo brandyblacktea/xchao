@@ -155,7 +155,7 @@ async function main(): Promise<void> {
     await resetSchema(sql);
     await migrate(db, { migrationsFolder: fullDrizzleDir });
     const emptyCount = await migrationCount(sql);
-    check("空库完整迁移到 0013（14 条迁移记录）", emptyCount === 14, `migrations=${emptyCount}`);
+    check("空库完整迁移到最新（0014，共 15 条迁移记录）", emptyCount === 15, `migrations=${emptyCount}`);
     check("空库迁移后 director_note 表存在", await tableExists(sql, "director_note"));
 
     await sql`
@@ -230,7 +230,7 @@ async function main(): Promise<void> {
     await insertLegacyRows(sql);
     const before = await snapshotLegacy(sql);
     await migrate(db, { migrationsFolder: fullDrizzleDir });
-    check("完整迁移后新增 1 条记录（0012 → 0013，共 14 条）", (await migrationCount(sql)) === 14, `migrations=${await migrationCount(sql)}`);
+    check("完整迁移后新增 2 条记录（0012 → 0014，共 15 条）", (await migrationCount(sql)) === 15, `migrations=${await migrationCount(sql)}`);
     const after = await snapshotLegacy(sql);
     check("0012 旧数据（旧列）逐列不变", before === after, before === after ? "一致" : "有差异");
 
@@ -244,7 +244,7 @@ async function main(): Promise<void> {
     );
 
     await migrate(db, { migrationsFolder: fullDrizzleDir });
-    check("重复 migrate 幂等：迁移记录仍 14 条", (await migrationCount(sql)) === 14, `migrations=${await migrationCount(sql)}`);
+    check("重复 migrate 幂等：迁移记录仍 15 条", (await migrationCount(sql)) === 15, `migrations=${await migrationCount(sql)}`);
 
     const failed = rows.filter((r) => !r.ok);
     console.log(`\n${rows.length - failed.length}/${rows.length} 通过`);

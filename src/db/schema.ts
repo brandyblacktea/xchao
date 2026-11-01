@@ -1020,6 +1020,18 @@ export const governanceWorkflow = pgTable(
       .references(() => appUser.id, { onDelete: "cascade" }),
     sourceType: text("source_type").notNull(),
     sourceMessageId: uuid("source_message_id").references(() => message.id, { onDelete: "set null" }),
+    /**
+     * 召见成谕（T07 第三切片 P1）：来源会话与召见段；单条成谕可为空。
+     * `source_mode` 区分主入口整段召见与次要单条入口。
+     */
+    conversationId: uuid("conversation_id").references(() => conversation.id, {
+      onDelete: "set null",
+    }),
+    summonNo: integer("summon_no"),
+    /** 整段召见消息链的确定性指纹；同一 conversation+summonNo 的消息集变化时随之变化。 */
+    contextFingerprint: text("context_fingerprint"),
+    /** single_message=单条气泡成谕（原 §4.9 方案 A）；summon=整段召见成谕 */
+    sourceMode: text("source_mode").notNull().default("single_message"),
     intentType: text("intent_type").notNull().default("oral_edict"),
     title: text("title").notNull(),
     oracleText: text("oracle_text").notNull(),
@@ -1042,9 +1054,22 @@ export const governanceWorkflow = pgTable(
       "gov_workflow_status_check",
       sql`${t.status} in ('draft', 'awaiting_review', 'approved', 'rejected', 'withdrawn', 'voided')`,
     ),
+    check(
+      "gov_workflow_source_mode_check",
+      sql`${t.sourceMode} in ('single_message', 'summon')`,
+    ),
+    check(
+      "gov_workflow_summon_context_check",
+      sql`${t.sourceMode} = 'single_message' or (${t.summonNo} is not null and ${t.contextFingerprint} is not null)`,
+    ),
     uniqueIndex("gov_workflow_oral_decree_unique")
       .on(t.saveId, t.sourceMessageId, t.intentType)
       .where(sql`${t.sourceMessageId} is not null and ${t.status} <> 'withdrawn'`),
+    // 整段召见按 (存档, 会话, 召见段, 意图) 去重；withdrawn 后可重建，rejected 继续占位。
+    uniqueIndex("gov_workflow_summon_unique")
+      .on(t.saveId, t.conversationId, t.summonNo, t.intentType)
+      .where(sql`${t.sourceMode} = 'summon' and ${t.status} <> 'withdrawn'`),
+    index("gov_workflow_conversation_idx").on(t.conversationId, t.summonNo),
     index("gov_workflow_save_status_idx").on(t.saveId, t.status),
     index("gov_workflow_user_save_idx").on(t.userId, t.saveId),
   ],

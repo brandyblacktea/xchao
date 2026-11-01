@@ -122,12 +122,17 @@ interface TableChecksum {
  * 用数据库自己的行文本表示，避免脚本里 JS 类型转换（timestamptz / bigint / jsonb）
  * 引入与迁移无关的漂移；比较的是「同一库里迁移前后」的同一行。
  */
-async function tableChecksum(sql: RawSql, table: string, keyExpr: string): Promise<TableChecksum> {
+async function tableChecksum(
+  sql: RawSql,
+  table: string,
+  keyExpr: string,
+  rowExpr = "t",
+): Promise<TableChecksum> {
   const countRows = (await sql.unsafe(
     `select count(*)::int as n from public.${table}`,
   )) as unknown as { n: number }[];
   const rows = (await sql.unsafe(
-    `select ${keyExpr} as k, md5(t::text) as h from public.${table} t order by 1`,
+    `select ${keyExpr} as k, md5((${rowExpr})::text) as h from public.${table} t order by 1`,
   )) as unknown as { k: string; h: string }[];
   const lines = rows.map((r) => `${r.k}:${r.h}`);
   return {
@@ -137,17 +142,24 @@ async function tableChecksum(sql: RawSql, table: string, keyExpr: string): Promi
   };
 }
 
-const TABLES: { table: string; keyExpr: string }[] = [
+const TABLES: { table: string; keyExpr: string; rowExpr?: string }[] = [
   { table: "app_user", keyExpr: "t.id::text" },
   { table: "save", keyExpr: "t.id::text" },
   { table: "save_file", keyExpr: "t.save_id::text || '/' || t.path" },
-  { table: "governance_workflow", keyExpr: "t.id::text" },
+  {
+    table: "governance_workflow",
+    keyExpr: "t.id::text",
+    // 0014 新增 conversation_id/summon_no/context_fingerprint/source_mode；
+    // 旧数据校验只比 0011 已有的旧列（新列由默认值补，不应算“旧数据被改”）。
+    rowExpr:
+      "row(t.id,t.save_id,t.user_id,t.source_type,t.source_message_id,t.intent_type,t.title,t.oracle_text,t.action_payload,t.status,t.revision,t.approved_payload_fp,t.approved_org_revision,t.approved_by,t.executed_version,t.executed_ledger_key,t.created_at,t.updated_at)",
+  },
 ];
 
 async function snapshotAll(sql: RawSql): Promise<Record<string, TableChecksum>> {
   const out: Record<string, TableChecksum> = {};
-  for (const { table, keyExpr } of TABLES) {
-    out[table] = await tableChecksum(sql, table, keyExpr);
+  for (const { table, keyExpr, rowExpr } of TABLES) {
+    out[table] = await tableChecksum(sql, table, keyExpr, rowExpr);
   }
   return out;
 }
@@ -342,8 +354,8 @@ async function main(): Promise<void> {
     await migrate(db, { migrationsFolder: fullDrizzleDir });
     const afterFull = await migrationCount(sql);
     check(
-      "完整 drizzle 迁移后新增 2 条记录（0011 → 0013，共 14 条）",
-      afterFull === 14,
+      "完整 drizzle 迁移后新增 3 条记录（0011 → 0014，共 15 条）",
+      afterFull === 15,
       `migrations=${afterFull}`,
     );
 
