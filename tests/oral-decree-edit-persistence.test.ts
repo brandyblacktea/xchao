@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OralDecreePanel } from "@/app/court/[saveId]/characters/oral-decree-panel";
+import { clearOralEditBufferMemory } from "@/lib/workflow/edit-buffers";
 import type { WorkflowDraft } from "@/lib/workflow/client";
 
 /** PR65 返修：外层卸载/切会话/保存中/多个消失草稿的未保存输入保护。 */
@@ -55,6 +56,7 @@ function renderPanel(drafts: WorkflowDraft[], options: Options = {}) {
 afterEach(() => {
   cleanup();
   window.sessionStorage.clear();
+  clearOralEditBufferMemory();
 });
 
 describe("外层关闭/卸载与切会话后恢复", () => {

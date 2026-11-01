@@ -5,9 +5,9 @@ import { useEffect, useRef, useState } from "react";
 
 import type { WorkflowDraft } from "@/lib/workflow/client";
 import {
-  readOralEditBuffers,
+  loadOralEditBuffers,
   safeSessionStorage,
-  writeOralEditBuffers,
+  saveOralEditBuffers,
   type StoredEditBuffer,
 } from "@/lib/workflow/edit-buffers";
 import {
@@ -75,6 +75,10 @@ export function OralDecreePanel({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
+  /** sessionStorage 是否真的可用；失败时必须提示「仅内存」，不能宣称关闭重开不丢。 */
+  const [storagePersistent, setStoragePersistent] = useState(true);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [copyNotice, setCopyNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) closeRef.current?.focus();
@@ -92,31 +96,53 @@ export function OralDecreePanel({
   useEffect(() => {
     if (!loadedScopeRef.current || loadedScopeRef.current.saveId !== saveId
       || loadedScopeRef.current.conversationId !== conversationId) return;
-    writeOralEditBuffers(safeSessionStorage(), saveId, conversationId, buffers);
+    const result = saveOralEditBuffers(safeSessionStorage(), saveId, conversationId, buffers);
+    setStoragePersistent(result.persistent);
+    setStorageError(result.error);
   }, [buffers, saveId, conversationId]);
 
   // 会话切换/挂载：先把上一会话缓冲写回，再恢复本会话缓冲。
   useEffect(() => {
     const previous = loadedScopeRef.current;
     if (previous) {
-      writeOralEditBuffers(safeSessionStorage(), previous.saveId, previous.conversationId, buffersRef.current);
+      saveOralEditBuffers(safeSessionStorage(), previous.saveId, previous.conversationId, buffersRef.current);
     }
     loadedScopeRef.current = { saveId, conversationId };
-    setBuffers(saveId && conversationId
-      ? readOralEditBuffers(safeSessionStorage(), saveId, conversationId)
-      : {});
+    if (saveId && conversationId) {
+      const loaded = loadOralEditBuffers(safeSessionStorage(), saveId, conversationId);
+      setBuffers(loaded.buffers);
+      setStoragePersistent(loaded.persistent);
+      setStorageError(loaded.error);
+    } else {
+      setBuffers({});
+      setStoragePersistent(true);
+      setStorageError(null);
+    }
     setEditingId(null);
     setLocalError(null);
     setDiscardOpen(false);
+    setCopyNotice(null);
   }, [saveId, conversationId]);
 
   // 卸载（外层关闭对话）前兜底写回，保证再次打开能恢复。
   useEffect(() => () => {
     const scope = loadedScopeRef.current;
     if (scope) {
-      writeOralEditBuffers(safeSessionStorage(), scope.saveId, scope.conversationId, buffersRef.current);
+      saveOralEditBuffers(safeSessionStorage(), scope.saveId, scope.conversationId, buffersRef.current);
     }
   }, []);
+
+  // 存储不可用且存在未保存缓冲：刷新/关标签页前让浏览器提示，不静默丢内容。
+  useEffect(() => {
+    if (storagePersistent) return;
+    if (Object.keys(buffers).length === 0) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [storagePersistent, buffers]);
 
   // 列表刷新后，为每条缓冲重新判断冲突（revision 变了 / 草稿消失 / 状态不可编辑）。
   useEffect(() => {
@@ -235,7 +261,19 @@ export function OralDecreePanel({
     setLocalError(null);
   }
 
+  async function copyBuffer(buffer: EditBuffer): Promise<void> {
+    setCopyNotice(null);
+    try {
+      await navigator.clipboard.writeText(`${buffer.title}\n${buffer.oracleText}`);
+      setCopyNotice("已复制未保存内容");
+    } catch {
+      setCopyNotice("复制失败，请手动选择文本复制");
+    }
+  }
+
   function renderEditor(draft: WorkflowDraft | null, buffer: EditBuffer) {
+    // 草稿已进入终态（approved/rejected/withdrawn）：只读查看/复制，绝不改回可写。
+    const terminal = draft !== null && !draftActions(draft.status).canEdit;
     return (
       <div className="mt-3 space-y-2">
         <label className="block text-xs">
@@ -244,7 +282,8 @@ export function OralDecreePanel({
             value={buffer.title}
             maxLength={WORKFLOW_TITLE_MAX}
             disabled={busy !== null}
-            onChange={(event) => updateBuffer({ title: event.target.value })}
+            readOnly={terminal}
+            onChange={(event) => { if (!terminal) updateBuffer({ title: event.target.value }); }}
             data-testid="oral-edit-title"
             className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
           />
@@ -257,7 +296,8 @@ export function OralDecreePanel({
             maxLength={WORKFLOW_ORACLE_TEXT_MAX}
             rows={4}
             disabled={busy !== null}
-            onChange={(event) => updateBuffer({ oracleText: event.target.value })}
+            readOnly={terminal}
+            onChange={(event) => { if (!terminal) updateBuffer({ oracleText: event.target.value }); }}
             data-testid="oral-edit-text"
             className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
           />
@@ -265,7 +305,25 @@ export function OralDecreePanel({
         </label>
         {localError && <p role="alert" className="text-xs text-[var(--color-cinnabar)]">{localError}</p>}
 
-        {buffer.conflict && (
+        {terminal && draft && (
+          <div data-testid="oral-edit-terminal"
+            className="border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-ink-soft)]">
+            <p>草稿状态已变为「{workflowStatusLabel(draft.status)}」，不可再编辑；未保存内容只能查看/复制或显式放弃。</p>
+            <div className="mt-1 flex flex-wrap gap-2">
+              <button type="button" data-testid="oral-edit-copy" onClick={() => void copyBuffer(buffer)}
+                className="border border-[var(--color-gold)]/50 px-2 py-0.5">
+                复制未保存内容
+              </button>
+              <button type="button" data-testid="oral-edit-terminal-discard" onClick={requestCancel}
+                className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5 text-[var(--color-cinnabar)]">
+                放弃未保存修改
+              </button>
+            </div>
+            {copyNotice && <p className="mt-1 text-[var(--color-gold)]">{copyNotice}</p>}
+          </div>
+        )}
+
+        {!terminal && buffer.conflict && (
           <div data-testid="oral-edit-conflict"
             className="border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
             <p>{draft ? "草稿已更新，请刷新；你的修改仍保留。" : "草稿已不在列表中，未保存内容仍保留。"}</p>
@@ -286,17 +344,26 @@ export function OralDecreePanel({
           </div>
         )}
 
-        <div className="flex flex-wrap gap-2">
-          <button type="button" data-testid="oral-edit-save" disabled={busy !== null || !draft}
-            onClick={() => void saveEdit()}
-            className="border border-[var(--color-gold)]/60 px-3 py-1 text-sm disabled:opacity-40">
-            {busy === `update:${editingId}` ? "送审中…" : "保存并送审"}
-          </button>
-          <button type="button" data-testid="oral-edit-cancel" disabled={busy !== null} onClick={requestCancel}
-            className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-sm disabled:opacity-40">
-            取消
-          </button>
-        </div>
+        {terminal ? (
+          <div className="flex flex-wrap gap-2">
+            <button type="button" data-testid="oral-edit-view-close" onClick={() => setEditingId(null)}
+              className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-sm">
+              完成查看
+            </button>
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            <button type="button" data-testid="oral-edit-save" disabled={busy !== null || !draft}
+              onClick={() => void saveEdit()}
+              className="border border-[var(--color-gold)]/60 px-3 py-1 text-sm disabled:opacity-40">
+              {busy === `update:${editingId}` ? "送审中…" : "保存并送审"}
+            </button>
+            <button type="button" data-testid="oral-edit-cancel" disabled={busy !== null} onClick={requestCancel}
+              className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-sm disabled:opacity-40">
+              取消
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -326,8 +393,17 @@ export function OralDecreePanel({
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
         <p className="text-xs leading-6 text-[var(--color-ink-soft)]">
-          只起草、不执行；修改即送审。未保存的修改按草稿分别保留，并会自动保存到本会话：切换、关闭对话再打开都不会丢。
+          只起草、不执行；修改即送审。未保存的修改按草稿分别保留。
+          {storagePersistent
+            ? "并会暂存到本会话：切换、关闭对话再打开都不会丢。"
+            : "当前只能保留在本页面内存中：关闭对话/切换会话仍可恢复，但刷新或关闭标签页会丢失。"}
         </p>
+        {!storagePersistent && storageError && (
+          <div role="alert" data-testid="oral-storage-warning"
+            className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
+            {storageError}
+          </div>
+        )}
 
         {loadError && (
           <div role="alert" data-testid="oral-load-error"
@@ -410,6 +486,35 @@ export function OralDecreePanel({
 
                   {editing && buffer ? renderEditor(draft, buffer) : (
                     <div className="mt-2 flex flex-wrap items-center gap-2">
+                      {buffer && !actions.canEdit && (
+                        <div data-testid={`oral-terminal-buffer-${draft.id}`}
+                          className="w-full border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-ink-soft)]">
+                          <p>
+                            草稿状态已变为「{workflowStatusLabel(draft.status)}」，有未保存修改；只能查看/复制或显式放弃。
+                          </p>
+                          <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                            {buffer.title}｜{buffer.oracleText}
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            <button type="button" data-testid={`oral-terminal-view-${draft.id}`}
+                              onClick={() => { setEditingId(draft.id); setLocalError(null); }}
+                              className="border border-[var(--color-gold)]/50 px-2 py-0.5">
+                              查看/复制
+                            </button>
+                            <button type="button" data-testid={`oral-terminal-copy-${draft.id}`}
+                              onClick={() => void copyBuffer(buffer)}
+                              className="border border-[var(--color-ink-soft)]/40 px-2 py-0.5">
+                              复制
+                            </button>
+                            <button type="button" data-testid={`oral-terminal-discard-${draft.id}`}
+                              onClick={() => { setEditingId(draft.id); setDiscardOpen(true); }}
+                              className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5 text-[var(--color-cinnabar)]">
+                              放弃
+                            </button>
+                            {copyNotice && <span className="text-[var(--color-gold)]">{copyNotice}</span>}
+                          </div>
+                        </div>
+                      )}
                       {buffer && (
                         <span data-testid={`oral-draft-dirty-${draft.id}`} className="text-xs text-[var(--color-gold)]">
                           有未保存修改

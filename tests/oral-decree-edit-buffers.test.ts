@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OralDecreePanel } from "@/app/court/[saveId]/characters/oral-decree-panel";
+import { clearOralEditBufferMemory } from "@/lib/workflow/edit-buffers";
 import type { WorkflowDraft } from "@/lib/workflow/client";
 
 /** 多条草稿的未保存输入缓冲（PR65 返修）。 */
@@ -58,6 +59,7 @@ function rerenderPanel(view: ReturnType<typeof renderPanel>, drafts: WorkflowDra
 afterEach(() => {
   cleanup();
   window.sessionStorage.clear();
+  clearOralEditBufferMemory();
 });
 
 describe("多条草稿切换不丢未保存输入", () => {
