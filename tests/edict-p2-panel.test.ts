@@ -1,0 +1,264 @@
+// @vitest-environment jsdom
+import { createElement } from "react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { EdictP2Panel } from "@/app/court/[saveId]/characters/edict-p2-panel";
+import type { EdictP2ActionResult, EdictP2View } from "@/lib/workflow/edict-p2";
+
+/** T07-P2 mock UI：拟旨/fast 单项确认，不接 A 线 API。 */
+
+function baseDraftView(overrides: Partial<EdictP2View> = {}): EdictP2View {
+  return {
+    workflowId: "wf-1",
+    revision: 3,
+    routeMode: "drafter",
+    status: "awaiting_drafter",
+    sourceLabel: "本场成谕",
+    sourceVersion: "conv:summon:1",
+    title: "赈济旨意",
+    oracleText: "赈济宣府",
+    drafter: { id: "char-1", name: "沈清漪", post: "司礼监掌印", authorityVersion: "org-7" },
+    permissions: {
+      canDraft: true, canSubmit: true, canConfirmFast: false, canApprove: false,
+      canExecute: false, missing: [],
+    },
+    model: { configured: true },
+    draft: {
+      currentVersion: 1,
+      body: "初稿正文",
+      authorKind: "model",
+      updatedAt: "2026-11-01T00:00:00.000Z",
+      versions: [
+        { id: "v1", version: 1, body: "初稿正文", authorKind: "model", authorName: "沈清漪", createdAt: "2026-11-01T00:00:00.000Z" },
+      ],
+    },
+    ...overrides,
+  };
+}
+
+function fastView(overrides: Partial<EdictP2View> = {}): EdictP2View {
+  return {
+    workflowId: "wf-fast",
+    revision: 5,
+    routeMode: "fast",
+    status: "awaiting_review",
+    sourceLabel: "本条成谕",
+    sourceVersion: "msg:1",
+    title: "拨款一千两",
+    oracleText: "拨款一千两给沈清漪，主办温若兰",
+    drafter: null,
+    permissions: {
+      canDraft: false, canSubmit: false, canConfirmFast: true, canApprove: true,
+      canExecute: false, missing: [],
+    },
+    model: { configured: false },
+    draft: null,
+    fastAction: {
+      type: "拨款", target: "沈清漪", amount: "1000", unit: "两",
+      engineAmount: "0.1", engineUnit: "万两", actor: "温若兰",
+      argv: ["act", "--type", "拨款", "--target", "沈清漪", "--amount", "0.1", "--actor", "温若兰"],
+      sourceTextFp: "src-fp", actionFp: "action-fp-1",
+    },
+    ...overrides,
+  };
+}
+
+function renderPanel(view: EdictP2View, callbacks: Record<string, unknown> = {}) {
+  const viewObj = render(createElement(EdictP2Panel, { view, ...callbacks }));
+  return { ...viewObj, rerenderPanel: (next: EdictP2View, nextCallbacks = callbacks) => {
+    viewObj.rerender(createElement(EdictP2Panel, { view: next, ...nextCallbacks }));
+  } };
+}
+
+afterEach(() => cleanup());
+
+describe("拟旨权限与手写", () => {
+  it("无拟旨权：展示服务端缺权原因，输入/保存/生成禁用，手写也不能绕过", () => {
+    const view = baseDraftView({
+      drafter: null,
+      permissions: {
+        canDraft: false, canSubmit: false, canConfirmFast: false, canApprove: false,
+        canExecute: false,
+        missing: [{ code: "DRAFTER_PERMISSION_REQUIRED", message: "需要拟旨权" }],
+      },
+    });
+    const panel = renderPanel(view);
+    expect(panel.getByTestId("edict-p2-permission").textContent).toContain("拟旨权");
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).disabled).toBe(true);
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(true);
+    expect((panel.getByTestId("edict-p2-generate") as HTMLButtonElement).disabled).toBe(true);
+    expect(panel.queryByRole("button", { name: /执行/ })).toBeNull();
+  });
+
+  it("无模型时可手写；空稿不能保存；保存回调带 revision 与草稿版本", async () => {
+    const onSaveDraft = vi.fn(async () => ({ ok: true, revision: 3, draftVersion: 2 }) as EdictP2ActionResult);
+    const view = baseDraftView({
+      model: { configured: false, reason: "未配置模型" },
+      draft: null,
+    });
+    const panel = renderPanel(view, { onSaveDraft });
+    expect(panel.getByTestId("edict-p2-model-missing").textContent).toContain("手写稿");
+    expect((panel.getByTestId("edict-p2-generate") as HTMLButtonElement).disabled).toBe(true);
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "手写拟旨正文" } });
+    await waitFor(() => expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(onSaveDraft).toHaveBeenCalledWith({
+      workflowId: "wf-1", expectedRevision: 3, body: "手写拟旨正文", baseDraftVersion: 0,
+    }));
+    await waitFor(() => expect(panel.getByTestId("edict-p2-notice").textContent).toContain("已保存"));
+  });
+});
+
+describe("未保存输入与冲突", () => {
+  it("服务端新版本到达时保留本地未保存输入；保存冲突不回滚输入", async () => {
+    const onSaveDraft = vi.fn(async () => ({
+      ok: false, errorCode: "DRAFT_VERSION_CONFLICT", message: "version conflict",
+    }) as EdictP2ActionResult);
+    const panel = renderPanel(baseDraftView(), { onSaveDraft });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "我的未保存稿" } });
+    expect((panel.getByTestId("edict-p2-submit") as HTMLButtonElement).disabled).toBe(true);
+
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: {
+        currentVersion: 2, body: "服务端新稿", authorKind: "handwritten",
+        updatedAt: "2026-11-01T00:00:00.000Z", versions: [],
+      },
+    }), { onSaveDraft });
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("我的未保存稿");
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(panel.getByTestId("edict-p2-error").textContent).toContain("其他窗口"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("我的未保存稿");
+  });
+
+  it("切到另一工作流再切回：原未保存输入仍保留；旧回包不覆盖新会话", async () => {
+    let resolveOld!: (value: EdictP2ActionResult) => void;
+    const oldSave = vi.fn(() => new Promise<EdictP2ActionResult>((resolve) => { resolveOld = resolve; }));
+    const panel = renderPanel(baseDraftView(), { onSaveDraft: oldSave });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "工作流1输入" } });
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(oldSave).toHaveBeenCalled());
+
+    const ws2 = baseDraftView({
+      workflowId: "wf-2", revision: 1,
+      draft: { currentVersion: 1, body: "工作流2稿", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    });
+    panel.rerenderPanel(ws2, { onSaveDraft: oldSave });
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("工作流2稿");
+    panel.rerenderPanel(baseDraftView(), { onSaveDraft: oldSave });
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("工作流1输入");
+
+    // 旧工作流的保存回包迟到：不能覆盖当前工作流 1 的输入/状态
+    panel.rerenderPanel(baseDraftView(), { onSaveDraft: oldSave });
+    resolveOld({ ok: true, revision: 9, draftVersion: 9 });
+    await waitFor(() => expect(panel.queryByTestId("edict-p2-notice")).toBeNull());
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("工作流1输入");
+  });
+
+  it("载入历史稿前确认：取消保留输入，确认才覆盖", () => {
+    const view = baseDraftView({
+      draft: {
+        currentVersion: 2, body: "v2", authorKind: "model", updatedAt: "2026-11-01",
+        versions: [
+          { id: "v1", version: 1, body: "历史稿", authorKind: "model", createdAt: "2026-11-01" },
+        ],
+      },
+    });
+    const panel = renderPanel(view);
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "未保存" } });
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-1"));
+    expect(panel.getByTestId("edict-p2-load-confirm")).toBeTruthy();
+    fireEvent.click(panel.getByTestId("edict-p2-load-cancel"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("未保存");
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-1"));
+    fireEvent.click(panel.getByTestId("edict-p2-load-apply"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("历史稿");
+  });
+});
+
+describe("fast 单项确认", () => {
+  it("展示单一拨款与玩家/引擎金额；确认绑定 revision+actionFp，旧确认在版本变化后失效", async () => {
+    const onConfirmFast = vi.fn(async () => ({ ok: true }) as EdictP2ActionResult);
+    const panel = renderPanel(fastView(), { onConfirmFast });
+    expect(panel.getByTestId("edict-p2-fast-action").textContent).toContain("1000 两");
+    expect(panel.getByTestId("edict-p2-fast-action").textContent).toContain("0.1 万两");
+    expect(panel.queryByTestId("edict-p2-fast-approve")).toBeNull();
+
+    fireEvent.click(panel.getByTestId("edict-p2-fast-confirm"));
+    await waitFor(() => expect(onConfirmFast).toHaveBeenCalledWith({
+      workflowId: "wf-fast", expectedRevision: 5, actionFp: "action-fp-1",
+    }));
+    await waitFor(() => expect(panel.getByTestId("edict-p2-fast-confirmed")).toBeTruthy());
+    expect(panel.getByTestId("edict-p2-fast-approve")).toBeTruthy();
+
+    // revision + 动作指纹变化：旧确认不得沿用
+    panel.rerenderPanel(fastView({
+      revision: 6,
+      fastAction: { ...fastView().fastAction!, actionFp: "action-fp-2" },
+    }), { onConfirmFast });
+    expect(panel.queryByTestId("edict-p2-fast-confirmed")).toBeNull();
+    expect(panel.queryByTestId("edict-p2-fast-approve")).toBeNull();
+    expect(panel.getByTestId("edict-p2-fast-confirm")).toBeTruthy();
+  });
+
+  it("fast 缺确认权限时只展示原因，不提供确认/执行", () => {
+    const view = fastView({
+      permissions: {
+        canDraft: false, canSubmit: false, canConfirmFast: false, canApprove: false,
+        canExecute: false, missing: [{ code: "FAST_CONFIRM_REQUIRED", message: "缺确认" }],
+      },
+    });
+    const panel = renderPanel(view);
+    expect(panel.getByTestId("edict-p2-fast-blocked")).toBeTruthy();
+    expect(panel.queryByTestId("edict-p2-fast-confirm")).toBeNull();
+    expect(panel.queryByRole("button", { name: /执行/ })).toBeNull();
+  });
+});
+
+describe("批准后等待与不提供执行", () => {
+  it("drafter 批准后明确等待用印/传达（尚未执行），无执行入口", () => {
+    const view = baseDraftView({
+      status: "awaiting_seal",
+      permissions: {
+        canDraft: false, canSubmit: false, canConfirmFast: false, canApprove: false,
+        canExecute: false, missing: [],
+      },
+      approval: { status: "awaiting_seal", message: "等待用印" },
+    });
+    const panel = renderPanel(view);
+    expect(panel.getByTestId("edict-p2-waiting").textContent).toContain("等待后续用印/传达（尚未执行）");
+    expect(panel.queryByRole("button", { name: /执行/ })).toBeNull();
+    expect(panel.getByTestId("edict-p2-panel").textContent).not.toContain("立即执行");
+  });
+});
+
+
+describe("送御览与退回冲突", () => {
+  it("保存稿可送御览；送审回调带 workflow/revision/draftVersion", async () => {
+    const onSubmitForReview = vi.fn(async () => ({ ok: true }) as EdictP2ActionResult);
+    const panel = renderPanel(baseDraftView(), { onSubmitForReview });
+    await waitFor(() => expect((panel.getByTestId("edict-p2-submit") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(panel.getByTestId("edict-p2-submit"));
+    await waitFor(() => expect(onSubmitForReview).toHaveBeenCalledWith({
+      workflowId: "wf-1", expectedRevision: 3, draftVersion: 1,
+    }));
+    await waitFor(() => expect(panel.getByTestId("edict-p2-notice").textContent).toContain("已送御览"));
+  });
+
+  it("服务端 conflict DTO 原样展示；重试按钮只刷新不覆盖输入", () => {
+    const onRetry = vi.fn();
+    const view = baseDraftView({
+      conflict: { code: "SOURCE_STALE", message: "来源已变化", latestRevision: 4 },
+    });
+    const panel = renderPanel(view, { onRetry });
+    expect(panel.getByTestId("edict-p2-conflict").textContent).toContain("来源已变化");
+    expect(panel.getByTestId("edict-p2-conflict").textContent).toContain("最新服务端版本：4");
+    fireEvent.click(panel.getByTestId("edict-p2-conflict-retry"));
+    expect(onRetry).toHaveBeenCalled();
+  });
+});

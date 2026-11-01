@@ -1,0 +1,488 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+
+import {
+  canShowFastConfirmation,
+  conflictMessage,
+  isAwaitingSealOrDispatch,
+  isBlankDraft,
+  isFastConfirmationCurrent,
+  type EdictP2ActionResult,
+  type EdictP2Callbacks,
+  type EdictP2DraftVersion,
+  type EdictP2View,
+} from "@/lib/workflow/edict-p2";
+
+/**
+ * T07-P2 拟旨 / fast 单项确认的 C 线 **mock UI 组件**。
+ *
+ * 当前不接 A 线 API：只通过 `on*` 回调等待未来集成层注入；A 未合并前不会发请求。
+ * - 拟旨人、权限、可办操作全部以 `view`（服务端 DTO 的 mock）为准，界面不自行授权；
+ * - 未保存正文按 workflowId 保留，旧回包/切换会话不能覆盖当前输入；
+ * - fast 只展示单一拨款，必须显式「仅办这一项」，确认绑定 revision + actionFp；
+ * - drafter 批准后只显示等待用印/传达，不提供任何执行入口。
+ */
+function mockOk(): EdictP2ActionResult {
+  return { ok: true };
+}
+
+interface LocalEdit {
+  body: string;
+  baseRevision: number;
+  baseDraftVersion: number;
+  baseServerBody: string;
+  dirty: boolean;
+}
+
+export function EdictP2Panel({
+  view,
+  onGenerate,
+  onSaveDraft,
+  onSubmitForReview,
+  onConfirmFast,
+  onApprove,
+  onRetry,
+}: { view: EdictP2View } & EdictP2Callbacks) {
+  const [edits, setEdits] = useState<Record<string, LocalEdit>>({});
+  const [localConfirmations, setLocalConfirmations] = useState<Record<string, { revision: number; actionFp: string }>>({});
+  const [errors, setErrors] = useState<Record<string, string | undefined>>({});
+  const [notices, setNotices] = useState<Record<string, string | undefined>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [pendingVersion, setPendingVersion] = useState<EdictP2DraftVersion | null>(null);
+  const currentWorkflowRef = useRef(view.workflowId);
+  currentWorkflowRef.current = view.workflowId;
+  /** 每次切工作流/新操作递增；旧回包即使同 workflow 迟到也不能收尾覆盖。 */
+  const attemptSeqRef = useRef(0);
+
+  useEffect(() => {
+    attemptSeqRef.current += 1;
+  }, [view.workflowId]);
+
+  const workflowId = view.workflowId;
+  const serverBody = view.draft?.body ?? "";
+  const serverDraftVersion = view.draft?.currentVersion ?? 0;
+  const edit = edits[workflowId];
+  const body = edit?.body ?? serverBody;
+  const dirty = edit?.dirty ?? false;
+  const error = errors[workflowId];
+  const notice = notices[workflowId];
+
+  const missingAuthority = view.routeMode === "drafter" && (
+    !view.drafter
+    || !view.permissions.canDraft
+    || view.permissions.missing.some((item) =>
+      item.code === "DRAFTER_PERMISSION_REQUIRED"
+      || item.code === "DRAFTER_PERMISSION_LOST"
+      || item.code === "DRAFTER_CONFIG_MISSING")
+  );
+  const serverChanged = Boolean(edit && edit.dirty && (
+    edit.baseRevision !== view.revision
+    || edit.baseDraftVersion !== serverDraftVersion
+    || edit.baseServerBody !== serverBody
+  ));
+  const awaitingSeal = isAwaitingSealOrDispatch(view);
+
+  // 服务端版本更新：未编辑时跟进新稿；有未保存输入时只提示冲突，绝不覆盖。
+  useEffect(() => {
+    setEdits((prev) => {
+      const current = prev[workflowId];
+      if (!current || current.dirty) return prev;
+      if (current.baseRevision === view.revision
+        && current.baseDraftVersion === serverDraftVersion
+        && current.baseServerBody === serverBody) return prev;
+      return {
+        ...prev,
+        [workflowId]: {
+          body: serverBody,
+          baseRevision: view.revision,
+          baseDraftVersion: serverDraftVersion,
+          baseServerBody: serverBody,
+          dirty: false,
+        },
+      };
+    });
+  }, [workflowId, view.revision, serverDraftVersion, serverBody]);
+
+  function setError(message: string | undefined): void {
+    setErrors((prev) => ({ ...prev, [workflowId]: message }));
+  }
+
+  function setNotice(message: string | undefined): void {
+    setNotices((prev) => ({ ...prev, [workflowId]: message }));
+  }
+
+  function changeBody(next: string): void {
+    setEdits((prev) => {
+      const current = prev[workflowId];
+      const baseServerBody = current?.baseServerBody ?? serverBody;
+      const baseRevision = current?.baseRevision ?? view.revision;
+      const baseDraftVersion = current?.baseDraftVersion ?? serverDraftVersion;
+      return {
+        ...prev,
+        [workflowId]: {
+          body: next,
+          baseRevision,
+          baseDraftVersion,
+          baseServerBody,
+          dirty: next !== baseServerBody,
+        },
+      };
+    });
+    setNotice(undefined);
+  }
+
+  async function run(
+    operation: string,
+    action: () => EdictP2ActionResult | Promise<EdictP2ActionResult> | void,
+  ): Promise<EdictP2ActionResult | null> {
+    if (busy !== null) return null;
+    const startedFor = view.workflowId;
+    const attempt = ++attemptSeqRef.current;
+    setBusy(operation);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const result = (await action()) ?? mockOk();
+      // 切会话/旧回包：只丢弃收尾，不覆盖当前工作流或同工作流的新尝试。
+      if (currentWorkflowRef.current !== startedFor || attemptSeqRef.current !== attempt) return null;
+      if (!result.ok) {
+        const message = result.errorCode
+          ? conflictMessage(result.errorCode, result.message)
+          : result.message ?? "操作失败，请重试。";
+        setError(message);
+      }
+      return result;
+    } finally {
+      // 旧回包可丢弃；busy 是全局 UI 状态，必须清掉，否则切换后的新工作流会一直禁用。
+      setBusy(null);
+    }
+  }
+
+  async function saveDraft(): Promise<void> {
+    if (missingAuthority || isBlankDraft(body)) return;
+    const result = await run("save", () => onSaveDraft?.({
+      workflowId,
+      expectedRevision: view.revision,
+      body,
+      baseDraftVersion: serverDraftVersion,
+    }) ?? mockOk());
+    if (result?.ok) {
+      setEdits((prev) => ({
+        ...prev,
+        [workflowId]: {
+          body,
+          baseRevision: result.revision ?? view.revision,
+          baseDraftVersion: result.draftVersion ?? serverDraftVersion,
+          baseServerBody: body,
+          dirty: false,
+        },
+      }));
+      setNotice("稿件已保存。");
+    }
+  }
+
+  async function submitForReview(): Promise<void> {
+    if (!view.permissions.canSubmit || dirty || isBlankDraft(body)) return;
+    const result = await run("submit", () => onSubmitForReview?.({
+      workflowId,
+      expectedRevision: view.revision,
+      draftVersion: serverDraftVersion,
+    }) ?? mockOk());
+    if (result?.ok) setNotice("已送御览。");
+  }
+
+  async function generateDraft(): Promise<void> {
+    if (missingAuthority || !view.model.configured) return;
+    const result = await run("generate", () => onGenerate?.() ?? mockOk());
+    if (result?.ok) setNotice("已生成模型拟旨稿，请核对后保存/手改。");
+  }
+
+  function loadVersion(version: EdictP2DraftVersion): void {
+    if (dirty) {
+      setPendingVersion(version);
+      return;
+    }
+    applyVersion(version);
+  }
+
+  function applyVersion(version: EdictP2DraftVersion): void {
+    setEdits((prev) => ({
+      ...prev,
+      [workflowId]: {
+        body: version.body,
+        baseRevision: view.revision,
+        baseDraftVersion: serverDraftVersion,
+        baseServerBody: version.body,
+        dirty: version.body !== serverBody,
+      },
+    }));
+    setPendingVersion(null);
+    setNotice(`已载入 v${version.version}（${version.authorKind === "model" ? "模型稿" : "手写稿"}）。`);
+  }
+
+  const fastConfirmationCurrent = isFastConfirmationCurrent(view)
+    || (() => {
+      const local = localConfirmations[workflowId];
+      return Boolean(local && view.fastAction
+        && local.revision === view.revision
+        && local.actionFp === view.fastAction.actionFp);
+    })();
+
+  async function confirmFast(): Promise<void> {
+    if (!canShowFastConfirmation(view)) return;
+    const result = await run("fast-confirm", () => onConfirmFast?.({
+      workflowId,
+      expectedRevision: view.revision,
+      actionFp: view.fastAction!.actionFp,
+    }) ?? mockOk());
+    if (result?.ok) {
+      setLocalConfirmations((prev) => ({
+        ...prev,
+        [workflowId]: { revision: view.revision, actionFp: view.fastAction!.actionFp },
+      }));
+      setNotice(`已确认仅办这一项（服务端版本 ${view.revision}）。`);
+    }
+  }
+
+  async function approveFast(): Promise<void> {
+    if (!fastConfirmationCurrent || !view.permissions.canApprove) return;
+    const result = await run("approve", () => onApprove?.({
+      workflowId,
+      expectedRevision: view.revision,
+    }) ?? mockOk());
+    if (result?.ok) setNotice("已送交御览；不会在此执行。");
+  }
+
+  return (
+    <section data-testid="edict-p2-panel"
+      className="mt-3 border border-[var(--color-gold)]/40 bg-[var(--color-paper)] p-3 text-sm">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-xs text-[var(--color-ink-soft)]">
+            来源：{view.sourceLabel} · {view.routeMode === "fast" ? "快捷单项（fast）" : "拟旨（drafter）"}
+          </p>
+          <h3 className="mt-1 font-medium [overflow-wrap:anywhere]">{view.title}</h3>
+        </div>
+        <span className="border border-[var(--color-gold)]/40 px-2 py-0.5 text-xs">
+          revision {view.revision}
+        </span>
+      </div>
+
+      {view.routeMode === "drafter" && (view.drafter ? (
+        <p data-testid="edict-p2-drafter" className="mt-2 text-xs text-[var(--color-ink-soft)]">
+          当前拟旨人：{view.drafter.name}
+          {view.drafter.post ? `（${view.drafter.post}）` : ""}
+          {view.drafter.authorityVersion ? ` · 职权版本 ${view.drafter.authorityVersion}` : ""}
+        </p>
+      ) : (
+        <p data-testid="edict-p2-no-drafter" className="mt-2 text-xs text-[var(--color-cinnabar)]">
+          尚未指定拟旨人；不能自动替玩家指定或代签。
+        </p>
+      ))}
+
+      {missingAuthority && (
+        <div role="alert" data-testid="edict-p2-permission"
+          className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
+          <p>拟旨节点未通过服务端权限校验：</p>
+          <ul className="mt-1 list-disc pl-4">
+            {view.permissions.missing.length > 0 ? view.permissions.missing.map((item) => (
+              <li key={`${item.code}:${item.message}`}>{conflictMessage(item.code, item.message)}</li>
+            )) : <li>缺少明确拟旨权；手写稿件也不能绕过。</li>}
+          </ul>
+          {onRetry && (
+            <button type="button" data-testid="edict-p2-retry" onClick={onRetry}
+              className="mt-1 border border-[var(--color-cinnabar)]/50 px-2 py-0.5">
+              重新校验
+            </button>
+          )}
+        </div>
+      )}
+
+      {!view.model.configured && !missingAuthority && (
+        <div role="status" data-testid="edict-p2-model-missing"
+          className="mt-2 border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-ink-soft)]">
+          {conflictMessage("DRAFTER_MODEL_UNAVAILABLE", view.model.reason ?? undefined)}
+          手写稿仍按拟旨权与同一流程校验。
+        </div>
+      )}
+
+      {view.conflict && (
+        <div role="alert" data-testid="edict-p2-conflict"
+          className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
+          <p>{view.conflict.message || conflictMessage(view.conflict.code)}</p>
+          {view.conflict.latestRevision !== undefined && <p>最新服务端版本：{view.conflict.latestRevision}</p>}
+          {onRetry && (
+            <button type="button" data-testid="edict-p2-conflict-retry" onClick={onRetry}
+              className="mt-1 border border-[var(--color-cinnabar)]/50 px-2 py-0.5">
+              刷新并核对（不覆盖我的输入）
+            </button>
+          )}
+        </div>
+      )}
+
+      {serverChanged && (
+        <p data-testid="edict-p2-server-changed"
+          className="mt-2 border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-gold)]">
+          服务端稿件/版本已变化；你的未保存输入仍保留。保存前请核对冲突。
+        </p>
+      )}
+
+      {view.routeMode === "fast" ? (
+        <div data-testid="edict-p2-fast" className="mt-3 space-y-2 border-t border-[var(--color-gold)]/20 pt-2">
+          <p className="text-xs text-[var(--color-ink-soft)]">
+            fast 首期只允许**单一简单拨款**；不在此处展示或确认其他动作。
+          </p>
+          {view.fastAction ? (
+            <>
+              <div data-testid="edict-p2-fast-action" className="space-y-1 border border-[var(--color-gold)]/30 p-2 text-xs">
+                <p>将办：拨款 · 对象 {view.fastAction.target}</p>
+                <p>
+                  玩家输入：{view.fastAction.amount} {view.fastAction.unit}；引擎金额：
+                  {view.fastAction.engineAmount} {view.fastAction.engineUnit}
+                </p>
+                <p>主办人：{view.fastAction.actor ?? "未指定（由引擎默认）"}</p>
+                <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">argv：{view.fastAction.argv.join(" ")}</p>
+                {canShowFastConfirmation(view) ? (
+                  fastConfirmationCurrent ? (
+                    <p data-testid="edict-p2-fast-confirmed" className="text-[var(--color-gold)]">
+                      已确认：仅办这一项（服务端版本 {view.revision}，动作指纹已绑定）。
+                    </p>
+                  ) : (
+                    <button type="button" data-testid="edict-p2-fast-confirm"
+                      disabled={busy !== null}
+                      onClick={() => void confirmFast()}
+                      className="border border-[var(--color-gold)]/60 bg-[var(--color-gold)]/10 px-3 py-1 disabled:opacity-40">
+                      {busy === "fast-confirm" ? "确认中…" : "仅办这一项"}
+                    </button>
+                  )
+                ) : (
+                  <p data-testid="edict-p2-fast-blocked" className="text-[var(--color-cinnabar)]">
+                    {conflictMessage("FAST_CONFIRM_REQUIRED")}
+                  </p>
+                )}
+                {fastConfirmationCurrent && view.permissions.canApprove && (
+                  <button type="button" data-testid="edict-p2-fast-approve"
+                    disabled={busy !== null}
+                    onClick={() => void approveFast()}
+                    className="border border-[var(--color-gold)]/60 px-3 py-1 disabled:opacity-40">
+                    送交御览（仅此一项）
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <p data-testid="edict-p2-fast-missing" className="text-xs text-[var(--color-cinnabar)]">
+              没有可展示的单一拨款动作；不能确认或送审。
+            </p>
+          )}
+        </div>
+      ) : (
+        <div data-testid="edict-p2-drafter-form" className="mt-3 space-y-2 border-t border-[var(--color-gold)]/20 pt-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" data-testid="edict-p2-generate"
+              disabled={missingAuthority || !view.model.configured || busy !== null}
+              onClick={() => void generateDraft()}
+              className="border border-[var(--color-gold)]/50 px-2 py-1 text-xs disabled:opacity-40">
+              {busy === "generate" ? "生成中…" : "生成拟旨稿"}
+            </button>
+            {view.draft && (
+              <span className="text-xs text-[var(--color-ink-soft)]">
+                当前稿 v{view.draft.currentVersion} · {view.draft.authorKind === "model" ? "模型稿" : "手写稿"}
+              </span>
+            )}
+            {view.generation?.status === "running" && (
+              <span data-testid="edict-p2-generating" className="text-xs text-[var(--color-ink-soft)]">模型拟稿中…</span>
+            )}
+            {view.generation?.status === "failed" && (
+              <span role="alert" className="text-xs text-[var(--color-cinnabar)]">
+                {view.generation.message ?? "生成失败；可重试或手写。"}
+              </span>
+            )}
+          </div>
+
+          {view.draft && view.draft.versions.length > 0 && (
+            <ul data-testid="edict-p2-versions" className="space-y-1 text-xs">
+              {view.draft.versions.map((version) => (
+                <li key={version.id} data-testid={`edict-p2-version-${version.version}`}
+                  className="flex flex-wrap items-center gap-2">
+                  <span>v{version.version} · {version.authorKind === "model" ? "模型稿" : "手写稿"}</span>
+                  {version.authorName && <span className="text-[var(--color-ink-soft)]">{version.authorName}</span>}
+                  <button type="button" data-testid={`edict-p2-load-version-${version.version}`}
+                    onClick={() => loadVersion(version)}
+                    className="border border-[var(--color-ink-soft)]/40 px-2 py-0.5">
+                    载入此稿
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {pendingVersion && (
+            <div data-testid="edict-p2-load-confirm"
+              className="border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
+              <p>载入 v{pendingVersion.version} 会覆盖未保存输入。确定？</p>
+              <div className="mt-1 flex gap-2">
+                <button type="button" data-testid="edict-p2-load-cancel" onClick={() => setPendingVersion(null)}
+                  className="border border-[var(--color-ink-soft)]/40 px-2 py-0.5">保留我的输入</button>
+                <button type="button" data-testid="edict-p2-load-apply" onClick={() => applyVersion(pendingVersion)}
+                  className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5">载入此稿</button>
+              </div>
+            </div>
+          )}
+
+          <label className="block text-xs">
+            拟旨正文
+            <textarea data-testid="edict-p2-body" value={body} rows={6}
+              disabled={missingAuthority || busy !== null}
+              onChange={(event) => changeBody(event.target.value)}
+              className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 disabled:opacity-50" />
+          </label>
+          {isBlankDraft(body) && (
+            <p data-testid="edict-p2-empty" className="text-xs text-[var(--color-ink-soft)]">
+              稿件为空：可手写，或配置模型后生成；空稿不能保存/送审。
+            </p>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <button type="button" data-testid="edict-p2-save"
+              disabled={missingAuthority || isBlankDraft(body) || busy !== null}
+              onClick={() => void saveDraft()}
+              className="border border-[var(--color-gold)]/50 px-2 py-1 text-xs disabled:opacity-40">
+              {busy === "save" ? "保存中…" : dirty ? "保存修改（绑定当前版本）" : "保存草稿"}
+            </button>
+            <button type="button" data-testid="edict-p2-submit"
+              disabled={missingAuthority || dirty || isBlankDraft(body)
+                || !view.permissions.canSubmit || busy !== null}
+              onClick={() => void submitForReview()}
+              className="border border-[var(--color-gold)]/50 px-2 py-1 text-xs disabled:opacity-40">
+              {busy === "submit" ? "送审中…" : "送御览"}
+            </button>
+          </div>
+          {dirty && <p className="text-xs text-[var(--color-ink-soft)]">有未保存输入；送御览前需先保存。</p>}
+        </div>
+      )}
+
+      {awaitingSeal && (
+        <div data-testid="edict-p2-waiting"
+          className="mt-3 border-l-2 border-[var(--color-gold)] pl-2 text-sm text-[var(--color-gold)]">
+          <p>已批准，等待后续用印/传达（尚未执行）。</p>
+          <p className="mt-1 text-xs text-[var(--color-ink-soft)]">
+            本页面不提供执行入口；用印/传达实现前不会推进世界或扣费。
+          </p>
+        </div>
+      )}
+
+      {error && (
+        <p role="alert" data-testid="edict-p2-error" className="mt-2 text-xs text-[var(--color-cinnabar)]">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p role="status" data-testid="edict-p2-notice" className="mt-2 text-xs text-[var(--color-ink-soft)]">
+          {notice}
+        </p>
+      )}
+    </section>
+  );
+}
