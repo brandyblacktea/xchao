@@ -3,12 +3,14 @@
  *
  * 后端 T07 切片一**没有读取接口**，这里只补只读：
  * - 必须同时按 `user_id + save_id` 过滤，避免跨用户/跨存档泄露；
- * - 表里没有 `conversation_id` 列，草稿按 `source_message_id` 关联到 `message`，
- *   再按 `message.conversation_id` 过滤本场单聊；
+ * - 单条成谕按 `source_message_id` 关联到 `message`，再按 `message.conversation_id`
+ *   过滤本场单聊；
+ * - 整段召见成谕的 `source_message_id` 为 null，直接按
+ *   `governance_workflow.conversation_id` 过滤；两条来源用 OR 合并，页面仍是一个草稿栏；
  * - 只读，不写库、不加迁移、不改 `src/lib/workflow/draft.ts`。
  */
 
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, or } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { conversation, governanceWorkflow, message } from "@/db/schema";
@@ -22,6 +24,10 @@ export interface WorkflowDraftView {
   status: string;
   revision: number;
   sourceMessageId: string | null;
+  /** single_message=本条成谕；summon=整段召见成谕 */
+  sourceMode: string;
+  /** 召见段；单条成谕为 null */
+  summonNo: number | null;
   updatedAt: string;
 }
 
@@ -66,6 +72,8 @@ export async function listWorkflowDrafts(
     .limit(1);
   if (!conv) throw new WorkflowReadError("会话不存在", 1, 404);
 
+  // left join：整段召见草稿没有 source_message_id，不能再用 inner join 把它们漏掉。
+  // 单条草稿仍走 message.conversation_id；召见草稿走 workflow.conversation_id。
   const rows = await db
     .select({
       id: governanceWorkflow.id,
@@ -74,17 +82,26 @@ export async function listWorkflowDrafts(
       status: governanceWorkflow.status,
       revision: governanceWorkflow.revision,
       sourceMessageId: governanceWorkflow.sourceMessageId,
+      sourceMode: governanceWorkflow.sourceMode,
+      summonNo: governanceWorkflow.summonNo,
       updatedAt: governanceWorkflow.updatedAt,
     })
     .from(governanceWorkflow)
-    .innerJoin(message, eq(message.id, governanceWorkflow.sourceMessageId))
+    .leftJoin(message, eq(message.id, governanceWorkflow.sourceMessageId))
     .where(
       and(
         eq(governanceWorkflow.saveId, saveId),
         eq(governanceWorkflow.userId, userId),
-        eq(message.conversationId, conversationId),
-        eq(message.saveId, saveId),
-        eq(message.userId, userId),
+        or(
+          // 整段召见：直接按工作流上的会话列过滤
+          eq(governanceWorkflow.conversationId, conversationId),
+          // 单条成谕：按来源消息所属会话过滤（message 侧仍做存档/用户校验）
+          and(
+            eq(message.conversationId, conversationId),
+            eq(message.saveId, saveId),
+            eq(message.userId, userId),
+          ),
+        ),
       ),
     )
     .orderBy(desc(governanceWorkflow.updatedAt));
@@ -96,6 +113,8 @@ export async function listWorkflowDrafts(
     status: row.status,
     revision: row.revision,
     sourceMessageId: row.sourceMessageId,
+    sourceMode: row.sourceMode,
+    summonNo: row.summonNo,
     updatedAt: row.updatedAt.toISOString(),
   }));
 }

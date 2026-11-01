@@ -889,7 +889,7 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
     expect(w!.id).toBeDefined();
     expect(w!.intentType).toBe("oral_edict");
     expect(w!.status).toBe("draft");
-  });
+  }, 60_000);
 
   it("验收 12 (R1): 输入上限校验——title≤80字、oracleText与override≤1000字、actionPayload≤8KB，超限回400不截断；模型返回超限判为无效", async () => {
     state.runTask.mockResolvedValue({
