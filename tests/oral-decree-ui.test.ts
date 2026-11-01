@@ -76,7 +76,7 @@ describe("写接口错误分支", () => {
   });
 });
 
-describe("Esc 顺序与没有 approve 入口", () => {
+describe("Esc 顺序与 R10 批准门禁", () => {
   it("放大层 → 换装面板 → 口谕草稿栏 → 对话窗", () => {
     expect(chatEscapeTarget(true, true, true)).toBe("zoom");
     expect(chatEscapeTarget(false, true, true)).toBe("wardrobe");
@@ -84,19 +84,17 @@ describe("Esc 顺序与没有 approve 入口", () => {
     expect(chatEscapeTarget(false, false, false)).toBe("dialog");
   });
 
-  it("驳回请求体只有 reject；界面源码里没有 approve 入口", () => {
+  it("驳回仍只需要 revision；批准入口只在显式确认后出现，且不出现「御览通过」文案", () => {
     expect(rejectReviewBody(3)).toEqual({ expectedRevision: 3, action: "reject" });
 
     const root = process.cwd();
-    for (const relative of [
-      "src/lib/workflow/client.ts",
-      "src/app/court/[saveId]/characters/chat-panel.tsx",
-      "src/app/court/[saveId]/characters/oral-decree-panel.tsx",
-    ]) {
-      const source = readFileSync(join(root, relative), "utf8");
-      expect(source).not.toContain('"approve"');
-      expect(source).not.toContain("action: \"approve\"");
-      expect(source).not.toMatch(/>\s*(御览通过|通过|批准)\s*</);
-    }
+    const panel = readFileSync(join(root, "src/app/court/[saveId]/characters/oral-decree-panel.tsx"), "utf8");
+    expect(panel).toContain("预览拟执行");
+    expect(panel).toContain("确认以上拟执行内容");
+    expect(panel).toContain("confirmationToken");
+    expect(panel).not.toContain("御览通过");
+
+    const chat = readFileSync(join(root, "src/app/court/[saveId]/characters/chat-panel.tsx"), "utf8");
+    expect(chat).not.toContain('"approve"');
   });
 });
