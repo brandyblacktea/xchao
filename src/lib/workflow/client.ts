@@ -7,6 +7,8 @@
 
 import type { WorkflowFailureInfo } from "./ui";
 
+export type OralDecreeSourceMode = "summon" | "single_message";
+
 export interface WorkflowDraft {
   id: string;
   title: string;
@@ -15,6 +17,8 @@ export interface WorkflowDraft {
   revision: number;
   sourceMessageId: string | null;
   updatedAt: string;
+  /** A 线成谕 API 返回来源；旧库/旧接口没有时按 sourceMessageId 推断。 */
+  sourceMode?: OralDecreeSourceMode | null;
 }
 
 export interface WorkflowApiFailure {
@@ -104,7 +108,13 @@ export async function fetchWorkflowDrafts(
 export interface CreateOralDecreeInput {
   conversationId: string;
   characterId: string;
-  sourceMessageId: string;
+  /** 主入口（本场成谕）不传；次要入口「就本条成谕」传本条消息。 */
+  sourceMessageId?: string;
+  /**
+   * `summon`：整段召见成谕（主「传口谕」）；`single_message`：仅本条（高级）。
+   * 与 A 线 P1 API 约定；旧后端不认识该字段时由服务端返回可读原因。
+   */
+  mode: OralDecreeSourceMode;
 }
 
 export async function createOralDecree(

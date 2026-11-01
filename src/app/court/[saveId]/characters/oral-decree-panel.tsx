@@ -57,6 +57,13 @@ function isDirty(buffer: EditBuffer): boolean {
   return buffer.title !== buffer.originalTitle || buffer.oracleText !== buffer.originalText;
 }
 
+/** 来源标注：A 线返回 sourceMode 优先；旧接口按 sourceMessageId 推断。 */
+function draftSourceLabel(draft: WorkflowDraft): "本场成谕" | "本条成谕" {
+  if (draft.sourceMode === "summon") return "本场成谕";
+  if (draft.sourceMode === "single_message") return "本条成谕";
+  return draft.sourceMessageId ? "本条成谕" : "本场成谕";
+}
+
 /**
  * 对话窗「口谕草稿」栏（C⑩）。
  *
@@ -731,7 +738,13 @@ export function OralDecreePanel({
                   className="border border-[var(--color-gold)]/30 p-3 text-sm">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <p className="font-medium">{draft.title}</p>
-                    <span className="text-xs text-[var(--color-gold)]">{workflowStatusLabel(draft.status)}</span>
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <span data-testid={`oral-source-${draft.id}`}
+                        className="border border-[var(--color-gold)]/30 px-1.5 py-0.5 text-[10px] text-[var(--color-ink-soft)]">
+                        {draftSourceLabel(draft)}
+                      </span>
+                      <span className="text-xs text-[var(--color-gold)]">{workflowStatusLabel(draft.status)}</span>
+                    </div>
                   </div>
                   <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--color-ink-soft)]">
                     {draft.oracleText}
