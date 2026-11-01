@@ -3,7 +3,15 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
-import type { WorkflowDraft } from "@/lib/workflow/client";
+import {
+  approveWorkflowDraft,
+  confirmWorkflowPayload,
+  newWorkflowIdempotencyKey,
+  previewWorkflowPayload,
+  type WorkflowApiFailure,
+  type WorkflowDraft,
+  type WorkflowPayloadPreview,
+} from "@/lib/workflow/client";
 import {
   loadOralEditBuffers,
   safeSessionStorage,
@@ -23,6 +31,28 @@ import {
 /** 每条草稿的未保存编辑缓冲：切换/关闭/卸载后按会话持久化，只有显式放弃才删除。 */
 type EditBuffer = StoredEditBuffer;
 
+interface PayloadFlow {
+  revision: number;
+  oracleText: string;
+  preview: WorkflowPayloadPreview;
+  previewPayloadFp: string;
+  /** confirm 成功后才有；批准必须带它。 */
+  confirmationToken?: string;
+}
+
+function payloadFailureMessage(result: WorkflowApiFailure): string {
+  if (result.errorCode === "PREVIEW_STALE") return "拟执行内容已变化，请重新预览后再确认。";
+  if (result.errorCode === "CONFIRMATION_REQUIRED") return "批准前必须先预览并确认拟执行内容。";
+  if (result.errorCode === "CONFIRMATION_INVALID" || result.errorCode === "CONFIRMATION_EXPIRED") {
+    return "确认已失效，请重新预览并确认拟执行内容。";
+  }
+  if (result.errorCode?.startsWith("PAYLOAD_")) {
+    const missing = result.missing?.length ? `（缺少：${result.missing.join("、")}）` : "";
+    return `${result.error}${missing}`;
+  }
+  return result.error;
+}
+
 function isDirty(buffer: EditBuffer): boolean {
   return buffer.title !== buffer.originalTitle || buffer.oracleText !== buffer.originalText;
 }
@@ -30,7 +60,8 @@ function isDirty(buffer: EditBuffer): boolean {
 /**
  * 对话窗「口谕草稿」栏（C⑩）。
  *
- * 只起草、不执行：没有「御览通过 / 批准」入口；修改会送审，撤回/驳回按状态机。
+ * 只起草、不执行；R10：待御览草稿必须先预览拟执行内容并显式确认，
+ * 批准请求必须带确认 token；未确认不出现批准入口。
  *
  * 未保存输入纪律（PR65 返修）：
  * - 每条草稿各有一份编辑缓冲：点另一条「修改」不会替换当前输入，切回来还在；
@@ -79,6 +110,11 @@ export function OralDecreePanel({
   const [storagePersistent, setStoragePersistent] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
+  /** R10：每稿的预览/确认状态；revision 或 oracleText 变化即失效。 */
+  const [payloadFlows, setPayloadFlows] = useState<Record<string, PayloadFlow>>({});
+  const [payloadBusy, setPayloadBusy] = useState<string | null>(null);
+  const [payloadErrors, setPayloadErrors] = useState<Record<string, string>>({});
+  const payloadInFlight = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (open) closeRef.current?.focus();
@@ -122,6 +158,10 @@ export function OralDecreePanel({
     setLocalError(null);
     setDiscardOpen(false);
     setCopyNotice(null);
+    setPayloadFlows({});
+    setPayloadErrors({});
+    setPayloadBusy(null);
+    payloadInFlight.current.clear();
   }, [saveId, conversationId]);
 
   // 卸载（外层关闭对话）前兜底写回，保证再次打开能恢复。
@@ -143,6 +183,39 @@ export function OralDecreePanel({
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [storagePersistent, buffers]);
+
+  // R10：revision / oracleText / 状态变化后，旧预览与确认 token 一律失效。
+  useEffect(() => {
+    setPayloadFlows((prev) => {
+      let changed = false;
+      const next: Record<string, PayloadFlow> = { ...prev };
+      for (const [id, flow] of Object.entries(prev)) {
+        const current = drafts.find((draft) => draft.id === id);
+        if (
+          !current
+          || current.status !== "awaiting_review"
+          || current.revision !== flow.revision
+          || current.oracleText !== flow.oracleText
+        ) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setPayloadErrors((prev) => {
+      let changed = false;
+      const next: Record<string, string> = { ...prev };
+      for (const id of Object.keys(prev)) {
+        const current = drafts.find((draft) => draft.id === id);
+        if (!current || current.status !== "awaiting_review") {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [drafts]);
 
   // 列表刷新后，为每条缓冲重新判断冲突（revision 变了 / 草稿消失 / 状态不可编辑）。
   useEffect(() => {
@@ -269,6 +342,187 @@ export function OralDecreePanel({
     } catch {
       setCopyNotice("复制失败，请手动选择文本复制");
     }
+  }
+
+  async function previewPayload(draft: WorkflowDraft): Promise<void> {
+    const operation = `preview:${draft.id}`;
+    if (!saveId || payloadInFlight.current.has(operation)) return;
+    payloadInFlight.current.add(operation);
+    setPayloadBusy(operation);
+    setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
+    try {
+      const result = await previewWorkflowPayload(saveId, draft.id, draft.revision);
+      if (!result.ok) {
+        if (result.status === 409) {
+          setPayloadFlows((prev) => {
+            const next = { ...prev };
+            delete next[draft.id];
+            return next;
+          });
+          onReload();
+        }
+        setPayloadErrors((prev) => ({ ...prev, [draft.id]: payloadFailureMessage(result) }));
+        return;
+      }
+      if (result.data.kind !== "edict" && result.data.kind !== "apply") {
+        setPayloadErrors((prev) => ({ ...prev, [draft.id]: "该草稿的拟执行载荷类型暂不支持预览。" }));
+        return;
+      }
+      setPayloadFlows((prev) => ({
+        ...prev,
+        [draft.id]: {
+          revision: draft.revision,
+          oracleText: draft.oracleText,
+          preview: result.data.preview,
+          previewPayloadFp: result.data.previewPayloadFp,
+        },
+      }));
+    } finally {
+      payloadInFlight.current.delete(operation);
+      setPayloadBusy(null);
+    }
+  }
+
+  async function confirmPayload(draft: WorkflowDraft): Promise<void> {
+    const flow = payloadFlows[draft.id];
+    if (!flow || !saveId) return;
+    if (flow.revision !== draft.revision || flow.oracleText !== draft.oracleText) {
+      setPayloadFlows((prev) => {
+        const next = { ...prev };
+        delete next[draft.id];
+        return next;
+      });
+      setPayloadErrors((prev) => ({ ...prev, [draft.id]: "拟执行内容已变化，请重新预览后再确认。" }));
+      return;
+    }
+    const operation = `confirm:${draft.id}`;
+    if (payloadInFlight.current.has(operation)) return;
+    payloadInFlight.current.add(operation);
+    setPayloadBusy(operation);
+    setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
+    try {
+      const result = await confirmWorkflowPayload(saveId, draft.id, draft.revision, flow.previewPayloadFp);
+      if (!result.ok) {
+        if (result.errorCode === "PREVIEW_STALE" || result.status === 409) {
+          setPayloadFlows((prev) => {
+            const next = { ...prev };
+            delete next[draft.id];
+            return next;
+          });
+          onReload();
+        }
+        setPayloadErrors((prev) => ({ ...prev, [draft.id]: payloadFailureMessage(result) }));
+        return;
+      }
+      setPayloadFlows((prev) => {
+        const current = prev[draft.id];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [draft.id]: {
+            ...current,
+            preview: result.data.preview,
+            previewPayloadFp: result.data.previewPayloadFp,
+            confirmationToken: result.data.confirmationToken,
+          },
+        };
+      });
+    } finally {
+      payloadInFlight.current.delete(operation);
+      setPayloadBusy(null);
+    }
+  }
+
+  async function approvePayload(draft: WorkflowDraft): Promise<void> {
+    const flow = payloadFlows[draft.id];
+    if (!flow) {
+      setPayloadErrors((prev) => ({ ...prev, [draft.id]: "批准前必须先预览并确认拟执行内容。" }));
+      return;
+    }
+    if (!flow.confirmationToken) {
+      setPayloadErrors((prev) => ({ ...prev, [draft.id]: "批准前必须先预览并确认拟执行内容。" }));
+      return;
+    }
+    if (flow.preview.kind !== "edict") {
+      setPayloadErrors((prev) => ({ ...prev, [draft.id]: "该草稿不是旨意类，暂不在此界面批准。" }));
+      return;
+    }
+    const operation = `approve:${draft.id}`;
+    if (payloadInFlight.current.has(operation) || !saveId) return;
+    payloadInFlight.current.add(operation);
+    setPayloadBusy(operation);
+    setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
+    try {
+      const result = await approveWorkflowDraft(
+        saveId,
+        draft.id,
+        draft.revision,
+        flow.confirmationToken,
+        newWorkflowIdempotencyKey(),
+      );
+      if (!result.ok) {
+        if (
+          result.errorCode === "CONFIRMATION_REQUIRED"
+          || result.errorCode === "CONFIRMATION_INVALID"
+          || result.errorCode === "CONFIRMATION_EXPIRED"
+          || result.status === 409
+        ) {
+          setPayloadFlows((prev) => {
+            const next = { ...prev };
+            delete next[draft.id];
+            return next;
+          });
+          if (result.status === 409) onReload();
+        }
+        setPayloadErrors((prev) => ({ ...prev, [draft.id]: payloadFailureMessage(result) }));
+        return;
+      }
+      setPayloadFlows((prev) => {
+        const next = { ...prev };
+        delete next[draft.id];
+        return next;
+      });
+      onReload();
+    } finally {
+      payloadInFlight.current.delete(operation);
+      setPayloadBusy(null);
+    }
+  }
+
+  function renderPayloadPreview(draft: WorkflowDraft, flow: PayloadFlow) {
+    const preview = flow.preview;
+    const actorText = preview.actor
+      ? `${preview.actor}${preview.actorSource === "engine_default" ? "（由引擎默认）" : ""}`
+      : preview.actorSource === "engine_default"
+        ? "由引擎默认（台词未指定）"
+        : "未指定";
+    return (
+      <div data-testid="oral-payload-preview" className="mt-2 space-y-1 border border-[var(--color-gold)]/30 p-2 text-xs">
+        <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{preview.text}</p>
+        {preview.input && preview.engine && (
+          <p data-testid="oral-payload-amount">
+            玩家输入：{preview.input.amount} {preview.input.unit}；引擎金额：{preview.engine.amount} {preview.engine.unit}
+          </p>
+        )}
+        <p data-testid="oral-payload-actor">主办人：{actorText}</p>
+        {preview.argv && preview.argv.length > 0 && (
+          <p data-testid="oral-payload-argv" className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+            argv 摘要：{preview.argv.join(" ")}
+          </p>
+        )}
+        {preview.ops && preview.ops.length > 0 && (
+          <p data-testid="oral-payload-ops">ops 摘要：{preview.ops.length} 项（以确认载荷为准）</p>
+        )}
+        {preview.notes?.map((note) => (
+          <p key={note} className="text-[var(--color-ink-soft)]">{note}</p>
+        ))}
+        {flow.confirmationToken && (
+          <p data-testid="oral-payload-confirmed" className="text-[var(--color-gold)]">
+            已确认以上拟执行内容（{draft.revision} 版）。
+          </p>
+        )}
+      </div>
+    );
   }
 
   function renderEditor(draft: WorkflowDraft | null, buffer: EditBuffer) {
@@ -470,6 +724,8 @@ export function OralDecreePanel({
               const actions = draftActions(draft.status);
               const editing = editingId === draft.id;
               const buffer = buffers[draft.id];
+              const payloadFlow = payloadFlows[draft.id];
+              const payloadError = payloadErrors[draft.id];
               return (
                 <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
                   className="border border-[var(--color-gold)]/30 p-3 text-sm">
@@ -481,7 +737,64 @@ export function OralDecreePanel({
                     {draft.oracleText}
                   </p>
                   {draft.status === "awaiting_review" && (
-                    <p className="mt-1 text-xs text-[var(--color-ink-soft)]">待御览（承办功能上线后可批准）</p>
+                    <div className="mt-1 text-xs text-[var(--color-ink-soft)]">
+                      <p>待御览（先预览并确认拟执行内容，再批准）。</p>
+                      {buffer ? (
+                        <p data-testid={`oral-payload-blocked-${draft.id}`}>
+                          有未保存修改：请先保存或放弃，再预览拟执行内容。
+                        </p>
+                      ) : !editing ? (
+                        <div data-testid={`oral-payload-${draft.id}`} className="mt-2 space-y-2">
+                          {!payloadFlow && (
+                            <button type="button" data-testid={`oral-preview-${draft.id}`}
+                              disabled={payloadBusy !== null || busy !== null}
+                              onClick={() => void previewPayload(draft)}
+                              className="border border-[var(--color-gold)]/60 px-3 py-1 text-xs disabled:opacity-40">
+                              {payloadBusy === `preview:${draft.id}` ? "构建拟执行内容…" : "预览拟执行"}
+                            </button>
+                          )}
+
+                          {payloadFlow && renderPayloadPreview(draft, payloadFlow)}
+
+                          {payloadFlow && !payloadFlow.confirmationToken && (
+                            <div className="flex flex-wrap gap-2">
+                              <button type="button" data-testid={`oral-confirm-payload-${draft.id}`}
+                                disabled={payloadBusy !== null || busy !== null}
+                                onClick={() => void confirmPayload(draft)}
+                                className="border border-[var(--color-gold)]/60 bg-[var(--color-gold)]/10 px-3 py-1 text-xs disabled:opacity-40">
+                                {payloadBusy === `confirm:${draft.id}` ? "确认中…" : "确认以上拟执行内容"}
+                              </button>
+                              <button type="button" data-testid={`oral-repreview-${draft.id}`}
+                                disabled={payloadBusy !== null || busy !== null}
+                                onClick={() => void previewPayload(draft)}
+                                className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs disabled:opacity-40">
+                                重新预览
+                              </button>
+                            </div>
+                          )}
+
+                          {payloadFlow?.confirmationToken && payloadFlow.preview.kind === "edict" && (
+                            <button type="button" data-testid={`oral-approve-${draft.id}`}
+                              disabled={payloadBusy !== null || busy !== null}
+                              onClick={() => void approvePayload(draft)}
+                              className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/10 px-3 py-1 text-xs text-[var(--color-cinnabar)] disabled:opacity-40">
+                              {payloadBusy === `approve:${draft.id}` ? "批准中…" : "确认无误，批准"}
+                            </button>
+                          )}
+
+                          {payloadFlow?.confirmationToken && payloadFlow.preview.kind !== "edict" && (
+                            <p>该草稿的拟执行类型不是旨意类，暂不在此界面批准。</p>
+                          )}
+
+                          {payloadError && (
+                            <p role="alert" data-testid={`oral-payload-error-${draft.id}`}
+                              className="text-[var(--color-cinnabar)]">
+                              {payloadError}
+                            </p>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
                   )}
 
                   {editing && buffer ? renderEditor(draft, buffer) : (

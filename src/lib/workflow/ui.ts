@@ -4,7 +4,8 @@
  * 与后端状态机（T07 切片一）对应：
  * draft ──修改送审──► awaiting_review ──驳回──► rejected
  *   └────────撤回────────────┘
- * 本期**没有御览通过**：界面不提供 approve，也不出现「通过」入口。
+ * C⑩ 本无批准；T07 R10 起 approve 仅能在「预览拟执行 → 显式确认」后出现，
+ * 且必须带 confirmation token。界面仍不出现「御览通过」这类误导文案。
  */
 
 export const WORKFLOW_TITLE_MAX = 80;

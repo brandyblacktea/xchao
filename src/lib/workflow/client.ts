@@ -1,8 +1,8 @@
 /**
  * 「传口谕」客户端接口封装（C⑩）。
  *
- * 四个写接口都必须带 Idempotency-Key；键由调用方（hook）按动作生成，
- * 网络重试复用同一个键、新动作换新键。
+ * 写状态接口（draft/withdraw/review/create）带 Idempotency-Key；键由调用方按动作生成，
+ * 网络重试复用同一个键、新动作换新键。R10 的 payload 预览/确认是只读或短期签名，不带幂等键。
  */
 
 import type { WorkflowFailureInfo } from "./ui";
@@ -17,9 +17,24 @@ export interface WorkflowDraft {
   updatedAt: string;
 }
 
-export type WorkflowApiResult<T> =
-  | { ok: true; data: T }
-  | { ok: false; status: number; code?: number; error: string; data?: unknown; network?: boolean };
+export interface WorkflowApiFailure {
+  ok: false;
+  status: number;
+  code?: number;
+  error: string;
+  data?: unknown;
+  network?: boolean;
+  /** 服务端 fail 的 data.errorCode（PAYLOAD_* / PREVIEW_STALE / CONFIRMATION_* 等）。 */
+  errorCode?: string;
+  missing?: string[];
+}
+
+export type WorkflowApiResult<T> = { ok: true; data: T } | WorkflowApiFailure;
+
+function failureDetail(data: unknown, key: "errorCode" | "missing"): unknown {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  return (data as Record<string, unknown>)[key];
+}
 
 interface Envelope<T> {
   ok: boolean;
@@ -50,12 +65,16 @@ async function request<T>(
       body = null;
     }
     if (!res.ok || !body?.ok) {
+      const errorCode = failureDetail(body?.data, "errorCode");
+      const missing = failureDetail(body?.data, "missing");
       return {
         ok: false,
         status: res.status,
         code: body?.code,
         error: body?.error ?? `请求失败（HTTP ${res.status}）`,
         data: body?.data,
+        errorCode: typeof errorCode === "string" ? errorCode : undefined,
+        missing: Array.isArray(missing) ? missing.filter((value): value is string => typeof value === "string") : undefined,
       };
     }
     return { ok: true, data: body.data as T };
@@ -139,6 +158,84 @@ export async function rejectWorkflowDraft(
     method: "POST",
     key,
     body: JSON.stringify({ expectedRevision, action: "reject" }),
+  });
+}
+
+export interface WorkflowPayloadPreview {
+  kind: "edict" | "apply";
+  argv?: string[];
+  ops?: unknown[];
+  text: string;
+  input?: { amount: string; unit: "两" | "万两" };
+  engine?: { amount: string; unit: "万两" };
+  actor?: string | null;
+  actorSource?: "payload" | "argv" | "engine_default" | "none";
+  notes?: string[];
+}
+
+export interface WorkflowPayloadPreviewData {
+  workflowId: string;
+  revision: number;
+  kind: "edict" | "apply";
+  preview: WorkflowPayloadPreview;
+  actionPayload: Record<string, unknown>;
+  previewPayloadFp: string;
+}
+
+export interface WorkflowPayloadConfirmData extends WorkflowPayloadPreviewData {
+  confirmationToken: string;
+  expiresAt: number;
+}
+
+/** R10 预览（只读）：返回拟执行内容与 previewPayloadFp。 */
+export async function previewWorkflowPayload(
+  saveId: string,
+  workflowId: string,
+  expectedRevision?: number,
+): Promise<WorkflowApiResult<WorkflowPayloadPreviewData>> {
+  return request(`/api/saves/${saveId}/workflow/${workflowId}/payload`, {
+    method: "POST",
+    body: JSON.stringify(expectedRevision === undefined ? {} : { expectedRevision }),
+  });
+}
+
+/** R10 显式确认：带预览指纹换取绑定 revision/原文/载荷的短期 token。 */
+export async function confirmWorkflowPayload(
+  saveId: string,
+  workflowId: string,
+  expectedRevision: number,
+  previewPayloadFp: string,
+): Promise<WorkflowApiResult<WorkflowPayloadConfirmData>> {
+  return request(`/api/saves/${saveId}/workflow/${workflowId}/payload/confirm`, {
+    method: "POST",
+    body: JSON.stringify({ expectedRevision, previewPayloadFp }),
+  });
+}
+
+/**
+ * R10 批准：必须携带确认 token。
+ * 无 token 直接 fail closed，不发请求（界面亦不得出现未确认的批准入口）。
+ */
+export async function approveWorkflowDraft(
+  saveId: string,
+  workflowId: string,
+  expectedRevision: number,
+  confirmationToken: string,
+  key: string,
+): Promise<WorkflowApiResult<WorkflowDraft>> {
+  if (!confirmationToken || confirmationToken.trim().length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 2,
+      error: "批准前必须确认拟执行内容（缺少确认令牌）。请先预览并确认。",
+      errorCode: "CONFIRMATION_REQUIRED",
+    };
+  }
+  return request(`/api/saves/${saveId}/workflow/${workflowId}/review`, {
+    method: "POST",
+    key,
+    body: JSON.stringify({ expectedRevision, action: "approve", confirmationToken }),
   });
 }
 
