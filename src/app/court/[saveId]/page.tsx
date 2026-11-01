@@ -32,7 +32,7 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
   const court = await loadCourt(saveId, user.id);
   if (!court) redirect("/saves");
 
-  const { tiles, pending, active, latestReport, auto } = court;
+  const { tiles, pending, active, latestReport, auto, memorials } = court;
 
   return (
     <main className="mx-auto min-h-dvh max-w-6xl px-5 py-8">
@@ -53,6 +53,9 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
           </Link>
           <Link href={`/court/${court.save.id}/annals`} className="hover:text-[var(--color-gold)]">
             起居注
+          </Link>
+          <Link href={`/court/${court.save.id}/memorials`} className="hover:text-[var(--color-gold)]">
+            奏折{memorials.count > 0 ? `（${memorials.count}）` : ""}
           </Link>
           <Link href="/saves" className="hover:text-[var(--color-gold)]">
             存档
@@ -122,8 +125,32 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
               </ul>
             )}
             {pending.length > 0 && (
-              <p className="mt-2 text-xs text-[var(--color-ink-soft)]">批阅在奏章箱（W4 接入）</p>
+              <Link
+                href={`/court/${court.save.id}/memorials?status=${encodeURIComponent("待圣裁")}`}
+                className="mt-2 inline-block text-xs text-[var(--color-gold)] hover:underline"
+              >
+                查看待圣裁奏折（只读）→
+              </Link>
             )}
+          </section>
+
+          <section aria-label="奏折">
+            <h2 className="text-sm font-medium tracking-widest text-[var(--color-ink-soft)]">奏折</h2>
+            <div className="mt-3 space-y-1 text-sm">
+              <p>在办 {memorials.count} 件</p>
+              {memorials.pendingCount > 0 && <p>其中待圣裁 {memorials.pendingCount} 件</p>}
+              {memorials.queuedCount > 0 && (
+                <p className="text-xs text-[var(--color-ink-soft)]">
+                  顺延待入 {memorials.queuedCount} 条（未立案，不计入奏折数）
+                </p>
+              )}
+              <Link
+                href={`/court/${court.save.id}/memorials`}
+                className="mt-2 inline-block text-[var(--color-gold)] hover:underline"
+              >
+                打开奏折箱（只读）→
+              </Link>
+            </div>
           </section>
 
           <section aria-label="在办事项">
