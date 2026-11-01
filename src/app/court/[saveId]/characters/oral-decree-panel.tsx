@@ -1,0 +1,573 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
+
+import type { WorkflowDraft } from "@/lib/workflow/client";
+import {
+  loadOralEditBuffers,
+  safeSessionStorage,
+  saveOralEditBuffers,
+  type StoredEditBuffer,
+} from "@/lib/workflow/edit-buffers";
+import {
+  draftActions,
+  oracleValidationError,
+  titleValidationError,
+  WORKFLOW_ORACLE_TEXT_MAX,
+  WORKFLOW_TITLE_MAX,
+  workflowStatusLabel,
+  type WorkflowFailureInfo,
+} from "@/lib/workflow/ui";
+
+/** 每条草稿的未保存编辑缓冲：切换/关闭/卸载后按会话持久化，只有显式放弃才删除。 */
+type EditBuffer = StoredEditBuffer;
+
+function isDirty(buffer: EditBuffer): boolean {
+  return buffer.title !== buffer.originalTitle || buffer.oracleText !== buffer.originalText;
+}
+
+/**
+ * 对话窗「口谕草稿」栏（C⑩）。
+ *
+ * 只起草、不执行：没有「御览通过 / 批准」入口；修改会送审，撤回/驳回按状态机。
+ *
+ * 未保存输入纪律（PR65 返修）：
+ * - 每条草稿各有一份编辑缓冲：点另一条「修改」不会替换当前输入，切回来还在；
+ * - 关闭面板再打开也不丢（面板保持挂载，只隐藏）；
+ * - 列表刷新到新 revision / 草稿消失 → 显式冲突提示，输入保留；
+ * - 只有点「取消」并再确认「放弃修改」才真正丢弃输入；
+ * - 保存始终用「开始编辑时」的 revision，冲突时绝不静默覆盖。
+ */
+export function OralDecreePanel({
+  open = true,
+  saveId = "",
+  conversationId = "",
+  drafts,
+  loading,
+  busy,
+  failure,
+  loadError,
+  onReload,
+  onClose,
+  onUpdate,
+  onWithdraw,
+  onReject,
+}: {
+  /** 面板是否可见；隐藏时保持挂载以保留未保存输入。 */
+  open?: boolean;
+  /** 存档与会话标识：未保存缓冲按它们写入 sessionStorage，关闭/切换后可恢复。 */
+  saveId?: string;
+  conversationId?: string;
+  drafts: WorkflowDraft[];
+  loading: boolean;
+  busy: string | null;
+  failure: WorkflowFailureInfo | null;
+  loadError: WorkflowFailureInfo | null;
+  onReload: () => void;
+  onClose: () => void;
+  onUpdate: (draft: WorkflowDraft, title: string, oracleText: string) => Promise<boolean>;
+  onWithdraw: (draft: WorkflowDraft) => Promise<boolean>;
+  onReject: (draft: WorkflowDraft) => Promise<boolean>;
+}) {
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const [buffers, setBuffers] = useState<Record<string, EditBuffer>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [discardOpen, setDiscardOpen] = useState(false);
+  /** sessionStorage 是否真的可用；失败时必须提示「仅内存」，不能宣称关闭重开不丢。 */
+  const [storagePersistent, setStoragePersistent] = useState(true);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [copyNotice, setCopyNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) closeRef.current?.focus();
+  }, [open]);
+
+  // 未保存缓冲按 saveId+conversationId 持久化：外层关闭对话/切会话/卸载都不丢。
+  const storageKey = `${saveId}:${conversationId}`;
+  const loadedScopeRef = useRef<{ saveId: string; conversationId: string } | null>(null);
+  const buffersRef = useRef(buffers);
+  useEffect(() => {
+    buffersRef.current = buffers;
+  }, [buffers]);
+
+  // 缓冲变化时写回当前会话（换会话的瞬间还没重新载入，避免把旧缓冲写到新会话）。
+  useEffect(() => {
+    if (!loadedScopeRef.current || loadedScopeRef.current.saveId !== saveId
+      || loadedScopeRef.current.conversationId !== conversationId) return;
+    const result = saveOralEditBuffers(safeSessionStorage(), saveId, conversationId, buffers);
+    setStoragePersistent(result.persistent);
+    setStorageError(result.error);
+  }, [buffers, saveId, conversationId]);
+
+  // 会话切换/挂载：先把上一会话缓冲写回，再恢复本会话缓冲。
+  useEffect(() => {
+    const previous = loadedScopeRef.current;
+    if (previous) {
+      saveOralEditBuffers(safeSessionStorage(), previous.saveId, previous.conversationId, buffersRef.current);
+    }
+    loadedScopeRef.current = { saveId, conversationId };
+    if (saveId && conversationId) {
+      const loaded = loadOralEditBuffers(safeSessionStorage(), saveId, conversationId);
+      setBuffers(loaded.buffers);
+      setStoragePersistent(loaded.persistent);
+      setStorageError(loaded.error);
+    } else {
+      setBuffers({});
+      setStoragePersistent(true);
+      setStorageError(null);
+    }
+    setEditingId(null);
+    setLocalError(null);
+    setDiscardOpen(false);
+    setCopyNotice(null);
+  }, [saveId, conversationId]);
+
+  // 卸载（外层关闭对话）前兜底写回，保证再次打开能恢复。
+  useEffect(() => () => {
+    const scope = loadedScopeRef.current;
+    if (scope) {
+      saveOralEditBuffers(safeSessionStorage(), scope.saveId, scope.conversationId, buffersRef.current);
+    }
+  }, []);
+
+  // 存储不可用且存在未保存缓冲：刷新/关标签页前让浏览器提示，不静默丢内容。
+  useEffect(() => {
+    if (storagePersistent) return;
+    if (Object.keys(buffers).length === 0) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [storagePersistent, buffers]);
+
+  // 列表刷新后，为每条缓冲重新判断冲突（revision 变了 / 草稿消失 / 状态不可编辑）。
+  useEffect(() => {
+    setBuffers((prev) => {
+      let changed = false;
+      const next: Record<string, EditBuffer> = { ...prev };
+      for (const [id, buffer] of Object.entries(prev)) {
+        const current = drafts.find((draft) => draft.id === id);
+        const conflict = !current || current.revision !== buffer.revision || !draftActions(current.status).canEdit;
+        if (buffer.conflict !== conflict) {
+          next[id] = { ...buffer, conflict };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [drafts]);
+
+  const editingDraft = editingId ? drafts.find((draft) => draft.id === editingId) ?? null : null;
+  const editingBuffer = editingId ? buffers[editingId] ?? null : null;
+  const missingBuffers = Object.entries(buffers).filter(
+    ([id]) => !drafts.some((draft) => draft.id === id),
+  );
+
+  function startEdit(draft: WorkflowDraft): void {
+    setEditingId(draft.id);
+    setLocalError(null);
+    setBuffers((prev) => {
+      const existing = prev[draft.id];
+      if (existing) {
+        return {
+          ...prev,
+          [draft.id]: {
+            ...existing,
+            conflict: existing.conflict || draft.revision !== existing.revision || !draftActions(draft.status).canEdit,
+          },
+        };
+      }
+      return {
+        ...prev,
+        [draft.id]: {
+          revision: draft.revision,
+          title: draft.title,
+          oracleText: draft.oracleText,
+          originalTitle: draft.title,
+          originalText: draft.oracleText,
+          conflict: false,
+        },
+      };
+    });
+  }
+
+  function updateBuffer(patch: Partial<Pick<EditBuffer, "title" | "oracleText">>): void {
+    if (!editingId) return;
+    setBuffers((prev) => {
+      const buffer = prev[editingId];
+      if (!buffer) return prev;
+      return { ...prev, [editingId]: { ...buffer, ...patch } };
+    });
+  }
+
+  function removeBuffer(id: string): void {
+    setBuffers((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setEditingId((current) => (current === id ? null : current));
+    setLocalError(null);
+  }
+
+  function requestCancel(): void {
+    if (!editingId || !editingBuffer) return;
+    if (isDirty(editingBuffer)) {
+      setDiscardOpen(true); // 有未保存内容：必须显式确认丢弃
+      return;
+    }
+    removeBuffer(editingId);
+  }
+
+  function confirmDiscard(): void {
+    if (!editingId) return;
+    removeBuffer(editingId);
+    setDiscardOpen(false);
+  }
+
+  async function saveEdit(): Promise<void> {
+    if (!editingId || !editingBuffer) return;
+    const titleError = titleValidationError(editingBuffer.title);
+    const textError = oracleValidationError(editingBuffer.oracleText);
+    if (titleError || textError) {
+      setLocalError(titleError ?? textError);
+      return;
+    }
+    const current = editingDraft;
+    // 版本变了 / 草稿消失 / 状态不可编辑：不提交、不静默覆盖；输入保留。
+    if (!current || current.revision !== editingBuffer.revision || !draftActions(current.status).canEdit) {
+      setBuffers((prev) => {
+        const buffer = prev[editingId]!;
+        return { ...prev, [editingId]: { ...buffer, conflict: true } };
+      });
+      setLocalError("草稿已更新，请刷新；你的修改仍保留");
+      return;
+    }
+    const ok = await onUpdate(current, editingBuffer.title.trim(), editingBuffer.oracleText.trim());
+    if (ok) removeBuffer(editingId);
+  }
+
+  function rebaseToLatest(current: WorkflowDraft): void {
+    if (!editingId || !draftActions(current.status).canEdit) return;
+    setBuffers((prev) => {
+      const buffer = prev[editingId];
+      if (!buffer) return prev;
+      return { ...prev, [editingId]: { ...buffer, revision: current.revision, conflict: false } };
+    });
+    setLocalError(null);
+  }
+
+  async function copyBuffer(buffer: EditBuffer): Promise<void> {
+    setCopyNotice(null);
+    try {
+      await navigator.clipboard.writeText(`${buffer.title}\n${buffer.oracleText}`);
+      setCopyNotice("已复制未保存内容");
+    } catch {
+      setCopyNotice("复制失败，请手动选择文本复制");
+    }
+  }
+
+  function renderEditor(draft: WorkflowDraft | null, buffer: EditBuffer) {
+    // 草稿已进入终态（approved/rejected/withdrawn）：只读查看/复制，绝不改回可写。
+    const terminal = draft !== null && !draftActions(draft.status).canEdit;
+    return (
+      <div className="mt-3 space-y-2">
+        <label className="block text-xs">
+          标题（最多 {WORKFLOW_TITLE_MAX} 字）
+          <input
+            value={buffer.title}
+            maxLength={WORKFLOW_TITLE_MAX}
+            disabled={busy !== null}
+            readOnly={terminal}
+            onChange={(event) => { if (!terminal) updateBuffer({ title: event.target.value }); }}
+            data-testid="oral-edit-title"
+            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
+          />
+          <span className="text-[10px] text-[var(--color-ink-soft)]">{buffer.title.length}/{WORKFLOW_TITLE_MAX}</span>
+        </label>
+        <label className="block text-xs">
+          口谕原文（最多 {WORKFLOW_ORACLE_TEXT_MAX} 字）
+          <textarea
+            value={buffer.oracleText}
+            maxLength={WORKFLOW_ORACLE_TEXT_MAX}
+            rows={4}
+            disabled={busy !== null}
+            readOnly={terminal}
+            onChange={(event) => { if (!terminal) updateBuffer({ oracleText: event.target.value }); }}
+            data-testid="oral-edit-text"
+            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
+          />
+          <span className="text-[10px] text-[var(--color-ink-soft)]">{buffer.oracleText.length}/{WORKFLOW_ORACLE_TEXT_MAX}</span>
+        </label>
+        {localError && <p role="alert" className="text-xs text-[var(--color-cinnabar)]">{localError}</p>}
+
+        {terminal && draft && (
+          <div data-testid="oral-edit-terminal"
+            className="border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-ink-soft)]">
+            <p>草稿状态已变为「{workflowStatusLabel(draft.status)}」，不可再编辑；未保存内容只能查看/复制或显式放弃。</p>
+            <div className="mt-1 flex flex-wrap gap-2">
+              <button type="button" data-testid="oral-edit-copy" onClick={() => void copyBuffer(buffer)}
+                className="border border-[var(--color-gold)]/50 px-2 py-0.5">
+                复制未保存内容
+              </button>
+              <button type="button" data-testid="oral-edit-terminal-discard" onClick={requestCancel}
+                className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5 text-[var(--color-cinnabar)]">
+                放弃未保存修改
+              </button>
+            </div>
+            {copyNotice && <p className="mt-1 text-[var(--color-gold)]">{copyNotice}</p>}
+          </div>
+        )}
+
+        {!terminal && buffer.conflict && (
+          <div data-testid="oral-edit-conflict"
+            className="border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
+            <p>{draft ? "草稿已更新，请刷新；你的修改仍保留。" : "草稿已不在列表中，未保存内容仍保留。"}</p>
+            <div className="mt-1 flex flex-wrap gap-2">
+              <button type="button" data-testid="oral-edit-reload" disabled={loading} onClick={onReload}
+                className="border border-[var(--color-gold)]/50 px-2 py-0.5 disabled:opacity-40">
+                刷新列表
+              </button>
+              {draft && (
+                <button type="button" data-testid="oral-edit-rebase"
+                  disabled={draft.revision === buffer.revision || !draftActions(draft.status).canEdit}
+                  onClick={() => rebaseToLatest(draft)}
+                  className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5 disabled:opacity-40">
+                  以最新版本继续编辑（会覆盖对方修改）
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {terminal ? (
+          <div className="flex flex-wrap gap-2">
+            <button type="button" data-testid="oral-edit-view-close" onClick={() => setEditingId(null)}
+              className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-sm">
+              完成查看
+            </button>
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            <button type="button" data-testid="oral-edit-save" disabled={busy !== null || !draft}
+              onClick={() => void saveEdit()}
+              className="border border-[var(--color-gold)]/60 px-3 py-1 text-sm disabled:opacity-40">
+              {busy === `update:${editingId}` ? "送审中…" : "保存并送审"}
+            </button>
+            <button type="button" data-testid="oral-edit-cancel" disabled={busy !== null} onClick={requestCancel}
+              className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-sm disabled:opacity-40">
+              取消
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="口谕草稿"
+      aria-hidden={!open}
+      data-testid="oral-decree-panel"
+      className={`${open ? "absolute inset-0 z-40 flex flex-col bg-[var(--color-paper)]" : "hidden"}`}
+    >
+      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--color-gold)]/30 px-4 py-3">
+        <h2 className="text-base font-medium tracking-widest">口谕草稿</h2>
+        <div className="flex items-center gap-2">
+          <button type="button" data-testid="oral-refresh" disabled={loading} onClick={onReload}
+            className="border border-[var(--color-gold)]/40 px-2 py-1 text-xs text-[var(--color-ink-soft)] disabled:opacity-40">
+            {loading ? "刷新中…" : "刷新"}
+          </button>
+          <button ref={closeRef} type="button" onClick={onClose}
+            className="border border-[var(--color-gold)]/50 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/10">
+            关闭
+          </button>
+        </div>
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+        <p className="text-xs leading-6 text-[var(--color-ink-soft)]">
+          只起草、不执行；修改即送审。未保存的修改按草稿分别保留。
+          {storagePersistent
+            ? "并会暂存到本会话：切换、关闭对话再打开都不会丢。"
+            : "当前只能保留在本页面内存中：关闭对话/切换会话仍可恢复，但刷新或关闭标签页会丢失。"}
+        </p>
+        {!storagePersistent && storageError && (
+          <div role="alert" data-testid="oral-storage-warning"
+            className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
+            {storageError}
+          </div>
+        )}
+
+        {loadError && (
+          <div role="alert" data-testid="oral-load-error"
+            className="mt-3 border-l-2 border-[var(--color-cinnabar)] pl-3 text-sm text-[var(--color-cinnabar)]">
+            <p>{loadError.message}</p>
+            <button type="button" data-testid="oral-reload" disabled={loading} onClick={onReload}
+              className="mt-1 border border-[var(--color-cinnabar)]/50 px-2 py-0.5 text-xs disabled:opacity-40">
+              {loading ? "重新加载中…" : "重新加载"}
+            </button>
+          </div>
+        )}
+
+        {failure && (
+          <div role="alert" className="mt-3 border-l-2 border-[var(--color-cinnabar)] pl-3 text-sm text-[var(--color-cinnabar)]">
+            <p>{failure.message}</p>
+            {failure.kind === "not_configured" && failure.settingsPath && (
+              <Link href={failure.settingsPath} className="mt-1 inline-block underline">设置 → 模型</Link>
+            )}
+            {failure.kind === "retryable" && <p className="mt-1 text-xs">可重试：按钮已恢复。</p>}
+          </div>
+        )}
+
+        {loading && drafts.length === 0 ? (
+          <p className="mt-4 text-sm text-[var(--color-ink-soft)]">正在读取口谕草稿…</p>
+        ) : null}
+        {!loading && !loadError && drafts.length === 0 && editingId === null ? (
+          <p className="mt-4 text-sm text-[var(--color-ink-soft)]">尚无口谕草稿。可对自己已发送的消息点「传口谕」。</p>
+        ) : null}
+
+        {missingBuffers.map(([id, buffer]) => (
+          <div key={id} data-testid={`oral-orphan-${id}`}
+            className="mt-3 border border-[var(--color-cinnabar)]/40 p-3 text-sm">
+            <p className="font-medium text-[var(--color-cinnabar)]">草稿已不在列表中（未保存修改仍保留）</p>
+            {editingId === id ? (
+              <>
+                <p className="mt-1 text-xs text-[var(--color-ink-soft)]">输入保留；刷新列表或显式放弃。</p>
+                {renderEditor(null, buffer)}
+              </>
+            ) : (
+              <>
+                <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--color-ink-soft)]">
+                  {buffer.title}｜{buffer.oracleText}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button type="button" data-testid={`oral-orphan-resume-${id}`}
+                    onClick={() => { setEditingId(id); setLocalError(null); }}
+                    className="border border-[var(--color-gold)]/50 px-2 py-0.5 text-xs">
+                    恢复编辑
+                  </button>
+                  <button type="button" data-testid={`oral-orphan-discard-${id}`}
+                    onClick={() => { setEditingId(id); setDiscardOpen(true); }}
+                    className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5 text-xs text-[var(--color-cinnabar)]">
+                    放弃
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ))}
+
+        {drafts.length > 0 ? (
+          <ul className="mt-3 space-y-3">
+            {drafts.map((draft) => {
+              const actions = draftActions(draft.status);
+              const editing = editingId === draft.id;
+              const buffer = buffers[draft.id];
+              return (
+                <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
+                  className="border border-[var(--color-gold)]/30 p-3 text-sm">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <p className="font-medium">{draft.title}</p>
+                    <span className="text-xs text-[var(--color-gold)]">{workflowStatusLabel(draft.status)}</span>
+                  </div>
+                  <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--color-ink-soft)]">
+                    {draft.oracleText}
+                  </p>
+                  {draft.status === "awaiting_review" && (
+                    <p className="mt-1 text-xs text-[var(--color-ink-soft)]">待御览（承办功能上线后可批准）</p>
+                  )}
+
+                  {editing && buffer ? renderEditor(draft, buffer) : (
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      {buffer && !actions.canEdit && (
+                        <div data-testid={`oral-terminal-buffer-${draft.id}`}
+                          className="w-full border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-ink-soft)]">
+                          <p>
+                            草稿状态已变为「{workflowStatusLabel(draft.status)}」，有未保存修改；只能查看/复制或显式放弃。
+                          </p>
+                          <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                            {buffer.title}｜{buffer.oracleText}
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            <button type="button" data-testid={`oral-terminal-view-${draft.id}`}
+                              onClick={() => { setEditingId(draft.id); setLocalError(null); }}
+                              className="border border-[var(--color-gold)]/50 px-2 py-0.5">
+                              查看/复制
+                            </button>
+                            <button type="button" data-testid={`oral-terminal-copy-${draft.id}`}
+                              onClick={() => void copyBuffer(buffer)}
+                              className="border border-[var(--color-ink-soft)]/40 px-2 py-0.5">
+                              复制
+                            </button>
+                            <button type="button" data-testid={`oral-terminal-discard-${draft.id}`}
+                              onClick={() => { setEditingId(draft.id); setDiscardOpen(true); }}
+                              className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5 text-[var(--color-cinnabar)]">
+                              放弃
+                            </button>
+                            {copyNotice && <span className="text-[var(--color-gold)]">{copyNotice}</span>}
+                          </div>
+                        </div>
+                      )}
+                      {buffer && (
+                        <span data-testid={`oral-draft-dirty-${draft.id}`} className="text-xs text-[var(--color-gold)]">
+                          有未保存修改
+                        </span>
+                      )}
+                      {actions.canEdit && (
+                        <button type="button" disabled={busy !== null} onClick={() => startEdit(draft)}
+                          className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs disabled:opacity-40">
+                          修改
+                        </button>
+                      )}
+                      {actions.canWithdraw && (
+                        <button type="button" disabled={busy !== null} onClick={() => void onWithdraw(draft)}
+                          className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs disabled:opacity-40">
+                          {busy === `withdraw:${draft.id}` ? "撤回中…" : "撤回"}
+                        </button>
+                      )}
+                      {actions.canReject && (
+                        <button type="button" disabled={busy !== null} onClick={() => void onReject(draft)}
+                          className="border border-[var(--color-cinnabar)]/50 px-3 py-1 text-xs text-[var(--color-cinnabar)] disabled:opacity-40">
+                          {busy === `reject:${draft.id}` ? "驳回中…" : "驳回"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
+      </div>
+
+      {discardOpen && editingBuffer && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div role="dialog" aria-modal="true" aria-label="放弃未保存修改" data-testid="oral-discard-confirm"
+            className="w-full max-w-md border border-[var(--color-gold)]/50 bg-[var(--color-paper)] p-4 shadow-2xl">
+            <h3 className="text-base font-medium tracking-widest">放弃未保存修改？</h3>
+            <p className="mt-2 text-sm text-[var(--color-ink-soft)]">
+              当前草稿有未保存的标题/口谕原文。放弃后这些输入会丢失。
+            </p>
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button type="button" data-testid="oral-discard-continue" onClick={() => setDiscardOpen(false)}
+                className="border border-[var(--color-gold)]/60 px-3 py-1.5 text-sm">
+                继续编辑
+              </button>
+              <button type="button" data-testid="oral-discard-confirm-button" onClick={confirmDiscard}
+                className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/90 px-3 py-1.5 text-sm text-[var(--color-paper)]">
+                放弃修改
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
