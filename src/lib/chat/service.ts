@@ -7,6 +7,7 @@ import { conversation, message } from "@/db/schema";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
 import { hasRoute as realHasRoute, runTask as realRunTask } from "@/ai/runTask";
 import { loadNpcPersona } from "@/lib/chat/persona";
+import { takeDirectorNote } from "@/lib/chat/director-note-store";
 import { TONE_TEMPERATURE, loadChatSettings, type ChatSettings } from "@/lib/chat/settings";
 import { readCharacter } from "@/lib/org/load";
 import {
@@ -576,7 +577,12 @@ export async function sendPlayerMessage(
   const reply = prepared.reply;
   if (!reply) throw new ChatError("角色回复占位缺失，请重试");
 
-  const generation = await generateReply(profile, prepared.history, settings, deps);
+  // 导演提示只在**本轮回复**里注入一次：取用是一条原子 UPDATE，取不到（没有未用提示、
+  // 并发时已被另一轮拿走、DB 异常）一律降级为 null，不影响回复（SPEC §4.9 第 3 条）。
+  const directorNote = settings.directorEnabled
+    ? await takeDirectorNoteForReply(db, prepared.row.id, input.saveId, input.userId)
+    : null;
+  const generation = await generateReply(profile, prepared.history, settings, deps, directorNote);
 
   const finalized = await finalizeGeneration({
     replyId: reply.id,
@@ -734,7 +740,11 @@ export async function retryFailedReply(
     };
   }
 
-  const generation = await generateReply(profile, claimed.history, settings, deps);
+  // 与发送同一纪律：只在成功的这一轮回复里取用一次，取不到降级为 null。
+  const directorNote = settings.directorEnabled
+    ? await takeDirectorNoteForReply(db, claimed.row.id, input.saveId, input.userId)
+    : null;
+  const generation = await generateReply(profile, claimed.history, settings, deps, directorNote);
 
   const finalized = await finalizeGeneration({
     replyId: claimed.reply.id,
@@ -967,6 +977,24 @@ function chatFingerprint(text: string): string {
   return createHash("sha256").update(JSON.stringify({ text })).digest("hex").slice(0, 32);
 }
 
+/**
+ * 本轮回复开始前取一条导演提示。取用失败（DB 异常、无未用提示）降级为 null：
+ * 导演提示是叙事侧的可选项，**永远不能**让一次正常的角色回复失败。
+ */
+async function takeDirectorNoteForReply(
+  db: Db,
+  conversationId: string,
+  saveId: string,
+  userId: string,
+): Promise<string | null> {
+  try {
+    const taken = await takeDirectorNote(db, { conversationId, saveId, userId });
+    return taken?.note ?? null;
+  } catch {
+    return null;
+  }
+}
+
 type Generation =
   | { ok: true; text: string; modelConfigured: boolean; error: null; notice: null }
   | {
@@ -980,12 +1008,17 @@ type Generation =
 /**
  * 调 `npc_chat`。未配路由或模型全部失败都**不抛给页面**：
  * 调用方把这条回复标成 failed，保留玩家消息供重试。
+ *
+ * `directorNote` 是**本轮**取到的一条导演提示（没有则 null）。只放进
+ * `buildNpcChatPrompt` 的 system（角色单聊模板里的旁白参考段），
+ * 不进 user、历史或任何其他提示词（SPEC §4.9 第 3、5 条）。
  */
 async function generateReply(
   profile: ChatCharacterProfile,
   historyRows: MessageRow[],
   settings: ChatSettings,
   deps: ChatDeps,
+  directorNote: string | null = null,
 ): Promise<Generation> {
   let modelConfigured = false;
   const history: NpcChatHistoryItem[] = historyRows.map((row) => ({
@@ -1018,6 +1051,7 @@ async function generateReply(
       date: profile.date,
       turn: profile.turn,
       length: settings.length,
+      directorNote,
     };
     const prompt = buildNpcChatPrompt(ctx);
     const out = await deps.runTask({

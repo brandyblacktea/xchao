@@ -5,7 +5,8 @@ import { useCallback, useEffect, useState } from "react";
 /**
  * 对话设置表单（SPEC §4.9）。
  *
- * 三个单选组：篇幅、记忆条数、用词；保存后提示。所有控件字号 ≥ 16px
+ * 三个单选组：篇幅、记忆条数、用词；另有单聊「导演提示」开关与触发间隔
+ * （SPEC §4.9 第 1、7 条）。保存后提示。所有控件字号 ≥ 16px
  * （手机端避免 iOS 自动放大页面）。
  */
 
@@ -13,12 +14,22 @@ interface SettingsPayload {
   length: "简短" | "适中" | "详尽";
   historyLimit: 12 | 24 | 40;
   tone: "稳重" | "平衡" | "多变";
-  defaults: { length: string; historyLimit: number; tone: string };
+  directorEnabled: boolean;
+  directorEveryN: number;
+  defaults: {
+    length: string;
+    historyLimit: number;
+    tone: string;
+    directorEnabled: boolean;
+    directorEveryN: number;
+  };
   toneTemperature: Record<"稳重" | "平衡" | "多变", number>;
   options: {
     lengths: string[];
     historyLimits: number[];
     tones: string[];
+    everyN: number[];
+    everyNRange: { min: number; max: number };
   };
 }
 
@@ -77,6 +88,8 @@ export function ChatSettingsForm() {
           length: form.length,
           historyLimit: form.historyLimit,
           tone: form.tone,
+          directorEnabled: form.directorEnabled,
+          directorEveryN: form.directorEveryN,
         }),
       });
       const body = (await response.json()) as { ok: boolean; data?: SettingsPayload; error?: string };
@@ -192,6 +205,66 @@ export function ChatSettingsForm() {
             </span>
           </label>
         ))}
+      </fieldset>
+
+      <fieldset className="space-y-3">
+        <legend className="text-base font-medium tracking-widest text-[var(--color-gold)]">导演提示</legend>
+        <p className="text-sm text-[var(--color-ink-soft)]">
+          单聊里隔一段对话让模型旁观一次，写出一条玩家看不到的旁白提示，下一轮悄悄交给角色参考，让对话有起伏。
+          提示不写进聊天记录、不改世界、不推进回合；每场单聊同时最多一条未使用提示。
+        </p>
+        <label className="flex items-start gap-3 text-base">
+          <input
+            type="checkbox"
+            name="directorEnabled"
+            checked={form.directorEnabled}
+            onChange={(event) => {
+              const checked = event.target.checked;
+              setForm((prev) => (prev ? { ...prev, directorEnabled: checked } : prev));
+            }}
+            disabled={disabled}
+            className="mt-1"
+          />
+          <span>
+            <span className="font-medium">开启导演提示</span>
+            {form.defaults.directorEnabled ? (
+              <span className="text-[var(--color-ink-soft)]">（默认）</span>
+            ) : null}
+            <span className="mt-0.5 block text-sm text-[var(--color-ink-soft)]">
+              关掉后不触发、不调用模型；尚未使用的提示会作废。此功能默认开，可用较便宜的模型。
+            </span>
+          </span>
+        </label>
+        <div className="text-base">
+          <label className="flex flex-wrap items-center gap-2">
+            <span className="font-medium">触发间隔</span>
+            <span>每满</span>
+            <select
+              aria-label="导演提示触发间隔"
+              value={form.directorEveryN}
+              onChange={(event) => {
+                const next = Number(event.target.value);
+                setForm((prev) => (prev ? { ...prev, directorEveryN: next } : prev));
+              }}
+              disabled={disabled || !form.directorEnabled}
+              className="border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-base outline-none focus:border-[var(--color-gold)] disabled:opacity-40"
+            >
+              {form.options.everyN.map((option) => (
+                <option key={option} value={option}>
+                  {option} 轮
+                </option>
+              ))}
+            </select>
+            <span>触发一次</span>
+            {form.directorEveryN === form.defaults.directorEveryN ? (
+              <span className="text-[var(--color-ink-soft)]">（默认 8 轮）</span>
+            ) : null}
+          </label>
+          <p className="mt-1 text-sm text-[var(--color-ink-soft)]">
+            范围 {form.options.everyNRange.min}–{form.options.everyNRange.max} 轮；玩家连续三轮回复不足
+            8 个字时视为停滞，会提前触发一次（仍受「最多一条未用提示」约束）。
+          </p>
+        </div>
       </fieldset>
 
       <p className="border-l-2 border-[var(--color-ink-soft)]/40 pl-3 text-sm leading-6 text-[var(--color-ink-soft)]">
