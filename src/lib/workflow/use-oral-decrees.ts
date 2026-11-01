@@ -32,6 +32,10 @@ export interface UseOralDecrees {
   reload: () => Promise<void>;
   findForMessage: (sourceMessageId: string) => WorkflowDraft | undefined;
   create: (characterId: string, sourceMessageId: string) => Promise<OralActionResult>;
+  /** 主入口：整段召见成谕。 */
+  createSummon: (characterId: string) => Promise<OralActionResult>;
+  /** 次要入口：仅就本条消息成谕（高级）。 */
+  createSingle: (characterId: string, sourceMessageId: string) => Promise<OralActionResult>;
   update: (draft: WorkflowDraft, title: string, oracleText: string) => Promise<OralActionResult>;
   withdraw: (draft: WorkflowDraft) => Promise<OralActionResult>;
   reject: (draft: WorkflowDraft) => Promise<OralActionResult>;
@@ -175,18 +179,34 @@ export function useOralDecrees(saveId: string, conversationId: string | null): U
     }
   }, [loadFor]);
 
-  const create = useCallback(async (characterId: string, sourceMessageId: string): Promise<OralActionResult> => {
+  const createSummon = useCallback(async (characterId: string): Promise<OralActionResult> => {
+    const scope = scopeRef.current;
+    if (!scope.conversationId) return { ok: false };
+    const keyId = "create:summon";
+    return run("create:summon", keyId, (current) =>
+      createOralDecree(
+        current.saveId,
+        { conversationId: current.conversationId!, characterId, mode: "summon" },
+        keyFor(current, keyId),
+      ),
+    );
+  }, [run, keyFor]);
+
+  const createSingle = useCallback(async (characterId: string, sourceMessageId: string): Promise<OralActionResult> => {
     const scope = scopeRef.current;
     if (!scope.conversationId) return { ok: false };
     const keyId = `create:${sourceMessageId}`;
     return run(`create:${sourceMessageId}`, keyId, (current) =>
       createOralDecree(
         current.saveId,
-        { conversationId: current.conversationId!, characterId, sourceMessageId },
+        { conversationId: current.conversationId!, characterId, sourceMessageId, mode: "single_message" },
         keyFor(current, keyId),
       ),
     );
   }, [run, keyFor]);
+
+  // 兼容旧调用：默认走「就本条成谕」。
+  const create = createSingle;
 
   const update = useCallback(async (draft: WorkflowDraft, title: string, oracleText: string): Promise<OralActionResult> => {
     const keyId = `update:${draft.id}:${draft.revision}`;
@@ -221,7 +241,8 @@ export function useOralDecrees(saveId: string, conversationId: string | null): U
   );
 
   return {
-    drafts, loading, busy, failure, loadError, reload, findForMessage, create, update, withdraw, reject,
+    drafts, loading, busy, failure, loadError, reload, findForMessage, create,
+    createSummon, createSingle, update, withdraw, reject,
     clearFailure: () => setFailure(null),
   };
 }

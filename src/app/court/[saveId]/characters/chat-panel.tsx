@@ -246,6 +246,7 @@ function ChatPanel({
   const [wardrobeOpen, setWardrobeOpen] = useState(false);
   const [oralOpen, setOralOpen] = useState(false);
   const [oralMessageErrors, setOralMessageErrors] = useState<Record<string, WorkflowFailureInfo>>({});
+  const [oralSummonError, setOralSummonError] = useState<WorkflowFailureInfo | null>(null);
   const portraitButtonRef = useRef<HTMLButtonElement | null>(null);
   const zoomCloseRef = useRef<HTMLButtonElement | null>(null);
   const wardrobeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -386,9 +387,21 @@ function ChatPanel({
     wardrobeButtonRef.current?.focus();
   }
 
+  async function createSummonOral(): Promise<void> {
+    const characterKey = data?.conversation.characterId ?? key;
+    const result = await oral.createSummon(characterKey);
+    if (result.ok) {
+      setOralSummonError(null);
+      setOralOpen(true);
+    } else if (result.info) {
+      // fail closed：把服务端原因（如「未识别到具体交办」）显示在主入口旁，不建草稿。
+      setOralSummonError(result.info);
+    }
+  }
+
   async function createOralFor(messageId: string): Promise<void> {
     const characterKey = data?.conversation.characterId ?? key;
-    const result = await oral.create(characterKey, messageId);
+    const result = await oral.createSingle(characterKey, messageId);
     if (result.ok) {
       setOralMessageErrors((prev) => {
         const next = { ...prev };
@@ -537,6 +550,12 @@ function ChatPanel({
               </Link>
             )
           ) : null}
+          <button type="button" data-testid="oral-summon"
+            disabled={!data || oral.busy !== null}
+            onClick={() => void createSummonOral()}
+            className="border border-[var(--color-gold)]/60 bg-[var(--color-gold)]/10 px-3 py-1.5 text-sm hover:bg-[var(--color-gold)]/20 disabled:opacity-40">
+            {oral.busy === "create:summon" ? "解析中…" : "传口谕"}
+          </button>
           <button type="button" ref={oralButtonRef}
             onClick={() => { setOralOpen(true); }}
             data-testid="open-oral-decrees"
@@ -554,6 +573,18 @@ function ChatPanel({
           </button>
         </div>
       </header>
+
+      {oralSummonError && (
+        <div role="alert" data-testid="oral-summon-error"
+          className="shrink-0 border-b border-[var(--color-cinnabar)]/30 bg-[var(--color-cinnabar)]/5 px-4 py-2 text-sm text-[var(--color-cinnabar)]">
+          <p>{oralSummonError.message}</p>
+          {oralSummonError.kind === "not_configured" && (
+            <Link href={oralSummonError.settingsPath ?? settingsPath} className="mt-1 inline-block underline">
+              设置 → 模型
+            </Link>
+          )}
+        </div>
+      )}
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:items-stretch">
         {/* 立绘：桌面在左（2:3 撑满窗口高）；手机在上、可收起（条文第 7/9 条） */}
@@ -632,21 +663,35 @@ function ChatPanel({
                           </p>
                           {message.status === "done" && (
                             <div className="flex max-w-[85%] flex-wrap items-center justify-end gap-2 text-xs">
-                              <button
-                                type="button"
-                                data-testid={`oral-action-${message.id}`}
-                                disabled={oral.busy !== null}
-                                onClick={() => {
-                                  if (existingOral) {
-                                    setOralOpen(true);
-                                  } else {
-                                    void createOralFor(message.id);
-                                  }
-                                }}
-                                className="border border-[var(--color-gold)]/50 px-2 py-0.5 text-[var(--color-ink-soft)] hover:text-[var(--color-gold)] disabled:opacity-40"
-                              >
-                                {oral.busy === `create:${message.id}` ? "解析中…" : existingOral ? "查看口谕" : "传口谕"}
-                              </button>
+                              <details className="relative" data-testid={`oral-menu-${message.id}`}>
+                                <summary
+                                  data-testid={`oral-menu-toggle-${message.id}`}
+                                  aria-label="本条更多操作"
+                                  className="cursor-pointer list-none border border-[var(--color-gold)]/40 px-2 py-0.5 text-[var(--color-ink-soft)] hover:text-[var(--color-gold)] [&::-webkit-details-marker]:hidden">
+                                  ⋯
+                                </summary>
+                                <div className="absolute right-0 z-20 mt-1 w-44 border border-[var(--color-gold)]/40 bg-[var(--color-paper)] p-1 shadow-lg">
+                                  <button
+                                    type="button"
+                                    data-testid={`oral-action-${message.id}`}
+                                    disabled={oral.busy !== null}
+                                    onClick={() => {
+                                      if (existingOral) {
+                                        setOralOpen(true);
+                                      } else {
+                                        void createOralFor(message.id);
+                                      }
+                                    }}
+                                    className="block w-full whitespace-nowrap px-2 py-1 text-left text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-gold)]/10 disabled:opacity-40"
+                                  >
+                                    {oral.busy === `create:${message.id}`
+                                      ? "解析中…"
+                                      : existingOral
+                                        ? "查看本条口谕"
+                                        : "就本条成谕（高级）"}
+                                  </button>
+                                </div>
+                              </details>
                               {oralError && (
                                 <span role="alert" className="text-[var(--color-cinnabar)]">
                                   {oralError.message}
