@@ -1,7 +1,9 @@
 # 提案：T07-P2 `edict_draft` 提示词、输入/输出 schema 与手写稿边界
 
-> **性质**：提案，**未冻结**；T07-P2 共用契约仍在
-> [`契约草案_T07-P2拟旨与会议_2026-11-01.md`](契约草案_T07-P2拟旨与会议_2026-11-01.md) 讨论。
+> **性质**：提案，**未冻结**。T07-P2 共用契约目前只在派单板维护分支
+> `claude/gracious-ramanujan-6d7x6i` 的
+> [`spec/契约草案_T07-P2拟旨与会议_2026-11-01.md`](https://github.com/brandyblacktea/xchao-sim/blob/claude/gracious-ramanujan-6d7x6i/spec/契约草案_T07-P2拟旨与会议_2026-11-01.md)
+> 讨论，**未合入 master**；合并后本链接可能移动，以主理冻结的正式契约为准。
 > 本 PR 只实现**独立提示词与解析 schema**，不接业务路由、不注册 `runTask` taskKey、
 > 不改数据库/迁移/workflow 状态/执行器/会议实现/界面，也不声称可直接合并上线。
 >
@@ -40,7 +42,7 @@ type EdictDraftSource =
       oracleText: string;
       intentType?: string | null;
       /** 服务端已校验的候选动作；只读，模型不得改写 */
-      actionPayload?: Record<string, unknown> | null;
+      actionPayload?: EdictDraftActionPayload | null;
     }
   | {
       kind: "meeting_resolution";
@@ -48,8 +50,25 @@ type EdictDraftSource =
       /** 玩家主动交拟旨的会议决议确认稿 */
       resolutionText: string;
       intentType?: string | null;
-      actionPayload?: Record<string, unknown> | null;
+      actionPayload?: EdictDraftActionPayload | null;
     };
+
+interface EdictDraftProposal {
+  kind?: "edict_act" | null;
+  type?: "拨款" | "赏赐" | "查案" | null;
+  target?: string | null;
+  amount?: number | string | null;
+  amount_unit?: "两" | "万两" | null;
+  actor?: string | null;
+  note?: string | null;
+}
+
+interface EdictDraftActionPayload {
+  summary?: string | null;
+  target?: string | null;
+  details?: string | null;
+  proposal?: EdictDraftProposal | null;
+}
 
 interface EdictDraftDrafter {
   name: string;
@@ -80,6 +99,12 @@ interface EdictDraftInput {
 - `approvedContext` 只能由服务端按可见性过滤；不得传入其他会话、私聊、他人心声、导演旁白、未公开会议材料或 T11 记忆。
 - 输入里没有自由文本字段供调用方夹带私聊；提示词只渲染上面这些字段。
 
+**运行时白名单（本模块，只防“形状泄漏”，不证明授权）**：
+
+- `buildEdictDraftPrompt` 会校验实际输入：顶层未知字段、未知/嵌套 actionPayload 字段、`approvedContext.kind` 的伪造值（如 `private_chat`）一律抛 `EdictDraftInputError`，**不静默忽略**；
+- 渲染时只列出 `summary/target/details/proposal` 的明确字段，**不把 `actionPayload` 整体 `JSON.stringify`**；
+- 但这只是输入形状校验。**来源和上下文是否真的属于该用户/存档/会议、是否已公开/获准，必须由服务端按租户、存档、会议和可见性筛选**；分类标签、schema 与提示词本身都不能证明内容真实获准，也不能把“已过滤形状”说成“已验授权”。
+
 ## 3. 输出 schema 提案
 
 ```ts
@@ -101,6 +126,15 @@ interface EdictDraftOutput {
 - 标题、结构化动作、批准状态不在本输出里：标题/`actionPayload` 沿用授权来源的服务端权威值，避免模型改标题/改载荷。
 - 正文超 2000 字、建议超 3 条/120 字、非法 kind、非 JSON、Markdown 包裹（解析器可宽容剥离）以外的格式问题均整条拒绝，不截断、不部分采用。
 - 解析失败只返回安全提示（可改手写稿），不把模型原文/服务商信息带入错误。
+
+### 3.1 语义边界（解析器只保证结构，不保证正确）
+
+`parseEdictDraftOutput` **只做结构与长度校验**：它无法知道授权来源是“拨银十万两”，因此正文写成“拨银一万两”在结构上仍会通过。本轮明确记录这个限制：
+
+- 解析通过 ≠ 数字/事实/权限/执行语义正确；
+- 接入前必须由服务端对**可判定的字段**做比对（尤其金额、单位、对象、人名、机构、日期），或由玩家御览逐项核对；拟旨正文的语言变体使自动语义判断不可能完全可靠，不能宣称“已自动验真”；
+- 无法可靠自动判断时，保留玩家核对为最终关口；发现不一致则拒绝该稿、要求改稿/手写，不把模型输出直接送御览或执行；
+- 提示词里的“数字不得改写”只是生成约束，**不是语义验证**；测试中“把十万两改成一万两仍被解析器接受”是记录限制，不是验收通过。
 
 ## 4. 正文模板（提示词内固定）
 
@@ -127,7 +161,8 @@ interface EdictDraftOutput {
 | 输出非法/超限/含流程字段 | 整条拒绝，不部分采用、不写入 edict 正文；可重试一次，之后改手写 |
 | 授权来源信息不足（无具体交办/来源为空） | 模型应输出 `sufficient=false`；服务端不建正文、不送御览，提示玩家补齐口谕/决议 |
 | 无模型/玩家选择手写 | 仍由**有拟旨权的当前拟旨人**手写；同一 workflow、同一授权/版本校验、同一御览/批准/R10/执行/撤销入口；手写稿同样校验长度与非事实/权限边界，不绕过节点 |
-| 模型/手写稿与来源数字、权限冲突 | 不得靠模型“修正”；由服务端校验或玩家改稿/重写；旧确认 token 不得确认新稿 |
+| 模型/手写稿与来源数字、权限冲突 | 不得靠模型“修正”；由服务端对可判定字段比对或玩家御览核对；发现不一致拒绝/改稿/手写；旧确认 token 不得确认新稿 |
+| 语义无法自动可靠判断 | 解析器只保证结构；明确保留玩家核对，不声称自动语义校验通过 |
 
 手写稿不是“调试绕过”：它保留来源、拟旨人、组织版本、稿件版本与经手记录；无模型时仍能走 §2.22 流程，但不会自动执行或自动批准。
 
@@ -143,5 +178,5 @@ interface EdictDraftOutput {
 ## 7. 本 PR 实际交付
 
 - `src/prompts/edict-draft.ts`：输入类型、提示词、正文模板、严格输出 schema 与 `parseEdictDraftOutput`。
-- `tests/edict-draft-prompt.test.ts`：口谕/会议来源、信息不足、数字不改写、未授权上下文、非法/超限输出、手写稿提示、流程字段拒绝等合成 fixture。
+- `tests/edict-draft-prompt.test.ts`（20 条）：口谕/会议来源、信息不足、数字不改写提示、**嵌套未知字段/伪造 kind/额外调用方字段拒绝**、非法/超限输出、流程字段拒绝、手写稿提示；另有一条显式记录“解析器只校验结构、改数字仍会通过”的限制测试。
 - 不接路由/API/DB/迁移/workflow/执行器/会议/界面；不注册 taskKey；不改冻结 Python。
