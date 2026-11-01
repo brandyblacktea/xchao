@@ -6,6 +6,7 @@ import { requireUser } from "@/auth/current-user";
 import { logout } from "@/app/login/actions";
 
 import { EdictPanel } from "./edict-panel";
+import { UndoButton } from "./undo-button";
 import { loadCourt, type Tile } from "./data";
 
 /**
@@ -48,7 +49,7 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
         </div>
         <nav className="flex flex-wrap items-baseline gap-4 text-sm text-[var(--color-ink-soft)]">
           <Link href={`/court/${court.save.id}/characters`} className="hover:text-[var(--color-gold)]">
-            角色
+            宫府
           </Link>
           <Link href={`/court/${court.save.id}/annals`} className="hover:text-[var(--color-gold)]">
             起居注
@@ -97,7 +98,10 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
             )}
           </section>
 
-          <EdictPanel saveId={court.save.id} />
+          <div className="flex flex-wrap items-center gap-2">
+            <UndoButton saveId={court.save.id} canForce={user.role === "admin"} />
+          </div>
+          <EdictPanel saveId={court.save.id} canForce={user.role === "admin"} />
         </div>
 
         {/* 右：待圣裁 + 在办 */}
