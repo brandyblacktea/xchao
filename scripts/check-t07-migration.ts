@@ -342,8 +342,8 @@ async function main(): Promise<void> {
     await migrate(db, { migrationsFolder: fullDrizzleDir });
     const afterFull = await migrationCount(sql);
     check(
-      "完整 drizzle 迁移后只新增 1 条记录（0011 → 0012，共 13 条）",
-      afterFull === 13,
+      "完整 drizzle 迁移后新增 2 条记录（0011 → 0013，共 14 条）",
+      afterFull === 14,
       `migrations=${afterFull}`,
     );
 

@@ -292,12 +292,17 @@ export const userChatSetting = pgTable(
     historyLimit: integer("history_limit").notNull().default(24),
     /** 用词：稳重／平衡／多变（对应温度 0.5／0.7／0.9） */
     tone: text("tone").notNull().default("平衡"),
+    /** 导演提示开关：默认开；关闭时不触发、不调模型，并作废未用提示（SPEC §4.9 第 7 条） */
+    directorEnabled: boolean("director_enabled").notNull().default(true),
+    /** 导演提示触发间隔（玩家轮数）：默认 8，合法 4–16（SPEC §4.9 第 1 条） */
+    directorEveryN: integer("director_every_n").notNull().default(8),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     check("user_chat_setting_length_check", sql`${t.length} in ('简短','适中','详尽')`),
     check("user_chat_setting_history_limit_check", sql`${t.historyLimit} in (12,24,40)`),
     check("user_chat_setting_tone_check", sql`${t.tone} in ('稳重','平衡','多变')`),
+    check("user_chat_setting_director_every_n_check", sql`${t.directorEveryN} between 4 and 16`),
   ],
 );
 
@@ -529,6 +534,54 @@ export const message = pgTable(
     check("message_seq_check", sql`${t.seq} >= 1`),
     check("message_summon_check", sql`${t.summonNo} >= 1 and ${t.roundNo} >= 1`),
     check("message_generation_attempt_check", sql`${t.generationAttempt} >= 0`),
+  ],
+);
+
+// ── 导演提示（SPEC §4.9；A⑨ 运行服务）────────────────────────────
+//
+// 每条提示只属于产生它的那一场单聊：挂在 conversation 上，带 save_id/user_id
+// 冗余过滤；不进 message 表、不进存档备份、不进导出与任何意图识别输入。
+// 委员会约束：每会话最多一条「未使用且未作废」的提示由**部分唯一索引**保证，
+// 取用必须是一条原子 UPDATE（把未用标为已用并返回），并发时只有一个拿到。
+export const directorNote = pgTable(
+  "director_note",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversation.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    /** 成功生成的提示正文；空串只用于「本次触发但没出提示/失败」的占位行 */
+    note: text("note").notNull().default(""),
+    /** unused=可注入；used=已用/本次触发已消费；voided=关闭开关时作废 */
+    status: text("status").notNull().default("unused"),
+    /** 触发它的玩家消息 seq；每个会话每个玩家轮次最多一次触发 */
+    triggerSeq: integer("trigger_seq").notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    voidedAt: timestamp("voided_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    // 委员会第 2 条：同一会话最多一条未使用且未作废的提示（数据库保证，不靠代码判断）。
+    uniqueIndex("director_note_one_unused_per_conversation")
+      .on(t.conversationId)
+      .where(sql`${t.status} = 'unused'`),
+    // 同一玩家轮次只允许一次触发占位，防并发 after() 重复生成。
+    uniqueIndex("director_note_conversation_trigger_key").on(t.conversationId, t.triggerSeq),
+    index("director_note_lookup_idx").on(t.conversationId, t.saveId, t.userId, t.status),
+    index("director_note_user_idx").on(t.userId, t.status),
+    check("director_note_status_check", sql`${t.status} in ('unused','used','voided')`),
+    check("director_note_trigger_seq_check", sql`${t.triggerSeq} >= 1`),
+    check("director_note_length_check", sql`char_length(${t.note}) <= 120`),
+    check(
+      "director_note_unused_nonempty_check",
+      sql`${t.status} <> 'unused' or char_length(${t.note}) > 0`,
+    ),
   ],
 );
 

@@ -72,6 +72,7 @@ export const TASK_LABEL: Record<string, string> = {
   npc_reply: "角色回奏（剧情中的应答）",
   meeting_summary: "会议纪要（发言整理与决议候选）",
   story_interpret: "传口谕（口谕解析与草稿起草）",
+  director: "导演提示（单聊旁白，可选便宜模型）",
 };
 
 export interface DeleteImpactRoute {

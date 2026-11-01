@@ -33,6 +33,7 @@ import { recordUsage } from "./usage";
  * - `npc_reply`：角色**回奏**。与聊天是两回事——回奏是剧情事件里的应答，
  *   聊天是玩家主动找某人说话。两者必须能分别选模型，界面上也要分开标注。
  * - `meeting_summary`：会议发言整理成可追溯纪要与决议候选（P2-2）。
+ * - `director`：单聊「导演提示」生成；未配置时调用方回退到 `npc_chat`（SPEC §4.9）。
  *
  * 其余 taskKey（`edict_draft`／`story_interpret`／`portrait_state`／`npc_zou`／
  * `piao`／`pihong`／`memory_summarize`／`roster_compile`）在 SPEC 表里，
@@ -46,6 +47,7 @@ export const TASK_KEYS = [
   "npc_reply",
   "meeting_summary",
   "story_interpret",
+  "director",
 ] as const;
 export type TaskKey = (typeof TASK_KEYS)[number];
 

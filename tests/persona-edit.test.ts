@@ -671,6 +671,8 @@ describe("迁移 0010：user_chat_setting 与 npc_card.scale／scale_note", () =
       "history_limit",
       "tone",
       "updated_at",
+      "director_enabled",
+      "director_every_n",
     ]);
     const scaleCols = await db.execute<{ column_name: string; is_nullable: string }>(
       sql`select column_name, is_nullable from information_schema.columns
@@ -688,6 +690,16 @@ describe("迁移 0010：user_chat_setting 与 npc_card.scale／scale_note", () =
     ).rejects.toThrow();
     await expect(
       db.execute(sql`insert into user_chat_setting (user_id, tone) values (${user!.id}::uuid, '随机')`),
+    ).rejects.toThrow();
+    // 0013：导演提示开关默认开、间隔默认 8；非法间隔被 CHECK 拒绝。
+    const [setting] = await db
+      .insert(schema.userChatSetting)
+      .values({ userId: user!.id })
+      .returning();
+    expect(setting!.directorEnabled).toBe(true);
+    expect(setting!.directorEveryN).toBe(8);
+    await expect(
+      db.execute(sql`update user_chat_setting set director_every_n = 3 where user_id = ${user!.id}::uuid`),
     ).rejects.toThrow();
   }, 60_000);
 
