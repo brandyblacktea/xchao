@@ -751,6 +751,7 @@ function ChatPanel({
       </div>
       <OralDecreePanel
         open={oralOpen}
+        saveId={saveId}
         conversationId={entry.data?.conversation.id ?? ""}
         drafts={oral.drafts}
         loading={oral.loading}

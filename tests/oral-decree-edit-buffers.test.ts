@@ -57,6 +57,7 @@ function rerenderPanel(view: ReturnType<typeof renderPanel>, drafts: WorkflowDra
 
 afterEach(() => {
   cleanup();
+  window.sessionStorage.clear();
 });
 
 describe("多条草稿切换不丢未保存输入", () => {
@@ -132,7 +133,7 @@ describe("多条草稿切换不丢未保存输入", () => {
     fireEvent.change(view.getByTestId("oral-edit-title"), { target: { value: "消失前的输入" } });
 
     rerenderPanel(view, [draft("B", 4)]);
-    const orphan = view.getByTestId("oral-edit-orphan");
+    const orphan = view.getByTestId("oral-orphan-A");
     expect(orphan.textContent).toContain("草稿已不在列表中");
     expect((view.getByTestId("oral-edit-title") as HTMLInputElement).value).toBe("消失前的输入");
 
@@ -141,7 +142,7 @@ describe("多条草稿切换不丢未保存输入", () => {
 
     fireEvent.click(view.getByTestId("oral-edit-cancel"));
     fireEvent.click(view.getByTestId("oral-discard-confirm-button"));
-    expect(view.queryByTestId("oral-edit-orphan")).toBeNull();
+    expect(view.queryByTestId("oral-orphan-A")).toBeNull();
   });
 
   it("关闭面板再打开：未保存输入仍在（面板保持挂载）", () => {

@@ -5,6 +5,12 @@ import { useEffect, useRef, useState } from "react";
 
 import type { WorkflowDraft } from "@/lib/workflow/client";
 import {
+  readOralEditBuffers,
+  safeSessionStorage,
+  writeOralEditBuffers,
+  type StoredEditBuffer,
+} from "@/lib/workflow/edit-buffers";
+import {
   draftActions,
   oracleValidationError,
   titleValidationError,
@@ -14,16 +20,8 @@ import {
   type WorkflowFailureInfo,
 } from "@/lib/workflow/ui";
 
-/** 每条草稿的未保存编辑缓冲：切换草稿/关闭面板都不丢，只有显式放弃才删除。 */
-interface EditBuffer {
-  /** 开始编辑时的 revision；保存必须绑定它。 */
-  revision: number;
-  title: string;
-  oracleText: string;
-  originalTitle: string;
-  originalText: string;
-  conflict: boolean;
-}
+/** 每条草稿的未保存编辑缓冲：切换/关闭/卸载后按会话持久化，只有显式放弃才删除。 */
+type EditBuffer = StoredEditBuffer;
 
 function isDirty(buffer: EditBuffer): boolean {
   return buffer.title !== buffer.originalTitle || buffer.oracleText !== buffer.originalText;
@@ -43,6 +41,7 @@ function isDirty(buffer: EditBuffer): boolean {
  */
 export function OralDecreePanel({
   open = true,
+  saveId = "",
   conversationId = "",
   drafts,
   loading,
@@ -57,7 +56,8 @@ export function OralDecreePanel({
 }: {
   /** 面板是否可见；隐藏时保持挂载以保留未保存输入。 */
   open?: boolean;
-  /** 会话标识变化时清空未保存缓冲，避免跨会话串内容。 */
+  /** 存档与会话标识：未保存缓冲按它们写入 sessionStorage，关闭/切换后可恢复。 */
+  saveId?: string;
   conversationId?: string;
   drafts: WorkflowDraft[];
   loading: boolean;
@@ -80,13 +80,43 @@ export function OralDecreePanel({
     if (open) closeRef.current?.focus();
   }, [open]);
 
-  // 换会话：旧会话的未保存缓冲不能带进新会话。
+  // 未保存缓冲按 saveId+conversationId 持久化：外层关闭对话/切会话/卸载都不丢。
+  const storageKey = `${saveId}:${conversationId}`;
+  const loadedScopeRef = useRef<{ saveId: string; conversationId: string } | null>(null);
+  const buffersRef = useRef(buffers);
   useEffect(() => {
-    setBuffers({});
+    buffersRef.current = buffers;
+  }, [buffers]);
+
+  // 缓冲变化时写回当前会话（换会话的瞬间还没重新载入，避免把旧缓冲写到新会话）。
+  useEffect(() => {
+    if (!loadedScopeRef.current || loadedScopeRef.current.saveId !== saveId
+      || loadedScopeRef.current.conversationId !== conversationId) return;
+    writeOralEditBuffers(safeSessionStorage(), saveId, conversationId, buffers);
+  }, [buffers, saveId, conversationId]);
+
+  // 会话切换/挂载：先把上一会话缓冲写回，再恢复本会话缓冲。
+  useEffect(() => {
+    const previous = loadedScopeRef.current;
+    if (previous) {
+      writeOralEditBuffers(safeSessionStorage(), previous.saveId, previous.conversationId, buffersRef.current);
+    }
+    loadedScopeRef.current = { saveId, conversationId };
+    setBuffers(saveId && conversationId
+      ? readOralEditBuffers(safeSessionStorage(), saveId, conversationId)
+      : {});
     setEditingId(null);
     setLocalError(null);
     setDiscardOpen(false);
-  }, [conversationId]);
+  }, [saveId, conversationId]);
+
+  // 卸载（外层关闭对话）前兜底写回，保证再次打开能恢复。
+  useEffect(() => () => {
+    const scope = loadedScopeRef.current;
+    if (scope) {
+      writeOralEditBuffers(safeSessionStorage(), scope.saveId, scope.conversationId, buffersRef.current);
+    }
+  }, []);
 
   // 列表刷新后，为每条缓冲重新判断冲突（revision 变了 / 草稿消失 / 状态不可编辑）。
   useEffect(() => {
@@ -107,7 +137,9 @@ export function OralDecreePanel({
 
   const editingDraft = editingId ? drafts.find((draft) => draft.id === editingId) ?? null : null;
   const editingBuffer = editingId ? buffers[editingId] ?? null : null;
-  const editingMissing = editingId !== null && editingDraft === null;
+  const missingBuffers = Object.entries(buffers).filter(
+    ([id]) => !drafts.some((draft) => draft.id === id),
+  );
 
   function startEdit(draft: WorkflowDraft): void {
     setEditingId(draft.id);
@@ -211,6 +243,7 @@ export function OralDecreePanel({
           <input
             value={buffer.title}
             maxLength={WORKFLOW_TITLE_MAX}
+            disabled={busy !== null}
             onChange={(event) => updateBuffer({ title: event.target.value })}
             data-testid="oral-edit-title"
             className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
@@ -223,6 +256,7 @@ export function OralDecreePanel({
             value={buffer.oracleText}
             maxLength={WORKFLOW_ORACLE_TEXT_MAX}
             rows={4}
+            disabled={busy !== null}
             onChange={(event) => updateBuffer({ oracleText: event.target.value })}
             data-testid="oral-edit-text"
             className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
@@ -292,7 +326,7 @@ export function OralDecreePanel({
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
         <p className="text-xs leading-6 text-[var(--color-ink-soft)]">
-          只起草、不执行；修改即送审。未保存的修改按草稿分别保留，切换/关闭再打开都不会丢。
+          只起草、不执行；修改即送审。未保存的修改按草稿分别保留，并会自动保存到本会话：切换、关闭对话再打开都不会丢。
         </p>
 
         {loadError && (
@@ -323,13 +357,36 @@ export function OralDecreePanel({
           <p className="mt-4 text-sm text-[var(--color-ink-soft)]">尚无口谕草稿。可对自己已发送的消息点「传口谕」。</p>
         ) : null}
 
-        {editingMissing && editingBuffer && (
-          <div data-testid="oral-edit-orphan" className="mt-3 border border-[var(--color-cinnabar)]/40 p-3 text-sm">
-            <p className="font-medium text-[var(--color-cinnabar)]">有一条未保存编辑的草稿已不在列表中</p>
-            <p className="mt-1 text-xs text-[var(--color-ink-soft)]">输入仍保留；刷新列表或显式放弃。</p>
-            {renderEditor(null, editingBuffer)}
+        {missingBuffers.map(([id, buffer]) => (
+          <div key={id} data-testid={`oral-orphan-${id}`}
+            className="mt-3 border border-[var(--color-cinnabar)]/40 p-3 text-sm">
+            <p className="font-medium text-[var(--color-cinnabar)]">草稿已不在列表中（未保存修改仍保留）</p>
+            {editingId === id ? (
+              <>
+                <p className="mt-1 text-xs text-[var(--color-ink-soft)]">输入保留；刷新列表或显式放弃。</p>
+                {renderEditor(null, buffer)}
+              </>
+            ) : (
+              <>
+                <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--color-ink-soft)]">
+                  {buffer.title}｜{buffer.oracleText}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button type="button" data-testid={`oral-orphan-resume-${id}`}
+                    onClick={() => { setEditingId(id); setLocalError(null); }}
+                    className="border border-[var(--color-gold)]/50 px-2 py-0.5 text-xs">
+                    恢复编辑
+                  </button>
+                  <button type="button" data-testid={`oral-orphan-discard-${id}`}
+                    onClick={() => { setEditingId(id); setDiscardOpen(true); }}
+                    className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5 text-xs text-[var(--color-cinnabar)]">
+                    放弃
+                  </button>
+                </div>
+              </>
+            )}
           </div>
-        )}
+        ))}
 
         {drafts.length > 0 ? (
           <ul className="mt-3 space-y-3">
