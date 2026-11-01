@@ -747,7 +747,10 @@ describe("T04 切片二验收场景（§7.2 核心验收与并发收敛）", () 
 
     // 2. 同日派发 tick 推进（slot 为 auto.today()，与下旨同日）
     // 因 auto.py 中 skip_if_edict 生效，引擎输出「本日已奉旨推进...不再空推」，不向 log.md 追加新行
-    const todaySlot = execFileSync("python3", ["-c", "import auto; print(auto.today())"], { encoding: "utf8" }).trim();
+    const todaySlot = execFileSync("python3", ["-c", "import auto; print(auto.today())"], {
+      encoding: "utf8",
+      env: { ...process.env, TZ: "Asia/Shanghai" },
+    }).trim();
     const tickRes = await postOrgDispatch(
       jsonRequest(
         `http://local/api/saves/${f.id}/organization/dispatch`,

@@ -31,6 +31,10 @@ describe("TASK_KEYS", () => {
     expect(TASK_KEYS).toContain("meeting_summary");
   });
 
+  it("包含剧情意图抽取与口谕草稿起草 story_interpret（T07 切片一已接调用方）", () => {
+    expect(TASK_KEYS).toContain("story_interpret");
+  });
+
   it("原有的三个任务键没被改动", () => {
     for (const k of ["parse", "report", "open_parse"]) {
       expect(TASK_KEYS).toContain(k);
@@ -40,10 +44,11 @@ describe("TASK_KEYS", () => {
   it("不把还没有调用方的 taskKey 提前加进来（留表≠可用）", () => {
     // SPEC §5.7 表里这些都有，但本期没有调用方。
     // 加进来会让设置页出现「可选但选了没用」的项。
-    for (const k of ["edict_draft", "story_interpret", "portrait_state", "npc_zou", "piao", "pihong"]) {
+    for (const k of ["edict_draft", "portrait_state", "npc_zou", "piao", "pihong"]) {
       expect(TASK_KEYS).not.toContain(k);
     }
-    // meeting_summary 已有真实调用方（src/lib/meeting/service.ts），与上面这些不同。
+    // meeting_summary 与 story_interpret 已有真实调用方，与上面这些不同。
     expect(TASK_KEYS).toContain("meeting_summary");
+    expect(TASK_KEYS).toContain("story_interpret");
   });
 });

@@ -954,7 +954,52 @@ export const taskRoute = pgTable("task_route", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+// ── 治理工作流（T07 切片一 · 契约 §1.1）─────────────────────────────────
+export const governanceWorkflow = pgTable(
+  "governance_workflow",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    sourceType: text("source_type").notNull(),
+    sourceMessageId: uuid("source_message_id").references(() => message.id, { onDelete: "set null" }),
+    intentType: text("intent_type").notNull().default("oral_edict"),
+    title: text("title").notNull(),
+    oracleText: text("oracle_text").notNull(),
+    actionPayload: jsonb("action_payload").notNull().default(sql`'{}'::jsonb`),
+    status: text("status").notNull().default("draft"),
+    revision: integer("revision").notNull().default(1),
+    /** 预留列：第二切片批准时写 */
+    approvedPayloadFp: text("approved_payload_fp"),
+    approvedOrgRevision: integer("approved_org_revision"),
+    approvedBy: text("approved_by"),
+    /** 预留列：第二切片执行提交时写 */
+    executedVersion: bigint("executed_version", { mode: "number" }),
+    executedLedgerKey: text("executed_ledger_key"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check("gov_workflow_source_type_check", sql`${t.sourceType} in ('chat', 'meeting')`),
+    check(
+      "gov_workflow_status_check",
+      sql`${t.status} in ('draft', 'awaiting_review', 'approved', 'rejected', 'withdrawn')`,
+    ),
+    uniqueIndex("gov_workflow_oral_decree_unique")
+      .on(t.saveId, t.sourceMessageId, t.intentType)
+      .where(sql`${t.sourceMessageId} is not null and ${t.status} <> 'withdrawn'`),
+    index("gov_workflow_save_status_idx").on(t.saveId, t.status),
+    index("gov_workflow_user_save_idx").on(t.userId, t.saveId),
+  ],
+);
+
 export type AppUserRow = typeof appUser.$inferSelect;
 export type SaveRow = typeof save.$inferSelect;
 export type WorldStateRow = typeof worldState.$inferSelect;
 export type EventLogRow = typeof eventLog.$inferSelect;
+export type GovernanceWorkflowRow = typeof governanceWorkflow.$inferSelect;
+export type NewGovernanceWorkflow = typeof governanceWorkflow.$inferInsert;

@@ -325,7 +325,10 @@ describe("T05 切片一：自动推进槽（tick_run）幂等与调度内核（�
     expect(saveAfterEdict!.lastKind).toBe("act");
 
     // 2. 同日发起 tick 推进：命中 skip_if_edict
-    const todaySlot = execFileSync("python3", ["-c", "import auto; print(auto.today())"], { encoding: "utf8" }).trim();
+    const todaySlot = execFileSync("python3", ["-c", "import auto; print(auto.today())"], {
+      encoding: "utf8",
+      env: { ...process.env, TZ: "Asia/Shanghai" },
+    }).trim();
     const tickRes = await postOrgDispatch(
       jsonRequest(
         `http://local/api/saves/${f.id}/organization/dispatch`,

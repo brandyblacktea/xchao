@@ -320,8 +320,13 @@ describe("R17-7 旧 0008 错标副本：重算入口与正常 migrator 都能恢
     const when0008 = journal.entries.find((entry) => entry.tag.startsWith("0008_"))!.when;
     const when0009 = journal.entries.find((entry) => entry.tag.startsWith("0009_"))!.when;
     const when0010 = journal.entries.find((entry) => entry.tag.startsWith("0010_"))!.when;
-    // 回退 0009（conduct）与 0010（scale 两列 + user_chat_setting），
+    const when0011 = journal.entries.find((entry) => entry.tag.startsWith("0011_"))?.when;
+    // 回退 0009（conduct）、0010（scale 两列 + user_chat_setting）与 0011（governance_workflow），
     // 否则 migrator 会因更新的迁移记录跳过修订版 0008。
+    if (when0011) {
+      await db.execute(`drop table if exists governance_workflow`);
+      await db.execute(`delete from drizzle.__drizzle_migrations where created_at = ${when0011}`);
+    }
     await db.execute(`alter table npc_card drop column conduct`);
     await db.execute(`alter table npc_card drop column scale_note`);
     await db.execute(`alter table npc_card drop column scale`);
