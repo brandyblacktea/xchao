@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useShowInnerVoice } from "@/lib/chat/use-show-inner-voice";
 
@@ -11,7 +11,9 @@ import type {
   MeetingMessageData,
   MeetingParticipantData,
   MeetingRoundData,
+  MeetingWorkflowLinkData,
 } from "./meeting-types";
+import { MeetingWorkflowLink } from "./meeting-workflow-link";
 import { MeetingParticipantStrip } from "./portrait-view";
 
 /**
@@ -39,10 +41,22 @@ export function MeetingPanel({
   saveId,
   meetingId,
   onChanged,
+  /** A 的 P2 投影；A 未合并前不传，本面板不会自行请求或伪造 workflow。 */
+  workflowLinks,
+  onWorkflowSubmit,
+  onWorkflowResubmit,
 }: {
   saveId: string;
   meetingId: string;
   onChanged?: () => void;
+  workflowLinks?: Record<string, MeetingWorkflowLinkData>;
+  onWorkflowSubmit?: (input: { resolutionId: string; expectedRevision: number }) => void | Promise<void>;
+  onWorkflowResubmit?: (input: {
+    resolutionId: string;
+    predecessorWorkflowId: string;
+    note: string;
+    expectedRevision: number;
+  }) => void | Promise<void>;
 }) {
   const [data, setData] = useState<MeetingData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -50,46 +64,82 @@ export function MeetingPanel({
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [namedId, setNamedId] = useState("");
+  /** 跨会议/慢返回保护：旧请求不得覆盖当前会议。 */
+  const activeMeeting = useRef(meetingId);
+  const requestSeq = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    activeMeeting.current = meetingId;
+  }, [meetingId]);
   /** 「显示心声」与单聊共用同一份偏好；关掉只隐藏心理活动，动作照常显示。 */
   const showInnerVoice = useShowInnerVoice();
 
   const load = useCallback(async () => {
+    const seq = ++requestSeq.current;
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const response = await fetch(`/api/saves/${saveId}/meetings/${meetingId}`);
+      const response = await fetch(`/api/saves/${saveId}/meetings/${meetingId}`, { signal: controller.signal });
       const body = (await response.json()) as { ok: boolean; data?: MeetingData; error?: string };
+      if (seq !== requestSeq.current || activeMeeting.current !== meetingId) return;
       if (!body.ok || !body.data) throw new Error(body.error ?? "读取会议失败");
       setData(body.data);
     } catch (err) {
+      if (seq !== requestSeq.current || activeMeeting.current !== meetingId) return;
+      if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current && activeMeeting.current === meetingId) setLoading(false);
     }
   }, [saveId, meetingId]);
 
   useEffect(() => {
     void load();
+    return () => {
+      requestSeq.current += 1;
+      loadAbort.current?.abort();
+    };
   }, [load]);
 
-  async function post(path: string, payload?: unknown): Promise<{ data: MeetingData | null; ok: boolean; error: string | null }> {
-    const response = await fetch(`/api/saves/${saveId}/meetings/${meetingId}${path}`, {
-      method: "POST",
-      headers: payload === undefined
-        ? { "idempotency-key": newKey() }
-        : { "content-type": "application/json", "idempotency-key": newKey() },
-      body: payload === undefined ? undefined : JSON.stringify(payload),
-    });
-    const body = (await response.json()) as {
-      ok: boolean;
-      data?: MeetingData;
-      error?: string;
-    };
-    if (body.data) {
-      setData(body.data);
-      onChanged?.();
+  async function post(path: string, payload?: unknown): Promise<{
+    data: MeetingData | null;
+    ok: boolean;
+    error: string | null;
+    stale: boolean;
+  }> {
+    const requestMeeting = meetingId;
+    try {
+      const response = await fetch(`/api/saves/${saveId}/meetings/${meetingId}${path}`, {
+        method: "POST",
+        headers: payload === undefined
+          ? { "idempotency-key": newKey() }
+          : { "content-type": "application/json", "idempotency-key": newKey() },
+        body: payload === undefined ? undefined : JSON.stringify(payload),
+      });
+      const body = (await response.json()) as {
+        ok: boolean;
+        data?: MeetingData;
+        error?: string;
+      };
+      // 旧会议/旧实例的晚到回包不得写进当前会议；调用方看到 stale 后直接返回。
+      if (activeMeeting.current !== requestMeeting) {
+        return { data: null, ok: false, error: null, stale: true };
+      }
+      if (body.data) {
+        setData(body.data);
+        onChanged?.();
+      }
+      return { data: body.data ?? null, ok: body.ok, error: body.error ?? null, stale: false };
+    } catch (err) {
+      // 晚到的网络失败同样不能污染已切换的会议；调用方按 stale 静默返回。
+      if (activeMeeting.current !== requestMeeting) {
+        return { data: null, ok: false, error: null, stale: true };
+      }
+      throw err;
     }
-    return { data: body.data ?? null, ok: body.ok, error: body.error ?? null };
   }
 
   async function startRound(speakerIds?: string[]): Promise<void> {
@@ -98,6 +148,7 @@ export function MeetingPanel({
     setNotice(null);
     try {
       const result = await post("/rounds", speakerIds ? { speakerIds } : {});
+      if (result.stale) return;
       if (!result.ok || !result.data?.startedRound) {
         setError(result.error ?? "开启轮次失败");
         return;
@@ -122,6 +173,7 @@ export function MeetingPanel({
       setNotice(null);
       try {
         const result = await post(`/rounds/${current.roundNo}/next`, { speakerId: namedId });
+        if (result.stale) return;
         if (!result.ok) {
           setError(result.error ?? "点名发言失败");
         } else if (result.data?.speech?.status === "failed" && !result.data.speech.discarded) {
@@ -148,6 +200,7 @@ export function MeetingPanel({
         const round = current?.currentRound;
         if (!round || round.status !== "running" || round.remaining <= 0) break;
         const result = await post(`/rounds/${round.roundNo}/next`);
+        if (result.stale) break;
         if (!result.data) {
           setError(result.error ?? "生成发言失败");
           break;
@@ -173,6 +226,7 @@ export function MeetingPanel({
     setNotice(null);
     try {
       const result = await post(`/messages/${messageId}/retry`);
+      if (result.stale) return;
       if (!result.ok) {
         setError(result.error ?? "重试失败");
       } else if (result.data?.speech?.body) {
@@ -192,6 +246,7 @@ export function MeetingPanel({
     setNotice(null);
     try {
       const result = await post("/status", { status });
+      if (result.stale) return;
       if (!result.ok) setError(result.error ?? "会议状态更新失败");
       else if (status === "ended" || status === "canceled") setNotice("会议已结束；晚到的模型回复不会写入。");
     } catch (err) {
@@ -207,6 +262,7 @@ export function MeetingPanel({
     setNotice(null);
     try {
       const result = await post("/summary");
+      if (result.stale) return;
       if (!result.ok) {
         setError(result.error ?? "纪要生成失败");
       } else if (result.data?.summaryRequest?.status === "done" || result.data?.summaryRequest?.status === "replayed") {
@@ -225,6 +281,7 @@ export function MeetingPanel({
     setNotice(null);
     try {
       const result = await post("/resolutions", { candidateId, body });
+      if (result.stale) return;
       if (!result.ok) {
         setError(result.error ?? "确认决议草稿失败");
       } else {
@@ -247,6 +304,8 @@ export function MeetingPanel({
     );
   }
 
+  // A 的 P2 投影可由会议详情字段或父层注入；未接入时两者都为空，不渲染动作。
+  const links = workflowLinks ?? data.workflowLinks;
   const joined = data.participants.filter((p) => p.status === "joined");
   const current = data.currentRound;
   const canStart = current === null || ["done", "failed", "canceled"].includes(current.status);
@@ -414,6 +473,18 @@ export function MeetingPanel({
                   <p className="text-xs text-[var(--color-ink-soft)]">
                     来源发言：{draft.sourceMessageIds.join("、")} · 版本 {draft.version}
                   </p>
+                  {links?.[draft.id] && (
+                    <MeetingWorkflowLink
+                      saveId={saveId}
+                      meetingId={meetingId}
+                      resolution={draft}
+                      link={links[draft.id]}
+                      busy={busy !== null}
+                      onSubmit={onWorkflowSubmit}
+                      onResubmit={onWorkflowResubmit}
+                      onRefresh={() => void load()}
+                    />
+                  )}
                 </li>
               ))}
             </ul>
