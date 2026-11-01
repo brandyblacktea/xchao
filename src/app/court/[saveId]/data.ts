@@ -50,6 +50,15 @@ export interface PendingItem {
   source: string;
 }
 
+export interface MemorialCounts {
+  /** active 中 src=zou 的总数（在办奏折） */
+  count: number;
+  /** 其中待圣裁的数量 */
+  pendingCount: number;
+  /** world.auto.zq 顺延队列数；没有 E 号，与 count 分开 */
+  queuedCount: number;
+}
+
 export interface CourtData {
   save: SaveBrief;
   tiles: Tile[];
@@ -58,6 +67,7 @@ export interface CourtData {
   latestReport: { text: string; src: string | null; turn: number } | null;
   auto: { on: boolean; cadence?: string } | null;
   flags: Record<string, unknown>;
+  memorials: MemorialCounts;
 }
 
 function toneFor(key: string, v: number | undefined): { tone: Tone; note?: string } {
@@ -170,6 +180,9 @@ export async function loadCourt(saveId: string, userId: string): Promise<CourtDa
     .orderBy(desc(eventLog.seq))
     .limit(1);
 
+  const memorialActive = activeRaw.filter((e) => e["src"] === "zou");
+  const zq = (w["auto"] as Record<string, unknown> | undefined)?.["zq"];
+
   return {
     save: { id: row.id, name: row.name, turn: Number(w["turn"] ?? 0), date: String(w["date"] ?? ""), version: row.version },
     tiles,
@@ -178,6 +191,11 @@ export async function loadCourt(saveId: string, userId: string): Promise<CourtDa
     latestReport: report?.report ? { text: report.report, src: report.src, turn: report.turn } : null,
     auto: w["auto"] ? { on: true, cadence: String((w["auto"] as any)?.cadence ?? "") } : null,
     flags: (w["flags"] ?? {}) as Record<string, unknown>,
+    memorials: {
+      count: memorialActive.length,
+      pendingCount: memorialActive.filter((e) => e["stage"] === "待圣裁").length,
+      queuedCount: Array.isArray(zq) ? zq.length : 0,
+    },
   };
 }
 
