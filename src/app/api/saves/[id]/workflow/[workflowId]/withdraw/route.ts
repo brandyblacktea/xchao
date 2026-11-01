@@ -3,7 +3,7 @@ import { getDb } from "@/db";
 import { IdempotencyConflict, IdempotencyPending, scopedIdempotencyKey, withIdempotencyTx } from "@/engine-client/run";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
-import { withdrawWorkflowDraft, WorkflowError } from "@/lib/workflow/draft";
+import { isUuid, withdrawWorkflowDraft, WorkflowError } from "@/lib/workflow/draft";
 
 /**
  * POST /api/saves/:id/workflow/:workflowId/withdraw
@@ -21,6 +21,10 @@ export async function POST(
   if (!key) return fail(2, "缺少或非法的 Idempotency-Key", 400);
 
   const { id, workflowId } = await params;
+  // R2: 路径参数非法 UUID 直接回 404，不让数据库类型转换错误变成 500
+  if (!isUuid(id)) return fail(1, "存档不存在", 404);
+  if (!isUuid(workflowId)) return fail(1, "工作流草稿不存在", 404);
+
   const saveRow = await getSave(auth.user.id, id);
   if (!saveRow) return fail(1, "存档不存在", 404);
 
@@ -64,7 +68,7 @@ export async function POST(
     return ok({ ...value, replayed });
   } catch (err) {
     if (err instanceof WorkflowError) {
-      return fail(err.code, err.message, err.status);
+      return fail(err.code, err.message, err.status, err.details);
     }
     if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);

@@ -6,21 +6,78 @@
  * 2. 传口谕同步调用 runTask("story_interpret")，并在调用模型前预查去重（防连点重复调用模型）。
  * 3. 剥离动作与心声，只有台词进入 oracle_text。
  * 4. 修改草稿、御览、驳回、撤回均走 revision CAS；跨用户/跨存档返回 404。
+ * 5. 输入与模型回包严格校验上限：title≤80字，oracleText≤1000字，actionPayload为纯对象且序列化≤8KB。
+ * 6. 区分未配置模型与调用/输出失败：未配置指向设置页，调用/输出失败提示重试。
  */
 
 import { and, eq, ne, sql } from "drizzle-orm";
 
-import { runTask, type TaskOutput } from "@/ai/runTask";
+import { routeAvailability, runTask as realRunTask, type RouteAvailability, type TaskOutput } from "@/ai/runTask";
 import { appUser, conversation, governanceWorkflow, message, type GovernanceWorkflowRow } from "@/db/schema";
 import { type Tx } from "@/engine-client/dir";
 import { speechOnly } from "@/lib/chat/stage-directions";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
+
+export const WORKFLOW_LIMITS = {
+  TITLE_MAX: 80,
+  ORACLE_TEXT_MAX: 1000,
+  ACTION_PAYLOAD_MAX_BYTES: 8192, // 8 KB
+} as const;
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuid(val: unknown): val is string {
+  return typeof val === "string" && UUID_REGEX.test(val);
+}
+
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+export function validateTitle(title: unknown): string {
+  if (typeof title !== "string" || !title.trim()) {
+    throw new WorkflowValidationError("标题不能为空");
+  }
+  const trimmed = title.trim();
+  if (trimmed.length > WORKFLOW_LIMITS.TITLE_MAX) {
+    throw new WorkflowValidationError(`标题长度不能超过 ${WORKFLOW_LIMITS.TITLE_MAX} 字`);
+  }
+  return trimmed;
+}
+
+export function validateOracleText(text: unknown, fieldName = "口谕文本"): string {
+  if (typeof text !== "string" || !text.trim()) {
+    throw new WorkflowValidationError(`${fieldName}不能为空`);
+  }
+  const trimmed = text.trim();
+  if (trimmed.length > WORKFLOW_LIMITS.ORACLE_TEXT_MAX) {
+    throw new WorkflowValidationError(`${fieldName}长度不能超过 ${WORKFLOW_LIMITS.ORACLE_TEXT_MAX} 字`);
+  }
+  return trimmed;
+}
+
+export function validateActionPayload(payload: unknown): Record<string, unknown> {
+  if (!isPlainObject(payload)) {
+    throw new WorkflowValidationError("actionPayload 必须为纯对象（非 null、非数组）");
+  }
+  let str: string;
+  try {
+    str = JSON.stringify(payload);
+  } catch {
+    throw new WorkflowValidationError("actionPayload 无法序列化");
+  }
+  if (str.length > WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES) {
+    throw new WorkflowValidationError(`actionPayload 序列化后不能超过 ${WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES} 字节`);
+  }
+  return payload;
+}
 
 export class WorkflowError extends Error {
   constructor(
     message: string,
     public code: number,
     public status: number,
+    public details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "WorkflowError";
@@ -55,10 +112,38 @@ export class WorkflowValidationError extends WorkflowError {
   }
 }
 
+/** 未配置「传口谕」模型（指向「设置 → 模型」的明确提示）。 */
+export class ModelNotConfiguredError extends WorkflowError {
+  readonly reason = "not_configured";
+  constructor(
+    message = "未配置「传口谕」模型，未创建草稿。请前往「设置 → 模型」为 story_interpret 配置主模型或备用模型后再试。",
+  ) {
+    super(message, 4, 503, { reason: "not_configured" });
+    this.name = "ModelNotConfiguredError";
+  }
+}
+
+/** 模型调用失败或不可用（重试提示）。 */
 export class ModelInterpretError extends WorkflowError {
-  constructor(message = "钦天监未能解析口谕，未创建草稿，请重试") {
-    super(message, 4, 503);
+  readonly reason: "model_failed" | "config_unavailable";
+  constructor(
+    message = "钦天监未能解析口谕，未创建草稿，请重试。",
+    reason: "model_failed" | "config_unavailable" = "model_failed",
+  ) {
+    super(message, 4, 503, { reason });
+    this.reason = reason;
     this.name = "ModelInterpretError";
+  }
+}
+
+/** 模型输出无效或超限（重试提示）。 */
+export class ModelInterpretOutputError extends WorkflowError {
+  readonly reason = "invalid_output";
+  constructor(
+    message = "钦天监未能解析口谕，模型返回内容不合法，未创建草稿，请重试。",
+  ) {
+    super(message, 4, 503, { reason: "invalid_output" });
+    this.name = "ModelInterpretOutputError";
   }
 }
 
@@ -70,6 +155,8 @@ export interface CreateOralDecreeInput {
   sourceMessageId: string;
   intentType?: string;
   oracleTextOverride?: string;
+  runTask?: typeof realRunTask;
+  routeAvailability?: () => Promise<RouteAvailability>;
 }
 
 export interface OralDecreeResult extends GovernanceWorkflowRow {
@@ -84,6 +171,23 @@ export async function createOralDecreeDraft(
   db: { select: Tx["select"]; insert: Tx["insert"] } | Tx,
   input: CreateOralDecreeInput,
 ): Promise<OralDecreeResult> {
+  // 0. UUID 与字段格式硬守卫
+  if (!isUuid(input.saveId) || !isUuid(input.userId)) {
+    throw new WorkflowNotFoundError();
+  }
+  if (!isUuid(input.conversationId)) {
+    throw new WorkflowValidationError("conversationId 必须为合法 UUID");
+  }
+  if (!isUuid(input.sourceMessageId)) {
+    throw new WorkflowValidationError("sourceMessageId 必须为合法 UUID");
+  }
+  if (typeof input.characterId !== "string" || !input.characterId.trim()) {
+    throw new WorkflowValidationError("characterId 不能为空");
+  }
+  if (input.oracleTextOverride !== undefined) {
+    validateOracleText(input.oracleTextOverride, "oracleTextOverride");
+  }
+
   // 1. 校验消息存在性与状态
   const [msg] = await db
     .select()
@@ -129,6 +233,9 @@ export async function createOralDecreeDraft(
   if (!cleanSpeech || !cleanSpeech.trim()) {
     throw new WorkflowValidationError("台词内容为空，无法提取口谕");
   }
+  if (cleanSpeech.length > WORKFLOW_LIMITS.ORACLE_TEXT_MAX) {
+    throw new WorkflowValidationError(`台词长度不能超过 ${WORKFLOW_LIMITS.ORACLE_TEXT_MAX} 字`);
+  }
   const oracleText = input.oracleTextOverride?.trim() || cleanSpeech;
 
   // 4. 调用模型前预查（必须在调模型之前；命中即返回，不调模型，防连点浪费与重复生成）
@@ -167,15 +274,29 @@ export async function createOralDecreeDraft(
     }
   }
 
-  // 5. 同步调用一次 story_interpret
+  // 5. 校验模型路由可用性（R4：区分未配置与调用失败）
+  const checkRoute = input.routeAvailability ?? (() => routeAvailability("story_interpret"));
+  const availability = await checkRoute();
+  if (availability === "not_configured") {
+    throw new ModelNotConfiguredError();
+  }
+  if (availability === "config_error") {
+    throw new ModelInterpretError(
+      "模型配置暂不可用，请前往「设置 → 模型」检查配置或稍后重试。",
+      "config_unavailable",
+    );
+  }
+
+  // 6. 同步调用一次 story_interpret
   const prompt = buildStoryInterpretPrompt({
     speechText: cleanSpeech,
     oracleTextOverride: input.oracleTextOverride,
   });
 
+  const runner = input.runTask ?? realRunTask;
   let taskRes: TaskOutput;
   try {
-    taskRes = await runTask({
+    taskRes = await runner({
       taskKey: "story_interpret",
       system: prompt.system,
       user: prompt.user,
@@ -187,12 +308,12 @@ export async function createOralDecreeDraft(
     throw new ModelInterpretError();
   }
 
-  if (!taskRes || !taskRes.text) {
+  if (!taskRes || !taskRes.text || !taskRes.text.trim()) {
     throw new ModelInterpretError();
   }
 
-  // 6. 解析模型 JSON
-  let parsed: any;
+  // 7. 解析模型 JSON 并严格校验字段结构与体积（R1, R3）
+  let parsed: unknown;
   try {
     let raw = taskRes.text.trim();
     if (raw.startsWith("```")) {
@@ -200,27 +321,50 @@ export async function createOralDecreeDraft(
     }
     parsed = JSON.parse(raw);
   } catch {
-    throw new ModelInterpretError();
+    throw new ModelInterpretOutputError("钦天监未能解析口谕，模型返回非合法 JSON，未创建草稿，请重试。");
   }
 
-  if (!parsed || typeof parsed !== "object") {
-    throw new ModelInterpretError();
+  if (!isPlainObject(parsed)) {
+    throw new ModelInterpretOutputError("钦天监未能解析口谕，模型返回结构不合法，未创建草稿，请重试。");
   }
 
-  const title = typeof parsed.title === "string" && parsed.title.trim()
-    ? parsed.title.trim()
-    : "口谕拟办草稿";
+  // R1：标题必须为非空字符串且长度不超过 80 字
+  if (typeof parsed.title !== "string" || !parsed.title.trim()) {
+    throw new ModelInterpretOutputError("钦天监未能解析口谕，模型返回标题为空，未创建草稿，请重试。");
+  }
+  const trimmedTitle = parsed.title.trim();
+  if (trimmedTitle.length > WORKFLOW_LIMITS.TITLE_MAX) {
+    throw new ModelInterpretOutputError(`钦天监未能解析口谕，模型返回标题超过 ${WORKFLOW_LIMITS.TITLE_MAX} 字，未创建草稿，请重试。`);
+  }
+  const title = trimmedTitle;
+
   const detectedIntentType = typeof parsed.detectedIntentType === "string" && parsed.detectedIntentType.trim()
     ? parsed.detectedIntentType.trim()
     : "oral_edict";
-  const actionPayload = parsed.actionPayload && typeof parsed.actionPayload === "object"
-    ? parsed.actionPayload
-    : {};
+
+  // R3 & R1：actionPayload 必须为纯对象（非 null、非数组）且序列化不超过 8KB
+  if (!isPlainObject(parsed.actionPayload)) {
+    throw new ModelInterpretOutputError("钦天监未能解析口谕，模型返回拟办载荷不是纯对象，未创建草稿，请重试。");
+  }
+  let payloadStr: string;
+  try {
+    payloadStr = JSON.stringify(parsed.actionPayload);
+  } catch {
+    throw new ModelInterpretOutputError("钦天监未能解析口谕，模型返回拟办载荷无法序列化，未创建草稿，请重试。");
+  }
+  if (payloadStr.length > WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES) {
+    throw new ModelInterpretOutputError(`钦天监未能解析口谕，模型返回拟办载荷超出 ${WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES} 字节上限，未创建草稿，请重试。`);
+  }
+
+  const actionPayload = { ...parsed.actionPayload };
   actionPayload.detected_intent_type = detectedIntentType;
+  if (JSON.stringify(actionPayload).length > WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES) {
+    throw new ModelInterpretOutputError(`钦天监未能解析口谕，模型返回拟办载荷超出 ${WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES} 字节上限，未创建草稿，请重试。`);
+  }
 
   const finalIntentType = input.intentType?.trim() || "oral_edict";
 
-  // 7. 写入数据库，利用唯一索引 ON CONFLICT DO NOTHING 防并发重复
+  // 8. 写入数据库，利用唯一索引 ON CONFLICT DO NOTHING 防并发重复
   const inserted = await db
     .insert(governanceWorkflow)
     .values({
@@ -279,6 +423,10 @@ export async function updateWorkflowDraft(
   tx: Tx,
   input: UpdateWorkflowDraftInput,
 ): Promise<GovernanceWorkflowRow> {
+  if (!isUuid(input.workflowId) || !isUuid(input.saveId) || !isUuid(input.userId)) {
+    throw new WorkflowNotFoundError();
+  }
+
   const [row] = await tx
     .select()
     .from(governanceWorkflow)
@@ -304,9 +452,9 @@ export async function updateWorkflowDraft(
     revision: row.revision + 1,
     updatedAt: sql`now()`,
   };
-  if (input.title !== undefined) patch.title = input.title;
-  if (input.oracleText !== undefined) patch.oracleText = input.oracleText;
-  if (input.actionPayload !== undefined) patch.actionPayload = input.actionPayload;
+  if (input.title !== undefined) patch.title = validateTitle(input.title);
+  if (input.oracleText !== undefined) patch.oracleText = validateOracleText(input.oracleText, "oracleText");
+  if (input.actionPayload !== undefined) patch.actionPayload = validateActionPayload(input.actionPayload);
 
   const [updated] = await tx
     .update(governanceWorkflow)
@@ -343,6 +491,10 @@ export async function reviewWorkflowDraft(
   tx: Tx,
   input: ReviewWorkflowDraftInput,
 ): Promise<GovernanceWorkflowRow> {
+  if (!isUuid(input.workflowId) || !isUuid(input.saveId) || !isUuid(input.userId)) {
+    throw new WorkflowNotFoundError();
+  }
+
   const [row] = await tx
     .select()
     .from(governanceWorkflow)
@@ -403,6 +555,10 @@ export async function withdrawWorkflowDraft(
   tx: Tx,
   input: WithdrawWorkflowDraftInput,
 ): Promise<GovernanceWorkflowRow> {
+  if (!isUuid(input.workflowId) || !isUuid(input.saveId) || !isUuid(input.userId)) {
+    throw new WorkflowNotFoundError();
+  }
+
   const [row] = await tx
     .select()
     .from(governanceWorkflow)
@@ -455,6 +611,10 @@ export async function getWorkflowDraft(
   userId: string,
   workflowId: string,
 ): Promise<GovernanceWorkflowRow | null> {
+  if (!isUuid(workflowId) || !isUuid(saveId) || !isUuid(userId)) {
+    return null;
+  }
+
   const [row] = await db
     .select()
     .from(governanceWorkflow)

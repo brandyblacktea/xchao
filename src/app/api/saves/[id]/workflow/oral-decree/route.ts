@@ -3,7 +3,7 @@ import { getDb } from "@/db";
 import { IdempotencyConflict, IdempotencyPending, scopedIdempotencyKey, withIdempotency } from "@/engine-client/run";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
-import { createOralDecreeDraft, WorkflowError } from "@/lib/workflow/draft";
+import { createOralDecreeDraft, isUuid, WORKFLOW_LIMITS, WorkflowError } from "@/lib/workflow/draft";
 
 /**
  * POST /api/saves/:id/workflow/oral-decree
@@ -21,6 +21,8 @@ export async function POST(
   if (!key) return fail(2, "缺少或非法的 Idempotency-Key", 400);
 
   const { id } = await params;
+  if (!isUuid(id)) return fail(1, "存档不存在", 404);
+
   const saveRow = await getSave(auth.user.id, id);
   if (!saveRow) return fail(1, "存档不存在", 404);
 
@@ -37,12 +39,25 @@ export async function POST(
     return fail(2, "请求体必须为合法 JSON", 400);
   }
 
-  if (
-    typeof body.conversationId !== "string" ||
-    typeof body.characterId !== "string" ||
-    typeof body.sourceMessageId !== "string"
-  ) {
-    return fail(2, "缺少必要的 conversationId, characterId 或 sourceMessageId 参数", 400);
+  // R2: 请求体字段 UUID 格式校验，非法回 400，不让数据库抛异常变 500
+  if (typeof body.conversationId !== "string" || !isUuid(body.conversationId)) {
+    return fail(2, "conversationId 必须为合法 UUID", 400);
+  }
+  if (typeof body.sourceMessageId !== "string" || !isUuid(body.sourceMessageId)) {
+    return fail(2, "sourceMessageId 必须为合法 UUID", 400);
+  }
+  if (typeof body.characterId !== "string" || !body.characterId.trim()) {
+    return fail(2, "characterId 不能为空", 400);
+  }
+
+  // R1: oracleTextOverride 上限校验（≤1000字，不截断）
+  if (body.oracleTextOverride !== undefined) {
+    if (typeof body.oracleTextOverride !== "string" || !body.oracleTextOverride.trim()) {
+      return fail(2, "oracleTextOverride 不能为空", 400);
+    }
+    if (body.oracleTextOverride.trim().length > WORKFLOW_LIMITS.ORACLE_TEXT_MAX) {
+      return fail(2, `oracleTextOverride 长度不能超过 ${WORKFLOW_LIMITS.ORACLE_TEXT_MAX} 字`, 400);
+    }
   }
 
   const intentType = typeof body.intentType === "string" ? body.intentType : undefined;
@@ -79,7 +94,7 @@ export async function POST(
     return ok({ ...value, replayed });
   } catch (err) {
     if (err instanceof WorkflowError) {
-      return fail(err.code, err.message, err.status);
+      return fail(err.code, err.message, err.status, err.details);
     }
     if (err instanceof IdempotencyConflict) return fail(409, err.message, 409);
     if (err instanceof IdempotencyPending) return fail(3, err.message, 409);

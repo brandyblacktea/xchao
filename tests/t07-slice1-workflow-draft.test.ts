@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   db: null as unknown,
   userId: "",
   runTask: vi.fn(),
+  routeAvailability: vi.fn(),
 }));
 
 vi.mock("@/db", () => ({ getDb: () => state.db }));
@@ -17,6 +18,7 @@ vi.mock("@/lib/api", async (original) => ({
 }));
 vi.mock("@/ai/runTask", () => ({
   runTask: state.runTask,
+  routeAvailability: state.routeAvailability,
   TASK_KEYS: [
     "parse",
     "report",
@@ -212,6 +214,8 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
     fix = await createFixture(db);
     state.userId = fix.userA;
     state.runTask.mockReset();
+    state.routeAvailability.mockReset();
+    state.routeAvailability.mockResolvedValue("configured");
   });
 
   it("验收 1: 传口谕剥离动作与心声，oracle_text 仅含纯台词并生成 draft", async () => {
@@ -821,5 +825,378 @@ describe("T07 第一切片 · 治理工作流起草与状态机流转", () => {
     expect(w!.id).toBeDefined();
     expect(w!.intentType).toBe("oral_edict");
     expect(w!.status).toBe("draft");
+  });
+
+  it("验收 12 (R1): 输入上限校验——title≤80字、oracleText与override≤1000字、actionPayload≤8KB，超限回400不截断；模型返回超限判为无效", async () => {
+    state.runTask.mockResolvedValue({
+      text: JSON.stringify({
+        title: "合规口谕草稿",
+        detectedIntentType: "oral_edict",
+        actionPayload: { key: "val" },
+      }),
+      providerName: "mock-model",
+      fallback: false,
+    });
+
+    // 1. 口谕入口：oracleTextOverride 超过 1000 字拒办 (400)，不调模型，不建草稿
+    const rOverrideExceed = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+          oracleTextOverride: "字".repeat(1001),
+        },
+        "r1-override-exceed",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rOverrideExceed.status).toBe(400);
+    expect(state.runTask).not.toHaveBeenCalled();
+
+    // 2. 模型返回 title > 80 字：判为无效 (503, code=4)，不建草稿
+    state.runTask.mockResolvedValueOnce({
+      text: JSON.stringify({
+        title: "超长标题".repeat(25), // 100 字
+        detectedIntentType: "oral_edict",
+        actionPayload: { ok: true },
+      }),
+      providerName: "mock-model",
+      fallback: false,
+    });
+    const rModelTitleExceed = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r1-model-title-exceed",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rModelTitleExceed.status).toBe(503);
+    const bodyTitleExceed = (await rModelTitleExceed.json()) as any;
+    expect(bodyTitleExceed.code).toBe(4);
+    expect(bodyTitleExceed.error).toContain("重试");
+
+    // 3. 模型返回 actionPayload 序列化 > 8KB：判为无效 (503, code=4)，不建草稿
+    state.runTask.mockResolvedValueOnce({
+      text: JSON.stringify({
+        title: "大载荷标题",
+        detectedIntentType: "oral_edict",
+        actionPayload: { heavy: "A".repeat(8500) },
+      }),
+      providerName: "mock-model",
+      fallback: false,
+    });
+    const rModelPayloadExceed = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r1-model-payload-exceed",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rModelPayloadExceed.status).toBe(503);
+    const bodyPayloadExceed = (await rModelPayloadExceed.json()) as any;
+    expect(bodyPayloadExceed.code).toBe(4);
+
+    // 4. 正常建草稿供 PATCH 测试
+    state.runTask.mockResolvedValueOnce({
+      text: JSON.stringify({
+        title: "待修改草稿",
+        detectedIntentType: "oral_edict",
+        actionPayload: { a: 1 },
+      }),
+      providerName: "mock-model",
+      fallback: false,
+    });
+    const rCreate = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r1-valid-create",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rCreate.status).toBe(200);
+    const wId = ((await rCreate.json()) as any).data.id;
+
+    // 5. PATCH /draft：title 超 80 字回 400，不截断
+    const rPatchTitleExceed = await patchDraft(
+      patchRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wId}/draft`,
+        { expectedRevision: 1, title: "标".repeat(81) },
+        "patch-title-exceed",
+      ),
+      idParams(fix.saveA, wId),
+    );
+    expect(rPatchTitleExceed.status).toBe(400);
+
+    // 6. PATCH /draft：oracleText 超 1000 字回 400，不截断
+    const rPatchTextExceed = await patchDraft(
+      patchRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wId}/draft`,
+        { expectedRevision: 1, oracleText: "文".repeat(1001) },
+        "patch-text-exceed",
+      ),
+      idParams(fix.saveA, wId),
+    );
+    expect(rPatchTextExceed.status).toBe(400);
+
+    // 7. PATCH /draft：actionPayload 序列化超 8KB 回 400
+    const rPatchPayloadExceed = await patchDraft(
+      patchRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wId}/draft`,
+        { expectedRevision: 1, actionPayload: { data: "x".repeat(8500) } },
+        "patch-payload-exceed",
+      ),
+      idParams(fix.saveA, wId),
+    );
+    expect(rPatchPayloadExceed.status).toBe(400);
+
+    // 8. PATCH /draft：合法边界值（80字、1000字、8KB以内对象）正常保存
+    const rPatchValid = await patchDraft(
+      patchRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/${wId}/draft`,
+        {
+          expectedRevision: 1,
+          title: "字".repeat(80),
+          oracleText: "谕".repeat(1000),
+          actionPayload: { data: "x".repeat(5000) },
+        },
+        "patch-valid-boundary",
+      ),
+      idParams(fix.saveA, wId),
+    );
+    expect(rPatchValid.status).toBe(200);
+    const updated = ((await rPatchValid.json()) as any).data;
+    expect(updated.title).toBe("字".repeat(80));
+    expect(updated.oracleText).toBe("谕".repeat(1000));
+    expect(updated.revision).toBe(2);
+  });
+
+  it("验收 13 (R2): 路径与请求体 UUID 格式校验——非法路径回404、非法请求体回400，防止数据库错误变500", async () => {
+    // 1. 路径参数非法 UUID：返回 404，不抛出底层 SQL 语法错误 (500)
+    const rBadPath1 = await postOralDecree(
+      jsonRequest(`http://local/api/saves/not-a-uuid/workflow/oral-decree`, {}, "key-bad-path-1"),
+      idParams("not-a-uuid"),
+    );
+    expect(rBadPath1.status).toBe(404);
+
+    const rBadPath2 = await patchDraft(
+      patchRequest(`http://local/api/saves/${fix.saveA}/workflow/not-a-uuid/draft`, { expectedRevision: 1 }, "key-bad-path-2"),
+      idParams(fix.saveA, "not-a-uuid"),
+    );
+    expect(rBadPath2.status).toBe(404);
+
+    const rBadPath3 = await postReview(
+      jsonRequest(`http://local/api/saves/${fix.saveA}/workflow/not-a-uuid/review`, { expectedRevision: 1, action: "approve" }, "key-bad-path-3"),
+      idParams(fix.saveA, "not-a-uuid"),
+    );
+    expect(rBadPath3.status).toBe(404);
+
+    const rBadPath4 = await postWithdraw(
+      jsonRequest(`http://local/api/saves/${fix.saveA}/workflow/not-a-uuid/withdraw`, { expectedRevision: 1 }, "key-bad-path-4"),
+      idParams(fix.saveA, "not-a-uuid"),
+    );
+    expect(rBadPath4.status).toBe(404);
+
+    // 2. 请求体非法 UUID：返回 400
+    const rBadBodyConv = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: "invalid-conv-uuid",
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "key-bad-body-conv",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rBadBodyConv.status).toBe(400);
+    const bodyConv = (await rBadBodyConv.json()) as any;
+    expect(bodyConv.error).toContain("conversationId");
+
+    const rBadBodyMsg = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: "invalid-msg-uuid",
+        },
+        "key-bad-body-msg",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rBadBodyMsg.status).toBe(400);
+    const bodyMsg = (await rBadBodyMsg.json()) as any;
+    expect(bodyMsg.error).toContain("sourceMessageId");
+  });
+
+  it("验收 14 (R3): 模型返回 actionPayload 必须为纯对象——数组、null 或基本类型被严格拦截并判为无效", async () => {
+    // 1. 模型返回数组 []
+    state.runTask.mockResolvedValueOnce({
+      text: JSON.stringify({
+        title: "数组载荷草稿",
+        detectedIntentType: "oral_edict",
+        actionPayload: ["measure_1", "measure_2"],
+      }),
+      providerName: "mock-model",
+      fallback: false,
+    });
+    const rArrayPayload = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r3-array-payload",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rArrayPayload.status).toBe(503);
+    const bArray = (await rArrayPayload.json()) as any;
+    expect(bArray.code).toBe(4);
+    expect(bArray.error).toContain("重试");
+
+    // 2. 模型返回 null
+    state.runTask.mockResolvedValueOnce({
+      text: JSON.stringify({
+        title: "null 载荷草稿",
+        detectedIntentType: "oral_edict",
+        actionPayload: null,
+      }),
+      providerName: "mock-model",
+      fallback: false,
+    });
+    const rNullPayload = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r3-null-payload",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rNullPayload.status).toBe(503);
+
+    // 3. 模型返回字符串而非对象
+    state.runTask.mockResolvedValueOnce({
+      text: JSON.stringify({
+        title: "字符串载荷草稿",
+        detectedIntentType: "oral_edict",
+        actionPayload: "invalid-string-payload",
+      }),
+      providerName: "mock-model",
+      fallback: false,
+    });
+    const rStringPayload = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r3-string-payload",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rStringPayload.status).toBe(503);
+
+    // 验证数据库中绝未建出脏草稿
+    const rows = await db.select().from(governanceWorkflow).where(eq(governanceWorkflow.saveId, fix.saveA));
+    expect(rows.length).toBe(0);
+  });
+
+  it("验收 15 (R4): 错误区分——未配置模型指向设置页，调用失败或输出无效提示重试", async () => {
+    // 1. 未配置模型：返回 503 code 4，文案包含「设置 → 模型」和 story_interpret，reason: not_configured
+    state.routeAvailability.mockResolvedValueOnce("not_configured");
+    const rNotConfigured = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r4-not-configured",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rNotConfigured.status).toBe(503);
+    const bNotConfigured = (await rNotConfigured.json()) as any;
+    expect(bNotConfigured.code).toBe(4);
+    expect(bNotConfigured.error).toContain("设置 → 模型");
+    expect(bNotConfigured.error).toContain("story_interpret");
+    expect(bNotConfigured.data?.reason).toBe("not_configured");
+    expect(state.runTask).not.toHaveBeenCalled();
+
+    // 2. 调用失败（runTask 抛异常）：返回 503 code 4，提示重试，reason: model_failed
+    state.runTask.mockRejectedValueOnce(new Error("LLM Network Timeout"));
+    const rModelFailed = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r4-model-failed",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rModelFailed.status).toBe(503);
+    const bModelFailed = (await rModelFailed.json()) as any;
+    expect(bModelFailed.code).toBe(4);
+    expect(bModelFailed.error).toContain("重试");
+    expect(bModelFailed.data?.reason).toBe("model_failed");
+
+    // 3. 模型输出无效（如非 JSON）：返回 503 code 4，提示重试，reason: invalid_output
+    state.runTask.mockResolvedValueOnce({
+      text: "Sorry, I cannot parse this command.",
+      providerName: "mock-model",
+      fallback: false,
+    });
+    const rInvalidOutput = await postOralDecree(
+      jsonRequest(
+        `http://local/api/saves/${fix.saveA}/workflow/oral-decree`,
+        {
+          conversationId: fix.convA,
+          characterId: "c_guxizhu",
+          sourceMessageId: fix.msgDoneA,
+        },
+        "r4-invalid-output",
+      ),
+      idParams(fix.saveA),
+    );
+    expect(rInvalidOutput.status).toBe(503);
+    const bInvalidOutput = (await rInvalidOutput.json()) as any;
+    expect(bInvalidOutput.code).toBe(4);
+    expect(bInvalidOutput.error).toContain("重试");
+    expect(bInvalidOutput.data?.reason).toBe("invalid_output");
+
+    // 确认数据库均未产生草稿
+    const rows = await db.select().from(governanceWorkflow).where(eq(governanceWorkflow.saveId, fix.saveA));
+    expect(rows.length).toBe(0);
   });
 });
