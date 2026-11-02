@@ -311,3 +311,203 @@ describe("R4 · 发言与暂停 busy 所有权", () => {
     expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes("/status")).length).toBe(1);
   });
 });
+
+describe("R5 · scope 变更使旧 busy claim 失效", () => {
+  it("A POST 悬挂切 B 加载完成后 B 不继承 A 的 busy", async () => {
+    let roundsResolve: ((value: Response) => void) | null = null;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds") && String(url).includes("/meetings/A")) {
+        return new Promise<Response>((resolve) => { roundsResolve = resolve; });
+      }
+      if (String(url).includes("/meetings/A")) return Promise.resolve(response(meeting("A", "A 当前")));
+      if (String(url).includes("/meetings/B")) return Promise.resolve(response(meeting("B", "B 当前")));
+      return Promise.resolve(response(meeting("B", "B 当前")));
+    }));
+
+    const view = render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(roundsResolve).not.toBeNull());
+    expect((screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(true);
+
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "B", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("B 当前")).toBeTruthy());
+    const startB = screen.getByRole("button", { name: "开启一轮依次发言" }) as HTMLButtonElement;
+    await waitFor(() => expect(startB.disabled).toBe(false));
+    expect((screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("B 新 POST 在途时旧 A 成功/失败/finally 不解锁或污染 B", async () => {
+    let aResolve: ((value: Response) => void) | null = null;
+    let bResolve: ((value: Response) => void) | null = null;
+    let aPost = 0;
+    let bPost = 0;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds")) {
+        if (String(url).includes("/meetings/A")) {
+          aPost += 1;
+          return new Promise<Response>((resolve) => { aResolve = resolve; });
+        }
+        if (String(url).includes("/meetings/B")) {
+          bPost += 1;
+          return new Promise<Response>((resolve) => { bResolve = resolve; });
+        }
+      }
+      if (String(url).includes("/meetings/A")) return Promise.resolve(response(meeting("A", "A 当前")));
+      if (String(url).includes("/meetings/B")) return Promise.resolve(response(meeting("B", "B 当前")));
+      return Promise.resolve(response(meeting("B", "B 当前")));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(aResolve).not.toBeNull());
+
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "B", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("B 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(bResolve).not.toBeNull());
+    expect(bPost).toBe(1);
+    const refresh = screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement;
+    expect(refresh.disabled).toBe(true);
+
+    aResolve!(response(meeting("A", "A 旧 POST 成功")));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("B 当前")).toBeTruthy();
+    expect(screen.queryByText("A 旧 POST 成功")).toBeNull();
+    expect(refresh.disabled).toBe(true);
+
+    bResolve!(response(meeting("B", "B POST 完成")));
+    await waitFor(() => expect(refresh.disabled).toBe(false));
+    expect(aPost).toBe(1);
+  });
+
+  it("切 scope 后旧 A POST 网络失败不在 B 显示错误", async () => {
+    let roundsReject: ((error: Error) => void) | null = null;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds") && String(url).includes("/meetings/A")) {
+        return new Promise<Response>((_resolve, reject) => { roundsReject = reject; });
+      }
+      if (String(url).includes("/meetings/A")) return Promise.resolve(response(meeting("A", "A 当前")));
+      if (String(url).includes("/meetings/B")) return Promise.resolve(response(meeting("B", "B 当前")));
+      return Promise.resolve(response(meeting("B", "B 当前")));
+    }));
+
+    const view = render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(roundsReject).not.toBeNull());
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "B", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("B 当前")).toBeTruthy());
+
+    roundsReject!(new Error("A 悬挂后失败"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("A 悬挂后失败")).toBeNull();
+    expect((screen.getByRole("button", { name: "开启一轮依次发言" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it.each([
+    { label: "meetingId", props: { saveId: "save-1", meetingId: "B", userId: "user-1" } },
+    { label: "saveId", props: { saveId: "save-2", meetingId: "A", userId: "user-1" } },
+    { label: "userId", props: { saveId: "save-1", meetingId: "A", userId: "user-2" } },
+  ])("只改 $label 时清掉旧 busy", async ({ props }) => {
+    let roundsResolve: ((value: Response) => void) | null = null;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds")) {
+        return new Promise<Response>((resolve) => { roundsResolve = resolve; });
+      }
+      if (String(url).includes("/meetings/A")) return Promise.resolve(response(meeting("A", "A 当前")));
+      if (String(url).includes("/meetings/B")) return Promise.resolve(response(meeting("B", "B 当前")));
+      return Promise.resolve(response(meeting("A", "A 当前")));
+    }));
+
+    const base = { saveId: "save-1", meetingId: "A", userId: "user-1" };
+    const view = render(createElement(MeetingPanel, base));
+    await waitFor(() => expect(screen.getByText("A 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(roundsResolve).not.toBeNull());
+
+    view.rerender(createElement(MeetingPanel, { ...base, ...props }));
+    await waitFor(() => expect(screen.queryByText("正在读取会议…")).toBeNull());
+    await waitFor(() => expect((screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("A→B→A：每次 scope 回到 A 都不继承上一段 busy", async () => {
+    let postResolve: ((value: Response) => void) | null = null;
+    let aLoads = 0;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds")) {
+        return new Promise<Response>((resolve) => { postResolve = resolve; });
+      }
+      if (String(url).includes("/meetings/A")) {
+        aLoads += 1;
+        return Promise.resolve(response(meeting("A", aLoads === 1 ? "A1" : "A2")));
+      }
+      if (String(url).includes("/meetings/B")) return Promise.resolve(response(meeting("B", "B1")));
+      return Promise.resolve(response(meeting("A", "A1")));
+    }));
+
+    const view = render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A1")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(postResolve).not.toBeNull());
+
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "B", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("B1")).toBeTruthy());
+    expect((screen.getByRole("button", { name: "开启一轮依次发言" }) as HTMLButtonElement).disabled).toBe(false);
+
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A2")).toBeTruthy());
+    expect((screen.getByRole("button", { name: "开启一轮依次发言" }) as HTMLButtonElement).disabled).toBe(false);
+
+    postResolve!(response(meeting("A", "A 旧 POST")));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("A2")).toBeTruthy();
+  });
+
+  it("卸载后旧 POST finally 不触发状态更新", async () => {
+    let roundsResolve: ((value: Response) => void) | null = null;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds")) {
+        return new Promise<Response>((resolve) => { roundsResolve = resolve; });
+      }
+      return Promise.resolve(response(meeting("A", "A 当前")));
+    }));
+
+    const view = render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(roundsResolve).not.toBeNull());
+    view.unmount();
+    roundsResolve!(response(meeting("A", "卸载后回包")));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("A 当前")).toBeNull();
+  });
+
+  it("父层 key={meetingId} 重挂载：新实例不受旧 POST busy 影响", async () => {
+    let aResolve: ((value: Response) => void) | null = null;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/meetings/A")) {
+        return new Promise<Response>((resolve) => { aResolve = resolve; });
+      }
+      if (String(url).includes("/meetings/A")) return Promise.resolve(response(meeting("A", "A 当前")));
+      if (String(url).includes("/meetings/B")) return Promise.resolve(response(meeting("B", "B 当前")));
+      return Promise.resolve(response(meeting("B", "B 当前")));
+    }));
+
+    const view = render(createElement(MeetingPanel, { key: "A", saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(aResolve).not.toBeNull());
+
+    view.rerender(createElement(MeetingPanel, { key: "B", saveId: "save-1", meetingId: "B", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("B 当前")).toBeTruthy());
+    expect((screen.getByRole("button", { name: "开启一轮依次发言" }) as HTMLButtonElement).disabled).toBe(false);
+
+    aResolve!(response(meeting("A", "旧实例 POST")));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("B 当前")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});

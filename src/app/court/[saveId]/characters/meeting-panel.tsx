@@ -66,6 +66,7 @@ export function MeetingPanel({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   /** R4：每项操作的 finally 只释放自己 claim 的 busy，避免发言与暂停交错时旧 finally 提前解锁。 */
+  /** R5：scope/卸载变更递增 token 使旧 claim 失效；不得重置为 0，也不得用 dataSeq 代替所有权。 */
   const busyTokenRef = useRef(0);
   const beginBusy = useCallback((label: string): number => {
     const token = ++busyTokenRef.current;
@@ -113,6 +114,7 @@ export function MeetingPanel({
     return () => {
       instanceRef.current += 1;
       dataSeq.current += 1;
+      busyTokenRef.current += 1;
       loadAbort.current?.abort();
     };
   }, []);
@@ -121,6 +123,9 @@ export function MeetingPanel({
     // scope 变化先让所有在途回包失效，再让 load 发新请求。
     dataSeq.current += 1;
     loadAbort.current?.abort();
+    /** R5：旧 scope 的 busy claim 一并作废；token 单调递增，endBusy 仍按 token 相等保护。 */
+    busyTokenRef.current += 1;
+    setBusy(null);
   }, [viewScope]);
 
   const load = useCallback(async () => {
