@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
 import { verifyConfirmationTokenV2, signConfirmationTokenV2 } from "@/lib/workflow/p2/confirmation-token-v2";
@@ -53,6 +54,43 @@ describe("t07-p2 legacy R18", () => {
   });
 });
 
+describe("t07-p2 legacy R21", () => {
+  it("rejected + draft(parent=null) → conflict_frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected" },
+      { id: "d", status: "draft", parentWorkflowId: null },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+    expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
+  });
+
+  it("self-parent → frozen", () => {
+    expect(
+      deriveLegacyRootState([{ id: "d", status: "draft", parentWorkflowId: "d" }]),
+    ).toBe("conflict_frozen");
+  });
+
+  it("rejected cycle → frozen", () => {
+    const rows = [
+      { id: "a", status: "rejected", parentWorkflowId: "b" },
+      { id: "b", status: "rejected", parentWorkflowId: "a" },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+  });
+
+  it("executedVersion != null (0) → executed", () => {
+    expect(
+      deriveLegacyRootState([{ id: "a", status: "approved", executedVersion: 0 }]),
+    ).toBe("executed");
+  });
+
+  it("invalid executedVersion → frozen", () => {
+    expect(
+      deriveLegacyRootState([{ id: "a", status: "approved", executedVersion: -1 }]),
+    ).toBe("conflict_frozen");
+  });
+});
+
 describe("t07-p2 meeting R17", () => {
   const existing = [
     { resolutionId: "r1", matterLineId: "line-1", sourceMessageIds: ["m1", "m2"] },
@@ -88,6 +126,31 @@ describe("t07-p2 meeting R17", () => {
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.action).toBe("bind_server_line");
   });
+
+  it("anchor m1 vs incoming m10 → ANCHOR_MISMATCH (no substring bind)", () => {
+    const r = resolveMatterLineAttribution({
+      existingResolutions: [],
+      matterLines: [{ matterLineId: "line-2", anchorMessageIds: ["m1"] }],
+      sourceMessageIds: ["m10"],
+      serverMatterLineId: "line-2",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errorCode).toBe("MATTER_LINE_ANCHOR_MISMATCH");
+  });
+
+  it("server bind still checks other line overlap", () => {
+    const r = resolveMatterLineAttribution({
+      existingResolutions: [],
+      matterLines: [
+        { matterLineId: "line-1", anchorMessageIds: ["m1"] },
+        { matterLineId: "line-2", anchorMessageIds: ["m1"] },
+      ],
+      sourceMessageIds: ["m1"],
+      serverMatterLineId: "line-2",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errorCode).toBe("MATTER_ATTRIBUTION_UNKNOWN");
+  });
 });
 
 describe("t07-p2 fast R19", () => {
@@ -116,7 +179,56 @@ describe("t07-p2 fast R19", () => {
       },
     });
     expect(r.eligible).toBe(false);
-    expect(r.reasons).toContain("GRANT_PAYLOAD_SOURCE_MISMATCH");
+    expect(r.reasons).toContain("GRANT_PROPOSAL_UNKNOWN_FIELD");
+  });
+
+  it("R22 conflict type + extraAction ineligible", () => {
+    const r = evaluateFastEligibility({
+      sourceKind: "single_message",
+      sourceText: "拨银一百两",
+      oracleText: "拨银一百两",
+      actionPayload: {
+        actType: "拨款",
+        type: "查办",
+        proposal: { amount: "100", amount_unit: "两", extraAction: "查办甲" },
+        extraAction: "查办甲",
+      },
+    });
+    expect(r.eligible).toBe(false);
+  });
+
+  it("R22 substring ledger/target/argv ineligible", () => {
+    const r = evaluateFastEligibility({
+      sourceKind: "single_message",
+      sourceText: "拨银一百两",
+      oracleText: "拨银一百两",
+      actionPayload: {
+        actType: "拨款",
+        proposal: { amount: "100", amount_unit: "两", ledger: "100", target: "拨银" },
+        argv: ["额外动作"],
+      },
+    });
+    expect(r.eligible).toBe(false);
+  });
+
+  it("summon empty message ids ineligible", () => {
+    const r = evaluateFastEligibility({
+      sourceKind: "summon",
+      sourceText: "拨银100两",
+      oracleText: "拨银100两",
+      actionPayload: { actType: "拨款", proposal: { amount: "100", amount_unit: "两" } },
+      summonTrust: {
+        readerVersion: 1,
+        roundClosed: true,
+        messageIds: [],
+        expectedMessageIds: [],
+        aggregateText: "拨银100两",
+        sourceVersion: 1,
+        expectedSourceVersion: 1,
+      },
+    });
+    expect(r.eligible).toBe(false);
+    expect(r.reasons).toContain("SUMMON_MESSAGE_IDS_EMPTY");
   });
 
   it("summon bool-only trust ineligible", () => {
@@ -176,6 +288,41 @@ describe("t07-p2 envelope/token R20", () => {
     );
     const v = verifyConfirmationTokenV2(token, secret, 9999);
     expect(v.ok).toBe(false);
+  });
+
+  it("R24 rejects third segment and missing claims", () => {
+    const secret = "test-secret";
+    const body = Buffer.from(JSON.stringify({ v: 2, scope: "workflow_confirm" }), "utf8").toString("base64url");
+    const sig = createHmac("sha256", secret).update(body).digest("base64url");
+    const bad = `${body}.${sig}.extra`;
+    expect(verifyConfirmationTokenV2(bad, secret, 0).ok).toBe(false);
+    expect(verifyConfirmationTokenV2(`${body}.${sig}`, secret, 0).ok).toBe(false);
+  });
+
+  it("R24 expected envelope mismatch", () => {
+    const secret = "test-secret";
+    const token = signConfirmationTokenV2(
+      {
+        v: 2,
+        userId: "u",
+        saveId: "s",
+        workflowId: "w",
+        contentRevision: 7,
+        envelopeFp: "fp",
+        exp: 9_999_999_999,
+        scope: "workflow_confirm",
+      },
+      secret,
+    );
+    const v = verifyConfirmationTokenV2(token, secret, 0, {
+      userId: "u",
+      saveId: "s",
+      workflowId: "w",
+      contentRevision: 7,
+      envelopeFp: "other",
+    });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.reason).toBe("ENVELOPE_MISMATCH");
   });
 });
 
