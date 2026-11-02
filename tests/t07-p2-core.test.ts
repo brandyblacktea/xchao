@@ -118,11 +118,82 @@ describe("t07-p2 legacy R26", () => {
   it("rejected + valid draft successor → open + current=d", () => {
     const rows = [
       { id: "r", status: "rejected", intentType: "grant", createdAtMs: 1 },
-      { id: "d", status: "draft", parentWorkflowId: "r", intentType: "grant", createdAtMs: 2 },
+      {
+        id: "d",
+        status: "draft",
+        parentWorkflowId: "r",
+        intentType: "grant",
+        createdAtMs: 2,
+        inheritTrust: "explicit_revision" as const,
+      },
     ];
     expect(detectLegacyGroupConflict(rows)).toBe(false);
     expect(deriveLegacyRootState(rows)).toBe("open");
     expect(deriveLegacyCurrentWorkflowId(rows)).toBe("d");
+  });
+});
+
+describe("t07-p2 legacy R28–R30", () => {
+  it("R28: rejected + draft(parent=r) without intent/time/trust → frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected" },
+      { id: "d", status: "draft", parentWorkflowId: "r" },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+    expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
+    expect(deriveLegacyCurrentWorkflowId(rows)).toBeNull();
+  });
+
+  it("R29: executed approved + orphan draft → frozen, current null", () => {
+    const rows = [
+      { id: "a", status: "approved", executedVersion: 1, createdAtMs: 1 },
+      { id: "d", status: "draft", createdAtMs: 2 },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+    expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
+    expect(deriveLegacyCurrentWorkflowId(rows)).toBeNull();
+  });
+
+  it("R30: r→w→d unique chain → open, current=d", () => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: "g", createdAtMs: 1 },
+      { id: "w", status: "withdrawn", parentWorkflowId: "r", intentType: "g", createdAtMs: 2 },
+      {
+        id: "d",
+        status: "draft",
+        parentWorkflowId: "w",
+        intentType: "g",
+        createdAtMs: 3,
+        inheritTrust: "explicit_revision" as const,
+      },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(false);
+    expect(deriveLegacyRootState(rows)).toBe("open");
+    expect(deriveLegacyCurrentWorkflowId(rows)).toBe("d");
+  });
+
+  it("R30: fork two drafts from same w → frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: "g", createdAtMs: 1 },
+      { id: "w", status: "withdrawn", parentWorkflowId: "r", intentType: "g", createdAtMs: 2 },
+      {
+        id: "d1",
+        status: "draft",
+        parentWorkflowId: "w",
+        intentType: "g",
+        createdAtMs: 3,
+        inheritTrust: "explicit_revision" as const,
+      },
+      {
+        id: "d2",
+        status: "awaiting_review",
+        parentWorkflowId: "w",
+        intentType: "g",
+        createdAtMs: 4,
+        inheritTrust: "explicit_revision" as const,
+      },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
   });
 });
 
