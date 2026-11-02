@@ -5,8 +5,10 @@ import {
   PROACTIVE_SAFETY_LINES,
   ProactiveContactInputError,
   ProactiveContactOutputError,
+  ProactiveContactSkippedError,
   buildProactiveContactPrompt,
   parseProactiveContactOutput,
+  prepareProactiveContact,
   proactiveContactOutputSchema,
   type ProactiveContactInput,
   type ProactiveSourceSnapshot,
@@ -101,48 +103,96 @@ describe("输入可见性与身份", () => {
   });
 
   it("伪造来源 kind/status 拒绝；撤销来源不渲染其原文", () => {
-    expect(() => build({}, { kind: "meeting" as never })).toThrow(ProactiveContactInputError);
-    expect(() => build({}, { status: "private" as never })).toThrow(ProactiveContactInputError);
-    const revoked = build({}, { status: "revoked", text: "这是撤销来源的私密原文" });
-    expect(revoked.user).toContain("来源状态：已撤销");
-    expect(revoked.user).not.toContain("这是撤销来源的私密原文");
+    expect(() => prepareProactiveContact({ ...baseInput, source: { ...validSource, kind: "meeting" as never } })).toThrow(
+      ProactiveContactInputError,
+    );
+    expect(() => prepareProactiveContact({ ...baseInput, source: { ...validSource, status: "private" as never } })).toThrow(
+      ProactiveContactInputError,
+    );
+    const revoked = prepareProactiveContact({
+      ...baseInput,
+      source: { ...validSource, status: "revoked", text: "这是撤销来源的私密原文" },
+    });
+    expect(revoked).toEqual({ kind: "skip", reason: "source_revoked" });
+    expect("prompt" in revoked).toBe(false);
   });
 });
 
-describe("来源缺失/撤销/冲突/不足与玩家拒绝：必须 skip", () => {
-  it("来源缺失：提示不编造理由，fixture 输出 shouldContact=false", () => {
-    const { user } = build({}, null);
-    expect(user).toContain("来源状态：缺失");
-    expect(user).toContain("不要编造理由");
-    const parsed = parseProactiveContactOutput(JSON.stringify({ shouldContact: false, message: "" }));
-    expect(parsed.shouldContact).toBe(false);
+describe("调用前 fail-closed 门禁（输入前，不构造 prompt）", () => {
+  it("同一有效来源仅切换玩家开关：true→ready；false→skip 且无 prompt", () => {
+    const ready = prepareProactiveContact(baseInput);
+    expect(ready.kind).toBe("ready");
+    if (ready.kind === "ready") expect(ready.prompt.user).toContain("浙江水患");
+
+    const disabled = prepareProactiveContact({
+      ...baseInput,
+      player: { ...baseInput.player, allowsContact: false },
+    });
+    expect(disabled).toEqual({ kind: "skip", reason: "player_disabled" });
+    expect("prompt" in disabled).toBe(false);
   });
 
-  it("来源撤销/冲突：不渲染原文，要求保持安静", () => {
-    for (const status of ["revoked", "conflicting"] as const) {
-      const { user } = build({}, { status, text: `私货-${status}` });
-      expect(user).toContain(status === "revoked" ? "来源状态：已撤销" : "来源状态：与当前状态冲突");
-      expect(user).not.toContain(`私货-${status}`);
+  it("来源缺失/撤销/冲突/空正文返回明确 skip，且不构造 prompt", () => {
+    expect(prepareProactiveContact({ ...baseInput, source: null })).toEqual({ kind: "skip", reason: "source_missing" });
+    expect(prepareProactiveContact({ ...baseInput, source: { ...validSource, status: "missing" } })).toEqual({
+      kind: "skip",
+      reason: "source_missing",
+    });
+    expect(prepareProactiveContact({ ...baseInput, source: { ...validSource, status: "revoked" } })).toEqual({
+      kind: "skip",
+      reason: "source_revoked",
+    });
+    expect(prepareProactiveContact({ ...baseInput, source: { ...validSource, status: "conflicting" } })).toEqual({
+      kind: "skip",
+      reason: "source_conflicting",
+    });
+    expect(prepareProactiveContact({ ...baseInput, source: { ...validSource, text: "   " } })).toEqual({
+      kind: "skip",
+      reason: "source_empty",
+    });
+    for (const result of [
+      prepareProactiveContact({ ...baseInput, source: null }),
+      prepareProactiveContact({ ...baseInput, source: { ...validSource, status: "revoked" } }),
+      prepareProactiveContact({ ...baseInput, source: { ...validSource, text: "" } }),
+    ]) {
+      expect("prompt" in result).toBe(false);
     }
   });
 
-  it("有效但来源为空/不足：不应把空来源当发信理由", () => {
-    const { user } = build({}, { text: "   " });
-    expect(user).toContain("来源为空");
-    expect(user).toContain("来源不足以支持");
+  it("builder 对 skip 输入抛 ProactiveContactSkippedError，不返回 prompt", () => {
+    expect(() =>
+      buildProactiveContactPrompt({ ...baseInput, player: { ...baseInput.player, allowsContact: false } }),
+    ).toThrow(ProactiveContactSkippedError);
+    expect(() => buildProactiveContactPrompt({ ...baseInput, source: null })).toThrow(ProactiveContactSkippedError);
   });
 
-  it("玩家拒绝主动联系：必须 skip，不假装已联系", () => {
-    const { user } = build({ player: { ...baseInput.player, allowsContact: false } });
-    expect(user).toContain("玩家当前不允许主动联系");
-    expect(user).toContain("不要假装已经联系过");
+  it("未来在途变化：同一输入先 ready，开关关闭或来源撤销后重跑门禁必须 skip", () => {
+    // 本 PR 不实现服务；此测试只固定“投递前必须重新过门禁”的纯函数语义。
+    expect(prepareProactiveContact(baseInput).kind).toBe("ready");
+    expect(
+      prepareProactiveContact({ ...baseInput, player: { ...baseInput.player, allowsContact: false } }),
+    ).toEqual({ kind: "skip", reason: "player_disabled" });
+    expect(
+      prepareProactiveContact({ ...baseInput, source: { ...validSource, status: "revoked" } }),
+    ).toEqual({ kind: "skip", reason: "source_revoked" });
+  });
+});
+
+describe("来源可见性与相关性（相关性仍待产品裁决）", () => {
+  it("本职工作无关的来源不自动被门禁/提示词当成联系理由，需产品后续裁决", () => {
+    const unrelated = build({}, { kind: "public_event", text: "兵部奏：北虏犯边，请调京营。" });
+    expect(unrelated.user).toContain("兵部奏：北虏犯边");
+    // 本任务不实现来源相关性判定；输出候选仍由提示词要求模型 skip，服务端后续仍需裁决。
     expect(parseProactiveContactOutput(JSON.stringify({ shouldContact: false, message: "" })).shouldContact).toBe(false);
   });
 
-  it("本职工作无关的来源仍只是来源，不能自动当成联系理由", () => {
-    const unrelated = build({}, { kind: "public_event", text: "兵部奏：北虏犯边，请调京营。" });
-    expect(unrelated.user).toContain("兵部奏：北虏犯边");
-    expect(unrelated.user).toContain("来源不足以支持");
+  it("玩家拒绝的 skip 是输入前门禁结果，不依赖模型输出 shouldContact", () => {
+    const gate = prepareProactiveContact({
+      ...baseInput,
+      player: { ...baseInput.player, allowsContact: false },
+    });
+    expect(gate).toEqual({ kind: "skip", reason: "player_disabled" });
+    // 门禁不调用解析器；即使解析器能接受 false 输出，也不是授权来源。
     expect(parseProactiveContactOutput(JSON.stringify({ shouldContact: false, message: "" })).shouldContact).toBe(false);
   });
 });

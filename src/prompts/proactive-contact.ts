@@ -5,7 +5,8 @@
  * `spec/方案_对话外情景主动联系_2026-11-01.md`（方案不等于已实现）；#68 的对话内
  * 主动段（`initiative.ts`）也不能替代本文件。
  *
- * 只生成一条“是否联系/联系什么”的文本候选；不建会话、不写 message、不投递、
+ * 调用前先走 `prepareProactiveContact` 的 fail-closed 门禁；只生成一条
+ * “是否联系/联系什么”的文本候选；不建会话、不写 message、不投递、
  * 不调度、不改 workflow/世界/数值/回合。是否触发、频率、投递、模型行、开关与
  * 调度均由产品/主理后续裁决，本文件不写死。
  *
@@ -209,8 +210,7 @@ function sourceSection(source: ProactiveSourceSnapshot | null): string[] {
   ];
 }
 
-export function proactiveContactUser(input: ProactiveContactInput): string {
-  const normalized = normalizeInput(input);
+function renderProactiveContactUser(normalized: ProactiveContactInput): string {
   const identity = normalized.identity;
   const source = normalized.source;
   const player = normalized.player;
@@ -260,8 +260,51 @@ export function proactiveContactUser(input: ProactiveContactInput): string {
   return lines.join("\n");
 }
 
+/**
+ * 调用前 fail-closed 门禁：先校验输入结构，再按玩家开关、来源状态与空正文决定
+ * 是否构造 prompt。skip 分支不渲染、不构造任何供模型调用的 prompt。
+ *
+ * 注意：这只是本模块的纯门禁。未来服务接入仍必须取**最新服务端**来源/权限/开关
+ * 状态，在调用前和投递前重新执行门禁；不能把本提示词或模型自报 shouldContact
+ * 当作授权。来源相关性、频率等产品参数不在本门禁里裁决。
+ */
+export type ProactiveContactSkipReason =
+  | "player_disabled"
+  | "source_missing"
+  | "source_revoked"
+  | "source_conflicting"
+  | "source_empty";
+
+export type ProactiveContactGateResult =
+  | { kind: "skip"; reason: ProactiveContactSkipReason }
+  | { kind: "ready"; prompt: { system: string; user: string } };
+
+export class ProactiveContactSkippedError extends Error {
+  constructor(public readonly reason: ProactiveContactSkipReason) {
+    super("当前不应生成主动联系，本次跳过");
+    this.name = "ProactiveContactSkippedError";
+  }
+}
+
+export function prepareProactiveContact(input: ProactiveContactInput): ProactiveContactGateResult {
+  const normalized = normalizeInput(input);
+  // 1) 玩家关闭：确定性 skip，不进入来源渲染/模型路径。
+  if (!normalized.player.allowsContact) return { kind: "skip", reason: "player_disabled" };
+  const source = normalized.source;
+  // 2) 来源缺失/撤销/冲突：确定性 skip，不渲染来源原文。
+  if (!source) return { kind: "skip", reason: "source_missing" };
+  if (source.status === "missing") return { kind: "skip", reason: "source_missing" };
+  if (source.status === "revoked") return { kind: "skip", reason: "source_revoked" };
+  if (source.status === "conflicting") return { kind: "skip", reason: "source_conflicting" };
+  // 3) 有效来源但正文为空：不把空来源当联系理由。
+  if (source.text.trim().length === 0) return { kind: "skip", reason: "source_empty" };
+  return { kind: "ready", prompt: { system: PROACTIVE_CONTACT_SYS, user: renderProactiveContactUser(normalized) } };
+}
+
 export function buildProactiveContactPrompt(input: ProactiveContactInput): { system: string; user: string } {
-  return { system: PROACTIVE_CONTACT_SYS, user: proactiveContactUser(input) };
+  const result = prepareProactiveContact(input);
+  if (result.kind === "skip") throw new ProactiveContactSkippedError(result.reason);
+  return result.prompt;
 }
 
 /** 输出只校验结构与长度；是否真的适合联系、事实/授权是否正确，不由解析器保证。 */
