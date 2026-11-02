@@ -1,13 +1,19 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
-import { verifyConfirmationTokenV2, signConfirmationTokenV2 } from "@/lib/workflow/p2/confirmation-token-v2";
+import { verifyConfirmationTokenV2, verifyConfirmationTokenV2InLock, signConfirmationTokenV2 } from "@/lib/workflow/p2/confirmation-token-v2";
 import { workflowEnvelopeFingerprint } from "@/lib/workflow/p2/envelope-v2";
 import {
   evaluateFastEligibility,
   parseSimpleGrantFullSource,
+  messageIdChainsStrictEqual,
 } from "@/lib/workflow/p2/fast-eligibility";
-import { deriveLegacyRootState, detectLegacyGroupConflict } from "@/lib/workflow/p2/legacy-root-conflicts";
+import { FAST_PATH_DISABLED_REASON } from "@/lib/workflow/p2/fast-path-policy";
+import {
+  deriveLegacyRootState,
+  detectLegacyGroupConflict,
+  deriveLegacyCurrentWorkflowId,
+} from "@/lib/workflow/p2/legacy-root-conflicts";
 import {
   resolveMatterLineAttribution,
   resolveMatterLineAttributionLegacyExplicitNew,
@@ -91,6 +97,35 @@ describe("t07-p2 legacy R21", () => {
   });
 });
 
+describe("t07-p2 legacy R26", () => {
+  it("withdrawn parent rejected with intent/time mismatch → frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: "A", createdAtMs: 2 },
+      { id: "w", status: "withdrawn", parentWorkflowId: "r", intentType: "B", createdAtMs: 1 },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+    expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
+  });
+
+  it("equal time parent/child → frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected", createdAtMs: 100 },
+      { id: "d", status: "draft", parentWorkflowId: "r", createdAtMs: 100 },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+  });
+
+  it("rejected + valid draft successor → open + current=d", () => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: "grant", createdAtMs: 1 },
+      { id: "d", status: "draft", parentWorkflowId: "r", intentType: "grant", createdAtMs: 2 },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(false);
+    expect(deriveLegacyRootState(rows)).toBe("open");
+    expect(deriveLegacyCurrentWorkflowId(rows)).toBe("d");
+  });
+});
+
 describe("t07-p2 meeting R17", () => {
   const existing = [
     { resolutionId: "r1", matterLineId: "line-1", sourceMessageIds: ["m1", "m2"] },
@@ -154,6 +189,17 @@ describe("t07-p2 meeting R17", () => {
 });
 
 describe("t07-p2 fast R19", () => {
+  it("R25 fast path disabled even for clean grant", () => {
+    const r = evaluateFastEligibility({
+      sourceKind: "single_message",
+      sourceText: "拨银100两",
+      oracleText: "拨银100两",
+      actionPayload: { actType: "拨款", proposal: { amount: "100", amount_unit: "两" } },
+    });
+    expect(r.eligible).toBe(false);
+    expect(r.reasons).toContain(FAST_PATH_DISABLED_REASON);
+  });
+
   it("拨银1万100两 parser returns null", () => {
     expect(parseSimpleGrantFullSource("拨银1万100两")).toBeNull();
   });
@@ -209,6 +255,12 @@ describe("t07-p2 fast R19", () => {
       },
     });
     expect(r.eligible).toBe(false);
+  });
+
+  it("R27 join delimiter collision not equal", () => {
+    const a = ["a\u0000b", "c"];
+    const b = ["a", "b\u0000c"];
+    expect(messageIdChainsStrictEqual(a, b)).toBe(false);
   });
 
   it("summon empty message ids ineligible", () => {
@@ -323,6 +375,22 @@ describe("t07-p2 envelope/token R20", () => {
     });
     expect(v.ok).toBe(false);
     if (!v.ok) expect(v.reason).toBe("ENVELOPE_MISMATCH");
+  });
+
+  it("R27 InLock requires expected match", () => {
+    const secret = "test-secret";
+    const expected = {
+      userId: "u",
+      saveId: "s",
+      workflowId: "w",
+      contentRevision: 7,
+      envelopeFp: "fp",
+    };
+    const token = signConfirmationTokenV2(
+      { ...expected, v: 2, exp: 9_999_999_999, scope: "workflow_confirm" },
+      secret,
+    );
+    expect(verifyConfirmationTokenV2InLock(token, secret, 0, expected).ok).toBe(true);
   });
 });
 

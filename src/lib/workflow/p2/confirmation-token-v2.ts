@@ -63,6 +63,27 @@ export function verifyConfirmationTokenV2(
   nowSec: number,
   expected?: ConfirmationTokenV2Expected,
 ): { ok: true; claims: ConfirmationTokenV2Claims } | { ok: false; reason: string } {
+  return verifyConfirmationTokenV2Internal(token, secret, nowSec, expected, false);
+}
+
+/** R27：锁内调用方必须传入 expected，比对 scope/revision/envelope 并防重放。 */
+export function verifyConfirmationTokenV2InLock(
+  token: string,
+  secret: string,
+  nowSec: number,
+  expected: ConfirmationTokenV2Expected,
+): { ok: true; claims: ConfirmationTokenV2Claims } | { ok: false; reason: string } {
+  return verifyConfirmationTokenV2Internal(token, secret, nowSec, expected, true);
+}
+
+function verifyConfirmationTokenV2Internal(
+  token: string,
+  secret: string,
+  nowSec: number,
+  expected: ConfirmationTokenV2Expected | undefined,
+  requireExpected: boolean,
+): { ok: true; claims: ConfirmationTokenV2Claims } | { ok: false; reason: string } {
+  if (requireExpected && !expected) return { ok: false, reason: "EXPECTED_REQUIRED" };
   const parts = token.split(".");
   if (parts.length !== 2 || !parts[0] || !parts[1]) return { ok: false, reason: "MALFORMED" };
   const [body, sig] = parts;
