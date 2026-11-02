@@ -136,6 +136,16 @@ export interface EdictP2View {
   };
 }
 
+/** 轻量正文指纹（仅用于确认框冻结/比较；服务端仍须以自身版本+载荷指纹 CAS）。 */
+export function textFingerprint(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 export interface EdictP2ActionResult {
   ok: boolean;
   revision?: number;

@@ -8,6 +8,7 @@ import {
   isAwaitingSealOrDispatch,
   isBlankDraft,
   isFastConfirmationCurrent,
+  textFingerprint,
   type EdictP2ActionResult,
   type EdictP2Callbacks,
   type EdictP2DraftVersion,
@@ -43,8 +44,12 @@ export function EdictP2Panel({
   onConfirmFast,
   onApprove,
   onRetry,
-  scopeKey = "",
-}: { view: EdictP2View; /** user/save 作用域，确认框绑定它；变化即取消。 */ scopeKey?: string } & EdictP2Callbacks) {
+  scopeKey,
+}: {
+  view: EdictP2View;
+  /** user/save 作用域（必填）；所有本地状态/确认按它 + workflow 隔离。 */
+  scopeKey: string;
+} & EdictP2Callbacks) {
   const [edits, setEdits] = useState<Record<string, LocalEdit>>({});
   const [localConfirmations, setLocalConfirmations] = useState<Record<string, { revision: number; actionFp: string }>>({});
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
@@ -56,28 +61,42 @@ export function EdictP2Panel({
     version: EdictP2DraftVersion;
   } | null>(null);
   const [reloadConfirm, setReloadConfirm] = useState(false);
-  const [rebaseConfirm, setRebaseConfirm] = useState(false);
+  /** R4：打开确认时冻结的绑定快照；任一字段变化立即作废。 */
+  const [rebaseConfirm, setRebaseConfirm] = useState<{
+    scopeKey: string;
+    workflowId: string;
+    revision: number;
+    draftVersion: number;
+    serverBody: string;
+    serverBodyFp: string;
+    localBody: string;
+    localBodyFp: string;
+  } | null>(null);
   const currentWorkflowRef = useRef(view.workflowId);
   currentWorkflowRef.current = view.workflowId;
+  const currentScopeRef = useRef(scopeKey);
+  currentScopeRef.current = scopeKey;
   /** 每次切工作流/新操作递增；旧回包即使同 workflow 迟到也不能收尾覆盖。 */
   const attemptSeqRef = useRef(0);
 
   useEffect(() => {
     attemptSeqRef.current += 1;
-    // 历史稿覆盖确认必须绑定 user/save/workflow；切换或卸载后旧确认自动作废。
+    // 历史稿/绑定确认必须绑定 user/save/workflow；切换或卸载后旧确认自动作废。
     setPendingVersion(null);
     setReloadConfirm(false);
-    setRebaseConfirm(false);
+    setRebaseConfirm(null);
   }, [view.workflowId, scopeKey]);
 
   const workflowId = view.workflowId;
+  // R5：所有本地状态按 user/save + workflow 隔离；不依赖空 scope。
+  const localStateKey = `${scopeKey}\u0000${workflowId}`;
   const serverBody = view.draft?.body ?? "";
   const serverDraftVersion = view.draft?.currentVersion ?? 0;
-  const edit = edits[workflowId];
+  const edit = edits[localStateKey];
   const body = edit?.body ?? serverBody;
   const dirty = edit?.dirty ?? false;
-  const error = errors[workflowId];
-  const notice = notices[workflowId];
+  const error = errors[localStateKey];
+  const notice = notices[localStateKey];
 
   const missingAuthority = view.routeMode === "drafter" && (
     !view.drafter
@@ -97,14 +116,14 @@ export function EdictP2Panel({
   // 服务端版本更新：未编辑时跟进新稿；有未保存输入时只提示冲突，绝不覆盖。
   useEffect(() => {
     setEdits((prev) => {
-      const current = prev[workflowId];
+      const current = prev[localStateKey];
       if (!current || current.dirty) return prev;
       if (current.baseRevision === view.revision
         && current.baseDraftVersion === serverDraftVersion
         && current.baseServerBody === serverBody) return prev;
       return {
         ...prev,
-        [workflowId]: {
+        [localStateKey]: {
           body: serverBody,
           baseRevision: view.revision,
           baseDraftVersion: serverDraftVersion,
@@ -113,25 +132,25 @@ export function EdictP2Panel({
         },
       };
     });
-  }, [workflowId, view.revision, serverDraftVersion, serverBody]);
+  }, [localStateKey, view.revision, serverDraftVersion, serverBody]);
 
   function setError(message: string | undefined): void {
-    setErrors((prev) => ({ ...prev, [workflowId]: message }));
+    setErrors((prev) => ({ ...prev, [localStateKey]: message }));
   }
 
   function setNotice(message: string | undefined): void {
-    setNotices((prev) => ({ ...prev, [workflowId]: message }));
+    setNotices((prev) => ({ ...prev, [localStateKey]: message }));
   }
 
   function changeBody(next: string): void {
     setEdits((prev) => {
-      const current = prev[workflowId];
+      const current = prev[localStateKey];
       const baseServerBody = current?.baseServerBody ?? serverBody;
       const baseRevision = current?.baseRevision ?? view.revision;
       const baseDraftVersion = current?.baseDraftVersion ?? serverDraftVersion;
       return {
         ...prev,
-        [workflowId]: {
+        [localStateKey]: {
           body: next,
           baseRevision,
           baseDraftVersion,
@@ -149,6 +168,7 @@ export function EdictP2Panel({
   ): Promise<EdictP2ActionResult | null> {
     if (busy !== null) return null;
     const startedFor = view.workflowId;
+    const startedScope = scopeKey;
     const attempt = ++attemptSeqRef.current;
     setBusy(operation);
     setError(undefined);
@@ -156,7 +176,9 @@ export function EdictP2Panel({
     try {
       const result = (await action()) ?? mockOk();
       // 切会话/旧回包：只丢弃收尾，不覆盖当前工作流或同工作流的新尝试。
-      if (currentWorkflowRef.current !== startedFor || attemptSeqRef.current !== attempt) return null;
+      if (currentWorkflowRef.current !== startedFor
+        || currentScopeRef.current !== startedScope
+        || attemptSeqRef.current !== attempt) return null;
       if (!result.ok) {
         const message = result.errorCode
           ? conflictMessage(result.errorCode, result.message)
@@ -184,7 +206,7 @@ export function EdictP2Panel({
     if (result?.ok) {
       setEdits((prev) => ({
         ...prev,
-        [workflowId]: {
+        [localStateKey]: {
           body,
           baseRevision: result.revision ?? baseRevision,
           baseDraftVersion: result.draftVersion ?? baseDraftVersion,
@@ -224,7 +246,7 @@ export function EdictP2Panel({
     // R2：历史稿是「未保存内容」——基线仍是服务端当前稿，不能伪装成已保存。
     setEdits((prev) => ({
       ...prev,
-      [workflowId]: {
+      [localStateKey]: {
         body: version.body,
         baseRevision: view.revision,
         baseDraftVersion: serverDraftVersion,
@@ -239,7 +261,7 @@ export function EdictP2Panel({
   function reloadServerDraft(): void {
     setEdits((prev) => ({
       ...prev,
-      [workflowId]: {
+      [localStateKey]: {
         body: serverBody,
         baseRevision: view.revision,
         baseDraftVersion: serverDraftVersion,
@@ -251,26 +273,76 @@ export function EdictP2Panel({
     setNotice("已载入服务端最新稿；本地未保存输入已放弃。");
   }
 
-  function rebaseOntoLatest(): void {
-    // 明确二次确认后，才允许把本地输入绑定到最新 revision/稿次。
+  async function copyText(text: string, label: string): Promise<void> {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+      await navigator.clipboard.writeText(text);
+      setNotice(`已复制${label}。`);
+    } catch {
+      setNotice("复制失败，请手动选择文本。");
+    }
+  }
+
+  function openRebaseConfirm(): void {
     if (!edit || !serverChanged) return;
+    setRebaseConfirm({
+      scopeKey,
+      workflowId,
+      revision: view.revision,
+      draftVersion: serverDraftVersion,
+      serverBody,
+      serverBodyFp: textFingerprint(serverBody),
+      localBody: body,
+      localBodyFp: textFingerprint(body),
+    });
+  }
+
+  function rebaseOntoLatest(): void {
+    // R4：确认时再次核对冻结快照；服务端/本地任一变化则拒绝绑定，保留输入。
+    const snapshot = rebaseConfirm;
+    const freshServerFp = textFingerprint(serverBody);
+    if (!snapshot || !edit) return;
+    if (snapshot.scopeKey !== scopeKey
+      || snapshot.workflowId !== workflowId
+      || snapshot.revision !== view.revision
+      || snapshot.draftVersion !== serverDraftVersion
+      || snapshot.serverBodyFp !== freshServerFp
+      || snapshot.localBodyFp !== textFingerprint(body)) {
+      setRebaseConfirm(null);
+      setNotice("服务端或本地正文已变化，绑定确认已取消；请重新核对最新差异。");
+      return;
+    }
     setEdits((prev) => ({
       ...prev,
-      [workflowId]: {
-        body: edit.body,
-        baseRevision: view.revision,
-        baseDraftVersion: serverDraftVersion,
-        baseServerBody: serverBody,
+      [localStateKey]: {
+        body,
+        baseRevision: snapshot.revision,
+        baseDraftVersion: snapshot.draftVersion,
+        baseServerBody: snapshot.serverBody,
         dirty: true,
       },
     }));
-    setRebaseConfirm(false);
-    setNotice(`已把当前输入绑定到服务端 r${view.revision}/v${serverDraftVersion}；保存前请再次核对。`);
+    setRebaseConfirm(null);
+    setNotice(`已把当前输入绑定到服务端 r${snapshot.revision}/v${snapshot.draftVersion}；保存前请再次核对。`);
   }
+
+  // R4：确认框打开后服务端 revision/稿次/正文或本地正文变化 → 立即作废，保留输入。
+  useEffect(() => {
+    if (!rebaseConfirm) return;
+    if (rebaseConfirm.scopeKey !== scopeKey
+      || rebaseConfirm.workflowId !== workflowId
+      || rebaseConfirm.revision !== view.revision
+      || rebaseConfirm.draftVersion !== serverDraftVersion
+      || rebaseConfirm.serverBodyFp !== textFingerprint(serverBody)
+      || rebaseConfirm.localBodyFp !== textFingerprint(body)) {
+      setRebaseConfirm(null);
+      setNotice("服务端或本地正文已变化，绑定确认已取消；请重新核对最新差异。");
+    }
+  }, [rebaseConfirm, scopeKey, workflowId, view.revision, serverDraftVersion, serverBody, body]);
 
   const fastConfirmationCurrent = isFastConfirmationCurrent(view)
     || (() => {
-      const local = localConfirmations[workflowId];
+      const local = localConfirmations[localStateKey];
       return Boolean(local && view.fastAction
         && local.revision === view.revision
         && local.actionFp === view.fastAction.actionFp);
@@ -286,7 +358,7 @@ export function EdictP2Panel({
     if (result?.ok) {
       setLocalConfirmations((prev) => ({
         ...prev,
-        [workflowId]: { revision: view.revision, actionFp: view.fastAction!.actionFp },
+        [localStateKey]: { revision: view.revision, actionFp: view.fastAction!.actionFp },
       }));
       setNotice(`已确认仅办这一项（服务端版本 ${view.revision}）。`);
     }
@@ -381,7 +453,7 @@ export function EdictP2Panel({
             </button>
             <button type="button" data-testid="edict-p2-rebase-local"
               disabled={busy !== null}
-              onClick={() => setRebaseConfirm(true)}
+              onClick={openRebaseConfirm}
               className="border border-[var(--color-gold)]/50 px-2 py-0.5">
               保留输入并绑定最新版本
             </button>
@@ -408,9 +480,38 @@ export function EdictP2Panel({
       {rebaseConfirm && (
         <div data-testid="edict-p2-rebase-confirm"
           className="mt-2 border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-gold)]">
-          <p>将保留你的输入，并绑定到服务端 r{view.revision}/v{serverDraftVersion}；保存时会以该版本提交。请核对双方差异后再确认。</p>
-          <div className="mt-1 flex flex-wrap gap-2">
-            <button type="button" data-testid="edict-p2-rebase-cancel" onClick={() => setRebaseConfirm(false)}>
+          <p>
+            将保留你的输入，并绑定到服务端 r{rebaseConfirm.revision}/v{rebaseConfirm.draftVersion}
+            （冻结指纹 {rebaseConfirm.serverBodyFp}/{rebaseConfirm.localBodyFp}）；保存时会以该版本提交。
+          </p>
+          <div className="mt-2 grid gap-2 md:grid-cols-2">
+            <div>
+              <p className="text-[var(--color-ink-soft)]">服务端最新正文</p>
+              <pre data-testid="edict-p2-compare-server"
+                className="max-h-32 overflow-auto whitespace-pre-wrap border border-[var(--color-ink-soft)]/30 p-1 text-[var(--color-ink)]">
+                {rebaseConfirm.serverBody}
+              </pre>
+              <button type="button" data-testid="edict-p2-copy-server"
+                onClick={() => void copyText(rebaseConfirm.serverBody, "服务端正文")}
+                className="border border-[var(--color-ink-soft)]/40 px-2 py-0.5 text-[var(--color-ink-soft)]">
+                复制服务端正文
+              </button>
+            </div>
+            <div>
+              <p className="text-[var(--color-ink-soft)]">我的未保存输入</p>
+              <pre data-testid="edict-p2-compare-local"
+                className="max-h-32 overflow-auto whitespace-pre-wrap border border-[var(--color-ink-soft)]/30 p-1 text-[var(--color-ink)]">
+                {rebaseConfirm.localBody}
+              </pre>
+              <button type="button" data-testid="edict-p2-copy-local"
+                onClick={() => void copyText(rebaseConfirm.localBody, "我的输入")}
+                className="border border-[var(--color-ink-soft)]/40 px-2 py-0.5 text-[var(--color-ink-soft)]">
+                复制我的输入
+              </button>
+            </div>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button type="button" data-testid="edict-p2-rebase-cancel" onClick={() => setRebaseConfirm(null)}>
               取消
             </button>
             <button type="button" data-testid="edict-p2-rebase-apply" onClick={rebaseOntoLatest}

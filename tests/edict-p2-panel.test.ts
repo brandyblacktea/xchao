@@ -190,6 +190,123 @@ describe("未保存输入与冲突", () => {
   });
 });
 
+describe("R4 绑定确认期间服务端变化", () => {
+  it("打开绑定确认后服务端 r5 变化：确认立即取消，保留输入，重新展示最新正文后再确认；保存用新快照", async () => {
+    const onSaveDraft = vi.fn(async () => ({ ok: true, revision: 5, draftVersion: 3 }) as EdictP2ActionResult);
+    const panel = renderPanel(baseDraftView(), { onSaveDraft });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "我的本地输入" } });
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "服务端 r4/v2", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), { onSaveDraft });
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    expect(panel.getByTestId("edict-p2-compare-server").textContent).toContain("服务端 r4/v2");
+    expect(panel.getByTestId("edict-p2-compare-local").textContent).toContain("我的本地输入");
+
+    // 确认框还开着时服务端再次变化
+    panel.rerenderPanel(baseDraftView({
+      revision: 5,
+      draft: { currentVersion: 3, body: "服务端 r5/v3", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), { onSaveDraft });
+    await waitFor(() => expect(panel.queryByTestId("edict-p2-rebase-confirm")).toBeNull());
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("我的本地输入");
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+
+    // 重新打开：比较框必须显示 r5 的最新正文，而不是冻结时的 r4
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    expect(panel.getByTestId("edict-p2-compare-server").textContent).toContain("服务端 r5/v3");
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-apply"));
+    await waitFor(() => expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(onSaveDraft).toHaveBeenCalledWith({
+      workflowId: "wf-1", expectedRevision: 5, body: "我的本地输入", baseDraftVersion: 3,
+    }));
+  });
+
+  it("同 revision 但服务端正文被异常改动：旧确认指纹不匹配，取消并拒绝保存", () => {
+    const panel = renderPanel(baseDraftView(), { onSaveDraft: vi.fn() });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "我的输入" } });
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "服务端 A", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), { onSaveDraft: vi.fn() });
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "服务端 B（同版本异常改文）", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), { onSaveDraft: vi.fn() });
+    expect(panel.queryByTestId("edict-p2-rebase-confirm")).toBeNull();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("我的输入");
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("确认框打开后取消不丢输入；切换 scope 自动取消", () => {
+    const panel = renderPanel(baseDraftView(), {}, "save-a:user-a");
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "取消也要保留" } });
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "服务端新稿", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), {}, "save-a:user-a");
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-cancel"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("取消也要保留");
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "服务端新稿", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), {}, "save-b:user-a");
+    expect(panel.queryByTestId("edict-p2-rebase-confirm")).toBeNull();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("服务端新稿");
+  });
+});
+
+describe("R5 scope 隔离", () => {
+  it("同 workflowId 不同 scope：旧 scope 未保存稿/错误不在新 scope 展示，切回恢复", () => {
+    const view = baseDraftView();
+    const viewChanged = baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "服务端新稿", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    });
+    const panel = renderPanel(view, {}, "save-a:user-a");
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "A scope 未保存" } });
+    panel.rerenderPanel(viewChanged, {}, "save-b:user-a");
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("服务端新稿");
+    expect(panel.queryByTestId("edict-p2-server-changed")).toBeNull();
+
+    panel.rerenderPanel(viewChanged, {}, "save-a:user-a");
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("A scope 未保存");
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+  });
+
+  it("在途保存回包在 scope 变化后不写入新 scope", async () => {
+    let resolveSave!: (value: EdictP2ActionResult) => void;
+    const onSaveDraft = vi.fn(() => new Promise<EdictP2ActionResult>((resolve) => { resolveSave = resolve; }));
+    const view = baseDraftView();
+    const panel = renderPanel(view, { onSaveDraft }, "save-a:user-a");
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "A scope 输入" } });
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(onSaveDraft).toHaveBeenCalled());
+
+    panel.rerenderPanel(baseDraftView(), { onSaveDraft }, "save-b:user-b");
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("初稿正文");
+    resolveSave({ ok: true, revision: 9, draftVersion: 9 });
+    await waitFor(() => expect(panel.queryByTestId("edict-p2-notice")).toBeNull());
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("初稿正文");
+  });
+
+  it("fast 本地确认也按 scope 隔离", async () => {
+    const onConfirmFast = vi.fn(async () => ({ ok: true }) as EdictP2ActionResult);
+    const panel = renderPanel(fastView(), { onConfirmFast }, "save-a:user-a");
+    fireEvent.click(panel.getByTestId("edict-p2-fast-confirm"));
+    await waitFor(() => expect(panel.getByTestId("edict-p2-fast-confirmed")).toBeTruthy());
+    panel.rerenderPanel(fastView(), { onConfirmFast }, "save-b:user-a");
+    expect(panel.queryByTestId("edict-p2-fast-confirmed")).toBeNull();
+    expect(panel.getByTestId("edict-p2-fast-confirm")).toBeTruthy();
+    panel.rerenderPanel(fastView(), { onConfirmFast }, "save-a:user-a");
+    expect(panel.getByTestId("edict-p2-fast-confirmed")).toBeTruthy();
+  });
+});
+
 describe("并发保存", () => {
   it("保存在途时第二次点击不重复发请求；回包只收尾一次", async () => {
     let resolveSave!: (value: EdictP2ActionResult) => void;
@@ -283,6 +400,9 @@ describe("R3 跨工作流确认", () => {
     expect(panel.getByTestId("edict-p2-load-confirm")).toBeTruthy();
     panel.rerenderPanel(view, {}, "save-b:user-a");
     expect(panel.queryByTestId("edict-p2-load-confirm")).toBeNull();
+    // R5：新 scope 不展示旧 scope 的未保存稿，而是服务端正文
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("server");
+    panel.rerenderPanel(view, {}, "save-a:user-a");
     expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("未保存");
   });
 });
