@@ -696,6 +696,82 @@ describe("R13 旧基线相等不等于无冲突", () => {
   });
 });
 
+describe("R14 冲突中载入历史稿须确认", () => {
+  it("r3→r4 冲突后改回 r3 旧稿：载入不同历史稿须确认，取消保留，确认后载入", () => {
+    const view = baseDraftView({
+      revision: 3,
+      draft: {
+        currentVersion: 1, body: "r3 起始旧稿", authorKind: "handwritten", updatedAt: "2026-11-01",
+        versions: [
+          { id: "v1", version: 1, body: "r3 起始旧稿", authorKind: "handwritten", createdAt: "2026-11-01" },
+          { id: "v9", version: 9, body: "历史 v9 正文", authorKind: "model", createdAt: "2026-10-20" },
+        ],
+      },
+    });
+    const panel = renderPanel(view);
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "我的中间修改" } });
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: {
+        currentVersion: 2, body: "r4 新稿", authorKind: "handwritten", updatedAt: "2026-11-02",
+        versions: view.draft!.versions,
+      },
+    }));
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "r3 起始旧稿" } });
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-9"));
+    expect(panel.getByTestId("edict-p2-load-confirm")).toBeTruthy();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("r3 起始旧稿");
+    fireEvent.click(panel.getByTestId("edict-p2-load-cancel"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("r3 起始旧稿");
+
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-9"));
+    fireEvent.click(panel.getByTestId("edict-p2-load-apply"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("历史 v9 正文");
+  });
+
+  it("冲突中确认打开后 DTO/本地/目标变化取消；scope 切换取消；干净无冲突仍可便捷载入", () => {
+    const base = {
+      currentVersion: 2, body: "r4 新稿", authorKind: "handwritten" as const, updatedAt: "2026-11-02",
+      versions: [
+        { id: "v1", version: 1, body: "r3 起始旧稿", authorKind: "handwritten" as const, createdAt: "2026-11-01" },
+        { id: "v9", version: 9, body: "历史 v9", authorKind: "model" as const, createdAt: "2026-10-20" },
+      ],
+    };
+    const panel = renderPanel(baseDraftView({
+      revision: 3,
+      draft: { ...base, currentVersion: 1, body: "r3 起始旧稿" },
+    }));
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "编辑" } });
+    panel.rerenderPanel(baseDraftView({ revision: 4, draft: base }));
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "r3 起始旧稿" } });
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-9"));
+    expect(panel.getByTestId("edict-p2-load-confirm")).toBeTruthy();
+
+    panel.rerenderPanel(baseDraftView({
+      revision: 5,
+      draft: { ...base, body: "r5 新稿", currentVersion: 3 },
+    }));
+    expect(panel.queryByTestId("edict-p2-load-confirm")).toBeNull();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("r3 起始旧稿");
+
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-9"));
+    panel.rerenderPanel(baseDraftView({ revision: 5, draft: base }), {}, "save-b:user-b");
+    expect(panel.queryByTestId("edict-p2-load-confirm")).toBeNull();
+
+    // 无编辑、无冲突：直接载入，不出确认框
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: base,
+    }), {}, "save-clean:user-a");
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-9"));
+    expect(panel.queryByTestId("edict-p2-load-confirm")).toBeNull();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("历史 v9");
+  });
+});
+
 describe("R12 历史目标异常变化", () => {
   it("目标历史稿正文被异常修改或移除时取消确认，保留输入", () => {
     const base = {

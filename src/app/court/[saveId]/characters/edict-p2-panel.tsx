@@ -328,7 +328,8 @@ export function EdictP2Panel({
 
   function loadVersion(version: EdictP2DraftVersion): void {
     if (editingLocked) return;
-    if (dirty) {
+    // R14：未保存修改或尚未解决的服务端冲突都必须确认，不能因 dirty=false（改回旧基线）绕过。
+    if (dirty || serverChanged) {
       setPendingVersion({
         scopeKey, workflowId, revision: view.revision, draftVersion: serverDraftVersion,
         serverBody, localBody: body, version,
@@ -758,7 +759,7 @@ export function EdictP2Panel({
           {pendingVersion && pendingVersion.workflowId === workflowId && pendingVersion.scopeKey === scopeKey && (
             <div data-testid="edict-p2-load-confirm"
               className="border-l-2 border-[var(--color-cinnabar)] pl-2 text-xs text-[var(--color-cinnabar)]">
-              <p>载入 v{pendingVersion.version.version} 会覆盖未保存输入。确定？</p>
+              <p>载入 v{pendingVersion.version.version} 会覆盖当前输入（含未保存修改或未解决的版本冲突）。确定？</p>
               <div className="mt-1 flex gap-2">
                 <button type="button" data-testid="edict-p2-load-cancel" onClick={() => setPendingVersion(null)}
                   className="border border-[var(--color-ink-soft)]/40 px-2 py-0.5">保留我的输入</button>
