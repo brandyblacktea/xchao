@@ -307,6 +307,149 @@ describe("R5 scope 隔离", () => {
   });
 });
 
+describe("R6 保存中禁止改稿", () => {
+  it("保存在途时历史稿按钮/确认执行入口禁用；成功回包不覆盖已选历史稿", async () => {
+    let resolveSave!: (value: EdictP2ActionResult) => void;
+    const onSaveDraft = vi.fn(() => new Promise<EdictP2ActionResult>((resolve) => { resolveSave = resolve; }));
+    const view = baseDraftView({
+      draft: {
+        currentVersion: 1, body: "初稿正文", authorKind: "model", updatedAt: "2026-11-01",
+        versions: [
+          { id: "v1", version: 1, body: "历史稿一", authorKind: "model", createdAt: "2026-11-01" },
+        ],
+      },
+    });
+    const panel = renderPanel(view, { onSaveDraft });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "保存中正文" } });
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(onSaveDraft).toHaveBeenCalled());
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).disabled).toBe(true);
+    expect((panel.getByTestId("edict-p2-load-version-1") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-1"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("保存中正文");
+
+    resolveSave({ ok: true, revision: 4, draftVersion: 2 });
+    await waitFor(() => expect(panel.getByTestId("edict-p2-notice").textContent).toContain("已保存"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("保存中正文");
+  });
+
+  it("回调 reject：保留正文/dirty、解除 busy 并显示错误", async () => {
+    const onSaveDraft = vi.fn(async () => ({
+      ok: false, errorCode: "DRAFT_VERSION_CONFLICT", message: "conflict",
+    }) as EdictP2ActionResult);
+    const panel = renderPanel(baseDraftView(), { onSaveDraft });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "失败也不能丢" } });
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(panel.getByTestId("edict-p2-error").textContent).toContain("其他窗口"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("失败也不能丢");
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(false);
+    expect((panel.getByTestId("edict-p2-submit") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("保存回包与 DTO 先后到达：同 revision 异常改文保留已保存正文并转冲突", async () => {
+    let resolveSave!: (value: EdictP2ActionResult) => void;
+    const onSaveDraft = vi.fn(() => new Promise<EdictP2ActionResult>((resolve) => { resolveSave = resolve; }));
+    const panel = renderPanel(baseDraftView(), { onSaveDraft });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "我的新正文" } });
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(onSaveDraft).toHaveBeenCalled());
+
+    // DTO 先到（服务端同 revision 异常改文），保存回包后到
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "DTO 服务端异常正文", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), { onSaveDraft });
+    resolveSave({ ok: true, revision: 4, draftVersion: 2 });
+    await waitFor(() => expect(panel.getByTestId("edict-p2-notice").textContent).toContain("已保存"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("我的新正文");
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+  });
+
+  it("scope 变化后的迟到失败/finally 不污染新 scope", async () => {
+    let rejectOld!: (value: EdictP2ActionResult) => void;
+    const onSaveDraft = vi.fn(() => new Promise<EdictP2ActionResult>((resolve) => { rejectOld = resolve; }));
+    const panel = renderPanel(baseDraftView(), { onSaveDraft }, "save-a:user-a");
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "A 输入" } });
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(onSaveDraft).toHaveBeenCalled());
+    panel.rerenderPanel(baseDraftView(), { onSaveDraft }, "save-b:user-b");
+    rejectOld({ ok: false, errorCode: "DRAFT_VERSION_CONFLICT", message: "stale" });
+    await waitFor(() => expect(panel.queryByTestId("edict-p2-error")).toBeNull());
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("初稿正文");
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe("R7 同 revision 异常变文（碰撞值）", () => {
+  it("server/local 正文碰撞值也直接比较原文，确认失效且不丢输入", () => {
+    const panel = renderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "旧稿", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }));
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "稿件d2ad" } });
+    // 服务端同 revision 先变到碰撞值 A，打开绑定确认
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "稿件6uzx", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }));
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    expect(panel.getByTestId("edict-p2-compare-server").textContent).toContain("稿件6uzx");
+    // 同 revision/稿次，服务端正文再异常变成碰撞值 B
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "稿件d2ad", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }));
+    expect(panel.queryByTestId("edict-p2-rebase-confirm")).toBeNull();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("稿件d2ad");
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("R8 其他确认期间禁止编辑", () => {
+  it("历史稿确认打开后 textarea 禁用；版本变化取消确认且不丢输入", () => {
+    const view = baseDraftView({
+      draft: {
+        currentVersion: 1, body: "服务端 v1", authorKind: "model", updatedAt: "2026-11-01",
+        versions: [{ id: "v1", version: 1, body: "历史稿一", authorKind: "model", createdAt: "2026-11-01" }],
+      },
+    });
+    const panel = renderPanel(view);
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "我的未保存" } });
+    fireEvent.click(panel.getByTestId("edict-p2-load-version-1"));
+    expect(panel.getByTestId("edict-p2-load-confirm")).toBeTruthy();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).disabled).toBe(true);
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "确认打开后的新输入" } });
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("我的未保存");
+
+    panel.rerenderPanel(baseDraftView({
+      revision: 2,
+      draft: { currentVersion: 2, body: "服务端 v2", authorKind: "model", updatedAt: "2026-11-02", versions: [] },
+    }));
+    expect(panel.queryByTestId("edict-p2-load-confirm")).toBeNull();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("我的未保存");
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).disabled).toBe(false);
+  });
+
+  it("重载/重绑确认打开后编辑禁用，取消保留输入", () => {
+    const panel = renderPanel(baseDraftView(), {}, "scope-1");
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "本地输入" } });
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "服务端新稿", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), {}, "scope-1");
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).disabled).toBe(true);
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-cancel"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("本地输入");
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).disabled).toBe(false);
+
+    fireEvent.click(panel.getByTestId("edict-p2-reload-server"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).disabled).toBe(true);
+    fireEvent.click(panel.getByTestId("edict-p2-reload-cancel"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("本地输入");
+  });
+});
+
 describe("并发保存", () => {
   it("保存在途时第二次点击不重复发请求；回包只收尾一次", async () => {
     let resolveSave!: (value: EdictP2ActionResult) => void;
