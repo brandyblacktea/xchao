@@ -401,7 +401,8 @@ describe("R7 同 revision 异常变文（碰撞值）", () => {
     }));
     expect(panel.queryByTestId("edict-p2-rebase-confirm")).toBeNull();
     expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("稿件d2ad");
-    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(true);
+    // 服务端正文此时与本地一致，按 R13 可安全跟新；旧确认仍必须被碰撞比较取消
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(false);
   });
 });
 
@@ -614,6 +615,84 @@ describe("R11 保存与 DTO 竞态", () => {
     await waitFor(() => expect(panel.getByTestId("edict-p2-notice").textContent).toContain("核对冲突"));
     expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("同版本输入");
     expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("R13 旧基线相等不等于无冲突", () => {
+  it("r3→r4 改回 r3 旧稿：冲突不消失、保存/送审不解禁、不发旧版本请求；r5 到达也不覆盖", async () => {
+    const onSaveDraft = vi.fn(async () => ({ ok: true, revision: 5, draftVersion: 3 }) as EdictP2ActionResult);
+    const panel = renderPanel(baseDraftView({
+      revision: 3,
+      draft: { currentVersion: 1, body: "r3 起始旧稿", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), { onSaveDraft });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "我的中间修改" } });
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "r4 新稿", authorKind: "handwritten", updatedAt: "2026-11-02", versions: [] },
+    }), { onSaveDraft });
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+
+    // 改回 r3 起始旧稿（与旧 baseServerBody 相等）
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "r3 起始旧稿" } });
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(true);
+    expect((panel.getByTestId("edict-p2-submit") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    expect(onSaveDraft).not.toHaveBeenCalled();
+
+    // r5 DTO 到达：不得覆盖玩家改回的正文
+    panel.rerenderPanel(baseDraftView({
+      revision: 5,
+      draft: { currentVersion: 3, body: "r5 新稿", authorKind: "handwritten", updatedAt: "2026-11-03", versions: [] },
+    }), { onSaveDraft });
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("r3 起始旧稿");
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+    expect(onSaveDraft).not.toHaveBeenCalled();
+
+    // 只有改回真正当前服务端正文才可跟新/保存，并使用当前 r5/v3 请求
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "r5 新稿" } });
+    expect(panel.queryByTestId("edict-p2-server-changed")).toBeNull();
+    expect((panel.getByTestId("edict-p2-save") as HTMLButtonElement).disabled).toBe(false);
+    expect((panel.getByTestId("edict-p2-submit") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(onSaveDraft).toHaveBeenCalledWith({
+      workflowId: "wf-1", expectedRevision: 5, body: "r5 新稿", baseDraftVersion: 3,
+    }));
+  });
+
+  it("显式重载/重绑/取消：取消保留冲突和输入；重载干净跟新；重绑后保存最新版本", async () => {
+    const onSaveDraft = vi.fn(async () => ({ ok: true, revision: 4, draftVersion: 2 }) as EdictP2ActionResult);
+    const panel = renderPanel(baseDraftView({
+      revision: 3,
+      draft: { currentVersion: 1, body: "r3 旧稿", authorKind: "handwritten", updatedAt: "2026-11-01", versions: [] },
+    }), { onSaveDraft });
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "保留输入" } });
+    panel.rerenderPanel(baseDraftView({
+      revision: 4,
+      draft: { currentVersion: 2, body: "r4 新稿", authorKind: "handwritten", updatedAt: "2026-11-02", versions: [] },
+    }), { onSaveDraft });
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-cancel"));
+    expect(panel.getByTestId("edict-p2-server-changed")).toBeTruthy();
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("保留输入");
+
+    fireEvent.click(panel.getByTestId("edict-p2-reload-server"));
+    fireEvent.click(panel.getByTestId("edict-p2-reload-apply"));
+    expect((panel.getByTestId("edict-p2-body") as HTMLTextAreaElement).value).toBe("r4 新稿");
+    expect(panel.queryByTestId("edict-p2-server-changed")).toBeNull();
+
+    // 再次冲突后显式重绑保存
+    fireEvent.change(panel.getByTestId("edict-p2-body"), { target: { value: "重绑输入" } });
+    panel.rerenderPanel(baseDraftView({
+      revision: 5,
+      draft: { currentVersion: 3, body: "r5 新稿", authorKind: "handwritten", updatedAt: "2026-11-03", versions: [] },
+    }), { onSaveDraft });
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-local"));
+    fireEvent.click(panel.getByTestId("edict-p2-rebase-apply"));
+    fireEvent.click(panel.getByTestId("edict-p2-save"));
+    await waitFor(() => expect(onSaveDraft).toHaveBeenCalledWith({
+      workflowId: "wf-1", expectedRevision: 5, body: "重绑输入", baseDraftVersion: 3,
+    }));
   });
 });
 

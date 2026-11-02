@@ -127,11 +127,19 @@ export function EdictP2Panel({
       || item.code === "DRAFTER_PERMISSION_LOST"
       || item.code === "DRAFTER_CONFIG_MISSING")
   );
-  const serverChanged = Boolean(edit && edit.dirty && (
+  // R13：旧基线相等不代表无冲突；只有正文与最新服务端正文一致、或显式重绑/重载后才安全。
+  const serverMoved = Boolean(edit && (
     edit.baseRevision !== view.revision
     || edit.baseDraftVersion !== serverDraftVersion
     || edit.baseServerBody !== serverBody
   ));
+  const bodyMatchesServer = body === serverBody;
+  const savedConflict = Boolean(edit?.savedRevision !== undefined && (
+    view.revision !== edit.savedRevision
+    || serverDraftVersion !== edit.savedDraftVersion
+    || serverBody !== edit.body
+  ));
+  const serverChanged = Boolean(edit && (savedConflict || (serverMoved && !bodyMatchesServer)));
   const awaitingSeal = isAwaitingSealOrDispatch(view);
   /** 任一确认框打开时禁止改变正文；保存请求在途同样禁止。 */
   const confirmationOpen = Boolean(pendingVersion || reloadConfirm || rebaseConfirm);
@@ -152,29 +160,26 @@ export function EdictP2Panel({
         }
         return current.dirty ? prev : { ...prev, [localStateKey]: { ...current, dirty: true } };
       }
-      if (current.dirty) return prev;
-      // 保存成功回包已给出更新 revision，但父视图 DTO 还没跟上：不能把正文回退到旧服务端稿。
-      if (current.baseRevision > view.revision) return prev;
-      if (current.baseRevision === view.revision
+      const baseMatchesServer = current.baseRevision === view.revision
         && current.baseDraftVersion === serverDraftVersion
-        && current.baseServerBody === serverBody) return prev;
-      // 保存回包与同 revision 的服务端异常改文同时到达：保留已保存正文并转为冲突，不静默覆盖。
-      if (current.baseRevision === view.revision
-        && current.baseDraftVersion === serverDraftVersion
-        && current.baseServerBody === current.body
-        && serverBody !== current.body) {
-        return { ...prev, [localStateKey]: { ...current, dirty: true } };
+        && current.baseServerBody === serverBody;
+      if (baseMatchesServer) return prev;
+      // 只有本地正文与最新服务端正文一致，才可无提示地重新锚定；否则保留玩家输入并显示冲突。
+      if (current.body === serverBody) {
+        return {
+          ...prev,
+          [localStateKey]: {
+            ...current,
+            baseRevision: view.revision,
+            baseDraftVersion: serverDraftVersion,
+            baseServerBody: serverBody,
+            dirty: false,
+            savedRevision: undefined,
+            savedDraftVersion: undefined,
+          },
+        };
       }
-      return {
-        ...prev,
-        [localStateKey]: {
-          body: serverBody,
-          baseRevision: view.revision,
-          baseDraftVersion: serverDraftVersion,
-          baseServerBody: serverBody,
-          dirty: false,
-        },
-      };
+      return prev;
     });
   }, [localStateKey, view.revision, serverDraftVersion, serverBody]);
 
@@ -190,9 +195,10 @@ export function EdictP2Panel({
     if (editingLocked) return;
     setEdits((prev) => {
       const current = prev[localStateKey];
-      const baseServerBody = current?.baseServerBody ?? serverBody;
-      const baseRevision = current?.baseRevision ?? view.revision;
-      const baseDraftVersion = current?.baseDraftVersion ?? serverDraftVersion;
+      const matchesLatest = next === serverBody;
+      const baseServerBody = matchesLatest ? serverBody : (current?.baseServerBody ?? serverBody);
+      const baseRevision = matchesLatest ? view.revision : (current?.baseRevision ?? view.revision);
+      const baseDraftVersion = matchesLatest ? serverDraftVersion : (current?.baseDraftVersion ?? serverDraftVersion);
       return {
         ...prev,
         [localStateKey]: {
@@ -200,7 +206,9 @@ export function EdictP2Panel({
           baseRevision,
           baseDraftVersion,
           baseServerBody,
-          dirty: next !== baseServerBody,
+          dirty: !matchesLatest && next !== baseServerBody,
+          savedRevision: undefined,
+          savedDraftVersion: undefined,
         },
       };
     });
@@ -259,9 +267,10 @@ export function EdictP2Panel({
 
   async function saveDraft(): Promise<void> {
     if (editingLocked || missingAuthority || isBlankDraft(body) || serverChanged) return;
-    // R1：保存必须绑定开始编辑时的 revision/稿次；服务端已变时不允许自动改用最新版本。
-    const baseRevision = edit?.baseRevision ?? view.revision;
-    const baseDraftVersion = edit?.baseDraftVersion ?? serverDraftVersion;
+    // R13：正文与当前服务端完全一致时按当前 revision/稿次保存；否则必须使用编辑起始基线。
+    const alignedToLatest = body === serverBody;
+    const baseRevision = alignedToLatest ? view.revision : (edit?.baseRevision ?? view.revision);
+    const baseDraftVersion = alignedToLatest ? serverDraftVersion : (edit?.baseDraftVersion ?? serverDraftVersion);
     const result = await run("save", () => onSaveDraft?.({
       workflowId,
       expectedRevision: baseRevision,
@@ -295,7 +304,7 @@ export function EdictP2Panel({
   }
 
   async function submitForReview(): Promise<void> {
-    if (editingLocked || !view.permissions.canSubmit || dirty || isBlankDraft(body) || body !== serverBody) return;
+    if (editingLocked || !view.permissions.canSubmit || dirty || serverChanged || isBlankDraft(body) || body !== serverBody) return;
     const result = await run("submit", () => onSubmitForReview?.({
       workflowId,
       expectedRevision: view.revision,
