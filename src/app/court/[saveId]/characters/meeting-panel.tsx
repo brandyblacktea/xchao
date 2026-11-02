@@ -38,6 +38,7 @@ const STATUS_CN: Record<string, string> = {
 };
 
 export function MeetingPanel({
+  userId,
   saveId,
   meetingId,
   onChanged,
@@ -46,6 +47,8 @@ export function MeetingPanel({
   onWorkflowSubmit,
   onWorkflowResubmit,
 }: {
+  /** 当前登录用户；A 集成时必须传入，用于 workflow 说明按用户隔离。 */
+  userId?: string;
   saveId: string;
   meetingId: string;
   onChanged?: () => void;
@@ -65,17 +68,58 @@ export function MeetingPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [namedId, setNamedId] = useState("");
   /** 跨会议/慢返回保护：旧请求不得覆盖当前会议。 */
-  const activeMeeting = useRef(meetingId);
-  const requestSeq = useRef(0);
   const loadAbort = useRef<AbortController | null>(null);
-  useEffect(() => {
-    activeMeeting.current = meetingId;
-  }, [meetingId]);
   /** 「显示心声」与单聊共用同一份偏好；关掉只隐藏心理活动，动作照常显示。 */
   const showInnerVoice = useShowInnerVoice();
 
+  /**
+   * R2：同一 user/save/meeting 的 A→B→A 也不能只靠 meetingId 相等。
+   * scope 每次变化递增 epoch；卸载递增 instance；dataSeq 为所有读/写回包的
+   * 统一序列。任何回包必须同时匹配 scope、epoch、instance 与当前 dataSeq。
+   */
+  const viewScope = `${userId ?? ""}\u0000${saveId}\u0000${meetingId}`;
+  const scopeRef = useRef(viewScope);
+  const scopeEpoch = useRef(0);
+  if (scopeRef.current !== viewScope) {
+    scopeRef.current = viewScope;
+    scopeEpoch.current += 1;
+  }
+  const instanceRef = useRef(0);
+  const dataSeq = useRef(0);
+  const requestGuard = useCallback((captured: {
+    scope: string;
+    epoch: number;
+    instance: number;
+    seq: number;
+  }): boolean => {
+    return scopeRef.current === captured.scope
+      && scopeEpoch.current === captured.epoch
+      && instanceRef.current === captured.instance
+      && dataSeq.current === captured.seq;
+  }, []);
+
+  useEffect(() => {
+    instanceRef.current += 1;
+    return () => {
+      instanceRef.current += 1;
+      dataSeq.current += 1;
+      loadAbort.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    // scope 变化先让所有在途回包失效，再让 load 发新请求。
+    dataSeq.current += 1;
+    loadAbort.current?.abort();
+  }, [viewScope]);
+
   const load = useCallback(async () => {
-    const seq = ++requestSeq.current;
+    const captured = {
+      scope: viewScope,
+      epoch: scopeEpoch.current,
+      instance: instanceRef.current,
+      seq: ++dataSeq.current,
+    };
     loadAbort.current?.abort();
     const controller = new AbortController();
     loadAbort.current = controller;
@@ -84,22 +128,23 @@ export function MeetingPanel({
     try {
       const response = await fetch(`/api/saves/${saveId}/meetings/${meetingId}`, { signal: controller.signal });
       const body = (await response.json()) as { ok: boolean; data?: MeetingData; error?: string };
-      if (seq !== requestSeq.current || activeMeeting.current !== meetingId) return;
+      if (!requestGuard(captured)) return;
       if (!body.ok || !body.data) throw new Error(body.error ?? "读取会议失败");
       setData(body.data);
     } catch (err) {
-      if (seq !== requestSeq.current || activeMeeting.current !== meetingId) return;
+      if (!requestGuard(captured)) return;
       if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (seq === requestSeq.current && activeMeeting.current === meetingId) setLoading(false);
+      if (requestGuard(captured)) setLoading(false);
     }
-  }, [saveId, meetingId]);
+  }, [saveId, meetingId, viewScope, requestGuard]);
 
   useEffect(() => {
     void load();
     return () => {
-      requestSeq.current += 1;
+      // 让当前请求序号失效；卸载/依赖变化后旧回包一律丢弃。
+      dataSeq.current += 1;
       loadAbort.current?.abort();
     };
   }, [load]);
@@ -110,7 +155,12 @@ export function MeetingPanel({
     error: string | null;
     stale: boolean;
   }> {
-    const requestMeeting = meetingId;
+    const captured = {
+      scope: viewScope,
+      epoch: scopeEpoch.current,
+      instance: instanceRef.current,
+      seq: ++dataSeq.current,
+    };
     try {
       const response = await fetch(`/api/saves/${saveId}/meetings/${meetingId}${path}`, {
         method: "POST",
@@ -124,8 +174,8 @@ export function MeetingPanel({
         data?: MeetingData;
         error?: string;
       };
-      // 旧会议/旧实例的晚到回包不得写进当前会议；调用方看到 stale 后直接返回。
-      if (activeMeeting.current !== requestMeeting) {
+      // 旧会议/旧实例/已被更新请求取代的回包不得写进当前会议。
+      if (!requestGuard(captured)) {
         return { data: null, ok: false, error: null, stale: true };
       }
       if (body.data) {
@@ -135,7 +185,7 @@ export function MeetingPanel({
       return { data: body.data ?? null, ok: body.ok, error: body.error ?? null, stale: false };
     } catch (err) {
       // 晚到的网络失败同样不能污染已切换的会议；调用方按 stale 静默返回。
-      if (activeMeeting.current !== requestMeeting) {
+      if (!requestGuard(captured)) {
         return { data: null, ok: false, error: null, stale: true };
       }
       throw err;
@@ -473,8 +523,9 @@ export function MeetingPanel({
                   <p className="text-xs text-[var(--color-ink-soft)]">
                     来源发言：{draft.sourceMessageIds.join("、")} · 版本 {draft.version}
                   </p>
-                  {links?.[draft.id] && (
+                  {links?.[draft.id] && userId && (
                     <MeetingWorkflowLink
+                      userId={userId}
                       saveId={saveId}
                       meetingId={meetingId}
                       resolution={draft}

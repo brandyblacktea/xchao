@@ -71,6 +71,7 @@ function renderLink(link: MeetingWorkflowLinkData | undefined, callbacks: {
 } = {}) {
   return render(
     createElement(MeetingWorkflowLink, {
+      userId: "user-1",
       saveId: "save-1",
       meetingId: "meeting-1",
       resolution,
@@ -80,6 +81,34 @@ function renderLink(link: MeetingWorkflowLinkData | undefined, callbacks: {
       onRefresh: callbacks.onRefresh,
     }),
   );
+}
+
+function rejectedLink(): MeetingWorkflowLinkData {
+  return linkWith("rejected", {
+    workflow: {
+      id: "wf-7",
+      revision: 2,
+      status: "rejected",
+      routeMode: "drafter",
+      sourceType: "meeting_resolution",
+      sourceResolutionVersion: 3,
+      execution: { state: "not_started" },
+    },
+    actions: [{ kind: "resubmit", expectedRevision: 2, enabled: true }],
+  } as MeetingWorkflowLinkData);
+}
+
+function identityView(link: MeetingWorkflowLinkData | undefined, identity: {
+  userId: string;
+  saveId: string;
+  meetingId: string;
+}, callbacks: { onResubmit?: (input: { resolutionId: string; predecessorWorkflowId: string; note: string; expectedRevision: number }) => void | Promise<void> } = {}) {
+  return createElement(MeetingWorkflowLink, {
+    ...identity,
+    resolution,
+    link,
+    onResubmit: callbacks.onResubmit,
+  });
 }
 
 beforeEach(() => {
@@ -226,5 +255,101 @@ describe("重复点击、错误与输入保留", () => {
     first.unmount();
     renderLink(link, { onResubmit });
     expect((screen.getByLabelText(/修订说明/) as HTMLTextAreaElement).value).toBe("补充赈济对象与数额");
+  });
+});
+
+describe("R1 · 修订说明按 user/save/meeting/resolution 隔离", () => {
+  it("A→B 不显示 A 的旧说明；A→B→A 回 A 恢复 A 的说明", async () => {
+    const link = rejectedLink();
+    const a = { userId: "user-1", saveId: "save-1", meetingId: "meeting-A" };
+    const b = { userId: "user-1", saveId: "save-1", meetingId: "meeting-B" };
+    const view = render(identityView(link, a));
+    const areaA = (await waitFor(() => screen.getByLabelText(/修订说明/))) as HTMLTextAreaElement;
+    await waitFor(() => expect(areaA.disabled).toBe(false));
+    fireEvent.change(areaA, { target: { value: "A 的修订说明" } });
+
+    view.rerender(identityView(link, b));
+    const areaB = (await waitFor(() => screen.getByLabelText(/修订说明/))) as HTMLTextAreaElement;
+    await waitFor(() => expect(areaB.disabled).toBe(false));
+    expect(areaB.value).toBe("");
+    fireEvent.change(areaB, { target: { value: "B 的修订说明" } });
+
+    view.rerender(identityView(link, a));
+    const back = (await waitFor(() => screen.getByLabelText(/修订说明/))) as HTMLTextAreaElement;
+    await waitFor(() => expect(back.disabled).toBe(false));
+    expect(back.value).toBe("A 的修订说明");
+  });
+
+  it("跨用户/跨存档不串：user-2 或另一个 save 读取为空", async () => {
+    const link = rejectedLink();
+    const first = { userId: "user-1", saveId: "save-1", meetingId: "meeting-A" };
+    const otherUser = { userId: "user-2", saveId: "save-1", meetingId: "meeting-A" };
+    const otherSave = { userId: "user-1", saveId: "save-2", meetingId: "meeting-A" };
+    const view = render(identityView(link, first));
+    const area = (await waitFor(() => screen.getByLabelText(/修订说明/))) as HTMLTextAreaElement;
+    await waitFor(() => expect(area.disabled).toBe(false));
+    fireEvent.change(area, { target: { value: "只属于 user-1/save-1" } });
+
+    for (const identity of [otherUser, otherSave]) {
+      view.rerender(identityView(link, identity));
+      const next = (await waitFor(() => screen.getByLabelText(/修订说明/))) as HTMLTextAreaElement;
+      await waitFor(() => expect(next.disabled).toBe(false));
+      expect(next.value).toBe("");
+    }
+  });
+
+  it("本地存储不可用时明确告警，不承诺已保存，内存内容仍保留", async () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    try {
+      renderLink(rejectedLink());
+      const area = (await waitFor(() => screen.getByLabelText(/修订说明/))) as HTMLTextAreaElement;
+      await waitFor(() => expect(area.disabled).toBe(false));
+      fireEvent.change(area, { target: { value: "未保存但仍在内存" } });
+      expect((screen.getByLabelText(/修订说明/) as HTMLTextAreaElement).value).toBe("未保存但仍在内存");
+      expect(screen.getByRole("status").textContent).toContain("本地存储");
+      expect(screen.getByRole("status").textContent).toContain("尚未保存");
+    } finally {
+      getItem.mockRestore();
+      setItem.mockRestore();
+    }
+  });
+
+  it("存储写入配额失败：告警且不清空输入", async () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota");
+    });
+    try {
+      renderLink(rejectedLink());
+      const area = (await waitFor(() => screen.getByLabelText(/修订说明/))) as HTMLTextAreaElement;
+      await waitFor(() => expect(area.disabled).toBe(false));
+      fireEvent.change(area, { target: { value: "写不进去也要保留" } });
+      expect((screen.getByLabelText(/修订说明/) as HTMLTextAreaElement).value).toBe("写不进去也要保留");
+      expect(screen.getByRole("status").textContent).toContain("写入失败");
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it("A 的提交慢返回在切到 B 后不得在 B 显示错误/说明", async () => {
+    let reject: (error: Error) => void = () => {};
+    const onResubmit = vi.fn(() => new Promise<void>((_resolve, rej) => { reject = rej; }));
+    const link = rejectedLink();
+    const a = { userId: "user-1", saveId: "save-1", meetingId: "meeting-A" };
+    const b = { userId: "user-1", saveId: "save-1", meetingId: "meeting-B" };
+    const view = render(identityView(link, a, { onResubmit }));
+    await waitFor(() => expect((screen.getByLabelText(/修订说明/) as HTMLTextAreaElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: /修订后重提/ }));
+    view.rerender(identityView(link, b, { onResubmit }));
+    await waitFor(() => expect(screen.getByLabelText(/修订说明/)).toBeTruthy());
+    reject(new Error("A 的旧错误"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.queryByText("A 的旧错误")).toBeNull();
+    expect((screen.getByLabelText(/修订说明/) as HTMLTextAreaElement).value).toBe("");
   });
 });

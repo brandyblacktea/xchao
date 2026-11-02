@@ -121,15 +121,106 @@ describe("MeetingPanel 切换会议", () => {
     render(createElement(MeetingPanel, {
       saveId: "save-1",
       meetingId: "m3",
+      userId: "user-1",
       onWorkflowSubmit: onSubmit,
     }));
     await waitFor(() => expect(screen.getByText("会议 M3")).toBeTruthy());
     expect(screen.getAllByText("赈济浙江").length).toBeGreaterThan(0);
     expect(screen.getAllByText("请拨银十万两赈济浙江").length).toBeGreaterThan(0);
     const button = screen.getByRole("button", { name: /交拟旨（送审，尚未批准）/ });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
     expect(screen.queryByRole("button", { name: /执行/ })).toBeNull();
     fireEvent.click(button);
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit).toHaveBeenCalledWith({ resolutionId: "res-1", expectedRevision: 0 });
+  });
+});
+
+describe("R2 · 旧 POST 在 A→B→A 后不得覆盖", () => {
+  it("A 的 POST 在途，切 B 再回 A 读到新数据后，旧 A POST 成功回包被丢弃", async () => {
+    let roundsResolve: ((value: Response) => void) | null = null;
+    let aLoads = 0;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds")) {
+        return new Promise<Response>((resolve) => { roundsResolve = resolve; });
+      }
+      if (String(url).includes("/meetings/A")) {
+        aLoads += 1;
+        return Promise.resolve(response(meeting("A", aLoads === 1 ? "A 当前" : "A 新数据")));
+      }
+      if (String(url).includes("/meetings/B")) {
+        return Promise.resolve(response(meeting("B", "B 当前")));
+      }
+      return Promise.resolve(response(meeting("A", "A 当前")));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(roundsResolve).not.toBeNull());
+
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "B", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("B 当前")).toBeTruthy());
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 新数据")).toBeTruthy());
+
+    // 旧 A POST 现在才成功；epoch/sequence 保护应丢弃它，不能回退到 A 旧界面。
+    roundsResolve!(response(meeting("A", "A 旧 POST")));
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("A 新数据")).toBeTruthy();
+    expect(screen.queryByText("A 旧 POST")).toBeNull();
+  });
+
+
+  it("自动多轮在途时切会议：旧轮次回包被丢弃", async () => {
+    const withRound = meeting("A", "A 自动轮");
+    withRound.currentRound = { id: "r1", roundNo: 1, status: "running", queue: ["p1", "p2"], cursor: 0, maxCalls: 2, remaining: 2, createdAt: "2026-11-01T00:00:00.000Z", updatedAt: "2026-11-01T00:00:00.000Z" };
+    let nextResolve: ((value: Response) => void) | null = null;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds/1/next")) {
+        return new Promise<Response>((resolve) => { nextResolve = resolve; });
+      }
+      if (String(url).includes("/meetings/A")) return Promise.resolve(response(withRound));
+      if (String(url).includes("/meetings/B")) return Promise.resolve(response(meeting("B", "B 自动轮")));
+      return Promise.resolve(response(meeting("B", "B 自动轮")));
+    }));
+
+    const view = render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 自动轮")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "自动说完本轮" }));
+    await waitFor(() => expect(nextResolve).not.toBeNull());
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "B", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("B 自动轮")).toBeTruthy());
+    nextResolve!(response(withRound));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("B 自动轮")).toBeTruthy();
+    expect(screen.queryByText("A 自动轮")).toBeNull();
+  });
+
+  it("旧 POST 失败回包在切会议后不显示错误", async () => {
+    let roundsReject: ((error: Error) => void) | null = null;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds")) {
+        return new Promise<Response>((_resolve, reject) => { roundsReject = reject; });
+      }
+      if (String(url).includes("/meetings/A")) return Promise.resolve(response(meeting("A", "A 当前")));
+      if (String(url).includes("/meetings/B")) return Promise.resolve(response(meeting("B", "B 当前")));
+      return Promise.resolve(response(meeting("B", "B 当前")));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 当前")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "开启一轮依次发言" }));
+    await waitFor(() => expect(roundsReject).not.toBeNull());
+    view.rerender(createElement(MeetingPanel, { saveId: "save-1", meetingId: "B", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("B 当前")).toBeTruthy());
+
+    roundsReject!(new Error("旧 A 网络失败"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText(/旧 A 网络失败/)).toBeNull();
+    expect(screen.getByText("B 当前")).toBeTruthy();
   });
 });

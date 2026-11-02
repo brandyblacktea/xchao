@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   MeetingWorkflowActionData,
@@ -42,6 +42,8 @@ const ROUTE_LABEL: Record<string, string> = {
 };
 
 export interface MeetingWorkflowLinkProps {
+  /** 当前登录用户；用于本地修订说明按 user/save/meeting/resolution 隔离。 */
+  userId: string;
   saveId: string;
   meetingId: string;
   resolution: ResolutionDraftData;
@@ -76,6 +78,7 @@ function statusLine(workflow: MeetingWorkflowLinkData["workflow"]): string {
 }
 
 export function MeetingWorkflowLink({
+  userId,
   saveId,
   meetingId,
   resolution,
@@ -85,22 +88,37 @@ export function MeetingWorkflowLink({
   onResubmit,
   onRefresh,
 }: MeetingWorkflowLinkProps) {
-  const storageKey = `xchao-meeting-workflow-note:${saveId}:${meetingId}:${resolution.id}`;
-  const [note, setNote] = useState("");
-  const [hydrated, setHydrated] = useState(false);
+  const identity = `${userId}\u0000${saveId}\u0000${meetingId}\u0000${resolution.id}`;
+  const storageKey = `xchao-meeting-workflow-note:${userId}:${saveId}:${meetingId}:${resolution.id}`;
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
+  /**
+   * note 以“它属于哪个 identity”一起存。切换会议/存档/用户/决议时，
+   * 在读取新 key 完成前 hydrated=false：不显示旧稿、不写入新 key。
+   */
+  const [noteState, setNoteState] = useState<{ key: string; note: string }>({ key: "", note: "" });
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const hydrated = noteState.key === identity;
+  const note = hydrated ? noteState.note : "";
 
   useEffect(() => {
+    let cancelled = false;
+    setStorageWarning(null);
+    let value = "";
     try {
-      const raw = sessionStorage.getItem(storageKey);
-      if (raw) setNote(raw);
+      value = sessionStorage.getItem(storageKey) ?? "";
     } catch {
-      // 无 storage 时保留内存内容；不影响提交。
-    } finally {
-      setHydrated(true);
+      if (!cancelled) {
+        setStorageWarning("本地存储不可用：修订说明仍保留在本页内存；切换会议/关闭页面后会丢失，请先复制。");
+      }
     }
-  }, [storageKey]);
+    if (!cancelled) setNoteState({ key: identity, note: value });
+    return () => {
+      cancelled = true;
+    };
+  }, [identity, storageKey]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -108,9 +126,16 @@ export function MeetingWorkflowLink({
       if (note) sessionStorage.setItem(storageKey, note);
       else sessionStorage.removeItem(storageKey);
     } catch {
-      // 无 storage 时只在内存保留。
+      // 写入失败不回滚内存内容；明确提示用户尚未保存。
+      setStorageWarning("本地存储写入失败（可能已满或被禁用）：修订说明尚未保存，请先复制。");
     }
   }, [storageKey, note, hydrated]);
+
+  useEffect(() => {
+    // 切换 identity 时清掉旧动作状态；旧异步回包由 run 的 identity 守卫丢弃。
+    setPending(false);
+    setError(null);
+  }, [identity]);
 
   const workflow = link?.workflow ?? null;
   const status = workflow?.status ?? null;
@@ -118,11 +143,12 @@ export function MeetingWorkflowLink({
   const actions = link?.actions ?? [];
   const isVoided = status === "voided";
   const isExecuted = status === "executed";
-  const canAct = !busy && !pending && !conflict && !isVoided && !isExecuted;
+  const canAct = hydrated && !busy && !pending && !conflict && !isVoided && !isExecuted;
   const showNote = status === "rejected" || status === "withdrawn" || actions.some((a) => a.kind === "resubmit");
 
   async function run(action: MeetingWorkflowActionData): Promise<void> {
-    if (!canAct || !action.enabled) return;
+    if (!canAct || !action.enabled || !hydrated) return;
+    const requestIdentity = identity;
     setPending(true);
     setError(null);
     try {
@@ -131,7 +157,7 @@ export function MeetingWorkflowLink({
       } else {
         const predecessorWorkflowId = workflow?.predecessor?.workflowId ?? workflow?.id;
         if (!predecessorWorkflowId) {
-          setError("缺少前驱 workflow，无法重提；请重新读取会议。");
+          if (identityRef.current === requestIdentity) setError("缺少前驱 workflow，无法重提；请重新读取会议。");
           return;
         }
         await onResubmit?.({
@@ -143,9 +169,12 @@ export function MeetingWorkflowLink({
       }
     } catch (err) {
       // 回调失败时保留输入；由父层/DTO 提供错误详情，组件不猜服务端结果。
-      setError(err instanceof Error ? err.message : "提交失败，请重新读取后重试。");
+      if (identityRef.current === requestIdentity) {
+        setError(err instanceof Error ? err.message : "提交失败，请重新读取后重试。");
+      }
     } finally {
-      setPending(false);
+      // 旧 identity 的迟到回包不得改新键的 pending/错误。
+      if (identityRef.current === requestIdentity) setPending(false);
     }
   }
 
@@ -221,15 +250,44 @@ export function MeetingWorkflowLink({
           修订说明（仅本地保留，提交时交给服务端）
           <textarea
             value={note}
-            onChange={(event) => setNote(event.target.value)}
+            onChange={(event) => {
+              if (!hydrated) return;
+              setNoteState({ key: identity, note: event.target.value });
+            }}
             rows={2}
             maxLength={300}
+            disabled={!hydrated}
             placeholder={status === "rejected" ? "说明本次修订了什么；不能原样重交" : "说明重新提交的修订内容"}
-            className="mt-1 w-full resize-y border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1.5 text-base outline-none focus:border-[var(--color-gold)] sm:text-sm"
+            className="mt-1 w-full resize-y border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1.5 text-base outline-none focus:border-[var(--color-gold)] disabled:opacity-60 sm:text-sm"
           />
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--color-ink-soft)]">
+            {!hydrated && <span>正在读取本条修订说明…</span>}
+            {hydrated && note && (
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    sessionStorage.removeItem(storageKey);
+                  } catch {
+                    // 存储不可用时仍允许明确放弃内存内容。
+                  }
+                  setNoteState({ key: identity, note: "" });
+                  setStorageWarning(null);
+                }}
+                className="underline"
+              >
+                明确放弃本条修订说明
+              </button>
+            )}
+          </div>
         </label>
       )}
 
+      {storageWarning && (
+        <p role="status" className="mt-2 border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-ink-soft)]">
+          {storageWarning}
+        </p>
+      )}
       {error && <p role="alert" className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-[var(--color-cinnabar)]">{error}</p>}
 
       {!link ? (
