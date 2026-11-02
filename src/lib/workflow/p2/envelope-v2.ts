@@ -1,29 +1,31 @@
 /**
- * T07-P2 WorkflowEnvelopeV2（方案 §5.2）。
+ * T07-P2 WorkflowEnvelopeV2（R20：固定字段顺序）。
  */
 
-import { payloadFingerprint } from "@/lib/api";
+import { createHash } from "node:crypto";
 
-export type WorkflowEnvelopeV2Input = {
-  protocolVersion: 2;
-  sourceRootId: string;
-  sourceKind: string;
-  sourceVersion: number;
-  sourceFingerprint: string;
-  saveId: string;
-  workflowId: string;
-  contentRevision: number;
-  routeMode: "fast" | "drafter";
-  actionPayloadFp: string;
-  oracleTextFp: string;
-  edictRevision: number;
-  edictFp: string | null;
-  drafterCharacterId: string | null;
-  drafterAppointmentId: string | null;
-  drafterOrgRevision: number | null;
-  singleActionAckFp: string | null;
-};
+import type { WorkflowEnvelopeV2Input } from "@/lib/workflow/p2/envelope-types";
 
+/** 固定顺序 canonical tuple → SHA256（避免 payloadFingerprint 键序敏感）。 */
 export function workflowEnvelopeFingerprint(input: WorkflowEnvelopeV2Input): string {
-  return payloadFingerprint(input);
+  const parts: unknown[] = [
+    input.protocolVersion,
+    input.sourceRootId,
+    input.sourceKind,
+    input.sourceVersion,
+    input.sourceFingerprint,
+    input.saveId,
+    input.workflowId,
+    input.contentRevision,
+    input.routeMode,
+    input.actionPayloadFp,
+    input.oracleTextFp,
+    input.edictRevision,
+    input.edictFp,
+    input.drafterCharacterId,
+    input.drafterAppointmentId,
+    input.drafterOrgRevision,
+    input.singleActionAckFp,
+  ];
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 }

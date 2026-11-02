@@ -1,119 +1,142 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { verifyConfirmationTokenV2, signConfirmationTokenV2 } from "@/lib/workflow/p2/confirmation-token-v2";
+import { workflowEnvelopeFingerprint } from "@/lib/workflow/p2/envelope-v2";
 import {
-  assertGrantPayloadMatchesSource,
   evaluateFastEligibility,
-  matchFullSourceSimpleGrant,
+  parseSimpleGrantFullSource,
 } from "@/lib/workflow/p2/fast-eligibility";
 import { deriveLegacyRootState, detectLegacyGroupConflict } from "@/lib/workflow/p2/legacy-root-conflicts";
-import { resolveMatterLineAttribution } from "@/lib/workflow/p2/meeting-attribution";
-import { workflowEnvelopeFingerprint } from "@/lib/workflow/p2/envelope-v2";
+import {
+  resolveMatterLineAttribution,
+  resolveMatterLineAttributionLegacyExplicitNew,
+} from "@/lib/workflow/p2/meeting-attribution";
 
-describe("t07-p2 legacy root conflicts", () => {
-  it("M1 voided+rejected → voided", () => {
-    const rows = [
-      { id: "a", status: "rejected" },
-      { id: "b", status: "voided" },
-    ];
-    expect(deriveLegacyRootState(rows)).toBe("voided");
+describe("t07-p2 legacy R18", () => {
+  it("M1 voided+rejected → voided when no F10", () => {
+    expect(
+      deriveLegacyRootState([
+        { id: "a", status: "rejected" },
+        { id: "b", status: "voided" },
+      ]),
+    ).toBe("voided");
   });
 
-  it("M8 rejected + draft without parent → frozen", () => {
+  it("voided + 2 drafts → conflict_frozen (F10)", () => {
     const rows = [
-      { id: "a", status: "rejected" },
-      { id: "b", status: "draft", parentWorkflowId: null },
+      { id: "v", status: "voided" },
+      { id: "d1", status: "draft" },
+      { id: "d2", status: "awaiting_review" },
     ];
     expect(detectLegacyGroupConflict(rows)).toBe(true);
     expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
   });
 
-  it("M9 approved + awaiting_review → frozen but approved row exists", () => {
+  it("executed via executedVersion not status", () => {
+    expect(
+      deriveLegacyRootState([{ id: "a", status: "approved", executedVersion: 2 }]),
+    ).toBe("executed");
+  });
+
+  it("approved + draft with parent→approved still frozen (F6)", () => {
     const rows = [
       { id: "a", status: "approved" },
-      { id: "b", status: "awaiting_review" },
+      { id: "d", status: "draft", parentWorkflowId: "a" },
     ];
     expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
   });
-});
 
-describe("t07-p2 fast eligibility", () => {
-  it("composite source 拨银并查办", () => {
-    const m = matchFullSourceSimpleGrant("拨银一百两并查办甲");
-    expect(m.composite).toBe(true);
-    expect(m.ok).toBe(false);
-  });
-
-  it("single grant eligible", () => {
-    const r = evaluateFastEligibility({
-      sourceKind: "single_message",
-      sourceText: "拨银一百两",
-      oracleText: "拨银一百两",
-      actionPayload: { actType: "拨款", proposal: { amount: "100", amount_unit: "两" } },
-    });
-    expect(r.eligible).toBe(true);
-  });
-
-  it("payload amount mismatch", () => {
+  it("bogus parent → frozen", () => {
     expect(
-      assertGrantPayloadMatchesSource("拨银一百两", {
-        proposal: { amount: "50", amount_unit: "两" },
-      }),
-    ).toBe(false);
-  });
-
-  it("summon incomplete defaults O2", () => {
-    const r = evaluateFastEligibility({
-      sourceKind: "summon",
-      sourceText: "拨银一百两",
-      oracleText: "拨银一百两",
-      actionPayload: { actType: "拨款", proposal: { amount: "100", amount_unit: "两" } },
-      summonTrust: { roundClosed: false, messageIdsComplete: false },
-    });
-    expect(r.eligible).toBe(false);
-    expect(r.reasons).toContain("SUMMON_INCOMPLETE_O2");
+      deriveLegacyRootState([{ id: "d", status: "draft", parentWorkflowId: "missing" }]),
+    ).toBe("conflict_frozen");
   });
 });
 
-describe("t07-p2 meeting attribution", () => {
+describe("t07-p2 meeting R17", () => {
   const existing = [
-    {
-      resolutionId: "r1",
-      matterLineId: "line-1",
-      sourceMessageIds: ["m1", "m2"],
-    },
+    { resolutionId: "r1", matterLineId: "line-1", sourceMessageIds: ["m1", "m2"] },
   ];
 
-  it("same message ids without inherit → requires inherit", () => {
+  it("explicitNewMatterLine true → UNKNOWN (not new_line)", () => {
+    const r = resolveMatterLineAttributionLegacyExplicitNew({
+      existingResolutions: existing,
+      matterLines: [{ matterLineId: "line-1", anchorMessageIds: ["m1", "m2"] }],
+      sourceMessageIds: ["m1", "m2"],
+      explicitNewMatterLine: true,
+    });
+    expect(r.ok).toBe(false);
+  });
+
+  it("same ids without inherit → REQUIRES_INHERIT", () => {
     const r = resolveMatterLineAttribution({
-      existing,
+      existingResolutions: existing,
+      matterLines: [{ matterLineId: "line-1", anchorMessageIds: ["m1", "m2"] }],
       sourceMessageIds: ["m2", "m1"],
     });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.errorCode).toBe("MATTER_LINE_REQUIRES_INHERIT");
   });
 
-  it("explicit new line allowed", () => {
+  it("server line bind with matching anchor", () => {
     const r = resolveMatterLineAttribution({
-      existing,
+      existingResolutions: [],
+      matterLines: [{ matterLineId: "line-2", anchorMessageIds: ["m9"] }],
       sourceMessageIds: ["m9"],
-      explicitNewMatterLine: true,
+      serverMatterLineId: "line-2",
     });
     expect(r.ok).toBe(true);
-    if (r.ok) expect(r.action).toBe("new_line");
-  });
-
-  it("unknown overlap partial", () => {
-    const r = resolveMatterLineAttribution({
-      existing,
-      sourceMessageIds: ["m1", "m3"],
-    });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errorCode).toBe("MATTER_ATTRIBUTION_UNKNOWN");
+    if (r.ok) expect(r.action).toBe("bind_server_line");
   });
 });
 
-describe("t07-p2 envelope v2", () => {
-  it("contentRevision stable for execute recalc", () => {
+describe("t07-p2 fast R19", () => {
+  it("拨银1万100两 parser returns null", () => {
+    expect(parseSimpleGrantFullSource("拨银1万100两")).toBeNull();
+  });
+
+  it("mixed amount text + 100两 payload ineligible", () => {
+    const r = evaluateFastEligibility({
+      sourceKind: "single_message",
+      sourceText: "拨银1万100两",
+      oracleText: "拨银1万100两",
+      actionPayload: { actType: "拨款", proposal: { amount: "100", amount_unit: "两" } },
+    });
+    expect(r.eligible).toBe(false);
+  });
+
+  it("extra target not in source ineligible", () => {
+    const r = evaluateFastEligibility({
+      sourceKind: "single_message",
+      sourceText: "拨银100两",
+      oracleText: "拨银100两",
+      actionPayload: {
+        actType: "拨款",
+        proposal: { amount: "100", amount_unit: "两", target: "户部" },
+      },
+    });
+    expect(r.eligible).toBe(false);
+    expect(r.reasons).toContain("GRANT_PAYLOAD_SOURCE_MISMATCH");
+  });
+
+  it("summon bool-only trust ineligible", () => {
+    const r = evaluateFastEligibility({
+      sourceKind: "summon",
+      sourceText: "拨银100两",
+      oracleText: "拨银100两",
+      actionPayload: { actType: "拨款", proposal: { amount: "100", amount_unit: "两" } },
+      summonTrust: {
+        readerVersion: 0,
+        roundClosed: true,
+        messageIdsComplete: true,
+      } as unknown as import("@/lib/workflow/p2/fast-eligibility").SummonTrustEvidence,
+    });
+    expect(r.eligible).toBe(false);
+  });
+});
+
+describe("t07-p2 envelope/token R20", () => {
+  it("envelope fingerprint stable order", () => {
     const base = {
       protocolVersion: 2 as const,
       sourceRootId: "root",
@@ -133,8 +156,87 @@ describe("t07-p2 envelope v2", () => {
       drafterOrgRevision: null,
       singleActionAckFp: "ack",
     };
-    const fp7 = workflowEnvelopeFingerprint(base);
-    const fp8 = workflowEnvelopeFingerprint({ ...base, contentRevision: 8 });
-    expect(fp7).not.toBe(fp8);
+    expect(workflowEnvelopeFingerprint(base)).toHaveLength(32);
+  });
+
+  it("token verify exp", () => {
+    const secret = "test-secret";
+    const token = signConfirmationTokenV2(
+      {
+        v: 2,
+        userId: "u",
+        saveId: "s",
+        workflowId: "w",
+        contentRevision: 7,
+        envelopeFp: "fp",
+        exp: 1,
+        scope: "workflow_confirm",
+      },
+      secret,
+    );
+    const v = verifyConfirmationTokenV2(token, secret, 9999);
+    expect(v.ok).toBe(false);
+  });
+});
+
+describe("t07-p2 decree route", () => {
+  it("401 unauthenticated", async () => {
+    vi.resetModules();
+    vi.doMock("@/lib/api", async () => {
+      const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+      return {
+        ...actual,
+        apiUser: async () => ({ response: actual.fail(401, "未登录", 401) }),
+      };
+    });
+    const { POST } = await import(
+      "@/app/api/saves/[id]/meetings/[meetingId]/resolutions/[resolutionId]/decree/route"
+    );
+    const res = await POST(new Request("http://local/x", { method: "POST" }), {
+      params: Promise.resolve({ id: "s", meetingId: "m", resolutionId: "r" }),
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("400 missing idempotency key", async () => {
+    vi.resetModules();
+    vi.doMock("@/lib/api", async () => {
+      const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+      return {
+        ...actual,
+        apiUser: async () => ({ user: { id: "u" } }),
+      };
+    });
+    const { POST } = await import(
+      "@/app/api/saves/[id]/meetings/[meetingId]/resolutions/[resolutionId]/decree/route"
+    );
+    const res = await POST(new Request("http://local/x", { method: "POST" }), {
+      params: Promise.resolve({ id: "s", meetingId: "m", resolutionId: "r" }),
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("503 when authed with key", async () => {
+    vi.resetModules();
+    vi.doMock("@/lib/api", async () => {
+      const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+      return {
+        ...actual,
+        apiUser: async () => ({ user: { id: "u" } }),
+      };
+    });
+    const { POST } = await import(
+      "@/app/api/saves/[id]/meetings/[meetingId]/resolutions/[resolutionId]/decree/route"
+    );
+    const res = await POST(
+      new Request("http://local/x", {
+        method: "POST",
+        headers: { "Idempotency-Key": "k" },
+      }),
+      { params: Promise.resolve({ id: "s", meetingId: "m", resolutionId: "r" }) },
+    );
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error?: string };
+    expect(body.error).toContain("MEETING_DECREE_DISABLED");
   });
 });

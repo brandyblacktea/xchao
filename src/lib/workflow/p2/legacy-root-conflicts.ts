@@ -1,6 +1,5 @@
 /**
- * T07-P2 legacy 同源组冲突检测（方案 §2.6 F1–F8）。
- * 纯函数：不读库。
+ * T07-P2 legacy 同源组冲突（R18：真实 schema + executed_version）。
  */
 
 export type LegacyWorkflowRow = {
@@ -9,6 +8,7 @@ export type LegacyWorkflowRow = {
   intentType?: string | null;
   parentWorkflowId?: string | null;
   createdAtMs?: number;
+  executedVersion?: number | null;
 };
 
 const NON_TERMINAL = new Set([
@@ -20,67 +20,110 @@ const NON_TERMINAL = new Set([
   "awaiting_execution",
 ]);
 
-const TERMINAL = new Set(["rejected", "withdrawn", "voided", "approved", "executed"]);
+const KNOWN_STATUS = new Set([
+  ...NON_TERMINAL,
+  "approved",
+  "rejected",
+  "withdrawn",
+  "voided",
+]);
 
 function isNonTerminal(status: string): boolean {
   return NON_TERMINAL.has(status);
 }
 
-function hasRevisionLink(child: LegacyWorkflowRow, parentId: string): boolean {
-  return child.parentWorkflowId === parentId;
+function isExecuted(row: LegacyWorkflowRow): boolean {
+  return row.status === "approved" && row.executedVersion != null && row.executedVersion > 0;
 }
 
-/** 是否命中 F1–F8；命中则应 conflict_frozen（voided priority 在 deriveRootState 单独处理）。 */
+function isApprovedNotExecuted(row: LegacyWorkflowRow): boolean {
+  return row.status === "approved" && (row.executedVersion == null || row.executedVersion === 0);
+}
+
+function rowById(rows: LegacyWorkflowRow[], id: string | null | undefined): LegacyWorkflowRow | undefined {
+  if (!id) return undefined;
+  return rows.find((r) => r.id === id);
+}
+
+/** 合法归链：parent 存在、同 intent、前驱 rejected/withdrawn、时间序。 */
+export function isValidRevisionParent(
+  rows: LegacyWorkflowRow[],
+  child: LegacyWorkflowRow,
+  parentId: string,
+): boolean {
+  const parent = rowById(rows, parentId);
+  if (!parent) return false;
+  if (child.intentType != null && parent.intentType != null && child.intentType !== parent.intentType) {
+    return false;
+  }
+  if (parent.status !== "rejected" && parent.status !== "withdrawn") return false;
+  if (
+    child.createdAtMs != null &&
+    parent.createdAtMs != null &&
+    child.createdAtMs < parent.createdAtMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function detectLegacyGroupConflict(rows: LegacyWorkflowRow[]): boolean {
+  for (const r of rows) {
+    if (!KNOWN_STATUS.has(r.status)) return true; // F9
+    if (r.parentWorkflowId && !rowById(rows, r.parentWorkflowId)) return true; // F9
+  }
+
   if (rows.length <= 1) return false;
 
   const nonTerminal = rows.filter((r) => isNonTerminal(r.status));
   if (nonTerminal.length >= 2) return true; // F1
 
-  const approved = rows.filter((r) => r.status === "approved");
+  const hasVoided = rows.some((r) => r.status === "voided");
+  if (hasVoided && nonTerminal.length >= 1) return true; // F10
+
+  const approvedNE = rows.filter(isApprovedNotExecuted);
   const rejected = rows.filter((r) => r.status === "rejected");
   const withdrawn = rows.filter((r) => r.status === "withdrawn");
-  if (approved.length > 0 && rejected.length > 0) {
+  const executed = rows.filter(isExecuted);
+
+  if (approvedNE.length > 0 && rejected.length > 0) {
     const linked = rejected.some((rej) =>
-      approved.some((a) => hasRevisionLink(rej, a.id) || hasRevisionLink({ ...rej, parentWorkflowId: rej.parentWorkflowId }, a.id)),
+      approvedNE.some((a) => isValidRevisionParent(rows, rej, a.id)),
     );
-    if (!linked && !rejected.some((r) => r.parentWorkflowId)) return true; // F2
-    if (rejected.filter((r) => !r.parentWorkflowId).length >= 2) return true; // F3 partial
+    if (!linked) return true; // F2
   }
 
   if (rejected.filter((r) => !r.parentWorkflowId).length >= 2) return true; // F3
-
-  const executed = rows.some((r) => r.status === "executed");
-  if (executed && approved.length > 0 && !rows.some((r) => r.status === "voided")) return true; // F4
-
-  if (approved.length > 0 && nonTerminal.length >= 1) {
-    const draft = nonTerminal[0]!;
-    if (!approved.some((a) => draft.parentWorkflowId === a.id)) return true; // F6
+  if (rejected.length >= 2) {
+    const roots = rejected.filter((r) => !r.parentWorkflowId || !isValidRevisionParent(rows, r, r.parentWorkflowId));
+    if (roots.length >= 2) return true;
   }
+
+  if (executed.length > 0 && approvedNE.length > 0 && !hasVoided) return true; // F4
+
+  if (approvedNE.length > 0 && nonTerminal.length >= 1) return true; // F6 always
 
   if (rejected.length > 0 && nonTerminal.length >= 1) {
     const draft = nonTerminal[0]!;
-    if (!rejected.some((r) => draft.parentWorkflowId === r.id)) return true; // F7
+    if (!rejected.some((r) => isValidRevisionParent(rows, draft, r.id))) return true; // F7
   }
 
   if (withdrawn.length > 0 && nonTerminal.length >= 1) {
     const draft = nonTerminal[0]!;
-    if (!withdrawn.some((w) => draft.parentWorkflowId === w.id)) return true; // F8
+    if (!withdrawn.some((w) => isValidRevisionParent(rows, draft, w.id))) return true; // F8
   }
 
   return false;
 }
 
-/** voided 优先；否则冲突 → frozen；否则 priority。 */
 export function deriveLegacyRootState(rows: LegacyWorkflowRow[]): string {
-  if (rows.some((r) => r.status === "voided")) return "voided";
   if (detectLegacyGroupConflict(rows)) return "conflict_frozen";
-  if (rows.some((r) => r.status === "executed")) return "executed";
-  if (rows.some((r) => r.status === "approved")) return "approved";
+  if (rows.some((r) => r.status === "voided")) return "voided";
+  if (rows.some(isExecuted)) return "executed";
+  if (rows.some(isApprovedNotExecuted)) return "approved";
   if (rows.some((r) => r.status === "rejected")) return "rejected";
   if (rows.some((r) => r.status === "withdrawn")) return "withdrawn";
   const open = rows.filter((r) => isNonTerminal(r.status));
   if (open.length === 1) return "open";
-  if (open.length > 1) return "conflict_frozen";
   return "conflict_frozen";
 }
