@@ -33,6 +33,9 @@ interface LocalEdit {
   baseDraftVersion: number;
   baseServerBody: string;
   dirty: boolean;
+  /** R11：实际保存回包的基线；用于与后续 DTO 完整比较，不自动跟新。 */
+  savedRevision?: number;
+  savedDraftVersion?: number;
 }
 
 export function EdictP2Panel({
@@ -53,7 +56,7 @@ export function EdictP2Panel({
   const [localConfirmations, setLocalConfirmations] = useState<Record<string, { revision: number; actionFp: string }>>({});
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
   const [notices, setNotices] = useState<Record<string, string | undefined>>({});
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busyByKey, setBusyByKey] = useState<Record<string, { attempt: number; operation: string }>>({});
   const [pendingVersion, setPendingVersion] = useState<{
     scopeKey: string;
     workflowId: string;
@@ -113,6 +116,8 @@ export function EdictP2Panel({
   const dirty = edit?.dirty ?? false;
   const error = errors[localStateKey];
   const notice = notices[localStateKey];
+  const busyCurrent = busyByKey[localStateKey] ?? null;
+  const busy = busyCurrent?.operation ?? null;
 
   const missingAuthority = view.routeMode === "drafter" && (
     !view.drafter
@@ -130,13 +135,24 @@ export function EdictP2Panel({
   const awaitingSeal = isAwaitingSealOrDispatch(view);
   /** 任一确认框打开时禁止改变正文；保存请求在途同样禁止。 */
   const confirmationOpen = Boolean(pendingVersion || reloadConfirm || rebaseConfirm);
-  const editingLocked = busy !== null || confirmationOpen;
+  const editingLocked = busyCurrent !== null || confirmationOpen;
 
   // 服务端版本更新：未编辑时跟进新稿；有未保存输入时只提示冲突，绝不覆盖。
   useEffect(() => {
     setEdits((prev) => {
       const current = prev[localStateKey];
-      if (!current || current.dirty) return prev;
+      if (!current) return prev;
+      // R11：保存后以回包为已保存基线；先处理 saved 状态，即使当前 dirty 也要在 DTO 追上时清冲突。
+      if (current.savedRevision !== undefined) {
+        const savedMatches = view.revision === current.savedRevision
+          && serverDraftVersion === current.savedDraftVersion
+          && serverBody === current.body;
+        if (savedMatches) {
+          return current.dirty ? { ...prev, [localStateKey]: { ...current, dirty: false } } : prev;
+        }
+        return current.dirty ? prev : { ...prev, [localStateKey]: { ...current, dirty: true } };
+      }
+      if (current.dirty) return prev;
       // 保存成功回包已给出更新 revision，但父视图 DTO 还没跟上：不能把正文回退到旧服务端稿。
       if (current.baseRevision > view.revision) return prev;
       if (current.baseRevision === view.revision
@@ -191,23 +207,28 @@ export function EdictP2Panel({
     setNotice(undefined);
   }
 
+  function isCurrentContext(workflowIdAtStart: string, scopeAtStart: string, attempt: number): boolean {
+    return currentWorkflowRef.current === workflowIdAtStart
+      && currentScopeRef.current === scopeAtStart
+      && attemptSeqRef.current === attempt;
+  }
+
   async function run(
     operation: string,
     action: () => EdictP2ActionResult | Promise<EdictP2ActionResult> | void,
   ): Promise<EdictP2ActionResult | null> {
-    if (busy !== null) return null;
+    // R10：busy 按 scope+workflow 归属；其他 scope 的旧锁不能挡住当前上下文。
+    if (busyByKey[localStateKey]) return null;
     const startedFor = view.workflowId;
     const startedScope = scopeKey;
+    const startedKey = localStateKey;
     const attempt = ++attemptSeqRef.current;
-    setBusy(operation);
+    setBusyByKey((prev) => ({ ...prev, [startedKey]: { attempt, operation } }));
     setError(undefined);
     setNotice(undefined);
     try {
       const result = (await action()) ?? mockOk();
-      // 切会话/旧回包：只丢弃收尾，不覆盖当前工作流或同工作流的新尝试。
-      if (currentWorkflowRef.current !== startedFor
-        || currentScopeRef.current !== startedScope
-        || attemptSeqRef.current !== attempt) return null;
+      if (!isCurrentContext(startedFor, startedScope, attempt)) return null;
       if (!result.ok) {
         const message = result.errorCode
           ? conflictMessage(result.errorCode, result.message)
@@ -215,9 +236,24 @@ export function EdictP2Panel({
         setError(message);
       }
       return result;
+    } catch (error) {
+      // R9：真实 Promise.reject 或同步 throw 也要显示错误、保留正文/dirty，不能逃逸成 unhandled rejection。
+      if (!isCurrentContext(startedFor, startedScope, attempt)) return null;
+      const message = error instanceof Error
+        ? error.message || "操作异常，请重试。"
+        : typeof error === "string" && error.trim()
+          ? error
+          : "操作异常，请重试。";
+      setError(message);
+      return { ok: false, message };
     } finally {
-      // 旧回包可丢弃；busy 是全局 UI 状态，必须清掉，否则切换后的新工作流会一直禁用。
-      setBusy(null);
+      // R10：只释放本次 attempt 自己的锁；旧 finally 不解锁新请求。
+      setBusyByKey((prev) => {
+        if (prev[startedKey]?.attempt !== attempt) return prev;
+        const next = { ...prev };
+        delete next[startedKey];
+        return next;
+      });
     }
   }
 
@@ -235,10 +271,11 @@ export function EdictP2Panel({
     if (result?.ok) {
       const savedRevision = result.revision ?? baseRevision;
       const savedDraftVersion = result.draftVersion ?? baseDraftVersion;
-      // 保存回包与较新的 DTO 同时到达：若同 revision 但服务端正文已不同，保留刚保存的正文并转冲突。
-      const serverAlreadyChanged = savedRevision === latestViewRef.current.revision
-        && savedDraftVersion === latestServerDraftVersionRef.current
-        && latestServerBodyRef.current !== body;
+      const latest = latestViewRef.current;
+      // R11：保存回包为已保存基线；任何版本领先/落后或正文不同都保留已保存正文并转冲突。
+      const serverAlreadyChanged = latest.revision !== savedRevision
+        || (latest.draft?.currentVersion ?? 0) !== savedDraftVersion
+        || latestServerBodyRef.current !== body;
       setEdits((prev) => ({
         ...prev,
         [localStateKey]: {
@@ -247,10 +284,12 @@ export function EdictP2Panel({
           baseDraftVersion: savedDraftVersion,
           baseServerBody: body,
           dirty: serverAlreadyChanged,
+          savedRevision,
+          savedDraftVersion,
         },
       }));
       setNotice(serverAlreadyChanged
-        ? "稿件已保存；但服务端正文在保存期间已变化，请核对冲突。"
+        ? "稿件已保存；但服务端已有不同的版本/正文，请核对冲突后再决定是否跟新。"
         : "稿件已保存。");
     }
   }
@@ -271,6 +310,13 @@ export function EdictP2Panel({
     if (result?.ok) setNotice("已生成模型拟旨稿，请核对后保存/手改。");
   }
 
+  function historyTargetValid(snapshot: { version: EdictP2DraftVersion }): boolean {
+    const current = view.draft?.versions.find((item) => item.id === snapshot.version.id);
+    return Boolean(current
+      && current.version === snapshot.version.version
+      && current.body === snapshot.version.body);
+  }
+
   function loadVersion(version: EdictP2DraftVersion): void {
     if (editingLocked) return;
     if (dirty) {
@@ -284,7 +330,7 @@ export function EdictP2Panel({
   }
 
   function applyVersion(version: EdictP2DraftVersion): void {
-    if (busy !== null) return;
+    if (busyCurrent !== null) return;
     // R2：历史稿是「未保存内容」——基线仍是服务端当前稿，不能伪装成已保存。
     setEdits((prev) => ({
       ...prev,
@@ -309,7 +355,7 @@ export function EdictP2Panel({
   }
 
   function reloadServerDraft(): void {
-    if (busy !== null) return;
+    if (busyCurrent !== null) return;
     const snapshot = reloadConfirm;
     if (!snapshot
       || snapshot.scopeKey !== scopeKey
@@ -361,7 +407,7 @@ export function EdictP2Panel({
   function rebaseOntoLatest(): void {
     // R4：确认时再次核对冻结快照；服务端/本地任一变化则拒绝绑定，保留输入。
     const snapshot = rebaseConfirm;
-    if (busy !== null || !snapshot || !edit) return;
+    if (busyCurrent !== null || !snapshot || !edit) return;
     if (snapshot.scopeKey !== scopeKey
       || snapshot.workflowId !== workflowId
       || snapshot.revision !== view.revision
@@ -394,11 +440,12 @@ export function EdictP2Panel({
       || pendingVersion.revision !== view.revision
       || pendingVersion.draftVersion !== serverDraftVersion
       || pendingVersion.serverBody !== serverBody
-      || pendingVersion.localBody !== body) {
+      || pendingVersion.localBody !== body
+      || !historyTargetValid(pendingVersion)) {
       setPendingVersion(null);
-      setNotice("服务端或本地正文已变化，载入历史稿确认已取消；请重新核对。");
+      setNotice("历史稿目标或服务端正文已变化，载入确认已取消；请重新核对。");
     }
-  }, [pendingVersion, scopeKey, workflowId, view.revision, serverDraftVersion, serverBody, body]);
+  }, [pendingVersion, scopeKey, workflowId, view.revision, serverDraftVersion, serverBody, body, view.draft?.versions]);
 
   useEffect(() => {
     if (!reloadConfirm) return;
@@ -436,7 +483,7 @@ export function EdictP2Panel({
     })();
 
   async function confirmFast(): Promise<void> {
-    if (busy !== null || !canShowFastConfirmation(view)) return;
+    if (busyCurrent !== null || !canShowFastConfirmation(view)) return;
     const result = await run("fast-confirm", () => onConfirmFast?.({
       workflowId,
       expectedRevision: view.revision,
@@ -452,7 +499,7 @@ export function EdictP2Panel({
   }
 
   async function approveFast(): Promise<void> {
-    if (busy !== null || !fastConfirmationCurrent || !view.permissions.canApprove) return;
+    if (busyCurrent !== null || !fastConfirmationCurrent || !view.permissions.canApprove) return;
     const result = await run("approve", () => onApprove?.({
       workflowId,
       expectedRevision: view.revision,
@@ -556,7 +603,7 @@ export function EdictP2Panel({
             <button type="button" data-testid="edict-p2-reload-cancel" onClick={() => setReloadConfirm(null)}>
               保留我的输入
             </button>
-            <button type="button" data-testid="edict-p2-reload-apply" disabled={busy !== null} onClick={reloadServerDraft}
+            <button type="button" data-testid="edict-p2-reload-apply" disabled={busyCurrent !== null} onClick={reloadServerDraft}
               className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5">
               放弃并载入服务端稿
             </button>
@@ -600,7 +647,7 @@ export function EdictP2Panel({
             <button type="button" data-testid="edict-p2-rebase-cancel" onClick={() => setRebaseConfirm(null)}>
               取消
             </button>
-            <button type="button" data-testid="edict-p2-rebase-apply" disabled={busy !== null} onClick={rebaseOntoLatest}
+            <button type="button" data-testid="edict-p2-rebase-apply" disabled={busyCurrent !== null} onClick={rebaseOntoLatest}
               className="border border-[var(--color-gold)]/50 px-2 py-0.5">
               已核对，绑定并继续
             </button>
@@ -630,7 +677,7 @@ export function EdictP2Panel({
                     </p>
                   ) : (
                     <button type="button" data-testid="edict-p2-fast-confirm"
-                      disabled={busy !== null}
+                      disabled={busyCurrent !== null}
                       onClick={() => void confirmFast()}
                       className="border border-[var(--color-gold)]/60 bg-[var(--color-gold)]/10 px-3 py-1 disabled:opacity-40">
                       {busy === "fast-confirm" ? "确认中…" : "仅办这一项"}
@@ -643,7 +690,7 @@ export function EdictP2Panel({
                 )}
                 {fastConfirmationCurrent && view.permissions.canApprove && (
                   <button type="button" data-testid="edict-p2-fast-approve"
-                    disabled={busy !== null}
+                    disabled={busyCurrent !== null}
                     onClick={() => void approveFast()}
                     className="border border-[var(--color-gold)]/60 px-3 py-1 disabled:opacity-40">
                     送交御览（仅此一项）
@@ -706,7 +753,7 @@ export function EdictP2Panel({
               <div className="mt-1 flex gap-2">
                 <button type="button" data-testid="edict-p2-load-cancel" onClick={() => setPendingVersion(null)}
                   className="border border-[var(--color-ink-soft)]/40 px-2 py-0.5">保留我的输入</button>
-                <button type="button" data-testid="edict-p2-load-apply" disabled={busy !== null} onClick={() => {
+                <button type="button" data-testid="edict-p2-load-apply" disabled={busyCurrent !== null} onClick={() => {
                   const snapshot = pendingVersion;
                   if (snapshot
                     && snapshot.workflowId === workflowId
@@ -714,11 +761,12 @@ export function EdictP2Panel({
                     && snapshot.revision === view.revision
                     && snapshot.draftVersion === serverDraftVersion
                     && snapshot.serverBody === serverBody
-                    && snapshot.localBody === body) {
+                    && snapshot.localBody === body
+                    && historyTargetValid(snapshot)) {
                     applyVersion(snapshot.version);
                   } else {
                     setPendingVersion(null);
-                    setNotice("服务端或本地正文已变化，载入历史稿确认已取消；请重新核对。");
+                    setNotice("历史稿目标或服务端正文已变化，载入确认已取消；请重新核对。");
                   }
                 }}
                   className="border border-[var(--color-cinnabar)]/50 px-2 py-0.5">载入此稿</button>
