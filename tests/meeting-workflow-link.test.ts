@@ -353,3 +353,96 @@ describe("R1 · 修订说明按 user/save/meeting/resolution 隔离", () => {
     expect((screen.getByLabelText(/修订说明/) as HTMLTextAreaElement).value).toBe("");
   });
 });
+
+describe("R3 · workflow 动作回包绑定 scope 代次与操作序号", () => {
+  it("A→B→A 旧失败不得显示在新一轮 A，旧 finally 不得解除新 pending", async () => {
+    let rejectFirst: (error: Error) => void = () => {};
+    let resolveSecond: () => void = () => {};
+    let call = 0;
+    const onResubmit = vi.fn(() => {
+      call += 1;
+      if (call === 1) {
+        return new Promise<void>((_resolve, reject) => { rejectFirst = reject; });
+      }
+      return new Promise<void>((resolve) => { resolveSecond = resolve; });
+    });
+    const link = rejectedLink();
+    const a = { userId: "user-1", saveId: "save-1", meetingId: "meeting-A" };
+    const b = { userId: "user-1", saveId: "save-1", meetingId: "meeting-B" };
+    const view = render(identityView(link, a, { onResubmit }));
+    await waitFor(() => expect((screen.getByLabelText(/修订说明/) as HTMLTextAreaElement).disabled).toBe(false));
+    const button = screen.getByRole("button", { name: /修订后重提/ }) as HTMLButtonElement;
+    fireEvent.click(button);
+    expect(onResubmit).toHaveBeenCalledTimes(1);
+    expect(button.disabled).toBe(true);
+
+    view.rerender(identityView(link, b, { onResubmit }));
+    await waitFor(() => expect(screen.getByLabelText(/修订说明/)).toBeTruthy());
+    view.rerender(identityView(link, a, { onResubmit }));
+    await waitFor(() => expect((screen.getByLabelText(/修订说明/) as HTMLTextAreaElement).disabled).toBe(false));
+    const button2 = screen.getByRole("button", { name: /修订后重提/ }) as HTMLButtonElement;
+    fireEvent.click(button2);
+    expect(onResubmit).toHaveBeenCalledTimes(2);
+    expect(button2.disabled).toBe(true);
+
+    rejectFirst(new Error("旧 A 失败"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.queryByText("旧 A 失败")).toBeNull();
+    expect(button2.disabled).toBe(true);
+
+    resolveSecond();
+    await waitFor(() => expect(button2.disabled).toBe(false));
+  });
+
+  it("卸载后旧回包不得更新 DOM（pending/错误）", async () => {
+    let reject: (error: Error) => void = () => {};
+    const onSubmit = vi.fn(() => new Promise<void>((_resolve, rej) => { reject = rej; }));
+    const view = renderLink(linkWith(null), { onSubmit });
+    fireEvent.click(screen.getByRole("button", { name: /交拟旨/ }));
+    view.unmount();
+    reject(new Error("卸载后错误"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.queryByText("卸载后错误")).toBeNull();
+  });
+
+  it("旧成功回包被丢弃时提示安全刷新，不显示失败", async () => {
+    let resolveFirst: () => void = () => {};
+    let call = 0;
+    const onSubmit = vi.fn(() => {
+      call += 1;
+      if (call === 1) {
+        return new Promise<void>((resolve) => { resolveFirst = resolve; });
+      }
+      return Promise.resolve();
+    });
+    const link = linkWith(null);
+    const a = { userId: "user-1", saveId: "save-1", meetingId: "meeting-A" };
+    const b = { userId: "user-1", saveId: "save-1", meetingId: "meeting-B" };
+    const view = render(
+      createElement(MeetingWorkflowLink, { ...a, resolution, link, onSubmit }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /交拟旨/ }));
+    view.rerender(createElement(MeetingWorkflowLink, { ...b, resolution, link, onSubmit }));
+    view.rerender(createElement(MeetingWorkflowLink, { ...a, resolution, link, onSubmit }));
+    await waitFor(() => expect((screen.getByRole("button", { name: /交拟旨/ }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: /交拟旨/ }));
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    resolveFirst();
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("重新读取"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("网络失败只作用于当前操作序号", async () => {
+    const onSubmit = vi.fn(async () => {
+      throw new Error("网络异常");
+    });
+    renderLink(linkWith(null), { onSubmit });
+    fireEvent.click(screen.getByRole("button", { name: /交拟旨/ }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("网络异常"));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    const button = screen.getByRole("button", { name: /交拟旨/ }) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+  });
+});

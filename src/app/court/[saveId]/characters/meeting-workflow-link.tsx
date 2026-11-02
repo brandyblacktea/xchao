@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
   MeetingWorkflowActionData,
@@ -92,6 +92,33 @@ export function MeetingWorkflowLink({
   const storageKey = `xchao-meeting-workflow-note:${userId}:${saveId}:${meetingId}:${resolution.id}`;
   const identityRef = useRef(identity);
   identityRef.current = identity;
+  /** R3：identity 相同时 A→B→A 仍须靠切换代次区分；配合操作序号与实例代次丢弃旧回包。 */
+  const scopeEpochRef = useRef(0);
+  const scopeKeyRef = useRef(identity);
+  if (scopeKeyRef.current !== identity) {
+    scopeKeyRef.current = identity;
+    scopeEpochRef.current += 1;
+  }
+  const instanceRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  useEffect(() => {
+    instanceRef.current += 1;
+    return () => {
+      instanceRef.current += 1;
+      actionSeqRef.current += 1;
+    };
+  }, []);
+  const actionGuard = useCallback((captured: {
+    identity: string;
+    epoch: number;
+    instance: number;
+    seq: number;
+  }): boolean => {
+    return identityRef.current === captured.identity
+      && scopeEpochRef.current === captured.epoch
+      && instanceRef.current === captured.instance
+      && actionSeqRef.current === captured.seq;
+  }, []);
   /**
    * note 以“它属于哪个 identity”一起存。切换会议/存档/用户/决议时，
    * 在读取新 key 完成前 hydrated=false：不显示旧稿、不写入新 key。
@@ -100,6 +127,7 @@ export function MeetingWorkflowLink({
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [staleSuccessNotice, setStaleSuccessNotice] = useState<string | null>(null);
   const hydrated = noteState.key === identity;
   const note = hydrated ? noteState.note : "";
 
@@ -132,9 +160,11 @@ export function MeetingWorkflowLink({
   }, [storageKey, note, hydrated]);
 
   useEffect(() => {
-    // 切换 identity 时清掉旧动作状态；旧异步回包由 run 的 identity 守卫丢弃。
+    // 切换 identity 时清掉旧动作状态；旧异步回包由 actionGuard 丢弃。
+    actionSeqRef.current += 1;
     setPending(false);
     setError(null);
+    setStaleSuccessNotice(null);
   }, [identity]);
 
   const workflow = link?.workflow ?? null;
@@ -148,16 +178,24 @@ export function MeetingWorkflowLink({
 
   async function run(action: MeetingWorkflowActionData): Promise<void> {
     if (!canAct || !action.enabled || !hydrated) return;
-    const requestIdentity = identity;
+    const captured = {
+      identity,
+      epoch: scopeEpochRef.current,
+      instance: instanceRef.current,
+      seq: ++actionSeqRef.current,
+    };
     setPending(true);
     setError(null);
+    setStaleSuccessNotice(null);
     try {
       if (action.kind === "submit") {
         await onSubmit?.({ resolutionId: resolution.id, expectedRevision: action.expectedRevision });
       } else {
         const predecessorWorkflowId = workflow?.predecessor?.workflowId ?? workflow?.id;
         if (!predecessorWorkflowId) {
-          if (identityRef.current === requestIdentity) setError("缺少前驱 workflow，无法重提；请重新读取会议。");
+          if (actionGuard(captured)) {
+            setError("缺少前驱 workflow，无法重提；请重新读取会议。");
+          }
           return;
         }
         await onResubmit?.({
@@ -167,14 +205,22 @@ export function MeetingWorkflowLink({
           expectedRevision: action.expectedRevision,
         });
       }
+      /**
+       * 真实接入时父层回调对应 A 的幂等写；若本回包已过期但服务端可能已成功，
+       * 不得当作失败——提示用户重新读取确认（idempotency-key + 服务端 CAS）。
+       */
+      if (!actionGuard(captured)) {
+        if (identityRef.current === captured.identity) {
+          setStaleSuccessNotice("操作可能已在服务端完成，请点「重新读取」确认最新状态。");
+        }
+        return;
+      }
     } catch (err) {
-      // 回调失败时保留输入；由父层/DTO 提供错误详情，组件不猜服务端结果。
-      if (identityRef.current === requestIdentity) {
+      if (actionGuard(captured)) {
         setError(err instanceof Error ? err.message : "提交失败，请重新读取后重试。");
       }
     } finally {
-      // 旧 identity 的迟到回包不得改新键的 pending/错误。
-      if (identityRef.current === requestIdentity) setPending(false);
+      if (actionGuard(captured)) setPending(false);
     }
   }
 
@@ -289,6 +335,11 @@ export function MeetingWorkflowLink({
         </p>
       )}
       {error && <p role="alert" className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-[var(--color-cinnabar)]">{error}</p>}
+      {staleSuccessNotice && (
+        <p role="status" className="mt-2 border-l-2 border-[var(--color-gold)] pl-2 text-xs text-[var(--color-ink-soft)]">
+          {staleSuccessNotice}
+        </p>
+      )}
 
       {!link ? (
         <p className="mt-2 text-xs text-[var(--color-ink-soft)]">拟旨流转接口未接入；本组件只作独立 UI 预览，不产生任何草稿或执行。</p>

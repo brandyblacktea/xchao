@@ -65,6 +65,16 @@ export function MeetingPanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  /** R4：每项操作的 finally 只释放自己 claim 的 busy，避免发言与暂停交错时旧 finally 提前解锁。 */
+  const busyTokenRef = useRef(0);
+  const beginBusy = useCallback((label: string): number => {
+    const token = ++busyTokenRef.current;
+    setBusy(label);
+    return token;
+  }, []);
+  const endBusy = useCallback((token: number): void => {
+    if (busyTokenRef.current === token) setBusy(null);
+  }, []);
   const [notice, setNotice] = useState<string | null>(null);
   const [namedId, setNamedId] = useState("");
   /** 跨会议/慢返回保护：旧请求不得覆盖当前会议。 */
@@ -193,7 +203,7 @@ export function MeetingPanel({
   }
 
   async function startRound(speakerIds?: string[]): Promise<void> {
-    setBusy(speakerIds ? "named" : "start");
+    const token = beginBusy(speakerIds ? "named" : "start");
     setError(null);
     setNotice(null);
     try {
@@ -211,14 +221,14 @@ export function MeetingPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      endBusy(token);
     }
   }
 
   async function namedSpeak(): Promise<void> {
     if (!namedId) return;
     if (canContinue && current) {
-      setBusy("named");
+      const token = beginBusy("named");
       setError(null);
       setNotice(null);
       try {
@@ -232,7 +242,7 @@ export function MeetingPanel({
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setBusy(null);
+        endBusy(token);
       }
       return;
     }
@@ -241,7 +251,7 @@ export function MeetingPanel({
 
   async function nextSpeeches(auto: boolean): Promise<void> {
     if (!data?.currentRound) return;
-    setBusy(auto ? "auto" : "next");
+    const token = beginBusy(auto ? "auto" : "next");
     setError(null);
     try {
       let current: MeetingData | null = data;
@@ -266,12 +276,12 @@ export function MeetingPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      endBusy(token);
     }
   }
 
   async function retrySpeech(messageId: string): Promise<void> {
-    setBusy(`retry:${messageId}`);
+    const token = beginBusy(`retry:${messageId}`);
     setError(null);
     setNotice(null);
     try {
@@ -285,13 +295,13 @@ export function MeetingPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      endBusy(token);
     }
   }
 
   async function setMeetingStatus(status: "paused" | "active" | "ended" | "canceled"): Promise<void> {
     if (!data) return;
-    setBusy(`status:${status}`);
+    const token = beginBusy(`status:${status}`);
     setError(null);
     setNotice(null);
     try {
@@ -302,12 +312,12 @@ export function MeetingPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      endBusy(token);
     }
   }
 
   async function generateSummary(): Promise<void> {
-    setBusy("summary");
+    const token = beginBusy("summary");
     setError(null);
     setNotice(null);
     try {
@@ -321,12 +331,12 @@ export function MeetingPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      endBusy(token);
     }
   }
 
   async function confirmCandidate(candidateId: string, body: string): Promise<void> {
-    setBusy(`resolution:${candidateId}`);
+    const token = beginBusy(`resolution:${candidateId}`);
     setError(null);
     setNotice(null);
     try {
@@ -340,7 +350,7 @@ export function MeetingPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      endBusy(token);
     }
   }
 

@@ -224,3 +224,90 @@ describe("R2 · 旧 POST 在 A→B→A 后不得覆盖", () => {
     expect(screen.getByText("B 当前")).toBeTruthy();
   });
 });
+
+describe("R4 · 发言与暂停 busy 所有权", () => {
+  function activeWithRunningRound(): MeetingData {
+    const data = meeting("A", "A 发言");
+    data.currentRound = {
+      id: "r1",
+      roundNo: 1,
+      status: "running",
+      queue: ["p1"],
+      cursor: 0,
+      maxCalls: 1,
+      remaining: 1,
+      createdAt: "2026-11-01T00:00:00.000Z",
+      updatedAt: "2026-11-01T00:00:00.000Z",
+    };
+    return data;
+  }
+
+  it("发言在途时暂停：旧发言 finally 不得提前解除暂停 busy", async () => {
+    let nextResolve: ((value: Response) => void) | null = null;
+    let statusResolve: ((value: Response) => void) | null = null;
+    const paused = activeWithRunningRound();
+    paused.meeting.status = "paused";
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds/1/next")) {
+        return new Promise<Response>((resolve) => { nextResolve = resolve; });
+      }
+      if (init?.method === "POST" && String(url).includes("/status")) {
+        return new Promise<Response>((resolve) => { statusResolve = resolve; });
+      }
+      if (String(url).includes("/meetings/A")) {
+        return Promise.resolve(response(activeWithRunningRound()));
+      }
+      return Promise.resolve(response(activeWithRunningRound()));
+    }));
+
+    render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 发言")).toBeTruthy());
+    const refresh = screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement;
+    fireEvent.click(screen.getByRole("button", { name: "下一位" }));
+    await waitFor(() => expect(nextResolve).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    await waitFor(() => expect(statusResolve).not.toBeNull());
+
+    nextResolve!(response(activeWithRunningRound()));
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(refresh.disabled).toBe(true);
+
+    statusResolve!(response(paused));
+    await waitFor(() => expect(refresh.disabled).toBe(false));
+  });
+
+  it("暂停在途时旧发言 finally 结束后仍保持全局 busy 直至暂停完成", async () => {
+    let nextResolve: ((value: Response) => void) | null = null;
+    let statusResolve: ((value: Response) => void) | null = null;
+    const paused = activeWithRunningRound();
+    paused.meeting.status = "paused";
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && String(url).includes("/rounds/1/next")) {
+        return new Promise<Response>((resolve) => { nextResolve = resolve; });
+      }
+      if (init?.method === "POST" && String(url).includes("/status")) {
+        return new Promise<Response>((resolve) => { statusResolve = resolve; });
+      }
+      return Promise.resolve(response(activeWithRunningRound()));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(createElement(MeetingPanel, { saveId: "save-1", meetingId: "A", userId: "user-1" }));
+    await waitFor(() => expect(screen.getByText("A 发言")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "下一位" }));
+    await waitFor(() => expect(nextResolve).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    await waitFor(() => expect(statusResolve).not.toBeNull());
+    const refresh = screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement;
+    expect(refresh.disabled).toBe(true);
+
+    nextResolve!(response(activeWithRunningRound()));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(refresh.disabled).toBe(true);
+
+    statusResolve!(response(paused));
+    await waitFor(() => expect(refresh.disabled).toBe(false));
+    expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes("/status")).length).toBe(1);
+  });
+});
