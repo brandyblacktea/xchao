@@ -642,7 +642,7 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
 
     rerender({ meetingId: "meeting-A" });
     expect(result.current.pendingWrite?.kind).toBe("resubmit");
-    expect(result.current.failure).toBeNull();
+    expect(result.current.failure?.message).toContain("未知");
 
     await act(async () => {
       const outcome = await result.current.resubmit({ ...base, note: "说明 B" });
@@ -706,6 +706,106 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     rerender({ meetingId: "meeting-B" });
     expect(result.current.pendingWrite).toBeNull();
     expect(result.current.failure).toBeNull();
+  });
+
+  it("A→B→A 未回包：pending/busy 仍在，改正文 needsReconciliation 且不二次调用", async () => {
+    const keys: string[] = [];
+    const slow = deferred<{ ok: true; link: ReturnType<typeof mapMeetingWorkflowLinkToUi> }>();
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((_input, key) => {
+        keys.push(key);
+        return slow.promise;
+      }),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    const base = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    act(() => {
+      void result.current.resubmit({ ...base, note: "说明 A" });
+    });
+    const keyOnA = keys[0]!;
+
+    rerender({ meetingId: "meeting-B" });
+    rerender({ meetingId: "meeting-A" });
+
+    expect(result.current.pendingWrite?.kind).toBe("resubmit");
+    expect(result.current.busy).toBe(true);
+
+    await act(async () => {
+      const outcome = await result.current.resubmit({ ...base, note: "说明 B" });
+      expect(outcome.needsReconciliation).toBe(true);
+    });
+    expect(transport.resubmit).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      const blocked = await result.current.resubmit({ ...base, note: "说明 A" });
+      expect(blocked.ok).toBe(false);
+    });
+    expect(transport.resubmit).toHaveBeenCalledTimes(1);
+    expect(keys).toEqual([keyOnA]);
+  });
+
+  it("A 在途→B→未知回包（仍在 B 视图）→回 A：scoped pending/failure 对齐", async () => {
+    const slow = deferred<{ ok: false; status: number; error: string; network: boolean }>();
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn(() => slow.promise),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    const input = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      note: "scoped 未知",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    let inFlight!: Promise<unknown>;
+    act(() => {
+      inFlight = result.current.resubmit(input);
+    });
+
+    rerender({ meetingId: "meeting-B" });
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+    expect(result.current.busy).toBe(false);
+
+    await act(async () => {
+      slow.resolve({
+        ok: false as const,
+        status: 503,
+        error: "B 视图外回包",
+        network: true,
+      });
+      await inFlight;
+    });
+
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+    expect(result.current.busy).toBe(false);
+
+    rerender({ meetingId: "meeting-A" });
+    expect(result.current.pendingWrite?.kind).toBe("resubmit");
+    expect(result.current.failure?.message).toContain("B 视图外回包");
+    expect(result.current.busy).toBe(false);
   });
 
   it("迟到成功只清除所属 scope 的 pending，不误清后续操作", async () => {

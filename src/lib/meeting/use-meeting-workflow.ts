@@ -111,6 +111,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
   const pendingWriteRef = useRef<MeetingWorkflowPendingWrite | null>(null);
   const pendingByScope = useRef<Map<string, MeetingWorkflowPendingWrite | null>>(new Map());
   const keysByScope = useRef<Map<string, Map<string, string>>>(new Map());
+  const unknownFailureByScope = useRef<Map<string, WorkflowFailureInfo>>(new Map());
   interface InFlightWrite {
     scopeKey: string;
     scope: Scope;
@@ -161,9 +162,11 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     const resumedInflight = inFlightWriteRef.current?.scopeKey === viewScope;
     inFlight.current = resumedInflight;
     setBusy(resumedInflight);
-    setFailure(null);
     setStaleSuccess(false);
     setPendingWrite(restoredPending);
+    setFailure(
+      restoredPending !== null ? (unknownFailureByScope.current.get(viewScope) ?? null) : null,
+    );
   }
 
   const guard = useCallback((captured: { generation: number; seq: number }): boolean => {
@@ -188,10 +191,25 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
   }, []);
 
   const setPendingForScope = useCallback((scope: Scope, pending: MeetingWorkflowPendingWrite | null): void => {
+    const scopeKey = pendingScopeKey(scope);
     pendingWriteRef.current = pending;
-    pendingByScope.current.set(pendingScopeKey(scope), pending);
+    pendingByScope.current.set(scopeKey, pending);
+    if (pending === null) {
+      unknownFailureByScope.current.delete(scopeKey);
+    }
     setPendingWrite(pending);
   }, [pendingScopeKey]);
+
+  const unknownFailureInfo = useCallback((result: Extract<MeetingWorkflowWriteResult, { ok: false }>): WorkflowFailureInfo => {
+    const info = meetingWorkflowFailureInfo(result);
+    return {
+      ...info,
+      message: info.message
+        ? `${info.message} ${MEETING_WORKFLOW_PENDING_UNKNOWN_HINT}`
+        : MEETING_WORKFLOW_PENDING_UNKNOWN_HINT,
+      reload: true,
+    };
+  }, []);
 
   const applyWriteResultToScopeStorage = useCallback((
     scope: Scope,
@@ -215,27 +233,33 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       if (meetingWorkflowWriteRotatesIdempotencyKey(result)) {
         storeKeys().delete(`${scope.generation}:${keyId}`);
         pendingByScope.current.set(scopeKey, null);
+        unknownFailureByScope.current.delete(scopeKey);
         return;
       }
       if (meetingWorkflowWriteOutcomeUnknown(result)) {
         storeKeys().set(`${scope.generation}:${keyId}`, key);
         pendingByScope.current.set(scopeKey, { identity, kind });
+        unknownFailureByScope.current.set(scopeKey, unknownFailureInfo(result));
       }
       return;
     }
 
     storeKeys().delete(`${scope.generation}:${keyId}`);
     pendingByScope.current.set(scopeKey, null);
-  }, [pendingScopeKey]);
+    unknownFailureByScope.current.delete(scopeKey);
+  }, [pendingScopeKey, unknownFailureInfo]);
 
   const syncViewStateFromScopeStorage = useCallback((): void => {
     const scopeKey = pendingScopeKey(scopeRef.current);
-    if (inFlightWriteRef.current?.scopeKey !== scopeKey) {
-      return;
-    }
     const stored = pendingByScope.current.get(scopeKey) ?? null;
     pendingWriteRef.current = stored;
     setPendingWrite(stored);
+    if (stored !== null) {
+      const storedFailure = unknownFailureByScope.current.get(scopeKey) ?? null;
+      if (storedFailure) {
+        setFailure(storedFailure);
+      }
+    }
   }, [pendingScopeKey]);
 
   const reconcilePendingWrite = useCallback((): void => {
@@ -258,7 +282,6 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
   ): Promise<MeetingWorkflowActionOutcome> => {
     const scope = scopeRef.current;
     if (!scope.userId) return { ok: false };
-    if (inFlight.current) return { ok: false };
 
     const pending = pendingWriteRef.current;
     if (pending && pending.identity !== identity) {
@@ -269,6 +292,10 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       };
       setFailure(info);
       return { ok: false, needsReconciliation: true, info };
+    }
+
+    if (inFlight.current) {
+      return { ok: false };
     }
 
     const keyId = meetingWorkflowWriteKeyId(identity);
@@ -303,14 +330,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
         if (sameViewScope) {
           syncViewStateFromScopeStorage();
           if (!result.ok && meetingWorkflowWriteOutcomeUnknown(result)) {
-            const info = meetingWorkflowFailureInfo(result);
-            const unknownInfo: WorkflowFailureInfo = {
-              ...info,
-              message: info.message
-                ? `${info.message} ${MEETING_WORKFLOW_PENDING_UNKNOWN_HINT}`
-                : MEETING_WORKFLOW_PENDING_UNKNOWN_HINT,
-              reload: true,
-            };
+            const unknownInfo = unknownFailureInfo(result);
             setFailure(unknownInfo);
             return { ok: false, stale: true, info: unknownInfo, outcomeUnknown: true };
           }
@@ -325,13 +345,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
           setPendingForScope(scope, null);
         } else if (meetingWorkflowWriteOutcomeUnknown(result)) {
           setPendingForScope(scope, { identity, kind });
-          const unknownInfo: WorkflowFailureInfo = {
-            ...info,
-            message: info.message
-              ? `${info.message} ${MEETING_WORKFLOW_PENDING_UNKNOWN_HINT}`
-              : MEETING_WORKFLOW_PENDING_UNKNOWN_HINT,
-            reload: true,
-          };
+          const unknownInfo = unknownFailureInfo(result);
           if (seqStale) {
             applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result);
             syncViewStateFromScopeStorage();
@@ -359,26 +373,31 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       return { ok: true, link: result.link };
     } finally {
       const inflight = inFlightWriteRef.current;
-      if (
-        inflight &&
+      const completingOperation =
+        inflight !== null &&
         inflight.seq === captured.seq &&
-        inflight.scope.generation === captured.generation
-      ) {
+        inflight.scope.generation === captured.generation;
+      if (completingOperation) {
         inFlightWriteRef.current = null;
       }
+
       const viewScopeKey = pendingScopeKey(scopeRef.current);
-      if (guard(captured)) {
+      const stillInFlightForView = inFlightWriteRef.current?.scopeKey === viewScopeKey;
+
+      if (stillInFlightForView) {
+        inFlight.current = true;
+        setBusy(true);
+      } else if (guard(captured)) {
         inFlight.current = false;
         setBusy(false);
       } else if (scopeRef.current.generation === captured.generation) {
         inFlight.current = false;
         setBusy(false);
-      } else if (inFlightWriteRef.current?.scopeKey === viewScopeKey) {
-        inFlight.current = true;
-        setBusy(true);
-      } else if (viewScopeKey === capturedScopeKey) {
+      } else {
         inFlight.current = false;
-        setBusy(false);
+        if (viewScopeKey === capturedScopeKey && completingOperation) {
+          setBusy(false);
+        }
       }
     }
   }, [
@@ -389,6 +408,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     rotateKeyForIdentity,
     setPendingForScope,
     syncViewStateFromScopeStorage,
+    unknownFailureInfo,
   ]);
 
   const submit = useCallback(async (input: {
