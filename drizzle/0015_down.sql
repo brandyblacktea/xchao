@@ -9,14 +9,17 @@ DROP INDEX IF EXISTS "gov_workflow_p2_active_unique";
 DROP INDEX IF EXISTS "gov_workflow_parent_unique";
 DROP INDEX IF EXISTS "gov_workflow_source_root_revision_unique";
 
+DROP TRIGGER IF EXISTS governance_workflow_oral_root_delete ON public.governance_workflow;
 DROP TRIGGER IF EXISTS governance_workflow_oral_root_sync ON public.governance_workflow;
 DROP TRIGGER IF EXISTS governance_workflow_source_root_link_guard ON public.governance_workflow;
 DROP TRIGGER IF EXISTS governance_workflow_legacy_oral_advisory_barrier ON public.governance_workflow;
 DROP TRIGGER IF EXISTS governance_workflow_source_root_scope ON public.governance_workflow;
 DROP TRIGGER IF EXISTS workflow_source_root_wf_ref ON public.workflow_source_root;
+DROP FUNCTION IF EXISTS public.governance_workflow_oral_root_delete_trg();
 DROP FUNCTION IF EXISTS public.governance_workflow_oral_root_sync_trg();
 DROP FUNCTION IF EXISTS public.governance_workflow_source_root_link_guard_trg();
 DROP FUNCTION IF EXISTS public.t07_p2_refresh_workflow_source_root(uuid);
+DROP FUNCTION IF EXISTS public.t07_p2_legacy_root_derive(jsonb);
 DROP FUNCTION IF EXISTS public.t07_p2_legacy_oral_advisory_barrier_trg();
 DROP FUNCTION IF EXISTS public.governance_workflow_source_root_scope_trg();
 DROP FUNCTION IF EXISTS public.workflow_source_root_wf_ref_trg();
