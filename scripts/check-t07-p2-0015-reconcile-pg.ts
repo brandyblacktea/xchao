@@ -25,7 +25,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 
-import { runT07P20015OralBackfill } from "@/db/t07-p2-0015-backfill";
+import { runT07P20015OralBackfill, releaseT07P20015OralBackfillTestHold, waitForT07P20015OralBackfillTestHoldReady, getT07P20015OralBackfillTestHoldPid } from "@/db/t07-p2-0015-backfill";
 import { deriveLegacyRootState } from "@/lib/workflow/p2/legacy-root-conflicts";
 import { mapRawOralWorkflowRow } from "@/lib/workflow/p2/oral-row-map";
 import {
@@ -41,6 +41,7 @@ import {
   planApplyFromDb,
   type ApplySpec,
 } from "./reconcile-t07-p2-source-roots";
+import { probe, startHolder, waitUntilBlockedBy } from "./t07-pg-controlled-barrier";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
@@ -309,16 +310,17 @@ async function main(): Promise<void> {
       const sqlHold = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const sqlApply = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const other = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-      const hold = sqlHold.begin(async (tx) => {
+      const observer = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      const holder = await startHolder(sqlHold, async (tx) => {
         await tx`select pg_advisory_xact_lock(150015, hashtext(${rootId}::text))`;
-        await new Promise((r) => setTimeout(r, 150));
       });
-      await new Promise((r) => setTimeout(r, 30));
-      const applyPromise = applyFixesTx(sqlApply, specs, {
-        replan: async () => (await planApplyFromDb(sqlApply)).specs,
-      });
-      await hold;
-      // 撤回到旧入口路径（持同一根锁），随后 apply 才能继续。
+      const applyProbe = probe(
+        applyFixesTx(sqlApply, specs, {
+          replan: async () => (await planApplyFromDb(sqlApply)).specs,
+        }),
+      );
+      await waitUntilBlockedBy(observer, holder.pid, "apply 等根 xact advisory", applyProbe);
+      await holder.finish();
       const withdrew = await (async () => {
         try {
           await other`update public.governance_workflow set status='withdrawn' where id=${wfId(1)}`;
@@ -327,10 +329,11 @@ async function main(): Promise<void> {
           return false;
         }
       })();
-      const res = await applyPromise;
+      const res = await applyProbe.promise;
       await other.end({ timeout: 1 });
       await sqlApply.end({ timeout: 1 });
       await sqlHold.end({ timeout: 1 });
+      await observer.end({ timeout: 1 });
       const root = (await loadRoots(sql)).get(rootId)!;
       // 最终根必须由触发器/重算决定，且与 workflow 真实状态一致（withdrawn、current=null），
       // 并且与「按库内真实组重算」的计划逐字段相等（不留任何漂移）。
@@ -353,20 +356,23 @@ async function main(): Promise<void> {
       const sqlHold = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const sqlApply = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const other = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-      const hold = sqlHold.begin(async (tx) => {
+      const observer = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      const holder = await startHolder(sqlHold, async (tx) => {
         await tx`select pg_advisory_xact_lock(150015, hashtext(${rootId}::text))`;
-        await new Promise((r) => setTimeout(r, 150));
       });
-      await new Promise((r) => setTimeout(r, 30));
-      const applyPromise = applyFixesTx(sqlApply, specs, {
-        replan: async () => (await planApplyFromDb(sqlApply)).specs,
-      });
-      await hold;
+      const applyProbe = probe(
+        applyFixesTx(sqlApply, specs, {
+          replan: async () => (await planApplyFromDb(sqlApply)).specs,
+        }),
+      );
+      await waitUntilBlockedBy(observer, holder.pid, "apply 等根 xact advisory", applyProbe);
+      await holder.finish();
       await other`update public.governance_workflow set status='rejected' where id=${wfId(1)}`;
-      const res = await applyPromise;
+      const res = await applyProbe.promise;
       await other.end({ timeout: 1 });
       await sqlApply.end({ timeout: 1 });
       await sqlHold.end({ timeout: 1 });
+      await observer.end({ timeout: 1 });
       const root = (await loadRoots(sql)).get(rootId)!;
       const coherent = await rootMatchesPlan(sql, rootId);
       check(
@@ -735,35 +741,40 @@ async function main(): Promise<void> {
       });
       const sqlBackfill = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const sqlLegacy = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-      process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS = "350";
+      const observer = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      process.env.T07_P2_0015_BACKFILL_BARRIER = "1";
       const bfPromise = runT07P20015OralBackfill(sqlBackfill);
-      await new Promise((r) => setTimeout(r, 60));
-      const t0 = Date.now();
-      const updPromise = sqlLegacy`update public.governance_workflow set status = 'withdrawn' where id = ${wfLock}`;
+      await waitForT07P20015OralBackfillTestHoldReady();
+      const holdPid = getT07P20015OralBackfillTestHoldPid();
+      const updProbe = probe(
+        sqlLegacy`update public.governance_workflow set status = 'withdrawn' where id = ${wfLock}`,
+      );
       let updErr = "";
-      await Promise.race([
-        updPromise.then(() => undefined).catch((e) => {
-          updErr = `${errCode(e)} ${e instanceof Error ? e.message : String(e)}`;
-        }),
-        new Promise((r) => setTimeout(r, 2500)),
-      ]);
-      const blockedMs = Date.now() - t0;
+      let blocked = false;
+      if (holdPid != null) {
+        await waitUntilBlockedBy(observer, holdPid, "legacy UPDATE 等回填 oral 行锁", updProbe);
+        blocked = true;
+      }
+      releaseT07P20015OralBackfillTestHold();
+      await updProbe.promise.catch((e) => {
+        updErr = `${errCode(e)} ${e instanceof Error ? e.message : String(e)}`;
+      });
       const bfRes = await bfPromise;
-      await updPromise.catch(() => undefined);
-      delete process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS;
+      delete process.env.T07_P2_0015_BACKFILL_BARRIER;
       await sqlBackfill.end({ timeout: 1 });
       await sqlLegacy.end({ timeout: 1 });
+      await observer.end({ timeout: 1 });
       const row = (await sql`
         select status, source_root_id from public.governance_workflow where id = ${wfLock}
       `) as unknown as { status: string; source_root_id: string | null }[];
       check(
         "T12 锁序：oral UPDATE 在回填行锁下阻塞后收敛（无 40P01，最终 withdrawn+已链接）",
         !updErr.includes("40P01") &&
-          blockedMs >= 80 &&
+          blocked &&
           bfRes.ok === true &&
           row[0]?.status === "withdrawn" &&
           row[0]?.source_root_id != null,
-        JSON.stringify({ blockedMs, updErr, bfRes, row: row[0] }),
+        JSON.stringify({ blocked, updErr, bfRes, row: row[0] }),
       );
     }
 
@@ -878,6 +889,63 @@ async function main(): Promise<void> {
         JSON.stringify({ sql: derived[0], tsState }),
       );
     }
+
+    async function checkUnicodeIntentOnly(label: string, intentChar: string): Promise<void> {
+      await reset(sql);
+      await migrate(db, { migrationsFolder: fullDrizzleDir });
+      const payload = JSON.stringify([
+        {
+          id: "r",
+          status: "rejected",
+          intent_type: intentChar,
+          parent_workflow_id: null,
+          created_ms: 1000,
+          executed_version: null,
+          parent_inherit_trust: null,
+        },
+        {
+          id: "d",
+          status: "draft",
+          intent_type: intentChar,
+          parent_workflow_id: "r",
+          created_ms: 2000,
+          executed_version: null,
+          parent_inherit_trust: "explicit_revision",
+        },
+      ]);
+      const derived = (await sql`
+        select root_state, current_id from public.t07_p2_legacy_root_derive(${payload}::jsonb)
+      `) as unknown as { root_state: string; current_id: string | null }[];
+      const tsState = deriveLegacyRootState([
+        {
+          id: "r",
+          status: "rejected",
+          intentType: intentChar,
+          createdAtMs: 1000,
+          parentWorkflowId: null,
+          inheritTrust: null,
+        },
+        {
+          id: "d",
+          status: "draft",
+          intentType: intentChar,
+          parentWorkflowId: "r",
+          createdAtMs: 2000,
+          inheritTrust: "explicit_revision",
+        },
+      ]);
+      check(
+        label,
+        derived[0]?.root_state === "conflict_frozen" &&
+          derived[0]?.current_id === null &&
+          tsState === "conflict_frozen",
+        JSON.stringify({ sql: derived[0], tsState, cp: intentChar.codePointAt(0) }),
+      );
+    }
+
+    await checkUnicodeIntentOnly("T18 U+00A0 intent：SQL/TS 均 conflict_frozen", "\u00A0");
+    await checkUnicodeIntentOnly("T19 U+FEFF intent：SQL/TS 均 conflict_frozen", "\uFEFF");
+    await checkUnicodeIntentOnly("T20 U+202F intent：SQL/TS 均 conflict_frozen", "\u202F");
 
     // ── T16 连接池 max>1：apply 仍须单连接完成（无自等待）────────────────
     {

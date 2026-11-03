@@ -102,4 +102,47 @@ describe("t07-p2 legacy root SQL ↔ TS 差分（PGlite 真 plpgsql）", () => {
       expect(res.rows[0]!.current_id).toBeNull();
     }
   });
+
+  it.each(["\u00A0", "\uFEFF", "\u202F"] as const)(
+    "Unicode 空白 intent %j：SQL derive 与 TS 同为 conflict_frozen",
+    async (intentChar) => {
+      const payload = [
+        {
+          id: "r",
+          status: "rejected",
+          intent_type: intentChar,
+          parent_workflow_id: null,
+          created_ms: 1000,
+          executed_version: null,
+          parent_inherit_trust: null,
+        },
+        {
+          id: "d",
+          status: "draft",
+          intent_type: intentChar,
+          parent_workflow_id: "r",
+          created_ms: 2000,
+          executed_version: null,
+          parent_inherit_trust: "explicit_revision",
+        },
+      ];
+      const res = await db.query<{ root_state: string; current_id: string | null }>(
+        "select root_state, current_id from public.t07_p2_legacy_root_derive($1::jsonb)",
+        [JSON.stringify(payload)],
+      );
+      const tsRows = payload.map((r) =>
+        legacyCaseRowToDomain({
+          id: r.id,
+          status: r.status as "rejected",
+          intentType: r.intent_type,
+          parentWorkflowId: r.parent_workflow_id,
+          createdAtMs: r.created_ms,
+          inheritTrust: r.parent_inherit_trust as "explicit_revision",
+        }),
+      );
+      expect(res.rows[0]!.root_state).toBe("conflict_frozen");
+      expect(res.rows[0]!.current_id).toBeNull();
+      expect(deriveLegacyRootState(tsRows)).toBe("conflict_frozen");
+    },
+  );
 });

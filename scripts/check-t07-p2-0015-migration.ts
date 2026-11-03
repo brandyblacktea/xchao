@@ -11,10 +11,15 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 
-import { runT07P20015OralBackfill } from "@/db/t07-p2-0015-backfill";
+import { runT07P20015OralBackfill, releaseT07P20015OralBackfillTestHold, waitForT07P20015OralBackfillTestHoldReady, getT07P20015OralBackfillTestHoldPid } from "@/db/t07-p2-0015-backfill";
 import { mapRawOralWorkflowRow } from "@/lib/workflow/p2/oral-row-map";
 import { planOralSourceRootBackfill } from "@/lib/workflow/p2/source-root-backfill";
 import type { OralWorkflowRow } from "@/lib/workflow/p2/source-root-backfill";
+import {
+  probe,
+  startHolder,
+  waitUntilBlockedBy,
+} from "./t07-pg-controlled-barrier";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
 function errCode(e: unknown): string {
@@ -264,13 +269,11 @@ async function main(): Promise<void> {
     );
 
     const sqlB = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-    const holdXact = sqlB.begin(async (tx) => {
+    const xactHolder = await startHolder(sqlB, async (tx) => {
       await tx`select pg_advisory_xact_lock(150015)`;
-      await new Promise((r) => setTimeout(r, 800));
     });
-    await new Promise((r) => setTimeout(r, 40));
     const blocked = await runT07P20015OralBackfill(sql);
-    await holdXact.catch(() => undefined);
+    await xactHolder.finish();
     await sqlB.end({ timeout: 1 });
     check(
       "并发：全局 xact 占用时回填 fail-closed",
@@ -579,17 +582,30 @@ async function main(): Promise<void> {
               ${MSG}, 'single_message', '2026-03-01T00:00:00Z'::timestamptz)
     `;
     const sqlRace = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-    process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS = "250";
-    const raceStartedAt = Date.now();
+    const sqlWithdraw = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+    const observer = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+    process.env.T07_P2_0015_BACKFILL_BARRIER = "1";
     const racePromise = runT07P20015OralBackfill(sqlRace);
-    await new Promise((r) => setTimeout(r, 40));
-    const withdrawStartedAt = Date.now();
-    await sql`update public.governance_workflow set status = 'withdrawn' where id = ${WF_RACE}`;
-    const withdrawBlockedMs = Date.now() - withdrawStartedAt;
+    await waitForT07P20015OralBackfillTestHoldReady();
+    const holdPid = getT07P20015OralBackfillTestHoldPid();
+    const withdrawProbe = probe(
+      sqlWithdraw`update public.governance_workflow set status = 'withdrawn' where id = ${WF_RACE}`,
+    );
+    if (holdPid != null) {
+      await waitUntilBlockedBy(
+        observer,
+        holdPid,
+        "旧入口撤回等待回填 oral 行锁",
+        withdrawProbe,
+      );
+    }
+    releaseT07P20015OralBackfillTestHold();
+    await withdrawProbe.promise;
     const raceResult = await racePromise;
-    const backfillTotalMs = Date.now() - raceStartedAt;
-    delete process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS;
+    delete process.env.T07_P2_0015_BACKFILL_BARRIER;
     await sqlRace.end({ timeout: 1 });
+    await sqlWithdraw.end({ timeout: 1 });
+    await observer.end({ timeout: 1 });
 
     // 回填对 pending oral 行持 SELECT … FOR UPDATE，外部撤回必须等回填事务结束才落库。
     // 因此正确结果是「有界阻塞 + 回填提交 + 撤回生效 + 状态自洽」，而非 fail-closed。
@@ -609,7 +625,7 @@ async function main(): Promise<void> {
       revision_count: number;
     }[];
 
-    const withdrewBlocked = withdrawBlockedMs >= 100 && withdrawBlockedMs <= 5000;
+    const withdrewBlocked = holdPid != null;
     const backfillCommitted = raceResult.ok === true && raceResult.skipped === false;
     const raceRootId = raceRoot[0]?.id ?? null;
     const withdrawApplied =
@@ -629,8 +645,7 @@ async function main(): Promise<void> {
       "并发：回填期间撤回串行化（有界阻塞、回填提交、撤回生效、根/workflow 一致）",
       withdrewBlocked && backfillCommitted && withdrawApplied && noLostWrite && rootCoherent,
       JSON.stringify({
-        withdrawBlockedMs,
-        backfillTotalMs,
+        holdPid,
         withdrewBlocked,
         raceResult,
         backfillCommitted,
@@ -657,7 +672,7 @@ async function main(): Promise<void> {
               ${MSG}, 'single_message', '2026-08-01T00:00:00Z'::timestamptz)
     `;
 
-    async function runLockBarrier(backfillFirst: boolean): Promise<{ code: string; bfOk: boolean }> {
+    async function runLockBarrier(backfillFirst: boolean): Promise<{ code: string; bfOk: boolean; blocked: boolean }> {
       await reset(sql);
       await migrate(db, { migrationsFolder: fullDrizzleDir });
       await seedBase(sql);
@@ -670,47 +685,63 @@ async function main(): Promise<void> {
       `;
       const sqlBf = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const sqlLeg = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-      process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS = "400";
+      const observer = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       let code = "";
       let bfOk = false;
+      let blocked = false;
       try {
         if (backfillFirst) {
+          process.env.T07_P2_0015_BACKFILL_BARRIER = "1";
           const bfP = runT07P20015OralBackfill(sqlBf);
-          await new Promise((r) => setTimeout(r, 60));
-          await sqlLeg`update public.governance_workflow set status = 'withdrawn' where id = ${WF_BAR}`
-            .catch((e) => {
+          await waitForT07P20015OralBackfillTestHoldReady();
+          const holdPid = getT07P20015OralBackfillTestHoldPid();
+          const updProbe = probe(
+            sqlLeg`update public.governance_workflow set status = 'withdrawn' where id = ${WF_BAR}`.catch((e) => {
               code = errCode(e);
-            });
-          const bfRes = await bfP;
-          bfOk = bfRes.ok === true;
-        } else {
-          const updP = sqlLeg`update public.governance_workflow set status = 'withdrawn' where id = ${WF_BAR}`;
-          await new Promise((r) => setTimeout(r, 20));
-          const bfP = runT07P20015OralBackfill(sqlBf);
-          await updP.catch((e) => {
+              throw e;
+            }),
+          );
+          if (holdPid != null) {
+            await waitUntilBlockedBy(observer, holdPid, "legacy UPDATE 等回填行锁", updProbe);
+            blocked = true;
+          }
+          releaseT07P20015OralBackfillTestHold();
+          await updProbe.promise.catch((e) => {
             code = errCode(e);
           });
           const bfRes = await bfP;
           bfOk = bfRes.ok === true;
+        } else {
+          const holder = await startHolder(sqlLeg, async (tx) => {
+            await tx`select id from public.governance_workflow where id = ${WF_BAR} for update`;
+            await tx`select pg_advisory_xact_lock(150015)`;
+          });
+          const bfProbe = probe(runT07P20015OralBackfill(sqlBf));
+          await waitUntilBlockedBy(observer, holder.pid, "回填等 legacy 行锁", bfProbe);
+          blocked = true;
+          await holder.finish();
+          const bfRes = await bfProbe.promise;
+          bfOk = bfRes.ok === true;
         }
       } finally {
-        delete process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS;
+        delete process.env.T07_P2_0015_BACKFILL_BARRIER;
         await sqlBf.end({ timeout: 1 });
         await sqlLeg.end({ timeout: 1 });
+        await observer.end({ timeout: 1 });
       }
-      return { code, bfOk };
+      return { code, bfOk, blocked };
     }
 
     const barrierBfFirst = await runLockBarrier(true);
     check(
       "R7 锁序屏障 A：回填先持行锁 → legacy UPDATE 串行（无 40P01）",
-      !barrierBfFirst.code.includes("40P01") && barrierBfFirst.bfOk,
+      !barrierBfFirst.code.includes("40P01") && barrierBfFirst.bfOk && barrierBfFirst.blocked,
       JSON.stringify(barrierBfFirst),
     );
     const barrierLegFirst = await runLockBarrier(false);
     check(
       "R7 锁序屏障 B：legacy UPDATE 先行 → 回填等待（无 40P01）",
-      !barrierLegFirst.code.includes("40P01") && barrierLegFirst.bfOk,
+      !barrierLegFirst.code.includes("40P01") && barrierLegFirst.bfOk && barrierLegFirst.blocked,
       JSON.stringify(barrierLegFirst),
     );
 

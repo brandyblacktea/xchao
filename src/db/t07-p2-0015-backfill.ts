@@ -60,6 +60,39 @@ type RawOralDbRow = RawOralWorkflowRow & {
   protocol_version: number;
 };
 
+/** 隔离 PG 脚本：回填持锁后暂停，直到 releaseT07P20015OralBackfillTestHold()。 */
+let backfillTestHoldRelease: (() => void) | null = null;
+let backfillTestHoldReadyResolve: (() => void) | null = null;
+let backfillTestHoldReady: Promise<void> | null = null;
+let backfillTestHoldPid: number | null = null;
+
+export async function waitForT07P20015OralBackfillTestHoldReady(timeoutMs = 15000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (backfillTestHoldReady) {
+      await backfillTestHoldReady;
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error("backfill 持锁屏障 ready 超时");
+}
+
+export function getT07P20015OralBackfillTestHoldPid(): number | null {
+  return backfillTestHoldPid;
+}
+
+export function releaseT07P20015OralBackfillTestHold(): void {
+  backfillTestHoldRelease?.();
+}
+
+function resetBackfillTestHoldState(): void {
+  backfillTestHoldRelease = null;
+  backfillTestHoldReadyResolve = null;
+  backfillTestHoldReady = null;
+  backfillTestHoldPid = null;
+}
+
 function mapOralDbRows(raw: RawOralDbRow[]) {
   return raw.map((r) => ({
     ...mapRawOralWorkflowRow(r),
@@ -70,8 +103,16 @@ function mapOralDbRows(raw: RawOralDbRow[]) {
 }
 
 export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<BackfillResult> {
+  if (process.env.T07_P2_0015_BACKFILL_BARRIER === "1") {
+    resetBackfillTestHoldState();
+    backfillTestHoldReady = new Promise<void>((resolve) => {
+      backfillTestHoldReadyResolve = resolve;
+    });
+  }
   const pending = await countPendingOralBackfill(sql);
   if (pending === 0) {
+    backfillTestHoldReadyResolve?.();
+    resetBackfillTestHoldState();
     return {
       ok: true,
       skipped: true,
@@ -107,9 +148,13 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
 
       const raw = (await tx.unsafe(ORAL_SELECT)) as unknown as RawOralDbRow[];
       const oralRows = mapOralDbRows(raw);
-      const testDelayMs = Number(process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS ?? 0);
-      if (testDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, testDelayMs));
+      if (process.env.T07_P2_0015_BACKFILL_BARRIER === "1") {
+        const pidRow = (await tx`select pg_backend_pid() as pid`) as unknown as { pid: number }[];
+        backfillTestHoldPid = Number(pidRow[0]!.pid);
+        backfillTestHoldReadyResolve?.();
+        await new Promise<void>((resolve) => {
+          backfillTestHoldRelease = resolve;
+        });
       }
       const byGroup = groupOralWorkflowRows(oralRows);
       const groupSigBefore = new Map<string, string>();
@@ -250,8 +295,10 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
         },
       };
     })) as Extract<BackfillResult, { ok: true }>;
+    resetBackfillTestHoldState();
     return txResult;
   } catch (e) {
+    resetBackfillTestHoldState();
     const message = e instanceof Error ? e.message : String(e);
     return { ok: false, reason: message };
   }

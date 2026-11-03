@@ -102,11 +102,36 @@ CREATE TRIGGER workflow_source_root_wf_ref
 --   · 未关联 oral/summon → 单键 150015；已关联 → (150015, hashtext(source_root_id))。
 -- 行级 BEFORE 在 PG 中行锁已持有后才跑；回填须 **先** FOR UPDATE oral 行，**再** xact_lock(150015)，
 -- 且不得使用 session 150015 在等行锁，与旧入口「行锁 → xact advisory」交错才会 40P01。
--- intent 空白语义与 TS `isMeaningfulIntent`（String.prototype.trim）对齐：含 tab/换行/Unicode 空白视为缺失 → fail-closed。
+-- intent 空白语义与 TS `isMeaningfulIntent`（String.prototype.trim）对齐：
+-- POSIX [[:space:]] ≠ JS trim（如 U+00A0/U+FEFF/U+202F）；用 ECMAScript TrimSet 等价 btrim 字符集。
 CREATE OR REPLACE FUNCTION public.t07_p2_intent_semantically_present(t text)
 RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
   SELECT t IS NOT NULL
-    AND length(regexp_replace(t, '^[[:space:]]+|[[:space:]]+$', '', 'g')) > 0;
+    AND length(
+      btrim(
+        t,
+        E' \t\n\r\v\f'
+          || chr(160)
+          || chr(5760)
+          || chr(8192)
+          || chr(8193)
+          || chr(8194)
+          || chr(8195)
+          || chr(8196)
+          || chr(8197)
+          || chr(8198)
+          || chr(8199)
+          || chr(8200)
+          || chr(8201)
+          || chr(8202)
+          || chr(8232)
+          || chr(8233)
+          || chr(8239)
+          || chr(8287)
+          || chr(12288)
+          || chr(65279)
+      )
+    ) > 0;
 $$;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.t07_p2_legacy_oral_advisory_barrier_trg()
 RETURNS trigger LANGUAGE plpgsql AS $$

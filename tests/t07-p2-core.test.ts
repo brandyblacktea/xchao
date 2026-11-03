@@ -161,6 +161,26 @@ describe("t07-p2 legacy R28–R30", () => {
     expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
   });
 
+  it.each([
+    ["U+00A0 NBSP", "\u00A0"],
+    ["U+FEFF BOM", "\uFEFF"],
+    ["U+202F narrow NBSP", "\u202F"],
+  ] as const)("R28c: %s-only intent on trusted chain → frozen (JS trim)", (_label, ch) => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: ch, createdAtMs: 1 },
+      {
+        id: "d",
+        status: "draft",
+        parentWorkflowId: "r",
+        intentType: ch,
+        createdAtMs: 2,
+        inheritTrust: "explicit_revision" as const,
+      },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+    expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
+  });
+
   it("R29: executed approved + orphan draft → frozen, current null", () => {
     const rows = [
       { id: "a", status: "approved", executedVersion: 1, createdAtMs: 1 },
