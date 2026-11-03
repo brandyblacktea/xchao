@@ -157,7 +157,14 @@ describe("t07-p2 legacy R28–R30", () => {
   it("R30: r→w→d unique chain → open, current=d", () => {
     const rows = [
       { id: "r", status: "rejected", intentType: "g", createdAtMs: 1 },
-      { id: "w", status: "withdrawn", parentWorkflowId: "r", intentType: "g", createdAtMs: 2 },
+      {
+        id: "w",
+        status: "withdrawn",
+        parentWorkflowId: "r",
+        intentType: "g",
+        createdAtMs: 2,
+        inheritTrust: "explicit_revision" as const,
+      },
       {
         id: "d",
         status: "draft",
@@ -175,7 +182,7 @@ describe("t07-p2 legacy R28–R30", () => {
   it("R30: fork two drafts from same w → frozen", () => {
     const rows = [
       { id: "r", status: "rejected", intentType: "g", createdAtMs: 1 },
-      { id: "w", status: "withdrawn", parentWorkflowId: "r", intentType: "g", createdAtMs: 2 },
+      { id: "w", status: "withdrawn", parentWorkflowId: "r", intentType: "g", createdAtMs: 2, inheritTrust: "explicit_revision" as const },
       {
         id: "d1",
         status: "draft",
@@ -190,6 +197,93 @@ describe("t07-p2 legacy R28–R30", () => {
         parentWorkflowId: "w",
         intentType: "g",
         createdAtMs: 4,
+        inheritTrust: "explicit_revision" as const,
+      },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+  });
+});
+
+describe("t07-p2 legacy R31", () => {
+  it("independent rejected r + unrelated w→d → frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: "g", createdAtMs: 1 },
+      {
+        id: "w",
+        status: "withdrawn",
+        intentType: "g",
+        createdAtMs: 5,
+        inheritTrust: "explicit_revision" as const,
+      },
+      {
+        id: "d",
+        status: "draft",
+        parentWorkflowId: "w",
+        intentType: "g",
+        createdAtMs: 6,
+        inheritTrust: "explicit_revision" as const,
+      },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+    expect(deriveLegacyCurrentWorkflowId(rows)).toBeNull();
+  });
+
+  it("r→w1→d plus r→w2 fork → frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: "g", createdAtMs: 1 },
+      {
+        id: "w1",
+        status: "withdrawn",
+        parentWorkflowId: "r",
+        intentType: "g",
+        createdAtMs: 2,
+        inheritTrust: "explicit_revision" as const,
+      },
+      {
+        id: "w2",
+        status: "withdrawn",
+        parentWorkflowId: "r",
+        intentType: "g",
+        createdAtMs: 3,
+        inheritTrust: "explicit_revision" as const,
+      },
+      {
+        id: "d",
+        status: "draft",
+        parentWorkflowId: "w1",
+        intentType: "g",
+        createdAtMs: 4,
+        inheritTrust: "explicit_revision" as const,
+      },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+  });
+
+  it("r→w without inheritTrust on edge → frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: "g", createdAtMs: 1 },
+      { id: "w", status: "withdrawn", parentWorkflowId: "r", intentType: "g", createdAtMs: 2 },
+      {
+        id: "d",
+        status: "draft",
+        parentWorkflowId: "w",
+        intentType: "g",
+        createdAtMs: 3,
+        inheritTrust: "explicit_revision" as const,
+      },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+  });
+
+  it("NaN createdAtMs → frozen", () => {
+    const rows = [
+      { id: "r", status: "rejected", intentType: "g", createdAtMs: 1 },
+      {
+        id: "d",
+        status: "draft",
+        parentWorkflowId: "r",
+        intentType: "g",
+        createdAtMs: Number.NaN,
         inheritTrust: "explicit_revision" as const,
       },
     ];
