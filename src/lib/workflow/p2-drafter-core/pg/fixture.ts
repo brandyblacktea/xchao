@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type postgres from "postgres";
+import postgresLib from "postgres";
 
 import type { DrafterWorkflowSnapshot } from "@/lib/workflow/p2-drafter-core/types";
 
@@ -11,14 +12,50 @@ const fixtureSql = readFileSync(
   "utf8",
 );
 
-export async function resetA2DrafterFixture(sql: postgres.Sql): Promise<void> {
-  await sql.unsafe(`
-    drop table if exists a2_drafter_attempt cascade;
-    drop table if exists a2_drafter_authority_issuance cascade;
-    drop table if exists a2_drafter_entitlement cascade;
-    drop table if exists a2_drafter_workflow cascade;
-    drop table if exists a2_drafter_save cascade;
-  `);
+export type A2EntitlementKey = {
+  saveId: string;
+  userId: string;
+  characterId: string;
+  node: string;
+};
+
+/** R15 / R16 各用独立 schema，避免 vitest 文件并行 reset 同一表互相污染。 */
+export async function ensureA2DrafterPgSchema(sql: postgres.Sql, schema: string): Promise<void> {
+  if (!/^[a-z][a-z0-9_]*$/i.test(schema)) {
+    throw new Error(`invalid a2 pg schema: ${schema}`);
+  }
+  await sql.unsafe(`create schema if not exists ${schema}`);
+  await sql.unsafe(`set search_path to ${schema}`);
+}
+
+/** 每个连接池成员均带 search_path，避免并行 revoke/check 落到 public。 */
+export function createA2DrafterPgSql(databaseUrl: string, schema: string, max = 5): postgres.Sql {
+  if (!/^[a-z][a-z0-9_]*$/i.test(schema)) {
+    throw new Error(`invalid a2 pg schema: ${schema}`);
+  }
+  const parsed = new URL(databaseUrl);
+  parsed.searchParams.set("options", `-c search_path=${schema}`);
+  return postgresLib(parsed.toString(), { max, prepare: false });
+}
+
+export async function resetA2DrafterFixture(sql: postgres.Sql, schema?: string): Promise<void> {
+  if (schema) {
+    if (!/^[a-z][a-z0-9_]*$/i.test(schema)) {
+      throw new Error(`invalid a2 pg schema: ${schema}`);
+    }
+    await sql.unsafe(`drop schema if exists ${schema} cascade`);
+    await sql.unsafe(`create schema ${schema}`);
+    await sql.unsafe(`set search_path to ${schema}`);
+  } else {
+    await sql.unsafe(`
+      drop table if exists a2_drafter_attempt cascade;
+      drop table if exists a2_drafter_authority_issuance cascade;
+      drop table if exists a2_drafter_entitlement cascade;
+      drop table if exists a2_drafter_entitlement_epoch cascade;
+      drop table if exists a2_drafter_workflow cascade;
+      drop table if exists a2_drafter_save cascade;
+    `);
+  }
   await sql.unsafe(fixtureSql);
 }
 
@@ -64,10 +101,42 @@ export async function grantEntitlement(
   opts: { saveId: string; userId: string; characterId: string; node: string },
 ): Promise<void> {
   await sql`
+    insert into a2_drafter_entitlement_epoch (save_id, user_id, character_id, node, epoch)
+    values (${opts.saveId}, ${opts.userId}, ${opts.characterId}, ${opts.node}, 1)
+    on conflict (save_id, user_id, character_id, node) do nothing
+  `;
+  await sql`
     insert into a2_drafter_entitlement (save_id, user_id, character_id, node)
     values (${opts.saveId}, ${opts.userId}, ${opts.characterId}, ${opts.node})
     on conflict do nothing
   `;
+}
+
+/** 撤 entitlement 并单调递增 epoch（旧 issuance 绑定旧 epoch，重授后不得复活）。 */
+export async function bumpEntitlementEpoch(
+  sql: postgres.Sql,
+  opts: A2EntitlementKey,
+): Promise<number> {
+  const rs = await sql<{ epoch: string }[]>`
+    insert into a2_drafter_entitlement_epoch (save_id, user_id, character_id, node, epoch)
+    values (${opts.saveId}, ${opts.userId}, ${opts.characterId}, ${opts.node}, 1)
+    on conflict (save_id, user_id, character_id, node)
+    do update set epoch = a2_drafter_entitlement_epoch.epoch + 1
+    returning epoch
+  `;
+  return Number(rs[0]!.epoch);
+}
+
+export async function readEntitlementEpoch(sql: postgres.Sql, opts: A2EntitlementKey): Promise<number> {
+  const rs = await sql<{ epoch: string }[]>`
+    select epoch from a2_drafter_entitlement_epoch
+    where save_id = ${opts.saveId}
+      and user_id = ${opts.userId}
+      and character_id = ${opts.characterId}
+      and node = ${opts.node}
+    limit 1
+  `;
+  return rs[0] ? Number(rs[0].epoch) : 1;
 }
 
 export async function revokeIssuance(sql: postgres.Sql, issuanceId: number): Promise<void> {
@@ -82,6 +151,7 @@ export async function revokeEntitlement(
   sql: postgres.Sql,
   opts: { saveId: string; userId: string; characterId: string; node: string },
 ): Promise<void> {
+  await bumpEntitlementEpoch(sql, opts);
   await sql`
     delete from a2_drafter_entitlement
     where save_id = ${opts.saveId}
@@ -108,13 +178,6 @@ export async function bumpWorkflowRevisionCasFail(
   `;
   return rows.length > 0;
 }
-
-export type A2EntitlementKey = {
-  saveId: string;
-  userId: string;
-  characterId: string;
-  node: string;
-};
 
 /**
  * 双连接屏障：复刻 PgDrafterStore 锁序至 entitlement `FOR UPDATE` 后持锁（仅 PG 隔离测试）。

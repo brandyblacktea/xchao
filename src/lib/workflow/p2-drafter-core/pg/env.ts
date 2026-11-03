@@ -28,3 +28,7 @@ export function requireA2DrafterPgTestEnv(): URL {
   }
   return parsed;
 }
+
+/** R15 / R16 PG 文件各用独立 schema，避免并行 reset 互相污染。 */
+export const A2_DRAFTER_PG_SCHEMA_R15 = "a2_drafter_isolated_r15";
+export const A2_DRAFTER_PG_SCHEMA_R16 = "a2_drafter_isolated_r16";

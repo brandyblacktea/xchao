@@ -21,10 +21,11 @@ import {
   withdrawDrafterWorkflow,
   type DrafterWorkflowSnapshot,
 } from "@/lib/workflow/p2-drafter-core";
-import { isA2DrafterPgTestEnv } from "@/lib/workflow/p2-drafter-core/pg/env";
+import { isA2DrafterPgTestEnv, A2_DRAFTER_PG_SCHEMA_R15 } from "@/lib/workflow/p2-drafter-core/pg/env";
 import { PgDrafterAuthorityPort } from "@/lib/workflow/p2-drafter-core/pg/authority-port";
 import {
   bumpWorkflowRevisionCasFail,
+  createA2DrafterPgSql,
   grantEntitlement,
   resetA2DrafterFixture,
   revokeEntitlement,
@@ -34,6 +35,10 @@ import {
 import { holdWorkflowRowLock, PgDrafterStore } from "@/lib/workflow/p2-drafter-core/pg/store";
 
 const pgReady = isA2DrafterPgTestEnv();
+
+async function pgSideConn(max = 1): Promise<postgres.Sql> {
+  return createA2DrafterPgSql(process.env.DATABASE_URL!, A2_DRAFTER_PG_SCHEMA_R15, max);
+}
 
 function baseRow(over: Partial<DrafterWorkflowSnapshot> = {}): DrafterWorkflowSnapshot {
   return {
@@ -84,8 +89,8 @@ describe.skipIf(!pgReady)("p2-drafter-core R15 PostgreSQL 事务/授权", () => 
   const scope = { userId: baseRow().userId, saveId: baseRow().saveId };
 
   beforeAll(async () => {
-    sql = postgres(process.env.DATABASE_URL!, { max: 5, prepare: false });
-    await resetA2DrafterFixture(sql);
+    sql = createA2DrafterPgSql(process.env.DATABASE_URL!, A2_DRAFTER_PG_SCHEMA_R15, 5);
+    await resetA2DrafterFixture(sql, A2_DRAFTER_PG_SCHEMA_R15);
     store = new PgDrafterStore(sql);
     authority = new PgDrafterAuthorityPort(sql);
     const row = baseRow();
@@ -409,7 +414,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R15 PostgreSQL 事务/授权", () => 
     // 后续读到的快照自洽（原用例只断言"失败"，从未验证 bump 的结果落到哪里）。
     const holdMs = 300;
     const bumpDelayMs = 40;
-    const sql2 = postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+    const sql2 = await pgSideConn();
 
     const holdStartedAt = Date.now();
     const hold = holdWorkflowRowLock(sql2, wf, holdMs);

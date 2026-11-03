@@ -10,17 +10,17 @@ import postgres from "postgres";
 import {
   applyModelGenerationResult,
   bindAtomicAuthority,
-  grantFromContext,
   operationBoundFromRow,
   reassignDrafter,
   startModelGeneration,
   submitEdictForReview,
   type DrafterWorkflowSnapshot,
 } from "@/lib/workflow/p2-drafter-core";
-import { isA2DrafterPgTestEnv } from "@/lib/workflow/p2-drafter-core/pg/env";
+import { isA2DrafterPgTestEnv, A2_DRAFTER_PG_SCHEMA_R16 } from "@/lib/workflow/p2-drafter-core/pg/env";
 import { PgDrafterAuthorityPort } from "@/lib/workflow/p2-drafter-core/pg/authority-port";
 import {
   bumpWorkflowRevisionCasFail,
+  createA2DrafterPgSql,
   entitlementRowExists,
   grantEntitlement,
   holdA2DrafterWriteLockAtEntitlement,
@@ -33,6 +33,10 @@ import {
 import { PgDrafterStore } from "@/lib/workflow/p2-drafter-core/pg/store";
 
 const pgReady = isA2DrafterPgTestEnv();
+
+async function pgSideConn(max = 1): Promise<postgres.Sql> {
+  return createA2DrafterPgSql(process.env.DATABASE_URL!, A2_DRAFTER_PG_SCHEMA_R16, max);
+}
 
 function baseRow(over: Partial<DrafterWorkflowSnapshot> = {}): DrafterWorkflowSnapshot {
   return {
@@ -83,8 +87,8 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
   const scope = { userId: baseRow().userId, saveId: baseRow().saveId };
 
   beforeAll(async () => {
-    sql = postgres(process.env.DATABASE_URL!, { max: 6, prepare: false });
-    await resetA2DrafterFixture(sql);
+    sql = createA2DrafterPgSql(process.env.DATABASE_URL!, A2_DRAFTER_PG_SCHEMA_R16, 6);
+    await resetA2DrafterFixture(sql, A2_DRAFTER_PG_SCHEMA_R16);
     store = new PgDrafterStore(sql);
     authority = new PgDrafterAuthorityPort(sql);
     const row = baseRow();
@@ -106,7 +110,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
       characterId: row.drafterCharacterId,
       node: "submit_review",
     };
-    const sqlB = postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+    const sqlB = await pgSideConn();
     const holdMs = 250;
     let bMayStart!: () => void;
     const bGate = new Promise<void>((r) => {
@@ -147,7 +151,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     expect(grantR.ok).toBe(true);
     if (!grantR.ok) return;
 
-    const sqlB = postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+    const sqlB = await pgSideConn();
     await revokeIssuance(sqlB, grantR.grant.issuanceId);
     await sqlB.end({ timeout: 1 });
 
@@ -190,7 +194,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
       characterId: row.drafterCharacterId,
       node: "handwrite",
     };
-    const sqlB = postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+    const sqlB = await pgSideConn();
     await revokeEntitlementOnConnection(sqlB, ent);
     await sqlB.end({ timeout: 1 });
 
@@ -254,7 +258,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     const row = baseRow({ workflowId: wf, edictBody: null });
     await seedA2DrafterWorkflow(sql, row);
     const bound = operationBoundFromRow(row);
-    const ctx = {
+    const ctxBase = {
       userId: row.userId,
       saveId: row.saveId,
       workflowId: wf,
@@ -262,14 +266,11 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
       drafterAppointmentId: row.drafterAppointmentId,
       orgRevision: row.orgRevision,
       node: "handwrite" as const,
-      contentRevision: bound.contentRevision,
     };
-    const g1 = await authority.check(ctx);
-    const g2 = await authority.check(ctx);
-    expect(g1.ok && g2.ok).toBe(true);
-    if (!g1.ok || !g2.ok) return;
+    const g1 = await authority.check({ ...ctxBase, contentRevision: bound.contentRevision });
+    expect(g1.ok).toBe(true);
+    if (!g1.ok) return;
 
-    await revokeIssuance(sql, g2.grant.issuanceId);
     const r1 = await store.runInWorkflowTransaction(wf, scope, authority, async (tx) =>
       tx.atomicHandwriteEdict(
         { expectedContentRevision: bound.contentRevision, requiredStatus: "awaiting_drafter" },
@@ -278,8 +279,14 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
       ),
     );
     expect(r1.ok).toBe(true);
-
     const liveRev = r1.ok ? r1.row.contentRevision : bound.contentRevision + 1;
+    const boundLive = operationBoundFromRow({ ...row, contentRevision: liveRev, edictBody: "先写" });
+
+    const g2 = await authority.check({ ...ctxBase, contentRevision: liveRev });
+    expect(g2.ok).toBe(true);
+    if (!g2.ok) return;
+    await revokeIssuance(sql, g2.grant.issuanceId);
+
     const r2 = await store.runInWorkflowTransaction(wf, scope, authority, async (tx) =>
       tx.atomicHandwriteEdict(
         {
@@ -287,7 +294,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
           requiredStatus: "awaiting_drafter",
         },
         "后写",
-        bindAtomicAuthority(g2.grant, bound),
+        bindAtomicAuthority(g2.grant, boundLive),
       ),
     );
     expect(r2.ok).toBe(false);
@@ -304,7 +311,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
       characterId: row.drafterCharacterId,
       node: "withdraw",
     };
-    const sqlB = postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+    const sqlB = await pgSideConn();
     let bMayStart!: () => void;
     const bGate = new Promise<void>((r) => {
       bMayStart = r;
@@ -331,7 +338,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
       characterId: row.drafterCharacterId,
       node: "draft_edict",
     };
-    const sqlB = postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+    const sqlB = await pgSideConn();
     let bMayStart!: () => void;
     const bGate = new Promise<void>((r) => {
       bMayStart = r;
@@ -352,7 +359,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     await seedA2DrafterWorkflow(sql, baseRow({ workflowId: wfOrg }));
     const depsOrg = { store, authority, newAttemptId: () => "att-dual-org" };
     expect((await startModelGeneration(depsOrg, scope, wfOrg, "fp")).ok).toBe(true);
-    const sqlB = postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+    const sqlB = await pgSideConn();
     expect(await bumpWorkflowRevisionCasFail(sqlB, wfOrg, 3, { orgRevision: 88 })).toBe(true);
     await sqlB.end({ timeout: 1 });
     const orgLate = await applyModelGenerationResult(depsOrg, scope, {
@@ -364,11 +371,11 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     expect(orgLate.ok).toBe(false);
     if (!orgLate.ok) expect(orgLate.errorCode).toBe("ATTEMPT_STALE");
 
-    const wfSrc = "f6000000-0000-4000-8000-000000000109a";
+    const wfSrc = "f6000000-0000-4000-8000-00000000010a";
     await seedA2DrafterWorkflow(sql, baseRow({ workflowId: wfSrc }));
     const depsSrc = { store, authority, newAttemptId: () => "att-dual-src" };
     expect((await startModelGeneration(depsSrc, scope, wfSrc, "fp2")).ok).toBe(true);
-    const sqlC = postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+    const sqlC = await pgSideConn();
     expect(await bumpWorkflowRevisionCasFail(sqlC, wfSrc, 3, { sourceVersion: 77 })).toBe(true);
     await sqlC.end({ timeout: 1 });
     const srcLate = await applyModelGenerationResult(depsSrc, scope, {
@@ -380,7 +387,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     expect(srcLate.ok).toBe(false);
     if (!srcLate.ok) expect(srcLate.errorCode).toBe("ATTEMPT_STALE");
 
-    const wfRev = "f6000000-0000-4000-8000-000000000109b";
+    const wfRev = "f6000000-0000-4000-8000-00000000010b";
     await seedA2DrafterWorkflow(sql, baseRow({ workflowId: wfRev }));
     const depsRev = { store, authority, newAttemptId: () => "att-dual-rev" };
     expect((await startModelGeneration(depsRev, scope, wfRev, "fp3")).ok).toBe(true);
@@ -388,7 +395,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     const revLate = await applyModelGenerationResult(depsRev, scope, {
       workflowId: wfRev,
       attemptId: "att-dual-rev",
-      expectedContentRevision: 3,
+      expectedContentRevision: 4,
       body: "rev 漂移",
     });
     expect(revLate.ok).toBe(false);
@@ -402,20 +409,19 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     await seedA2DrafterWorkflow(sql, baseRow({ workflowId: wfOther }));
     const row = baseRow({ workflowId: wf });
     const bound = operationBoundFromRow(row);
-    const grant = grantFromContext(
-      {
-        userId: row.userId,
-        saveId: row.saveId,
-        workflowId: wfOther,
-        drafterCharacterId: row.drafterCharacterId,
-        drafterAppointmentId: row.drafterAppointmentId,
-        orgRevision: row.orgRevision,
-        node: "submit_review",
-        contentRevision: row.contentRevision,
-        sourceVersion: row.sourceVersion,
-      },
-      999_001,
-    );
+    const otherCheck = await authority.check({
+      userId: row.userId,
+      saveId: row.saveId,
+      workflowId: wfOther,
+      drafterCharacterId: row.drafterCharacterId,
+      drafterAppointmentId: row.drafterAppointmentId,
+      orgRevision: row.orgRevision,
+      node: "submit_review",
+      contentRevision: row.contentRevision,
+      sourceVersion: row.sourceVersion,
+    });
+    expect(otherCheck.ok).toBe(true);
+    if (!otherCheck.ok) return;
     const wrongWf = await store.runInWorkflowTransaction(wf, scope, authority, async (tx) =>
       tx.atomicSubmitForReview(
         {
@@ -423,7 +429,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
           expectedSourceVersion: bound.sourceVersion!,
           expectedOrgRevision: bound.orgRevision,
         },
-        bindAtomicAuthority(grant, bound),
+        bindAtomicAuthority(otherCheck.grant, bound),
       ),
     );
     expect(wrongWf.ok).toBe(false);
@@ -433,20 +439,20 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     expect(scopeBad.ok).toBe(false);
     if (!scopeBad.ok) expect(scopeBad.errorCode).toBe("SCOPE_MISMATCH");
 
-    const forged = grantFromContext(
-      {
-        userId: row.userId,
-        saveId: row.saveId,
-        workflowId: wf,
-        drafterCharacterId: row.drafterCharacterId,
-        drafterAppointmentId: row.drafterAppointmentId,
-        orgRevision: row.orgRevision,
-        node: "submit_review",
-        contentRevision: row.contentRevision,
-        sourceVersion: row.sourceVersion,
-      },
-      999_002,
-    );
+    const validGrant = await authority.check({
+      userId: row.userId,
+      saveId: row.saveId,
+      workflowId: wf,
+      drafterCharacterId: row.drafterCharacterId,
+      drafterAppointmentId: row.drafterAppointmentId,
+      orgRevision: row.orgRevision,
+      node: "submit_review",
+      contentRevision: row.contentRevision,
+      sourceVersion: row.sourceVersion,
+    });
+    expect(validGrant.ok).toBe(true);
+    if (!validGrant.ok) return;
+    await revokeIssuance(sql, validGrant.grant.issuanceId);
     const badIssuance = await store.runInWorkflowTransaction(wf, scope, authority, async (tx) =>
       tx.atomicSubmitForReview(
         {
@@ -454,7 +460,7 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
           expectedSourceVersion: bound.sourceVersion!,
           expectedOrgRevision: bound.orgRevision,
         },
-        bindAtomicAuthority(forged, bound),
+        bindAtomicAuthority(validGrant.grant, bound),
       ),
     );
     expect(badIssuance.ok).toBe(false);

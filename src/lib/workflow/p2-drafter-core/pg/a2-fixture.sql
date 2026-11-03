@@ -35,6 +35,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS a2_drafter_attempt_one_active
   ON a2_drafter_attempt (workflow_id)
   WHERE status = 'active';
 
+CREATE TABLE IF NOT EXISTS a2_drafter_entitlement_epoch (
+  save_id uuid NOT NULL,
+  user_id uuid NOT NULL,
+  character_id text NOT NULL,
+  node text NOT NULL,
+  epoch bigint NOT NULL DEFAULT 1 CHECK (epoch >= 1),
+  PRIMARY KEY (save_id, user_id, character_id, node)
+);
+
 CREATE TABLE IF NOT EXISTS a2_drafter_authority_issuance (
   issuance_id bigserial PRIMARY KEY,
   save_id uuid NOT NULL,
@@ -46,6 +55,7 @@ CREATE TABLE IF NOT EXISTS a2_drafter_authority_issuance (
   drafter_appointment_id text,
   content_revision integer,
   source_version integer,
+  entitlement_epoch bigint NOT NULL DEFAULT 1 CHECK (entitlement_epoch >= 1),
   revoked_at timestamptz
 );
 

@@ -66,6 +66,8 @@ export type DrafterAuthorityContext = {
 export type DrafterAuthorityGrant = {
   /** 单次 check 签发序号；撤权须使 revalidate 失败 */
   issuanceId: number;
+  /** 签发时 entitlement 可信 epoch；撤权/重授须单调递增，旧 epoch 签发不得复活 */
+  entitlementEpoch: number;
   node: DrafterAuthorityNode;
   orgRevision: number;
   drafterCharacterId: string;

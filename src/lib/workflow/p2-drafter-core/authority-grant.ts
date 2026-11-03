@@ -15,9 +15,14 @@ import type {
   ScopeKey,
 } from "@/lib/workflow/p2-drafter-core/types";
 
-export function grantFromContext(ctx: DrafterAuthorityContext, issuanceId: number): DrafterAuthorityGrant {
+export function grantFromContext(
+  ctx: DrafterAuthorityContext,
+  issuanceId: number,
+  entitlementEpoch = 0,
+): DrafterAuthorityGrant {
   return {
     issuanceId,
+    entitlementEpoch,
     node: ctx.node,
     orgRevision: ctx.orgRevision,
     drafterCharacterId: ctx.drafterCharacterId,
