@@ -594,6 +594,173 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     expect(keys[1]).toBe(keyOnA);
   });
 
+  it("A 在途→B→未知回包→A：保守 pending，不同正文不得二次发送", async () => {
+    const keys: string[] = [];
+    const slow = deferred<{ ok: false; status: number; error: string; network: boolean }>();
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((_input, key) => {
+        keys.push(key);
+        return slow.promise;
+      }),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    const base = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    let inFlight!: Promise<unknown>;
+    act(() => {
+      inFlight = result.current.resubmit({ ...base, note: "说明 A" });
+    });
+    expect(result.current.busy).toBe(true);
+    expect(transport.resubmit).toHaveBeenCalledTimes(1);
+    const keyOnA = keys[0]!;
+
+    rerender({ meetingId: "meeting-B" });
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.busy).toBe(false);
+
+    await act(async () => {
+      slow.resolve({
+        ok: false as const,
+        status: 503,
+        error: "未知",
+        network: true,
+      });
+      await inFlight;
+    });
+
+    rerender({ meetingId: "meeting-A" });
+    expect(result.current.pendingWrite?.kind).toBe("resubmit");
+    expect(result.current.failure).toBeNull();
+
+    await act(async () => {
+      const outcome = await result.current.resubmit({ ...base, note: "说明 B" });
+      expect(outcome.needsReconciliation).toBe(true);
+    });
+    expect(transport.resubmit).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.resubmit({ ...base, note: "说明 A" });
+    });
+    expect(transport.resubmit).toHaveBeenCalledTimes(2);
+    expect(keys[1]).toBe(keyOnA);
+  });
+
+  it("A 在途→B→A→未知回包：回到 A 仍受保护，B UI 不受污染", async () => {
+    const slow = deferred<{ ok: false; status: number; error: string; network: boolean }>();
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn(() => slow.promise),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    const input = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      note: "在途说明",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    let inFlight!: Promise<unknown>;
+    act(() => {
+      inFlight = result.current.resubmit(input);
+    });
+
+    rerender({ meetingId: "meeting-B" });
+    expect(result.current.failure).toBeNull();
+
+    rerender({ meetingId: "meeting-A" });
+    expect(result.current.pendingWrite?.kind).toBe("resubmit");
+    expect(result.current.busy).toBe(true);
+
+    await act(async () => {
+      slow.resolve({
+        ok: false as const,
+        status: 500,
+        error: "网络",
+        network: true,
+      });
+      await inFlight;
+    });
+
+    expect(result.current.failure?.message).toContain("网络");
+    expect(result.current.pendingWrite?.kind).toBe("resubmit");
+
+    rerender({ meetingId: "meeting-B" });
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+  });
+
+  it("迟到成功只清除所属 scope 的 pending，不误清后续操作", async () => {
+    const first = deferred<{ ok: true; link: ReturnType<typeof mapMeetingWorkflowLinkToUi> }>();
+    let submitCalls = 0;
+    const transport = {
+      submit: vi.fn(() => {
+        submitCalls += 1;
+        if (submitCalls === 1) {
+          return first.promise;
+        }
+        return Promise.resolve({ ok: true as const, link: mapMeetingWorkflowLinkToUi(linkDto) });
+      }),
+      resubmit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    act(() => {
+      void result.current.submit({
+        resolutionId: "res-1",
+        expectedRevision: 0,
+        sourceResolutionVersion: 2,
+      });
+    });
+
+    rerender({ meetingId: "meeting-B" });
+    await act(async () => {
+      await result.current.submit({
+        resolutionId: "res-1",
+        expectedRevision: 0,
+        sourceResolutionVersion: 2,
+      });
+    });
+    expect(result.current.busy).toBe(false);
+
+    rerender({ meetingId: "meeting-A" });
+    await act(async () => {
+      first.resolve({ ok: true, link: mapMeetingWorkflowLinkToUi(linkDto) });
+    });
+
+    await act(async () => {
+      await result.current.submit({
+        resolutionId: "res-1",
+        expectedRevision: 0,
+        sourceResolutionVersion: 2,
+      });
+    });
+    expect(transport.submit).toHaveBeenCalledTimes(3);
+  });
+
   it("读取失败时 reconcile 不得清除 pending（由面板保证；hook 仍可对账）", async () => {
     const transport = {
       submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
