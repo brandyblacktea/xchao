@@ -1,0 +1,71 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  oralSourceIdentity,
+  planOralSourceRootBackfill,
+  type OralWorkflowRow,
+} from "@/lib/workflow/p2/source-root-backfill";
+
+function row(over: Partial<OralWorkflowRow> & { id: string }): OralWorkflowRow {
+  return {
+    userId: "u1",
+    saveId: "s1",
+    sourceMode: "single_message",
+    sourceMessageId: "m1",
+    conversationId: null,
+    summonNo: null,
+    intentType: "oral_edict",
+    status: "draft",
+    oracleText: "旨",
+    title: "t",
+    createdAt: new Date("2026-01-01T00:00:00Z"),
+    executedVersion: null,
+    ...over,
+  };
+}
+
+describe("t07-p2 source-root backfill plan", () => {
+  it("single_message 归组并 open", () => {
+    const plans = planOralSourceRootBackfill([row({ id: "w1", status: "draft" })]);
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.state).toBe("open");
+    expect(plans[0]!.currentWorkflowId).toBe("w1");
+    expect(plans[0]!.workflows[0]!.revisionNo).toBe(1);
+  });
+
+  it("voided 组 → voided 根 state", () => {
+    const plans = planOralSourceRootBackfill([
+      row({ id: "w1", status: "rejected", createdAt: new Date(1) }),
+      row({ id: "v", status: "voided", createdAt: new Date(2) }),
+    ]);
+    expect(plans[0]!.state).toBe("voided");
+    expect(plans[0]!.currentWorkflowId).toBeNull();
+  });
+
+  it("独立双 rejected → conflict_frozen", () => {
+    const plans = planOralSourceRootBackfill([
+      row({ id: "r1", status: "rejected", sourceMessageId: "m1", createdAt: new Date(1) }),
+      row({
+        id: "r2",
+        status: "rejected",
+        sourceMessageId: "m1",
+        createdAt: new Date(2),
+        parentWorkflowId: null,
+      }),
+    ]);
+    expect(plans[0]!.state).toBe("conflict_frozen");
+  });
+
+  it("oralSourceIdentity 召见键", () => {
+    const id = oralSourceIdentity(
+      row({
+        id: "w",
+        sourceMode: "summon",
+        sourceMessageId: null,
+        conversationId: "c1",
+        summonNo: 2,
+      }),
+    );
+    expect(id).toEqual({ sourceKind: "summon", sourceKey: "summon:c1:2" });
+  });
+});
