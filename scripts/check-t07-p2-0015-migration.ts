@@ -16,6 +16,9 @@ import { mapRawOralWorkflowRow } from "@/lib/workflow/p2/oral-row-map";
 import { planOralSourceRootBackfill } from "@/lib/workflow/p2/source-root-backfill";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
+function errCode(e: unknown): string {
+  return String((e as { code?: unknown }).code ?? "");
+}
 function check(name: string, ok: boolean, detail = ""): void {
   rows.push({ name, ok, detail });
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
@@ -290,34 +293,146 @@ async function main(): Promise<void> {
       JSON.stringify(p2Row[0]),
     );
 
-    const rootA = (await sql`
-      select id, current_workflow_id from public.workflow_source_root where save_id = ${SAVE} limit 1
-    `) as unknown as { id: string; current_workflow_id: string }[];
+    // R6：异根 current/latest 引用。夹具须两个「已链接」根——approved 单行根按
+    // §2.6.3 合法地 current=null，用它当异根源会让触发器
+    // `IF NEW.current_workflow_id IS NOT NULL` 分支整体跳过（假通过）。
+    await reset(sql);
+    await migrate(db, { migrationsFolder: fullDrizzleDir });
+    await seedBase(sql);
     const MSG_B = "d5000000-0000-4000-8000-000000000010";
+    const MSG_C = "d5000000-0000-4000-8000-000000000011";
     await sql`insert into public.message
               (id, conversation_id, user_id, save_id, role, body, seq, summon_no, round_no, idempotency_key, status)
               values (${MSG_B}, ${CONV}, ${USER}, ${SAVE}, 'player', '旨B', 10, 1, 10, 'k10', 'done')`;
+    await sql`insert into public.message
+              (id, conversation_id, user_id, save_id, role, body, seq, summon_no, round_no, idempotency_key, status)
+              values (${MSG_C}, ${CONV}, ${USER}, ${SAVE}, 'player', '旨C', 11, 1, 11, 'k11', 'done')`;
+
     const WF_B = "f5000000-0000-4000-8000-000000000020";
-    await sql`
-      insert into public.governance_workflow
-        (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
-         source_message_id, source_mode, created_at)
-      values (${WF_B}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'B', '旨', '{}'::jsonb, 'draft', 1,
-              ${MSG_B}, 'single_message', '2026-02-02T00:00:00Z'::timestamptz)
-    `;
-    let crossRoot = "";
-    try {
-      await sql`
+    const WF_C = "f5000000-0000-4000-8000-000000000021";
+
+    /** 按生产锁序建根与链接行：空根 → workflow 带 source_root_id → 回写 current/latest。 */
+    async function linkRoot(sourceKey: string, workflowId: string, messageId: string): Promise<string> {
+      const ins = (await sql`
         insert into public.workflow_source_root
-          (user_id, save_id, source_kind, source_key, source_fingerprint, source_snapshot, state,
-           current_workflow_id, latest_workflow_id, revision_count)
-        values (${USER}, ${SAVE}, 'single_message', ${`single:${MSG_B}`}, 'fpb', '{}'::jsonb, 'open',
-                ${rootA[0]!.current_workflow_id}, ${WF_B}, 1)
+          (user_id, save_id, source_kind, source_key, source_fingerprint, source_snapshot, state, revision_count)
+        values (${USER}, ${SAVE}, 'single_message', ${sourceKey}, ${`fp-${sourceKey}`}, '{}'::jsonb, 'open', 1)
+        returning id
+      `) as unknown as { id: string }[];
+      const rootId = ins[0]!.id;
+      await sql`
+        insert into public.governance_workflow
+          (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+           source_message_id, source_mode, created_at, source_root_id, revision_no)
+        values (${workflowId}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'x', '旨', '{}'::jsonb, 'draft', 1,
+                ${messageId}, 'single_message', '2026-02-02T00:00:00Z'::timestamptz, ${rootId}, 1)
       `;
-    } catch (e) {
-      crossRoot = String((e as { code?: unknown }).code ?? "");
+      await sql`
+        update public.workflow_source_root
+        set current_workflow_id = ${workflowId}, latest_workflow_id = ${workflowId}
+        where id = ${rootId}
+      `;
+      return rootId;
     }
-    check("R6：异根 current 指向它根 workflow 23503", crossRoot === "23503", crossRoot);
+
+    async function tryInsertRoot(fields: {
+      sourceKey: string;
+      current: string | null;
+      latest: string | null;
+    }): Promise<{ code: string; message: string }> {
+      try {
+        await sql`
+          insert into public.workflow_source_root
+            (user_id, save_id, source_kind, source_key, source_fingerprint, source_snapshot, state,
+             current_workflow_id, latest_workflow_id, revision_count)
+          values (${USER}, ${SAVE}, 'single_message', ${fields.sourceKey}, 'fpx', '{}'::jsonb, 'open',
+                  ${fields.current}, ${fields.latest}, 1)
+        `;
+        return { code: "", message: "" };
+      } catch (e) {
+        return { code: errCode(e), message: e instanceof Error ? e.message : String(e) };
+      }
+    }
+
+    const rootAId = await linkRoot(`single:${MSG_B}`, WF_B, MSG_B);
+    const rootBId = await linkRoot(`single:${MSG_C}`, WF_C, MSG_C);
+    type RootRow = {
+      id: string;
+      state: string;
+      current_workflow_id: string | null;
+      latest_workflow_id: string | null;
+    };
+    const rootA = (await sql`
+      select id, state, current_workflow_id, latest_workflow_id
+      from public.workflow_source_root where id = ${rootAId}
+    `) as unknown as RootRow[];
+    const rootB = (await sql`
+      select id, state, current_workflow_id, latest_workflow_id
+      from public.workflow_source_root where id = ${rootBId}
+    `) as unknown as RootRow[];
+
+    // 夹具前置：两个根都必须 current 且 latest 非空，否则异根断言会因触发器分支跳过而空转。
+    const fixtureBothLinked =
+      rootA.length === 1 &&
+      rootB.length === 1 &&
+      rootA[0]!.current_workflow_id !== null &&
+      rootA[0]!.latest_workflow_id !== null &&
+      rootB[0]!.current_workflow_id !== null &&
+      rootB[0]!.latest_workflow_id !== null;
+
+    // 正向对照：同一 INSERT 形状、current/latest 为 NULL 必须成功，
+    // 证明异根 23503 来自身份校验而非语句/约束不可满足。
+    const nullCtl = await tryInsertRoot({
+      sourceKey: `single:${MSG_B}:nullctl`,
+      current: null,
+      latest: null,
+    });
+    const crossCurrent = await tryInsertRoot({
+      sourceKey: `single:${MSG_B}:xcurrent`,
+      current: rootB[0]!.current_workflow_id,
+      latest: null,
+    });
+    const crossLatest = await tryInsertRoot({
+      sourceKey: `single:${MSG_B}:xlatest`,
+      current: null,
+      latest: rootB[0]!.latest_workflow_id,
+    });
+    // 异根引用必须指向「本存档内另一根」的 workflow，确认 23503 不是缺行导致的同类错误码。
+    const crossTargets = (await sql`
+      select w.id, w.source_root_id from public.governance_workflow w
+      where w.id in (${WF_B}, ${WF_C})
+    `) as unknown as { id: string; source_root_id: string }[];
+    const crossTargetsDistinct =
+      crossTargets.length === 2 &&
+      crossTargets.every((t) => t.source_root_id !== null) &&
+      new Set(crossTargets.map((t) => t.source_root_id)).size === 2;
+    const leftovers = (await sql`
+      select count(*)::int as n from public.workflow_source_root
+      where source_key in (${`single:${MSG_B}:xcurrent`}, ${`single:${MSG_B}:xlatest`})
+    `) as unknown as { n: number }[];
+
+    const r6Facts = {
+      fixtureBothLinked,
+      rootA: rootA[0],
+      rootB: rootB[0],
+      crossTargetsDistinct,
+      nullCtl,
+      crossCurrent,
+      crossLatest,
+      leftoverRootRows: Number(leftovers[0]!.n),
+    };
+    check(
+      "R6：异根 current 与 latest 均 23503（夹具双根已链接）",
+      fixtureBothLinked &&
+        crossTargetsDistinct &&
+        nullCtl.code === "" &&
+        crossCurrent.code === "23503" &&
+        crossCurrent.message.includes("current_workflow_id") &&
+        crossLatest.code === "23503" &&
+        crossLatest.message.includes("latest_workflow_id") &&
+        Number(leftovers[0]!.n) === 0,
+      JSON.stringify(r6Facts),
+    );
 
     await reset(sql);
     await migrate(db, { migrationsFolder: fullDrizzleDir });
@@ -332,19 +447,65 @@ async function main(): Promise<void> {
     `;
     const sqlRace = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
     process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS = "250";
+    const raceStartedAt = Date.now();
     const racePromise = runT07P20015OralBackfill(sqlRace);
     await new Promise((r) => setTimeout(r, 40));
+    const withdrawStartedAt = Date.now();
     await sql`update public.governance_workflow set status = 'withdrawn' where id = ${WF_RACE}`;
+    const withdrawBlockedMs = Date.now() - withdrawStartedAt;
     const raceResult = await racePromise;
+    const backfillTotalMs = Date.now() - raceStartedAt;
     delete process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS;
     await sqlRace.end({ timeout: 1 });
+
+    // 回填对 pending oral 行持 SELECT … FOR UPDATE，外部撤回必须等回填事务结束才落库。
+    // 因此正确结果是「有界阻塞 + 回填提交 + 撤回生效 + 状态自洽」，而非 fail-closed。
+    const raceRow = (await sql`
+      select status, source_root_id, revision_no from public.governance_workflow where id = ${WF_RACE}
+    `) as unknown as { status: string; source_root_id: string | null; revision_no: number }[];
+    const raceRoot = (await sql`
+      select r.id, r.state, r.current_workflow_id, r.latest_workflow_id, r.revision_count
+      from public.workflow_source_root r
+      join public.governance_workflow w on w.source_root_id = r.id
+      where w.id = ${WF_RACE}
+    `) as unknown as {
+      id: string;
+      state: string;
+      current_workflow_id: string | null;
+      latest_workflow_id: string | null;
+      revision_count: number;
+    }[];
+
+    const withdrewBlocked = withdrawBlockedMs >= 100 && withdrawBlockedMs <= 5000;
+    const backfillCommitted = raceResult.ok === true && raceResult.skipped === false;
+    const withdrawApplied =
+      raceRow.length === 1 &&
+      raceRow[0]!.status === "withdrawn" &&
+      raceRow[0]!.source_root_id !== null &&
+      raceRow[0]!.revision_no === 1;
+    // 无丢写：latest 必须仍指向被撤回行，且 current 不得悬挂到未链接的 workflow。
+    const noLostWrite =
+      raceRoot.length === 1 &&
+      raceRoot[0]!.latest_workflow_id === WF_RACE &&
+      raceRoot[0]!.revision_count >= 1 &&
+      (raceRoot[0]!.current_workflow_id === null || raceRoot[0]!.current_workflow_id === WF_RACE);
+
     check(
-      "并发：回填期间撤回 fail-closed 可重试",
-      raceResult.ok === false && /成员已变化|重试|未关联/.test(raceResult.reason ?? ""),
-      JSON.stringify(raceResult),
+      "并发：回填期间撤回串行化（有界阻塞、回填提交、撤回生效、无丢写）",
+      withdrewBlocked && backfillCommitted && withdrawApplied && noLostWrite,
+      JSON.stringify({
+        withdrawBlockedMs,
+        backfillTotalMs,
+        withdrewBlocked,
+        raceResult,
+        backfillCommitted,
+        raceRow: raceRow[0],
+        withdrawApplied,
+        raceRoot: raceRoot[0],
+        noLostWrite,
+      }),
     );
-    const raceRetry = await runT07P20015OralBackfill(sql);
-    check("并发：重试回填成功", raceRetry.ok === true, JSON.stringify(raceRetry));
+    check("并发：重试回填成功", (await runT07P20015OralBackfill(sql)).ok === true);
 
     await reset(sql);
     partial = buildPartialDir(14);
@@ -374,13 +535,97 @@ async function main(): Promise<void> {
       dupDraftCode = String((e as { code?: unknown }).code ?? "");
     }
     check("R4：重复草稿 legacy 23505", dupDraftCode === "23505", dupDraftCode);
+
+    // R4：`0015_down.sql` 里那句 `CREATE UNIQUE INDEX IF NOT EXISTS` 是「防御性恢复」，
+    // 不是「靠重复数据让 down 报错」的闸门。0015 按 R1 分阶段**故意保留** legacy
+    // 唯一索引直到 0016（见 0015_t07_p2_source_root.sql:40-41），所以 down 期间该索引
+    // 本来就在，IF NOT EXISTS 是 no-op，down 不可能因重复而失败——而重复数据在索引存在
+    // 时也插不进来（上面 #20 已证 23505）。因此本检查改为断言 down 的真实契约：
+    // 回滚成功、legacy 去重保护仍在、0015 对象确实清除；并额外证明那句恢复子句在
+    // 0016 之后（索引已被 drop）的真实状态里确实会因重复而失败。
     let downOk = true;
+    let downErr = "";
     try {
       await sql.unsafe(downSql);
-    } catch {
+    } catch (e) {
       downOk = false;
+      downErr = `${errCode(e)} ${e instanceof Error ? e.message : String(e)}`;
     }
-    check("R4：重复草稿时 down 失败", downOk === false);
+    const afterDownIdx = await indexNames(sql, "governance_workflow");
+    const downCols = (await sql`
+      select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'governance_workflow'
+        and column_name in ('source_root_id','revision_no','root_workflow_id','parent_workflow_id',
+                            'protocol_version','route_mode','parent_inherit_trust')
+    `) as unknown as { column_name: string }[];
+    const downRootTable = (await sql`
+      select count(*)::int as n from information_schema.tables
+      where table_schema = 'public' and table_name = 'workflow_source_root'
+    `) as unknown as { n: number }[];
+    let dupAfterDown = "";
+    try {
+      await sql`
+        insert into public.governance_workflow
+          (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+           source_message_id, source_mode)
+        values ('f5000000-0000-4000-8000-000000000003', ${SAVE}, ${USER}, 'chat', 'oral_edict', 'dup', '旨', '{}'::jsonb, 'draft', 1,
+                ${MSG}, 'single_message')
+      `;
+    } catch (e) {
+      dupAfterDown = errCode(e);
+    }
+    // 恢复子句的真实语义：模拟 0016 之后（legacy 索引已 drop）且已存在重复行的状态，
+    // 用 down 文件里那句原文去建索引，必须 23505。整个过程在事务里回滚，不留痕迹。
+    const restoreCreate = downSql
+      .split("\n")
+      .find((l) => l.includes("gov_workflow_oral_decree_unique"))!
+      .replace(/;\s*$/, "");
+    let restoreCode = "";
+    try {
+      await sql.begin(async (tx) => {
+        await tx.unsafe(`DROP INDEX IF EXISTS "gov_workflow_oral_decree_unique"`);
+        await tx`
+          insert into public.governance_workflow
+            (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+             source_message_id, source_mode)
+          values ('f5000000-0000-4000-8000-000000000004', ${SAVE}, ${USER}, 'chat', 'oral_edict', 'dup2', '旨', '{}'::jsonb, 'draft', 1,
+                  ${MSG}, 'single_message')
+        `;
+        await tx.unsafe(restoreCreate);
+        throw new Error("RESTORE_CLAUSE_DID_NOT_FAIL");
+      });
+      restoreCode = "no-error";
+    } catch (e) {
+      const m = e instanceof Error ? e.message : String(e);
+      restoreCode = m === "RESTORE_CLAUSE_DID_NOT_FAIL" ? "no-error" : errCode(e);
+    }
+
+    const downFacts = {
+      downOk,
+      downErr,
+      legacyOralIndexAfterDown: afterDownIdx.includes("gov_workflow_oral_decree_unique"),
+      legacySummonIndexAfterDown: afterDownIdx.includes("gov_workflow_summon_unique"),
+      p2IndexesGone:
+        !afterDownIdx.includes("gov_workflow_p2_active_unique") &&
+        !afterDownIdx.includes("gov_workflow_parent_unique") &&
+        !afterDownIdx.includes("gov_workflow_source_root_revision_unique"),
+      leftoverColumns: downCols.map((c) => c.column_name),
+      sourceRootTableGone: Number(downRootTable[0]!.n) === 0,
+      dupAfterDown,
+      restoreCode,
+    };
+    check(
+      "R4：down 成功且 legacy 去重保护保留（恢复子句在 0016 后仍生效）",
+      downOk &&
+        downFacts.legacyOralIndexAfterDown &&
+        downFacts.legacySummonIndexAfterDown &&
+        downFacts.p2IndexesGone &&
+        downFacts.leftoverColumns.length === 0 &&
+        downFacts.sourceRootTableGone &&
+        dupAfterDown === "23505" &&
+        restoreCode === "23505",
+      JSON.stringify(downFacts),
+    );
 
     const failed = rows.filter((r) => !r.ok);
     console.log(`\n${rows.length - failed.length}/${rows.length} 通过`);
