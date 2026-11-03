@@ -76,6 +76,7 @@ const drizzleDir = path.join(repoRoot, "drizzle");
 type RawSql = ReturnType<typeof postgres>;
 
 async function reset(sql: RawSql): Promise<void> {
+  await sql`select pg_advisory_unlock_all()`;
   await sql.unsafe(`drop schema if exists drizzle cascade`);
   await sql.unsafe(`drop schema if exists public cascade`);
   await sql.unsafe(`create schema public`);
@@ -345,19 +346,21 @@ async function main(): Promise<void> {
       const specs = (await buildSpecs(sql)).specs;
       check("T4 夹具：存在一条可修正漂移", specs.length === 1, JSON.stringify(specs));
 
+      const sqlApply = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const other = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-      const hold = sql.begin(async (tx) => {
+      const hold = sqlApply.begin(async (tx) => {
         await tx`select pg_advisory_xact_lock(150015, hashtext(${rootId}::text))`;
         await new Promise((r) => setTimeout(r, 150));
       });
       await new Promise((r) => setTimeout(r, 30));
-      const applyPromise = applyFixesTx(sql, specs, {
-        replan: async () => (await planApplyFromDb(sql)).specs,
+      const applyPromise = applyFixesTx(sqlApply, specs, {
+        replan: async () => (await planApplyFromDb(sqlApply)).specs,
       });
       await hold;
       await other`update public.governance_workflow set status='rejected' where id=${wfId(1)}`;
       const res = await applyPromise;
       await other.end({ timeout: 1 });
+      await sqlApply.end({ timeout: 1 });
       const root = (await loadRoots(sql)).get(rootId)!;
       const coherent = await rootMatchesPlan(sql, rootId);
       check(
@@ -711,6 +714,107 @@ async function main(): Promise<void> {
           res.applied.length === 3 &&
           appliedOrder.join(",") === sorted.map((s) => s.rootId).join(","),
         JSON.stringify({ res, sorted: sorted.map((s) => s.rootId) }),
+      );
+    }
+
+    // ── T12 锁序：回填持 oral 行锁期间 legacy UPDATE 有界阻塞（无 40P01）────────
+    {
+      await reset(sql);
+      await migrate(db, { migrationsFolder: fullDrizzleDir });
+      await seedBase(sql);
+      const m = await seedMessage(sql, 61, "旨锁");
+      const wfLock = wfId(61);
+      await insertWf(sql, {
+        id: wfLock, messageId: m, status: "draft", createdAt: "2026-07-01T00:00:00Z",
+      });
+      const sqlBackfill = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      const sqlLegacy = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS = "350";
+      const bfPromise = runT07P20015OralBackfill(sqlBackfill);
+      await new Promise((r) => setTimeout(r, 60));
+      const t0 = Date.now();
+      const updPromise = sqlLegacy`update public.governance_workflow set status = 'withdrawn' where id = ${wfLock}`;
+      let updErr = "";
+      await Promise.race([
+        updPromise.then(() => undefined).catch((e) => {
+          updErr = `${errCode(e)} ${e instanceof Error ? e.message : String(e)}`;
+        }),
+        new Promise((r) => setTimeout(r, 2500)),
+      ]);
+      const blockedMs = Date.now() - t0;
+      const bfRes = await bfPromise;
+      await updPromise.catch(() => undefined);
+      delete process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS;
+      await sqlBackfill.end({ timeout: 1 });
+      await sqlLegacy.end({ timeout: 1 });
+      const row = (await sql`
+        select status, source_root_id from public.governance_workflow where id = ${wfLock}
+      `) as unknown as { status: string; source_root_id: string | null }[];
+      check(
+        "T12 锁序：oral UPDATE 在回填行锁下阻塞后收敛（无 40P01，最终 withdrawn+已链接）",
+        !updErr.includes("40P01") &&
+          blockedMs >= 80 &&
+          bfRes.ok === true &&
+          row[0]?.status === "withdrawn" &&
+          row[0]?.source_root_id != null,
+        JSON.stringify({ blockedMs, updErr, bfRes, row: row[0] }),
+      );
+    }
+
+    // ── T13 冻结根：关联 workflow status 刷新不得自动解冻 ─────────────────
+    {
+      await reset(sql);
+      await migrate(db, { migrationsFolder: fullDrizzleDir });
+      await seedBase(sql);
+      const m = await seedMessage(sql, 62, "旨冻2");
+      await insertWf(sql, { id: wfId(62), messageId: m, status: "draft", createdAt: "2026-08-01T00:00:00Z" });
+      await runT07P20015OralBackfill(sql);
+      const rootId = ((
+        await sql`select id from public.workflow_source_root where source_key = ${`single:${m}`}`
+      ) as unknown as { id: string }[])[0]!.id;
+      await sql`update public.workflow_source_root set state='conflict_frozen', current_workflow_id=null where id=${rootId}`;
+      await sql`update public.governance_workflow set status='withdrawn' where id=${wfId(62)}`;
+      const after = ((
+        await sql`select state, current_workflow_id from public.workflow_source_root where id=${rootId}`
+      ) as unknown as { state: string; current_workflow_id: string | null }[])[0]!;
+      check(
+        "T13 conflict_frozen：触发器 refresh 不得因 workflow 状态变更自动解冻",
+        after.state === "conflict_frozen" && after.current_workflow_id === null,
+        JSON.stringify({ after }),
+      );
+    }
+
+    // ── T14 空串 intent：SQL derive 与 TS 同 fail-closed ───────────────────
+    {
+      await reset(sql);
+      await migrate(db, { migrationsFolder: fullDrizzleDir });
+      const payload = JSON.stringify([
+        {
+          id: "r",
+          status: "rejected",
+          intent_type: "",
+          parent_workflow_id: null,
+          created_ms: 1000,
+          executed_version: null,
+          parent_inherit_trust: null,
+        },
+        {
+          id: "d",
+          status: "draft",
+          intent_type: "",
+          parent_workflow_id: "r",
+          created_ms: 2000,
+          executed_version: null,
+          parent_inherit_trust: "explicit_revision",
+        },
+      ]);
+      const derived = (await sql`
+        select root_state, current_id from public.t07_p2_legacy_root_derive(${payload}::jsonb)
+      `) as unknown as { root_state: string; current_id: string | null }[];
+      check(
+        "T14 空串 intent 可信链 → SQL conflict_frozen/current=null",
+        derived[0]?.root_state === "conflict_frozen" && derived[0]?.current_id === null,
+        JSON.stringify(derived[0]),
       );
     }
 

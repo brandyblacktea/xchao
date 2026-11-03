@@ -99,12 +99,29 @@ CREATE TRIGGER workflow_source_root_wf_ref
   BEFORE INSERT OR UPDATE OF current_workflow_id, latest_workflow_id ON public.workflow_source_root
   FOR EACH ROW EXECUTE FUNCTION public.workflow_source_root_wf_ref_trg();--> statement-breakpoint
 -- 旧入口 status 写与 oral 回填/对账共享 advisory 键空间 150015：
---   · 未关联（source_root_id 为空）的 legacy oral/summon 行 → 单键 150015（与回填整体互斥）；
---   · 已关联行 → (150015, hashtext(source_root_id))：与回填、对账、refresh 的**同根**操作串行，
---     消除「对账算完 → 有人改状态 → 对账写回旧形状」的窗口。锁序固定为「根键先于行锁」。
+--   · 未关联 oral/summon → 单键 150015；已关联 → (150015, hashtext(source_root_id))。
+-- 行级 BEFORE 在 PG 中行锁已持有后才跑；回填须 **先** FOR UPDATE oral 行，**再** xact_lock(150015)，
+-- 且不得在持 session 150015 时等待行锁，与旧入口「行锁 → xact advisory」交错才会 40P01。
+CREATE OR REPLACE FUNCTION public.t07_p2_intent_semantically_present(t text)
+RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT t IS NOT NULL AND btrim(t) <> '';
+$$;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.t07_p2_legacy_oral_advisory_barrier_trg()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF OLD.source_root_id IS NOT NULL THEN
+      PERFORM pg_advisory_xact_lock(150015, hashtext(OLD.source_root_id::text));
+      RETURN OLD;
+    END IF;
+    IF (
+      (OLD.source_mode = 'single_message' AND OLD.source_message_id IS NOT NULL)
+      OR (OLD.source_mode = 'summon' AND OLD.conversation_id IS NOT NULL AND OLD.summon_no IS NOT NULL)
+    ) THEN
+      PERFORM pg_advisory_xact_lock(150015);
+    END IF;
+    RETURN OLD;
+  END IF;
   IF TG_OP = 'UPDATE' AND OLD.status IS NOT DISTINCT FROM NEW.status THEN
     RETURN NEW;
   END IF;
@@ -124,6 +141,9 @@ END;
 $$;--> statement-breakpoint
 CREATE TRIGGER governance_workflow_legacy_oral_advisory_barrier
   BEFORE UPDATE OF status ON public.governance_workflow
+  FOR EACH ROW EXECUTE FUNCTION public.t07_p2_legacy_oral_advisory_barrier_trg();--> statement-breakpoint
+CREATE TRIGGER governance_workflow_legacy_oral_advisory_barrier_del
+  BEFORE DELETE ON public.governance_workflow
   FOR EACH ROW EXECUTE FUNCTION public.t07_p2_legacy_oral_advisory_barrier_trg();--> statement-breakpoint
 -- ── 组内来源状态规则：**唯一** SQL 定义 ───────────────────────────────────────
 -- 与 `src/lib/workflow/p2/legacy-root-conflicts.ts` 的
@@ -261,7 +281,9 @@ BEGIN
       conflict := true;
       CONTINUE;
     END IF;
-    IF its[i] IS NULL OR its[p] IS NULL OR its[i] <> its[p] THEN
+    IF NOT public.t07_p2_intent_semantically_present(its[i])
+       OR NOT public.t07_p2_intent_semantically_present(its[p])
+       OR its[i] <> its[p] THEN
       conflict := true;
     ELSIF cms[i] IS NULL OR cms[p] IS NULL
           OR cms[i] = 'NaN'::numeric OR cms[p] = 'NaN'::numeric
@@ -560,6 +582,9 @@ BEGIN
   WHERE w.source_root_id = p_root_id;
 
   IF rows_n = 0 THEN
+    IF cur_state = 'conflict_frozen' THEN
+      RETURN;
+    END IF;
     UPDATE public.workflow_source_root r
     SET current_workflow_id = NULL,
         latest_workflow_id = NULL,
@@ -574,6 +599,10 @@ BEGIN
   WHERE w.source_root_id = p_root_id
   ORDER BY w.created_at DESC, w.id DESC
   LIMIT 1;
+
+  IF cur_state = 'conflict_frozen' THEN
+    RETURN;
+  END IF;
 
   SELECT d.root_state, d.current_id
     INTO new_state, new_current_text

@@ -1,7 +1,9 @@
 /**
  * T07-P2 0015：正式 oral 来源根回填（`db:migrate` 之后；完整来源组 + 幂等重试）。
  *
- * 锁序（部署窗口）：advisory lock 150015 → 单事务 → 锁定待回填 oral 行 → 全组规划 → upsert 根 → 链接。
+ * 锁序（部署窗口）：session try pg_try_advisory_lock(150015) 互斥多回填进程 → 单事务内
+ * **先** FOR UPDATE 全部 pending oral 行 → **再** pg_advisory_xact_lock(150015) 并释放 session 锁
+ * → 规划 → upsert。旧入口在持行锁后取 xact advisory；回填不得在持 session 150015 时等行锁。
  * 旧实例并发写：legacy 唯一索引 + advisory lock；组签名变化 fail-closed 可重试；已 protocol=2 行不降级 revision。
  */
 
@@ -98,6 +100,8 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
           )
         for update
       `);
+      await tx`select pg_advisory_xact_lock(${ADVISORY_KEY})`;
+      await tx`select pg_advisory_unlock(${ADVISORY_KEY})`;
 
       const raw = (await tx.unsafe(ORAL_SELECT)) as unknown as RawOralDbRow[];
       const oralRows = mapOralDbRows(raw);
@@ -160,8 +164,14 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
             ${plan.currentWorkflowId}, ${plan.latestWorkflowId}, ${plan.revisionCount}
           )
           on conflict (user_id, save_id, source_kind, source_key) do update set
-            state = excluded.state,
-            current_workflow_id = excluded.current_workflow_id,
+            state = case
+              when workflow_source_root.state = 'conflict_frozen' then workflow_source_root.state
+              else excluded.state
+            end,
+            current_workflow_id = case
+              when workflow_source_root.state = 'conflict_frozen' then workflow_source_root.current_workflow_id
+              else excluded.current_workflow_id
+            end,
             latest_workflow_id = excluded.latest_workflow_id,
             revision_count = excluded.revision_count,
             source_fingerprint = excluded.source_fingerprint,

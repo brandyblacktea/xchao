@@ -63,6 +63,10 @@ function rowById(rows: LegacyWorkflowRow[], id: string | null | undefined): Lega
   return rows.find((r) => r.id === id);
 }
 
+export function isMeaningfulIntent(value: string | null | undefined): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 /** 合法归链：实际 parent、intent、严格有限时间、每条边 inheritTrust。 */
 export function isValidRevisionParent(
   rows: LegacyWorkflowRow[],
@@ -73,7 +77,11 @@ export function isValidRevisionParent(
   if (child.id === parentId) return false;
   const parent = rowById(rows, parentId);
   if (!parent) return false;
-  if (!child.intentType || !parent.intentType || child.intentType !== parent.intentType) {
+  if (
+    !isMeaningfulIntent(child.intentType) ||
+    !isMeaningfulIntent(parent.intentType) ||
+    child.intentType !== parent.intentType
+  ) {
     return false;
   }
   if (!isStrictTimeMs(child.createdAtMs) || !isStrictTimeMs(parent.createdAtMs)) return false;

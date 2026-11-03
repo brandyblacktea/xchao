@@ -603,18 +603,19 @@ async function main(): Promise<void> {
 
     const withdrewBlocked = withdrawBlockedMs >= 100 && withdrawBlockedMs <= 5000;
     const backfillCommitted = raceResult.ok === true && raceResult.skipped === false;
+    const raceRootId = raceRoot[0]?.id ?? null;
     const withdrawApplied =
       raceRow.length === 1 &&
       raceRow[0]!.status === "withdrawn" &&
       raceRow[0]!.source_root_id !== null &&
       raceRow[0]!.revision_no === 1;
-    // 无丢写：latest 必须仍指向被撤回行，且 current 不得悬挂到未链接的 workflow。
     const noLostWrite =
       raceRoot.length === 1 &&
       raceRoot[0]!.latest_workflow_id === WF_RACE &&
       raceRoot[0]!.revision_count >= 1 &&
       (raceRoot[0]!.current_workflow_id === null || raceRoot[0]!.current_workflow_id === WF_RACE);
-    const rootCoherent = (await rootMatchesOralPlan(sql, raceRoot[0]!.id)).ok;
+    const rootCoherent =
+      raceRootId != null ? (await rootMatchesOralPlan(sql, raceRootId)).ok : false;
 
     check(
       "并发：回填期间撤回串行化（有界阻塞、回填提交、撤回生效、根/workflow 一致）",
@@ -625,12 +626,12 @@ async function main(): Promise<void> {
         withdrewBlocked,
         raceResult,
         backfillCommitted,
-        raceRow: raceRow[0],
+        raceRow: raceRow[0] ?? null,
         withdrawApplied,
-        raceRoot: raceRoot[0],
+        raceRoot: raceRoot[0] ?? null,
         noLostWrite,
         rootCoherent,
-        rootPlan: await rootMatchesOralPlan(sql, raceRoot[0]!.id),
+        rootPlan: raceRootId != null ? await rootMatchesOralPlan(sql, raceRootId) : null,
       }),
     );
     check("并发：重试回填成功", (await runT07P20015OralBackfill(sql)).ok === true);

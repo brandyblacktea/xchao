@@ -263,6 +263,38 @@ export const LEGACY_ROOT_CASES: readonly LegacyRootCase[] = [
     current: null,
   },
   {
+    name: "E2b 空串 intent_type 可信链边 → conflict_frozen（与 NOT NULL schema 历史兼容）",
+    rows: [
+      { id: "r", status: "rejected", intentType: "", createdAtMs: t(1) },
+      {
+        id: "d",
+        status: "draft",
+        intentType: "",
+        parentWorkflowId: "r",
+        createdAtMs: t(2),
+        inheritTrust: TRUST,
+      },
+    ],
+    state: "conflict_frozen",
+    current: null,
+  },
+  {
+    name: "E2c 空白 intent_type → conflict_frozen",
+    rows: [
+      { id: "r", status: "rejected", intentType: "  ", createdAtMs: t(1) },
+      {
+        id: "d",
+        status: "draft",
+        intentType: "\t",
+        parentWorkflowId: "r",
+        createdAtMs: t(2),
+        inheritTrust: TRUST,
+      },
+    ],
+    state: "conflict_frozen",
+    current: null,
+  },
+  {
     name: "E3 父子 intent 不同 → conflict_frozen",
     rows: [
       { id: "r", status: "rejected", intentType: "oral_edict", createdAtMs: t(1) },

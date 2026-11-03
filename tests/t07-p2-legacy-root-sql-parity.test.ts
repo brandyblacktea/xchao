@@ -26,7 +26,16 @@ const migrationSql = readFileSync(
   "utf8",
 );
 
-/** 只抽取 derive 函数（不跑整条迁移链，PGlite 无需完整业务表）。 */
+/** 只抽取 intent 语义 helper + derive 函数（不跑整条迁移链）。 */
+function extractIntentHelper(): string {
+  const marker = "CREATE OR REPLACE FUNCTION public.t07_p2_intent_semantically_present(t text)";
+  const start = migrationSql.indexOf(marker);
+  expect(start, "迁移文件里找不到 t07_p2_intent_semantically_present").toBeGreaterThan(-1);
+  const end = migrationSql.indexOf("$$;", start);
+  expect(end, "intent helper 没有以 $$; 结束").toBeGreaterThan(start);
+  return migrationSql.slice(start, end + "$$;".length);
+}
+
 function extractDeriveFunction(): string {
   const marker = 'CREATE OR REPLACE FUNCTION public.t07_p2_legacy_root_derive(p_rows jsonb)';
   const start = migrationSql.indexOf(marker);
@@ -57,6 +66,7 @@ describe("t07-p2 legacy root SQL ↔ TS 差分（PGlite 真 plpgsql）", () => {
   const db = new PGlite();
 
   beforeAll(async () => {
+    await db.exec(extractIntentHelper());
     await db.exec(extractDeriveFunction());
   }, 60_000);
 
