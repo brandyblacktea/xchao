@@ -352,9 +352,19 @@ function parseJson(raw: unknown): unknown {
   }
 }
 
-/** A 未来可直接使用；失败只给安全提示，不泄露模型原文。 */
+function normalizeOutputMessage(message: string): string {
+  const trimmed = message.trim();
+  return trimmed.length === 0 ? "" : trimmed;
+}
+
+/** A 未来可直接使用；失败只给安全提示，不泄露模型原文。空白 message 先规范化为 `""`。 */
 export function parseProactiveContactOutput(raw: unknown): ProactiveContactOutput {
-  const parsed = proactiveContactOutputSchema.safeParse(parseJson(raw));
+  const payload = parseJson(raw);
+  const normalized =
+    isPlainObject(payload) && typeof payload.message === "string"
+      ? { ...payload, message: normalizeOutputMessage(payload.message) }
+      : payload;
+  const parsed = proactiveContactOutputSchema.safeParse(normalized);
   if (!parsed.success) throw new ProactiveContactOutputError();
   return parsed.data;
 }

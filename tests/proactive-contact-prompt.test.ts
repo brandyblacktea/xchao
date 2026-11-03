@@ -239,9 +239,14 @@ describe("发送时的角色边界", () => {
 });
 
 describe("最小输出 schema（只保证结构）", () => {
-  it("合法发送 fixture 可解析", () => {
+  it("合法发送 fixture 可解析；首尾空白 trim 后保留正文", () => {
     const parsed = parseProactiveContactOutput(JSON.stringify(validOutput));
     expect(parsed).toEqual(validOutput);
+    expect(
+      parseProactiveContactOutput(
+        JSON.stringify({ shouldContact: true, message: "  臣见浙江水患未平，想问陛下是否先拨一笔赈银应急？  " }),
+      ).message,
+    ).toBe(validOutput.message);
   });
 
   it("只含 shouldContact/message；多余投递/工作流字段拒绝", () => {
@@ -251,10 +256,14 @@ describe("最小输出 schema（只保证结构）", () => {
     ).toThrow(ProactiveContactOutputError);
   });
 
-  it("true→空消息、false→非空消息、超长消息、非法 JSON 均拒绝", () => {
+  it("true→空消息、false→非空消息、超长消息、非法 JSON 均拒绝；false+纯空白 message 规范化为空字符串", () => {
     expect(() => parseProactiveContactOutput(JSON.stringify({ shouldContact: true, message: "   " }))).toThrow(
       ProactiveContactOutputError,
     );
+    expect(parseProactiveContactOutput(JSON.stringify({ shouldContact: false, message: "   \n\t" }))).toEqual({
+      shouldContact: false,
+      message: "",
+    });
     expect(() => parseProactiveContactOutput(JSON.stringify({ shouldContact: false, message: "不应发送" }))).toThrow(
       ProactiveContactOutputError,
     );
