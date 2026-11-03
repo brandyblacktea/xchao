@@ -1,5 +1,6 @@
 -- T07-P2 0015 回滚（阶段 A+B oral；不含 meeting_matter_line 阶段 C）
--- 执行前须确认无 protocol_version=2 行依赖新约束。
+-- **须先** `npx tsx scripts/precheck-t07-p2-0015-rollback.ts`；有 oral/summon 重复草稿或 source_root 关联时 CREATE UNIQUE 会失败。
+-- 有 protocol_version=2 或已回填 source_root 时须人工 remediation，禁止隐式删行。
 
 CREATE UNIQUE INDEX IF NOT EXISTS "gov_workflow_oral_decree_unique" ON "governance_workflow" USING btree ("save_id","source_message_id","intent_type") WHERE "governance_workflow"."source_message_id" is not null and "governance_workflow"."status" <> 'withdrawn';
 CREATE UNIQUE INDEX IF NOT EXISTS "gov_workflow_summon_unique" ON "governance_workflow" USING btree ("save_id","conversation_id","summon_no","intent_type") WHERE "governance_workflow"."source_mode" = 'summon' and "governance_workflow"."status" <> 'withdrawn';

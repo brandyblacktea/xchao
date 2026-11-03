@@ -1124,6 +1124,13 @@ export const governanceWorkflow = pgTable(
       "gov_workflow_summon_context_check",
       sql`${t.sourceMode} = 'single_message' or (${t.summonNo} is not null and ${t.contextFingerprint} is not null)`,
     ),
+    /** legacy 入口去重（R1：0015 保留至 P2 协议全量切换，见 0016 runbook） */
+    uniqueIndex("gov_workflow_oral_decree_unique")
+      .on(t.saveId, t.sourceMessageId, t.intentType)
+      .where(sql`${t.sourceMessageId} is not null and ${t.status} <> 'withdrawn'`),
+    uniqueIndex("gov_workflow_summon_unique")
+      .on(t.saveId, t.conversationId, t.summonNo, t.intentType)
+      .where(sql`${t.sourceMode} = 'summon' and ${t.status} <> 'withdrawn'`),
     check(
       "gov_workflow_route_mode_check",
       sql`${t.routeMode} is null or ${t.routeMode} in ('fast','drafter')`,

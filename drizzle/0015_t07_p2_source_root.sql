@@ -35,6 +35,7 @@ ALTER TABLE "governance_workflow" ADD CONSTRAINT "gov_workflow_route_mode_check"
 ALTER TABLE "governance_workflow" ADD CONSTRAINT "gov_workflow_parent_inherit_trust_check" CHECK ("governance_workflow"."parent_inherit_trust" is null or "governance_workflow"."parent_inherit_trust" = 'explicit_revision');--> statement-breakpoint
 CREATE UNIQUE INDEX "gov_workflow_source_root_revision_unique" ON "governance_workflow" USING btree ("source_root_id","revision_no") WHERE "governance_workflow"."source_root_id" is not null;--> statement-breakpoint
 CREATE UNIQUE INDEX "gov_workflow_parent_unique" ON "governance_workflow" USING btree ("parent_workflow_id") WHERE "governance_workflow"."parent_workflow_id" is not null;--> statement-breakpoint
-CREATE UNIQUE INDEX "gov_workflow_p2_active_unique" ON "governance_workflow" USING btree ("source_root_id") WHERE "governance_workflow"."source_root_id" is not null and "governance_workflow"."protocol_version" = 2 and "governance_workflow"."status" not in ('rejected','withdrawn','voided');--> statement-breakpoint
-DROP INDEX IF EXISTS "gov_workflow_oral_decree_unique";--> statement-breakpoint
-DROP INDEX IF EXISTS "gov_workflow_summon_unique";
+CREATE UNIQUE INDEX "gov_workflow_p2_active_unique" ON "governance_workflow" USING btree ("source_root_id") WHERE "governance_workflow"."source_root_id" is not null and "governance_workflow"."protocol_version" = 2 and "governance_workflow"."status" not in ('rejected','withdrawn','voided');
+--> statement-breakpoint
+-- R1 分阶段：保留 legacy oral/summon 唯一索引，直至全部入口切到 P2 来源根协议（见 0016 或运维 runbook）。
+-- DROP INDEX 移至后续迁移；升级窗口内旧实例仍依赖 DB 级去重。
