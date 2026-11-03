@@ -94,4 +94,167 @@ END;
 $$;--> statement-breakpoint
 CREATE TRIGGER workflow_source_root_wf_ref
   BEFORE INSERT OR UPDATE OF current_workflow_id, latest_workflow_id ON public.workflow_source_root
-  FOR EACH ROW EXECUTE FUNCTION public.workflow_source_root_wf_ref_trg();
+  FOR EACH ROW EXECUTE FUNCTION public.workflow_source_root_wf_ref_trg();--> statement-breakpoint
+-- 第五轮：旧入口 status 写与 oral 回填共享 advisory 150015（xact 锁与 session 锁互斥，不阻塞非 oral 写）。
+CREATE OR REPLACE FUNCTION public.t07_p2_legacy_oral_advisory_barrier_trg()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.source_root_id IS NOT NULL THEN
+    RETURN NEW;
+  END IF;
+  IF NOT (
+    (NEW.source_mode = 'single_message' AND NEW.source_message_id IS NOT NULL)
+    OR (NEW.source_mode = 'summon' AND NEW.conversation_id IS NOT NULL AND NEW.summon_no IS NOT NULL)
+  ) THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE' AND OLD.status IS NOT DISTINCT FROM NEW.status THEN
+    RETURN NEW;
+  END IF;
+  PERFORM pg_advisory_xact_lock(150015);
+  RETURN NEW;
+END;
+$$;--> statement-breakpoint
+CREATE TRIGGER governance_workflow_legacy_oral_advisory_barrier
+  BEFORE UPDATE OF status ON public.governance_workflow
+  FOR EACH ROW EXECUTE FUNCTION public.t07_p2_legacy_oral_advisory_barrier_trg();--> statement-breakpoint
+-- 按组内 oral workflow 重算根 state/current/latest（回填交错撤回、旧入口 status 变更后）。
+CREATE OR REPLACE FUNCTION public.t07_p2_refresh_workflow_source_root(p_root_id uuid)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+  open_count int;
+  open_wf uuid;
+  latest_wf uuid;
+  latest_st text;
+  new_state text;
+  new_current uuid;
+  rev_cnt int;
+BEGIN
+  IF p_root_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT w.id, w.status INTO latest_wf, latest_st
+  FROM public.governance_workflow w
+  WHERE w.source_root_id = p_root_id
+  ORDER BY w.created_at DESC, w.id DESC
+  LIMIT 1;
+
+  IF latest_wf IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT count(*)::int INTO open_count
+  FROM public.governance_workflow w
+  WHERE w.source_root_id = p_root_id
+    AND w.status IN ('draft', 'awaiting_review');
+
+  IF open_count = 1 THEN
+    SELECT w.id INTO open_wf
+    FROM public.governance_workflow w
+    WHERE w.source_root_id = p_root_id
+      AND w.status IN ('draft', 'awaiting_review')
+    LIMIT 1;
+    new_state := 'open';
+    new_current := open_wf;
+  ELSIF open_count > 1 THEN
+    new_state := 'conflict_frozen';
+    new_current := NULL;
+  ELSE
+    new_current := NULL;
+    IF EXISTS (
+      SELECT 1 FROM public.governance_workflow w
+      WHERE w.source_root_id = p_root_id AND w.status = 'voided'
+    ) THEN
+      new_state := 'voided';
+    ELSIF EXISTS (
+      SELECT 1 FROM public.governance_workflow w
+      WHERE w.source_root_id = p_root_id AND w.status = 'executed'
+    ) THEN
+      new_state := 'executed';
+    ELSIF EXISTS (
+      SELECT 1 FROM public.governance_workflow w
+      WHERE w.source_root_id = p_root_id
+        AND w.status = 'approved'
+        AND (w.executed_version IS NULL OR w.executed_version = 0)
+    ) THEN
+      new_state := 'approved';
+    ELSIF latest_st = 'withdrawn' THEN
+      new_state := 'withdrawn';
+    ELSIF latest_st = 'rejected' THEN
+      new_state := 'rejected';
+    ELSIF EXISTS (
+      SELECT 1 FROM public.governance_workflow w
+      WHERE w.source_root_id = p_root_id AND w.status = 'withdrawn'
+    ) THEN
+      new_state := 'withdrawn';
+    ELSIF EXISTS (
+      SELECT 1 FROM public.governance_workflow w
+      WHERE w.source_root_id = p_root_id AND w.status = 'rejected'
+    ) THEN
+      new_state := 'rejected';
+    ELSE
+      new_state := 'conflict_frozen';
+    END IF;
+  END IF;
+
+  SELECT GREATEST(
+    COALESCE(r.revision_count, 0),
+    COALESCE((
+      SELECT max(w.revision_no)::int FROM public.governance_workflow w WHERE w.source_root_id = p_root_id
+    ), 0),
+    (SELECT count(*)::int FROM public.governance_workflow w WHERE w.source_root_id = p_root_id)
+  ) INTO rev_cnt
+  FROM public.workflow_source_root r
+  WHERE r.id = p_root_id;
+
+  UPDATE public.workflow_source_root r
+  SET state = new_state,
+      current_workflow_id = new_current,
+      latest_workflow_id = latest_wf,
+      revision_count = rev_cnt,
+      updated_at = now()
+  WHERE r.id = p_root_id;
+END;
+$$;--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.governance_workflow_source_root_link_guard_trg()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.source_root_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE' AND OLD.source_root_id IS NOT DISTINCT FROM NEW.source_root_id THEN
+    RETURN NEW;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.workflow_source_root r
+    WHERE (r.current_workflow_id = NEW.id OR r.latest_workflow_id = NEW.id)
+      AND r.id IS DISTINCT FROM NEW.source_root_id
+  ) THEN
+    RAISE EXCEPTION 'workflow 已被异根 current/latest 引用，禁止挂到本来源根'
+      USING ERRCODE = '23503';
+  END IF;
+  RETURN NEW;
+END;
+$$;--> statement-breakpoint
+CREATE TRIGGER governance_workflow_source_root_link_guard
+  BEFORE INSERT OR UPDATE OF source_root_id ON public.governance_workflow
+  FOR EACH ROW EXECUTE FUNCTION public.governance_workflow_source_root_link_guard_trg();--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.governance_workflow_oral_root_sync_trg()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.source_root_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE'
+    AND OLD.status IS NOT DISTINCT FROM NEW.status
+    AND OLD.source_root_id IS NOT DISTINCT FROM NEW.source_root_id THEN
+    RETURN NEW;
+  END IF;
+  PERFORM public.t07_p2_refresh_workflow_source_root(NEW.source_root_id);
+  RETURN NEW;
+END;
+$$;--> statement-breakpoint
+CREATE TRIGGER governance_workflow_oral_root_sync
+  AFTER INSERT OR UPDATE OF status, source_root_id ON public.governance_workflow
+  FOR EACH ROW EXECUTE FUNCTION public.governance_workflow_oral_root_sync_trg();

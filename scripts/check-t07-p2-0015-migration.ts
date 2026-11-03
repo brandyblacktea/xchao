@@ -14,6 +14,7 @@ import postgres from "postgres";
 import { runT07P20015OralBackfill } from "@/db/t07-p2-0015-backfill";
 import { mapRawOralWorkflowRow } from "@/lib/workflow/p2/oral-row-map";
 import { planOralSourceRootBackfill } from "@/lib/workflow/p2/source-root-backfill";
+import type { OralWorkflowRow } from "@/lib/workflow/p2/source-root-backfill";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
 function errCode(e: unknown): string {
@@ -109,6 +110,68 @@ async function seedBase(sql: RawSql): Promise<void> {
   await sql`insert into public.message
             (id, conversation_id, user_id, save_id, role, body, seq, summon_no, round_no, idempotency_key, status)
             values (${MSG3}, ${CONV}, ${USER}, ${SAVE}, 'player', 'void', 3, 1, 3, 'k3', 'done')`;
+}
+
+const ORAL_SELECT = `
+  select id, user_id, save_id, source_mode, source_message_id, conversation_id, summon_no,
+         intent_type, status, oracle_text, title, created_at, executed_version,
+         parent_workflow_id, parent_inherit_trust, source_root_id, revision_no, protocol_version
+  from public.governance_workflow
+  where (
+    (source_mode = 'single_message' and source_message_id is not null)
+    or (source_mode = 'summon' and conversation_id is not null and summon_no is not null)
+  )
+`;
+
+type RawOralDbRow = Parameters<typeof mapRawOralWorkflowRow>[0] & {
+  source_root_id: string | null;
+  revision_no: number;
+  protocol_version: number;
+};
+
+function mapOralDbRows(raw: RawOralDbRow[]): OralWorkflowRow[] {
+  return raw.map((r) => ({
+    ...mapRawOralWorkflowRow(r),
+    sourceRootId: r.source_root_id,
+    revisionNo: r.revision_no,
+    protocolVersion: r.protocol_version,
+  }));
+}
+
+function sameUuid(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
+  return a === b;
+}
+
+type RootShape = {
+  state: string;
+  current_workflow_id: string | null;
+  latest_workflow_id: string | null;
+  revision_count: number;
+};
+
+async function rootMatchesOralPlan(
+  sql: RawSql,
+  rootId: string,
+): Promise<{ ok: boolean; plan?: ReturnType<typeof planOralSourceRootBackfill>[number]; root?: RootShape }> {
+  const rootRows = (await sql`
+    select state, current_workflow_id, latest_workflow_id, revision_count
+    from public.workflow_source_root where id = ${rootId}
+  `) as unknown as RootShape[];
+  if (rootRows.length !== 1) return { ok: false };
+  const root = rootRows[0]!;
+  const raw = (await sql.unsafe(ORAL_SELECT)) as unknown as RawOralDbRow[];
+  const group = mapOralDbRows(raw).filter((r) => r.sourceRootId === rootId);
+  if (group.length === 0) return { ok: false, root };
+  const plan = planOralSourceRootBackfill(group)[0];
+  if (!plan) return { ok: false, root };
+  const ok =
+    root.state === plan.state &&
+    sameUuid(root.current_workflow_id, plan.currentWorkflowId) &&
+    sameUuid(root.latest_workflow_id, plan.latestWorkflowId) &&
+    root.revision_count === plan.revisionCount;
+  return { ok, plan, root };
 }
 
 async function main(): Promise<void> {
@@ -397,6 +460,61 @@ async function main(): Promise<void> {
       current: null,
       latest: rootB[0]!.latest_workflow_id,
     });
+
+    // R6b：B 根先引用未链接 oral workflow，再挂到 A 根须 23503（不能保留异根 current/latest）。
+    const WF_LOOSE = "f5000000-0000-4000-8000-000000000030";
+    const MSG_LOOSE = "d5000000-0000-4000-8000-000000000012";
+    await sql`insert into public.message
+              (id, conversation_id, user_id, save_id, role, body, seq, summon_no, round_no, idempotency_key, status)
+              values (${MSG_LOOSE}, ${CONV}, ${USER}, ${SAVE}, 'player', '旨L', 12, 1, 12, 'k12', 'done')`;
+    await sql`
+      insert into public.governance_workflow
+        (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+         source_message_id, source_mode, created_at)
+      values (${WF_LOOSE}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'loose', '旨', '{}'::jsonb, 'draft', 1,
+              ${MSG_LOOSE}, 'single_message', '2026-02-03T00:00:00Z'::timestamptz)
+    `;
+    const shellB = (await sql`
+      insert into public.workflow_source_root
+        (user_id, save_id, source_kind, source_key, source_fingerprint, source_snapshot, state, revision_count)
+      values (${USER}, ${SAVE}, 'single_message', ${`single:${MSG_LOOSE}:shell`}, 'fp-shell', '{}'::jsonb, 'open', 0)
+      returning id
+    `) as unknown as { id: string }[];
+    let shellRefOk = { code: "", message: "" };
+    try {
+      await sql`
+        update public.workflow_source_root
+        set current_workflow_id = ${WF_LOOSE}, latest_workflow_id = ${WF_LOOSE}
+        where id = ${shellB[0]!.id}
+      `;
+    } catch (e) {
+      shellRefOk = { code: errCode(e), message: e instanceof Error ? e.message : String(e) };
+    }
+    let linkLooseToA = { code: "", message: "" };
+    try {
+      await sql`
+        update public.governance_workflow
+        set source_root_id = ${rootAId}, revision_no = 1
+        where id = ${WF_LOOSE}
+      `;
+    } catch (e) {
+      linkLooseToA = { code: errCode(e), message: e instanceof Error ? e.message : String(e) };
+    }
+    const MSG_POS = "d5000000-0000-4000-8000-000000000013";
+    const WF_POS = "f5000000-0000-4000-8000-000000000031";
+    await sql`insert into public.message
+              (id, conversation_id, user_id, save_id, role, body, seq, summon_no, round_no, idempotency_key, status)
+              values (${MSG_POS}, ${CONV}, ${USER}, ${SAVE}, 'player', '旨P', 13, 1, 13, 'k13', 'done')`;
+    const ownedRootId = await linkRoot(`single:${MSG_POS}`, WF_POS, MSG_POS);
+    const ownRootRow = (await sql`
+      select state, current_workflow_id, latest_workflow_id
+      from public.workflow_source_root where id = ${ownedRootId}
+    `) as unknown as RootRow[];
+    const positiveOwnLink =
+      ownRootRow.length === 1 &&
+      ownRootRow[0]!.current_workflow_id === WF_POS &&
+      ownRootRow[0]!.latest_workflow_id === WF_POS;
+
     // 异根引用必须指向「本存档内另一根」的 workflow，确认 23503 不是缺行导致的同类错误码。
     const crossTargets = (await sql`
       select w.id, w.source_root_id from public.governance_workflow w
@@ -419,10 +537,13 @@ async function main(): Promise<void> {
       nullCtl,
       crossCurrent,
       crossLatest,
+      shellRefOk,
+      linkLooseToA,
+      positiveOwnLink,
       leftoverRootRows: Number(leftovers[0]!.n),
     };
     check(
-      "R6：异根 current 与 latest 均 23503（夹具双根已链接）",
+      "R6：异根 current/latest 23503 + B 未链接后挂 A 拒绝（夹具双根已链接）",
       fixtureBothLinked &&
         crossTargetsDistinct &&
         nullCtl.code === "" &&
@@ -430,6 +551,10 @@ async function main(): Promise<void> {
         crossCurrent.message.includes("current_workflow_id") &&
         crossLatest.code === "23503" &&
         crossLatest.message.includes("latest_workflow_id") &&
+        shellRefOk.code === "" &&
+        linkLooseToA.code === "23503" &&
+        linkLooseToA.message.includes("异根") &&
+        positiveOwnLink &&
         Number(leftovers[0]!.n) === 0,
       JSON.stringify(r6Facts),
     );
@@ -489,10 +614,11 @@ async function main(): Promise<void> {
       raceRoot[0]!.latest_workflow_id === WF_RACE &&
       raceRoot[0]!.revision_count >= 1 &&
       (raceRoot[0]!.current_workflow_id === null || raceRoot[0]!.current_workflow_id === WF_RACE);
+    const rootCoherent = (await rootMatchesOralPlan(sql, raceRoot[0]!.id)).ok;
 
     check(
-      "并发：回填期间撤回串行化（有界阻塞、回填提交、撤回生效、无丢写）",
-      withdrewBlocked && backfillCommitted && withdrawApplied && noLostWrite,
+      "并发：回填期间撤回串行化（有界阻塞、回填提交、撤回生效、根/workflow 一致）",
+      withdrewBlocked && backfillCommitted && withdrawApplied && noLostWrite && rootCoherent,
       JSON.stringify({
         withdrawBlockedMs,
         backfillTotalMs,
@@ -503,6 +629,8 @@ async function main(): Promise<void> {
         withdrawApplied,
         raceRoot: raceRoot[0],
         noLostWrite,
+        rootCoherent,
+        rootPlan: await rootMatchesOralPlan(sql, raceRoot[0]!.id),
       }),
     );
     check("并发：重试回填成功", (await runT07P20015OralBackfill(sql)).ok === true);

@@ -3,7 +3,8 @@
  * T07-P2 0015 后：按 oral 组成员重算 `workflow_source_root` 的 state/current/latest/revision_count。
  *
  * 默认 **dry-run**（只打印 proposed fixes，不写库）。`--apply` 在 advisory lock 150015 下提交修正。
- * 不修改 `governance_workflow`、不安装触发器，不阻断合法业务事务（须运维/发布窗口手动执行）。
+ * 0015 触发器（`t07_p2_refresh_workflow_source_root` / link guard）在 status/link 变更时自动重算；
+ * 本脚本用于历史漂移巡检与批量修正，不修改 `governance_workflow`。
  */
 import postgres from "postgres";
 
