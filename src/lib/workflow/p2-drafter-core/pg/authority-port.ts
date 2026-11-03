@@ -139,48 +139,43 @@ export class PgDrafterAuthorityPort implements DrafterAuthorityPort {
   async check(
     ctx: DrafterAuthorityContext,
   ): Promise<{ ok: true; grant: DrafterAuthorityGrant } | { ok: false; reason: string }> {
-    const ent = await this.sql<{ n: number }[]>`
-      select 1 as n from a2_drafter_entitlement
-      where save_id = ${ctx.saveId}
-        and user_id = ${ctx.userId}
-        and character_id = ${ctx.drafterCharacterId}
-        and node = ${ctx.node}
-      limit 1
-    `;
-    if (!ent.length) {
-      return { ok: false, reason: "缺拟旨权" };
-    }
-    if (ctx.node === "draft_edict" && ctx.drafterCharacterId === "c-blocked") {
-      return { ok: false, reason: "新人无拟旨权" };
-    }
-    const epochKey = {
-      saveId: ctx.saveId,
-      userId: ctx.userId,
-      characterId: ctx.drafterCharacterId,
-      node: ctx.node,
-    };
-    const epochRs = await this.sql<{ epoch: string }[]>`
-      select epoch from a2_drafter_entitlement_epoch
-      where save_id = ${epochKey.saveId}
-        and user_id = ${epochKey.userId}
-        and character_id = ${epochKey.characterId}
-        and node = ${epochKey.node}
-      limit 1
-    `;
-    const entitlementEpoch = epochRs[0] ? Number(epochRs[0].epoch) : 1;
-    const ins = await this.sql<{ issuance_id: string }[]>`
-      insert into a2_drafter_authority_issuance (
-        save_id, user_id, workflow_id, node, org_revision,
-        drafter_character_id, drafter_appointment_id, content_revision, source_version, entitlement_epoch
-      ) values (
-        ${ctx.saveId}, ${ctx.userId}, ${ctx.workflowId}, ${ctx.node}, ${ctx.orgRevision},
-        ${ctx.drafterCharacterId}, ${ctx.drafterAppointmentId},
-        ${ctx.contentRevision ?? null}, ${ctx.sourceVersion ?? null}, ${entitlementEpoch}
-      )
-      returning issuance_id
-    `;
-    const issuanceId = Number(ins[0]!.issuance_id);
-    return { ok: true, grant: grantFromContext(ctx, issuanceId, entitlementEpoch) };
+    return this.sql.begin(async (tx) => {
+      const ent = await tx<{ n: number }[]>`
+        select 1 as n from a2_drafter_entitlement
+        where save_id = ${ctx.saveId}
+          and user_id = ${ctx.userId}
+          and character_id = ${ctx.drafterCharacterId}
+          and node = ${ctx.node}
+        for update
+      `;
+      if (!ent.length) {
+        return { ok: false as const, reason: "缺拟旨权" };
+      }
+      if (ctx.node === "draft_edict" && ctx.drafterCharacterId === "c-blocked") {
+        return { ok: false as const, reason: "新人无拟旨权" };
+      }
+      const epochKey = {
+        saveId: ctx.saveId,
+        userId: ctx.userId,
+        characterId: ctx.drafterCharacterId,
+        node: ctx.node,
+      };
+      const currentEpoch = await readEntitlementEpochInTx(tx, epochKey);
+      const entitlementEpoch = currentEpoch ?? 1;
+      const ins = await tx<{ issuance_id: string }[]>`
+        insert into a2_drafter_authority_issuance (
+          save_id, user_id, workflow_id, node, org_revision,
+          drafter_character_id, drafter_appointment_id, content_revision, source_version, entitlement_epoch
+        ) values (
+          ${ctx.saveId}, ${ctx.userId}, ${ctx.workflowId}, ${ctx.node}, ${ctx.orgRevision},
+          ${ctx.drafterCharacterId}, ${ctx.drafterAppointmentId},
+          ${ctx.contentRevision ?? null}, ${ctx.sourceVersion ?? null}, ${entitlementEpoch}
+        )
+        returning issuance_id
+      `;
+      const issuanceId = Number(ins[0]!.issuance_id);
+      return { ok: true as const, grant: grantFromContext(ctx, issuanceId, entitlementEpoch) };
+    });
   }
 
   revalidateGrant(): { ok: true } | { ok: false; reason: string } {

@@ -32,7 +32,7 @@ import {
   revokeIssuance,
   seedA2DrafterWorkflow,
 } from "@/lib/workflow/p2-drafter-core/pg/fixture";
-import { holdWorkflowRowLock, PgDrafterStore } from "@/lib/workflow/p2-drafter-core/pg/store";
+import { holdWorkflowRowLockUntil, PgDrafterStore } from "@/lib/workflow/p2-drafter-core/pg/store";
 
 const pgReady = isA2DrafterPgTestEnv();
 
@@ -405,43 +405,37 @@ describe.skipIf(!pgReady)("p2-drafter-core R15 PostgreSQL 事务/授权", () => 
     const wf = "f6000000-0000-4000-8000-000000000011";
     await seedA2DrafterWorkflow(sql, baseRow({ workflowId: wf, edictBody: "锁" }));
 
-    // 前提变更（R15-PG-11）：原用例假设"别人持 FOR UPDATE 期间的 bump 会被拒绝/丢失"，从而
-    // 期望随后送审失败。实际 PostgreSQL 在 READ COMMITTED 下是**串行化**而非丢失写：bump 会阻塞
-    // 到 holder 提交，然后重新求值 WHERE（content_revision 仍为 3）并成功提交；随后
-    // submitEdictForReview 的 assertScope 读到 rev 4，锁内 CAS 也一致，送审本就应当成功。
-    // 现在断言的是真正被保证的语义：阻塞有界、阻塞到 holder 释放为止（未丢写）、revision 连贯、
-    // 送审在 rev 4 之上推进到 rev 5 且正文未被覆盖。这比原用例更强：它同时验证了写不丢失与
-    // 后续读到的快照自洽（原用例只断言"失败"，从未验证 bump 的结果落到哪里）。
-    const holdMs = 300;
-    const bumpDelayMs = 40;
+    // 确定性屏障：holder 持 workflow FOR UPDATE → bump 必须阻塞 → holder 释放 → bump 成功 → 送审连贯。
     const sql2 = await pgSideConn();
+    let bumpMayStart!: () => void;
+    const bumpGate = new Promise<void>((r) => {
+      bumpMayStart = r;
+    });
+    let releaseHolder!: () => void;
+    const releaseGate = new Promise<void>((r) => {
+      releaseHolder = r;
+    });
 
-    const holdStartedAt = Date.now();
-    const hold = holdWorkflowRowLock(sql2, wf, holdMs);
-    await new Promise((r) => setTimeout(r, bumpDelayMs));
+    const holdP = holdWorkflowRowLockUntil(sql2, wf, releaseGate, () => bumpMayStart());
+    await bumpGate;
 
-    // 这条 UPDATE 必须先被 holder 的 FOR UPDATE 挡住，直到 holder 提交才生效。
-    const bumpStartedAt = Date.now();
-    const bumpApplied = await bumpWorkflowRevisionCasFail(sql, wf, 3, { contentRevision: 4 });
-    const bumpElapsedMs = Date.now() - bumpStartedAt;
-    await hold;
-    const holdElapsedMs = Date.now() - holdStartedAt;
+    let bumpDone = false;
+    const bumpP = bumpWorkflowRevisionCasFail(sql, wf, 3, { contentRevision: 4 }).then((applied) => {
+      bumpDone = true;
+      return applied;
+    });
+    await new Promise<void>((r) => setImmediate(r));
+    expect(bumpDone).toBe(false);
+
+    releaseHolder();
+    const [bumpApplied] = await Promise.all([bumpP, holdP]);
     await sql2.end({ timeout: 1 });
 
-    // 断言全部放在第二个连接关闭之后，失败时不会泄漏连接池。
-    expect(holdElapsedMs).toBeGreaterThanOrEqual(holdMs);
-
-    // 串行化而非丢失：CAS 命中并写入成功。
     expect(bumpApplied).toBe(true);
-    // 阻塞有界：确实等到了 holder 释放之后才完成（不是立即失败，也不是永久挂住）。
-    expect(bumpElapsedMs).toBeGreaterThanOrEqual(holdMs - bumpDelayMs - 50);
-    expect(bumpElapsedMs).toBeLessThan(holdMs + 5000);
-
     const afterBump = await store.getWorkflow(wf);
     expect(afterBump?.contentRevision).toBe(4);
     expect(afterBump?.status).toBe("awaiting_drafter");
 
-    // 送审读到连贯的 rev 4 快照，并在其上推进 —— 不丢写、不覆盖正文。
     const r = await submitEdictForReview({ store, authority }, scope, wf);
     expect(r.ok).toBe(true);
     if (r.ok) {

@@ -112,12 +112,20 @@ export async function grantEntitlement(
   `;
 }
 
-/** 撤 entitlement 并单调递增 epoch（旧 issuance 绑定旧 epoch，重授后不得复活）。 */
-export async function bumpEntitlementEpoch(
-  sql: postgres.Sql,
+/** 与写路径 / check 一致：entitlement 已 FOR UPDATE 后 bump epoch（同事务）。 */
+async function bumpEntitlementEpochInTx(
+  tx: postgres.TransactionSql,
   opts: A2EntitlementKey,
 ): Promise<number> {
-  const rs = await sql<{ epoch: string }[]>`
+  await tx<{ epoch: string }[]>`
+    select epoch from a2_drafter_entitlement_epoch
+    where save_id = ${opts.saveId}
+      and user_id = ${opts.userId}
+      and character_id = ${opts.characterId}
+      and node = ${opts.node}
+    for update
+  `;
+  const rs = await tx<{ epoch: string }[]>`
     insert into a2_drafter_entitlement_epoch (save_id, user_id, character_id, node, epoch)
     values (${opts.saveId}, ${opts.userId}, ${opts.characterId}, ${opts.node}, 1)
     on conflict (save_id, user_id, character_id, node)
@@ -125,6 +133,27 @@ export async function bumpEntitlementEpoch(
     returning epoch
   `;
   return Number(rs[0]!.epoch);
+}
+
+/** 撤 entitlement 并单调递增 epoch（旧 issuance 绑定旧 epoch，重授后不得复活）。 */
+export async function bumpEntitlementEpoch(
+  sql: postgres.Sql,
+  opts: A2EntitlementKey,
+): Promise<number> {
+  return sql.begin(async (tx) => {
+    const ent = await tx<{ n: number }[]>`
+      select 1 as n from a2_drafter_entitlement
+      where save_id = ${opts.saveId}
+        and user_id = ${opts.userId}
+        and character_id = ${opts.characterId}
+        and node = ${opts.node}
+      for update
+    `;
+    if (!ent.length) {
+      throw new Error("entitlement missing for epoch bump");
+    }
+    return bumpEntitlementEpochInTx(tx, opts);
+  });
 }
 
 export async function readEntitlementEpoch(sql: postgres.Sql, opts: A2EntitlementKey): Promise<number> {
@@ -151,14 +180,80 @@ export async function revokeEntitlement(
   sql: postgres.Sql,
   opts: { saveId: string; userId: string; characterId: string; node: string },
 ): Promise<void> {
-  await bumpEntitlementEpoch(sql, opts);
-  await sql`
-    delete from a2_drafter_entitlement
-    where save_id = ${opts.saveId}
-      and user_id = ${opts.userId}
-      and character_id = ${opts.characterId}
-      and node = ${opts.node}
-  `;
+  await sql.begin(async (tx) => {
+    const ent = await tx<{ n: number }[]>`
+      select 1 as n from a2_drafter_entitlement
+      where save_id = ${opts.saveId}
+        and user_id = ${opts.userId}
+        and character_id = ${opts.characterId}
+        and node = ${opts.node}
+      for update
+    `;
+    if (!ent.length) return;
+    await bumpEntitlementEpochInTx(tx, opts);
+    await tx`
+      delete from a2_drafter_entitlement
+      where save_id = ${opts.saveId}
+        and user_id = ${opts.userId}
+        and character_id = ${opts.characterId}
+        and node = ${opts.node}
+    `;
+  });
+}
+
+/**
+ * PG 屏障：撤权事务内已 bump epoch、尚未 DELETE entitlement 时持锁，直到 releaseGate 结束。
+ * 用于证明 check 无法在「epoch 已变但 entitlement 仍在」窗口签发。
+ */
+export async function holdRevokeEntitlementAfterEpochBump(
+  sql: postgres.Sql,
+  opts: A2EntitlementKey,
+  releaseGate: Promise<void>,
+  onEpochBumped?: () => void,
+): Promise<void> {
+  await sql.begin(async (tx) => {
+    const ent = await tx<{ n: number }[]>`
+      select 1 as n from a2_drafter_entitlement
+      where save_id = ${opts.saveId}
+        and user_id = ${opts.userId}
+        and character_id = ${opts.characterId}
+        and node = ${opts.node}
+      for update
+    `;
+    if (!ent.length) throw new Error("entitlement missing");
+    await bumpEntitlementEpochInTx(tx, opts);
+    onEpochBumped?.();
+    await releaseGate;
+    await tx`
+      delete from a2_drafter_entitlement
+      where save_id = ${opts.saveId}
+        and user_id = ${opts.userId}
+        and character_id = ${opts.characterId}
+        and node = ${opts.node}
+    `;
+  });
+}
+
+/** 撤权事务在 bump 后 abort：epoch 与 entitlement 均不得变更。 */
+export async function abortRevokeEntitlementAfterEpochBump(
+  sql: postgres.Sql,
+  opts: A2EntitlementKey,
+): Promise<void> {
+  await expectAbort(async () => {
+    await sql.begin(async (tx) => {
+      const ent = await tx<{ n: number }[]>`
+        select 1 as n from a2_drafter_entitlement
+        where save_id = ${opts.saveId}
+          and user_id = ${opts.userId}
+          and character_id = ${opts.characterId}
+          and node = ${opts.node}
+        for update
+      `;
+      if (!ent.length) throw new Error("entitlement missing");
+      await bumpEntitlementEpochInTx(tx, opts);
+      throw new Error("a2-revoke-abort");
+    });
+  }, "a2-revoke-abort");
 }
 
 export async function bumpWorkflowRevisionCasFail(
@@ -260,15 +355,15 @@ export async function holdA2DrafterWriteLockAtEntitlementThenAbort(
   });
 }
 
-async function expectAbort(fn: () => Promise<void>): Promise<void> {
+async function expectAbort(fn: () => Promise<void>, expectedMessage = "a2-barrier-abort"): Promise<void> {
   let threw = false;
   try {
     await fn();
   } catch (e) {
     threw = true;
-    if (!(e instanceof Error) || e.message !== "a2-barrier-abort") throw e;
+    if (!(e instanceof Error) || e.message !== expectedMessage) throw e;
   }
-  if (!threw) throw new Error("expected a2-barrier-abort");
+  if (!threw) throw new Error(`expected ${expectedMessage}`);
 }
 
 /** 在独立连接上 DELETE entitlement；可选 lock_timeout（毫秒）。 */

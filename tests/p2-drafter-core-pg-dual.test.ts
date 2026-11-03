@@ -19,12 +19,15 @@ import {
 import { isA2DrafterPgTestEnv, A2_DRAFTER_PG_SCHEMA_R16 } from "@/lib/workflow/p2-drafter-core/pg/env";
 import { PgDrafterAuthorityPort } from "@/lib/workflow/p2-drafter-core/pg/authority-port";
 import {
+  abortRevokeEntitlementAfterEpochBump,
   bumpWorkflowRevisionCasFail,
   createA2DrafterPgSql,
   entitlementRowExists,
   grantEntitlement,
   holdA2DrafterWriteLockAtEntitlement,
   holdA2DrafterWriteLockAtEntitlementThenAbort,
+  holdRevokeEntitlementAfterEpochBump,
+  readEntitlementEpoch,
   resetA2DrafterFixture,
   revokeEntitlementOnConnection,
   revokeIssuance,
@@ -485,5 +488,105 @@ describe.skipIf(!pgReady)("p2-drafter-core R16 双连接 PG 屏障", () => {
     const live = await store.getWorkflow(wf);
     expect(live?.drafterAppointmentId).toBeNull();
     expect(live?.edictBody).toBeNull();
+  });
+
+  it("R16-DUAL-11 撤权 epoch 窗口：check 阻塞至撤权完成，重授后旧 grant 拒绝", async () => {
+    const wf = "f6000000-0000-4000-8000-000000000113";
+    const row = baseRow({ workflowId: wf });
+    await seedA2DrafterWorkflow(sql, row);
+    const bound = operationBoundFromRow(row);
+    const ent = {
+      saveId: row.saveId,
+      userId: row.userId,
+      characterId: row.drafterCharacterId,
+      node: "submit_review" as const,
+    };
+    const epochBefore = await readEntitlementEpoch(sql, ent);
+    const grantBefore = await authority.check({
+      userId: row.userId,
+      saveId: row.saveId,
+      workflowId: wf,
+      drafterCharacterId: row.drafterCharacterId,
+      drafterAppointmentId: row.drafterAppointmentId,
+      orgRevision: row.orgRevision,
+      node: "submit_review",
+      contentRevision: bound.contentRevision,
+      sourceVersion: bound.sourceVersion,
+    });
+    expect(grantBefore.ok).toBe(true);
+    if (!grantBefore.ok) return;
+
+    const sqlB = await pgSideConn();
+    let checkMayStart!: () => void;
+    const checkGate = new Promise<void>((r) => {
+      checkMayStart = r;
+    });
+    let releaseRevoke!: () => void;
+    const releaseGate = new Promise<void>((r) => {
+      releaseRevoke = r;
+    });
+
+    const revokeP = holdRevokeEntitlementAfterEpochBump(sqlB, ent, releaseGate, () => checkMayStart());
+    await checkGate;
+
+    let checkDone = false;
+    const checkP = authority
+      .check({
+        userId: row.userId,
+        saveId: row.saveId,
+        workflowId: wf,
+        drafterCharacterId: row.drafterCharacterId,
+        drafterAppointmentId: row.drafterAppointmentId,
+        orgRevision: row.orgRevision,
+        node: "submit_review",
+        contentRevision: bound.contentRevision,
+        sourceVersion: bound.sourceVersion,
+      })
+      .then((r) => {
+        checkDone = true;
+        return r;
+      });
+    await new Promise<void>((r) => setImmediate(r));
+    expect(checkDone).toBe(false);
+
+    releaseRevoke();
+    const checkR = await checkP;
+    await revokeP;
+    await sqlB.end({ timeout: 1 });
+
+    expect(checkR.ok).toBe(false);
+    if (!checkR.ok) expect(checkR.reason).toBe("缺拟旨权");
+
+    await grantEntitlement(sql, ent);
+    const rOld = await store.runInWorkflowTransaction(wf, scope, authority, async (tx) =>
+      tx.atomicSubmitForReview(
+        {
+          expectedContentRevision: bound.contentRevision,
+          expectedSourceVersion: bound.sourceVersion!,
+          expectedOrgRevision: bound.orgRevision,
+        },
+        bindAtomicAuthority(grantBefore.grant, bound),
+      ),
+    );
+    expect(rOld.ok).toBe(false);
+    if (!rOld.ok) expect(rOld.kind).toBe("AUTHORITY_DENIED");
+    expect(await readEntitlementEpoch(sql, ent)).toBeGreaterThan(epochBefore);
+    expect((await submitEdictForReview({ store, authority }, scope, wf)).ok).toBe(true);
+  });
+
+  it("R16-DUAL-12 撤权 abort 不提交 epoch", async () => {
+    const wf = "f6000000-0000-4000-8000-000000000114";
+    const row = baseRow({ workflowId: wf });
+    await seedA2DrafterWorkflow(sql, row);
+    const ent = {
+      saveId: row.saveId,
+      userId: row.userId,
+      characterId: row.drafterCharacterId,
+      node: "withdraw" as const,
+    };
+    const epochBefore = await readEntitlementEpoch(sql, ent);
+    await abortRevokeEntitlementAfterEpochBump(sql, ent);
+    expect(await readEntitlementEpoch(sql, ent)).toBe(epochBefore);
+    expect(await entitlementRowExists(sql, ent)).toBe(true);
   });
 });

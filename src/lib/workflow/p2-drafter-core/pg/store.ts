@@ -489,3 +489,17 @@ export async function holdWorkflowRowLock(
     await new Promise((r) => setTimeout(r, holdMs));
   });
 }
+
+/** 持 workflow 行锁直到 releaseGate；onLocked 在 FOR UPDATE 生效后同步调用。 */
+export async function holdWorkflowRowLockUntil(
+  sql: postgres.Sql,
+  workflowId: string,
+  releaseGate: Promise<void>,
+  onLocked?: () => void,
+): Promise<void> {
+  await sql.begin(async (tx) => {
+    await tx`select id from a2_drafter_workflow where id = ${workflowId} for update`;
+    onLocked?.();
+    await releaseGate;
+  });
+}
