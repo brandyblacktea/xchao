@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   oralSourceIdentity,
   planOralSourceRootBackfill,
+  planOralSourceRootBackfillIncremental,
   type OralWorkflowRow,
 } from "@/lib/workflow/p2/source-root-backfill";
 
@@ -54,6 +55,26 @@ describe("t07-p2 source-root backfill plan", () => {
       }),
     ]);
     expect(plans[0]!.state).toBe("conflict_frozen");
+  });
+
+  it("撤回重建：全组规划 revision_no 递增不重占 1", () => {
+    const plans = planOralSourceRootBackfill([
+      row({ id: "w1", status: "withdrawn", createdAt: new Date(1), sourceRootId: "root-1", revisionNo: 1 }),
+      row({ id: "w2", status: "draft", createdAt: new Date(2) }),
+    ]);
+    expect(plans[0]!.workflows).toEqual([
+      { workflowId: "w1", revisionNo: 1, rootWorkflowId: "w1" },
+      { workflowId: "w2", revisionNo: 2, rootWorkflowId: "w1" },
+    ]);
+  });
+
+  it("planOralSourceRootBackfillIncremental 仅处理含未关联成员的组", () => {
+    const plans = planOralSourceRootBackfillIncremental([
+      row({ id: "a", status: "draft", sourceRootId: "r1", revisionNo: 1 }),
+      row({ id: "b", status: "draft", sourceMessageId: "m2" }),
+    ]);
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.workflows.some((w) => w.workflowId === "b")).toBe(true);
   });
 
   it("oralSourceIdentity 召见键", () => {

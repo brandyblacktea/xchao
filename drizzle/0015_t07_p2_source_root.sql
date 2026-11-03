@@ -39,3 +39,49 @@ CREATE UNIQUE INDEX "gov_workflow_p2_active_unique" ON "governance_workflow" USI
 --> statement-breakpoint
 -- R1 分阶段：保留 legacy oral/summon 唯一索引，直至全部入口切到 P2 来源根协议（见 0016 或运维 runbook）。
 -- DROP INDEX 移至后续迁移；升级窗口内旧实例仍依赖 DB 级去重。
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.governance_workflow_source_root_scope_trg()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.source_root_id IS NOT NULL THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM public.workflow_source_root r
+      WHERE r.id = NEW.source_root_id
+        AND r.user_id = NEW.user_id
+        AND r.save_id = NEW.save_id
+    ) THEN
+      RAISE EXCEPTION 'source_root_id 与 workflow user_id/save_id 不一致'
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;--> statement-breakpoint
+CREATE TRIGGER governance_workflow_source_root_scope
+  BEFORE INSERT OR UPDATE OF source_root_id ON public.governance_workflow
+  FOR EACH ROW EXECUTE FUNCTION public.governance_workflow_source_root_scope_trg();--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.workflow_source_root_wf_ref_trg()
+RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE cur record;
+DECLARE lat record;
+BEGIN
+  IF NEW.current_workflow_id IS NOT NULL THEN
+    SELECT user_id, save_id INTO cur FROM public.governance_workflow WHERE id = NEW.current_workflow_id;
+    IF NOT FOUND OR cur.user_id IS DISTINCT FROM NEW.user_id OR cur.save_id IS DISTINCT FROM NEW.save_id THEN
+      RAISE EXCEPTION 'current_workflow_id 不在来源根 user/save 范围'
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;
+  IF NEW.latest_workflow_id IS NOT NULL THEN
+    SELECT user_id, save_id INTO lat FROM public.governance_workflow WHERE id = NEW.latest_workflow_id;
+    IF NOT FOUND OR lat.user_id IS DISTINCT FROM NEW.user_id OR lat.save_id IS DISTINCT FROM NEW.save_id THEN
+      RAISE EXCEPTION 'latest_workflow_id 不在来源根 user/save 范围'
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;--> statement-breakpoint
+CREATE TRIGGER workflow_source_root_wf_ref
+  BEFORE INSERT OR UPDATE OF current_workflow_id, latest_workflow_id ON public.workflow_source_root
+  FOR EACH ROW EXECUTE FUNCTION public.workflow_source_root_wf_ref_trg();

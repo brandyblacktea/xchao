@@ -1,6 +1,5 @@
 /**
- * T07-P2 0015：oral 来源根回填（保守 legacy 链检测；与 #86 legacy-root-conflicts 同逻辑）。
- * 不在客户端接受 inherit；回填不伪造 parent/ inherit，不可证明组 → conflict_frozen。
+ * T07-P2 0015：按完整来源组规划 oral 回填（含已关联成员；修订号不重算为 1..n 子集）。
  */
 
 import { createHash } from "node:crypto";
@@ -27,6 +26,9 @@ export type OralWorkflowRow = {
   executedVersion: number | null;
   parentWorkflowId?: string | null;
   parentInheritTrust?: string | null;
+  /** 已回填时来自库；规划时可选 */
+  sourceRootId?: string | null;
+  revisionNo?: number | null;
 };
 
 export type SourceIdentity = {
@@ -80,7 +82,8 @@ export type BackfillRootPlan = {
   workflows: { workflowId: string; revisionNo: number; rootWorkflowId: string }[];
 };
 
-export function planOralSourceRootBackfill(rows: OralWorkflowRow[]): BackfillRootPlan[] {
+/** 将 oral 行按来源身份分组（含已关联与未关联）。 */
+export function groupOralWorkflowRows(rows: OralWorkflowRow[]): Map<string, OralWorkflowRow[]> {
   const byGroup = new Map<string, OralWorkflowRow[]>();
   for (const row of rows) {
     const id = oralSourceIdentity(row);
@@ -90,7 +93,11 @@ export function planOralSourceRootBackfill(rows: OralWorkflowRow[]): BackfillRoo
     list.push(row);
     byGroup.set(key, list);
   }
+  return byGroup;
+}
 
+export function planOralSourceRootBackfill(rows: OralWorkflowRow[]): BackfillRootPlan[] {
+  const byGroup = groupOralWorkflowRows(rows);
   const plans: BackfillRootPlan[] = [];
   for (const [gk, group] of byGroup) {
     const sorted = [...group].sort(
@@ -125,6 +132,17 @@ export function planOralSourceRootBackfill(rows: OralWorkflowRow[]): BackfillRoo
         rootWorkflowId: rootWfId,
       })),
     });
+  }
+  return plans;
+}
+
+/** 仅对「组内存在未关联 workflow」的完整组出计划（增量回填 / 撤回重建）。 */
+export function planOralSourceRootBackfillIncremental(allOralRows: OralWorkflowRow[]): BackfillRootPlan[] {
+  const byGroup = groupOralWorkflowRows(allOralRows);
+  const plans: BackfillRootPlan[] = [];
+  for (const [, group] of byGroup) {
+    if (!group.some((r) => r.sourceRootId == null)) continue;
+    plans.push(...planOralSourceRootBackfill(group));
   }
   return plans;
 }

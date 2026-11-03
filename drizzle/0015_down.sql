@@ -9,6 +9,11 @@ DROP INDEX IF EXISTS "gov_workflow_p2_active_unique";
 DROP INDEX IF EXISTS "gov_workflow_parent_unique";
 DROP INDEX IF EXISTS "gov_workflow_source_root_revision_unique";
 
+DROP TRIGGER IF EXISTS governance_workflow_source_root_scope ON public.governance_workflow;
+DROP TRIGGER IF EXISTS workflow_source_root_wf_ref ON public.workflow_source_root;
+DROP FUNCTION IF EXISTS public.governance_workflow_source_root_scope_trg();
+DROP FUNCTION IF EXISTS public.workflow_source_root_wf_ref_trg();
+
 ALTER TABLE "governance_workflow" DROP CONSTRAINT IF EXISTS "gov_workflow_parent_inherit_trust_check";
 ALTER TABLE "governance_workflow" DROP CONSTRAINT IF EXISTS "gov_workflow_route_mode_check";
 ALTER TABLE "governance_workflow" DROP CONSTRAINT IF EXISTS "governance_workflow_root_workflow_id_governance_workflow_id_fk";

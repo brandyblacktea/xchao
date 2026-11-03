@@ -46,7 +46,7 @@ try {
     }
     if (!backfill.skipped) {
       console.log(
-        `0015 oral 回填完成：roots=${backfill.counts.rootsPlanned} workflows=${backfill.counts.workflowsLinked}`,
+        `0015 oral 回填完成：groups=${backfill.counts.groupsProcessed} linked=${backfill.counts.workflowsLinked}`,
       );
     }
   }

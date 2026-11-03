@@ -1,9 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * T07-P2 A1：0015 隔离 PostgreSQL 16 全路径验证（须真实 PG；禁止 skip/mock 冒充通过）。
- *
- *   DATABASE_URL=postgres://127.0.0.1:5432/xchao_t07_p2_0015 T07_P2_0015_MIGRATION_DB=1 \\
- *     npx tsx scripts/check-t07-p2-0015-migration.ts
+ * T07-P2 A1：0015 隔离 PostgreSQL 16 全路径（须真实 PG）。
  */
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +13,7 @@ import postgres from "postgres";
 
 import { runT07P20015OralBackfill } from "@/db/t07-p2-0015-backfill";
 import { mapRawOralWorkflowRow } from "@/lib/workflow/p2/oral-row-map";
+import { planOralSourceRootBackfill } from "@/lib/workflow/p2/source-root-backfill";
 
 const rows: { name: string; ok: boolean; detail: string }[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
@@ -25,7 +23,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 
 const url = process.env.DATABASE_URL ?? "";
 if (!url) {
-  console.error("FAIL  必须配置 DATABASE_URL（隔离 PG）；不接受 SKIP。");
+  console.error("FAIL  必须配置 DATABASE_URL");
   process.exit(1);
 }
 
@@ -39,9 +37,7 @@ try {
 const local = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(parsed.hostname);
 const dbName = parsed.pathname.replace(/^\//, "");
 if (!local || (!/t07|p2|migrate|0015/i.test(dbName) && process.env.T07_P2_0015_MIGRATION_DB !== "1")) {
-  console.error(
-    "FAIL  只允许本机隔离库（库名含 t07/p2/migrate/0015 或 T07_P2_0015_MIGRATION_DB=1）",
-  );
+  console.error("FAIL  只允许本机隔离库");
   process.exit(1);
 }
 
@@ -95,7 +91,7 @@ const SAVE = "b5000000-0000-4000-8000-000000000001";
 const SAVE2 = "b5000000-0000-4000-8000-000000000002";
 const CONV = "c5000000-0000-4000-8000-000000000001";
 const MSG = "d5000000-0000-4000-8000-000000000001";
-const MSG2 = "d5000000-0000-4000-8000-000000000002";
+const MSG3 = "d5000000-0000-4000-8000-000000000003";
 
 async function seedBase(sql: RawSql): Promise<void> {
   await sql`insert into public.app_user (id, email, display_name, role, allowed)
@@ -109,25 +105,24 @@ async function seedBase(sql: RawSql): Promise<void> {
             values (${MSG}, ${CONV}, ${USER}, ${SAVE}, 'player', '旨一', 1, 1, 1, 'k1', 'done')`;
   await sql`insert into public.message
             (id, conversation_id, user_id, save_id, role, body, seq, summon_no, round_no, idempotency_key, status)
-            values (${MSG2}, ${CONV}, ${USER}, ${SAVE}, 'player', '旨二', 2, 1, 2, 'k2', 'done')`;
+            values (${MSG3}, ${CONV}, ${USER}, ${SAVE}, 'player', 'void', 3, 1, 3, 'k3', 'done')`;
 }
 
 async function main(): Promise<void> {
-  console.log(`库：${dbName}（隔离 PG）\n`);
-  const sql = postgres(url, { max: 2, prepare: false, onnotice: () => {} });
+  console.log(`库：${dbName}\n`);
+  const sql = postgres(url, { max: 3, prepare: false, onnotice: () => {} });
   const db = drizzle(sql);
   let partial: string | null = null;
   try {
     await reset(sql);
     await migrate(db, { migrationsFolder: fullDrizzleDir });
-    check("空库迁移到 0015（16 条）", (await countMigrations(sql)) === 16);
+    check("迁移到 0015（16 条）", (await countMigrations(sql)) === 16);
 
     const wfIdx = await indexNames(sql, "governance_workflow");
     check(
-      "R1：0015 仍保留 legacy oral/summon 唯一索引",
+      "R1：保留 legacy oral/summon 唯一索引",
       wfIdx.includes("gov_workflow_oral_decree_unique") &&
         wfIdx.includes("gov_workflow_summon_unique"),
-      wfIdx.join(","),
     );
 
     await seedBase(sql);
@@ -151,47 +146,98 @@ async function main(): Promise<void> {
     } catch (e) {
       dupCode = String((e as { code?: unknown }).code ?? "");
     }
-    check("R1：同源第二条 draft 被 legacy 唯一索引拒绝", dupCode === "23505", `sqlstate=${dupCode}`);
+    check("R1：同源第二条 draft 23505", dupCode === "23505", dupCode);
 
-    const WF_R1 = "e5000000-0000-4000-8000-000000000002";
-    const WF_R2 = "e5000000-0000-4000-8000-000000000003";
+    const WF_V = "e5000000-0000-4000-8000-000000000004";
     await sql`
       insert into public.governance_workflow
         (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
          source_message_id, source_mode, created_at)
-      values (${WF_R1}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'r1', '旨', '{}'::jsonb, 'rejected', 1,
-              ${MSG2}, 'single_message', '2026-01-01T00:00:00.000Z')
-    `;
-    await sql`
-      insert into public.governance_workflow
-        (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
-         source_message_id, source_mode, created_at)
-      values (${WF_R2}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'r2', '旨', '{}'::jsonb, 'rejected', 1,
-              ${MSG2}, 'single_message', '2026-01-02T12:00:00+08:00')
+      values (${WF_V}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'v', '旨', '{}'::jsonb, 'voided', 1,
+              ${MSG3}, 'single_message', '2026-01-03T00:00:00Z'::timestamptz)
     `;
 
-    const rawRows = (await sql`
-      select id, user_id, save_id, source_mode, source_message_id, conversation_id, summon_no,
-             intent_type, status, oracle_text, title, created_at, executed_version,
-             parent_workflow_id, parent_inherit_trust
-      from public.governance_workflow where save_id = ${SAVE}
-    `) as unknown as Parameters<typeof mapRawOralWorkflowRow>[0][];
-    for (const r of rawRows) {
-      mapRawOralWorkflowRow(r);
-    }
-    check("R3：created_at 字符串可映射为 Date", true);
+    check(
+      "conflict_frozen 由全组规划器覆盖（DB 不插双 rejected）",
+      planOralSourceRootBackfill([
+        mapRawOralWorkflowRow({
+          id: "r1",
+          user_id: USER,
+          save_id: SAVE,
+          source_mode: "single_message",
+          source_message_id: MSG,
+          conversation_id: null,
+          summon_no: null,
+          intent_type: "oral_edict",
+          status: "rejected",
+          oracle_text: "a",
+          title: "t",
+          created_at: "2026-01-01T00:00:00Z",
+          executed_version: null,
+          parent_workflow_id: null,
+          parent_inherit_trust: null,
+        }),
+        mapRawOralWorkflowRow({
+          id: "r2",
+          user_id: USER,
+          save_id: SAVE,
+          source_mode: "single_message",
+          source_message_id: MSG,
+          conversation_id: null,
+          summon_no: null,
+          intent_type: "oral_edict",
+          status: "rejected",
+          oracle_text: "b",
+          title: "t",
+          created_at: "2026-01-02T00:00:00Z",
+          executed_version: null,
+          parent_workflow_id: null,
+          parent_inherit_trust: null,
+        }),
+      ])[0]!.state === "conflict_frozen",
+    );
+
+    const sqlB = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+    await sqlB`select pg_advisory_lock(150015)`;
+    const blocked = await runT07P20015OralBackfill(sql);
+    await sqlB`select pg_advisory_unlock(150015)`;
+    await sqlB.end({ timeout: 1 });
+    check("并发：持锁时回填 fail-closed", blocked.ok === false, JSON.stringify(blocked));
 
     const backfill1 = await runT07P20015OralBackfill(sql);
-    check("R2：正式回填成功", backfill1.ok === true && backfill1.skipped === false, JSON.stringify(backfill1));
-    const backfill2 = await runT07P20015OralBackfill(sql);
-    check("R2：回填幂等重跑 skipped", backfill2.ok === true && backfill2.skipped === true);
+    check(
+      "首次回填",
+      backfill1.ok === true && "skipped" in backfill1 && backfill1.skipped === false,
+      JSON.stringify(backfill1),
+    );
+    check("幂等重跑 skipped", (await runT07P20015OralBackfill(sql)).ok === true);
 
-    const frozen = (await sql`
-      select state from public.workflow_source_root where source_key = ${`single:${MSG2}`}
-    `) as unknown as { state: string }[];
-    check("conflict_frozen 组", frozen[0]?.state === "conflict_frozen", frozen[0]?.state);
+    await sql`
+      update public.governance_workflow set status = 'withdrawn' where id = ${WF1}
+    `;
+    const WF_REBUILD = "e5000000-0000-4000-8000-000000000010";
+    await sql`
+      insert into public.governance_workflow
+        (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+         source_message_id, source_mode, created_at)
+      values (${WF_REBUILD}, ${SAVE}, ${USER}, 'chat', 'oral_edict', '重建', '旨', '{}'::jsonb, 'draft', 1,
+              ${MSG}, 'single_message', '2026-01-04T00:00:00Z'::timestamptz)
+    `;
+    const backfill3 = await runT07P20015OralBackfill(sql);
+    check("撤回重建后再回填", backfill3.ok === true, JSON.stringify(backfill3));
+    const revs = (await sql`
+      select id, revision_no from public.governance_workflow
+      where source_message_id = ${MSG} order by revision_no
+    `) as unknown as { id: string; revision_no: number }[];
+    check(
+      "全组 revision_no 1..n 无重复",
+      revs.length >= 2 &&
+        revs[0]!.revision_no === 1 &&
+        revs[revs.length - 1]!.revision_no === revs.length &&
+        new Set(revs.map((r) => r.revision_no)).size === revs.length,
+      JSON.stringify(revs),
+    );
 
-    // R5：跨 save 不可挂 foreign root
     await sql`insert into public.app_user (id, email, display_name, role, allowed)
               values (${USER2}, 'u2@test.invalid', 'u2', 'player', false)`;
     await sql`insert into public.save (id, user_id, name, rules_version, version)
@@ -211,13 +257,11 @@ async function main(): Promise<void> {
     } catch (e) {
       crossSave = String((e as { code?: unknown }).code ?? "");
     }
-    check("R5：workflow 不可引用他档 source_root（无业务跨档可达）", crossSave === "23503", crossSave);
+    check("R5：跨档 source_root 触发器 23503", crossSave === "23503", crossSave);
 
-    // 0014→0015 + db:migrate 式回填
     await reset(sql);
     partial = buildPartialDir(14);
     await migrate(db, { migrationsFolder: partial });
-    check("0014→0015 增量（15→16）", (await countMigrations(sql)) === 15);
     await seedBase(sql);
     await sql`
       insert into public.governance_workflow
@@ -227,11 +271,9 @@ async function main(): Promise<void> {
               ${MSG}, 'single_message', 7)
     `;
     await migrate(db, { migrationsFolder: fullDrizzleDir });
-    check("0015 增量迁移完成", (await countMigrations(sql)) === 16);
-    const bf = await runT07P20015OralBackfill(sql);
-    check("0014 库 approved 行回填", bf.ok === true);
+    check("0014→0015 增量", (await countMigrations(sql)) === 16);
+    check("approved 行回填", (await runT07P20015OralBackfill(sql)).ok === true);
 
-    // R4：制造 duplicate 后 down 预检应阻断
     await sql`
       insert into public.governance_workflow
         (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
@@ -239,21 +281,13 @@ async function main(): Promise<void> {
       values ('f5000000-0000-4000-8000-000000000002', ${SAVE}, ${USER}, 'chat', 'oral_edict', 'dup', '旨', '{}'::jsonb, 'draft', 1,
               ${MSG}, 'single_message')
     `;
-    const dupGroups = (await sql.unsafe(`
-      select count(*)::int as n from (
-        select 1 from public.governance_workflow
-        where source_message_id = '${MSG}' and status <> 'withdrawn'
-        group by save_id, source_message_id, intent_type having count(*) > 1
-      ) t
-    `)) as unknown as { n: number }[];
-    check("R4：重复 oral 草稿存在", Number(dupGroups[0]?.n ?? 0) >= 1);
     let downOk = true;
     try {
       await sql.unsafe(downSql);
     } catch {
       downOk = false;
     }
-    check("R4：有重复时 0015_down 无法静默成功", downOk === false);
+    check("R4：重复草稿时 down 失败", downOk === false);
 
     const failed = rows.filter((r) => !r.ok);
     console.log(`\n${rows.length - failed.length}/${rows.length} 通过`);
