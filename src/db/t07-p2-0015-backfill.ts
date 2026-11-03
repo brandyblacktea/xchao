@@ -10,7 +10,7 @@ import type postgres from "postgres";
 import { mapRawOralWorkflowRow, type RawOralWorkflowRow } from "@/lib/workflow/p2/oral-row-map";
 import {
   groupOralWorkflowRows,
-  oralGroupMemberSignature,
+  oralGroupMembershipSignature,
   planOralSourceRootBackfillIncremental,
 } from "@/lib/workflow/p2/source-root-backfill";
 
@@ -109,7 +109,7 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
       const groupSigBefore = new Map<string, string>();
       for (const [gk, group] of byGroup) {
         if (group.some((r) => r.sourceRootId == null)) {
-          groupSigBefore.set(gk, oralGroupMemberSignature(group));
+          groupSigBefore.set(gk, oralGroupMembershipSignature(group));
         }
       }
 
@@ -209,7 +209,7 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
       const byGroupAfter = groupOralWorkflowRows(mapOralDbRows(rawAfter));
       for (const [gk, sig] of groupSigBefore) {
         const afterGroup = byGroupAfter.get(gk);
-        if (!afterGroup || oralGroupMemberSignature(afterGroup) !== sig) {
+        if (!afterGroup || oralGroupMembershipSignature(afterGroup) !== sig) {
           throw new Error(`回填期间来源组 ${gk} 成员已变化（旧实例写入/撤回）；请重试`);
         }
       }

@@ -92,6 +92,17 @@ export function oralGroupMemberSignature(group: OralWorkflowRow[]): string {
     .join("|");
 }
 
+/**
+ * 回填前后组成员签名：只含旧实例可改动的身份与状态，不含回填自身写入的
+ * sourceRootId / revisionNo / protocolVersion（否则正常回填必被误判为并发变化）。
+ */
+export function oralGroupMembershipSignature(group: OralWorkflowRow[]): string {
+  return [...group]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((r) => `${r.id}:${r.status}`)
+    .join("|");
+}
+
 function assignGroupRevisionNumbers(
   sorted: OralWorkflowRow[],
 ): { workflowId: string; revisionNo: number; rootWorkflowId: string }[] {

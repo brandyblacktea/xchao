@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   oralGroupMemberSignature,
+  oralGroupMembershipSignature,
   oralSourceIdentity,
   planOralSourceRootBackfill,
   planOralSourceRootBackfillIncremental,
@@ -99,6 +100,17 @@ describe("t07-p2 source-root backfill plan", () => {
     const g1 = [row({ id: "a", status: "draft" })];
     const g2 = [row({ id: "a", status: "withdrawn" })];
     expect(oralGroupMemberSignature(g1)).not.toBe(oralGroupMemberSignature(g2));
+  });
+
+  it("oralGroupMembershipSignature 忽略回填自身写入的关联列", () => {
+    const before = [row({ id: "a", status: "draft" })];
+    const after = [
+      row({ id: "a", status: "draft", sourceRootId: "root-1", revisionNo: 1, protocolVersion: 2 }),
+    ];
+    expect(oralGroupMembershipSignature(after)).toBe(oralGroupMembershipSignature(before));
+    expect(oralGroupMembershipSignature([row({ id: "a", status: "withdrawn" })])).not.toBe(
+      oralGroupMembershipSignature(before),
+    );
   });
 
   it("oralSourceIdentity 召见键", () => {
