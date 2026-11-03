@@ -861,6 +861,204 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     expect(transport.submit).toHaveBeenCalledTimes(3);
   });
 
+  it("A1 在途→切 B 并发 B1→回 A→显式放弃 A1→A2 pending→A1 迟到成功：A2 pending 不被清空", async () => {
+    const a1 = deferred<{ ok: true; link: ReturnType<typeof mapMeetingWorkflowLinkToUi> }>();
+    const b1 = deferred<{ ok: true; link: ReturnType<typeof mapMeetingWorkflowLinkToUi> }>();
+    const a2 = deferred<{ ok: false; status: number; error: string; network: boolean }>();
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input: { note?: string }, key: string) => {
+        keys.push(key);
+        if (input.note === "A1") return a1.promise;
+        if (input.note === "B1") return b1.promise;
+        return a2.promise;
+      }),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    const base = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    let a1Promise!: Promise<unknown>;
+    act(() => {
+      a1Promise = result.current.resubmit({ ...base, note: "A1" });
+    });
+    const a1Key = keys[0]!;
+    expect(result.current.busy).toBe(true);
+
+    // A1 仍在途，切 B 并发 B1
+    rerender({ meetingId: "meeting-B" });
+    expect(result.current.busy).toBe(false);
+    let b1Promise!: Promise<unknown>;
+    act(() => {
+      b1Promise = result.current.resubmit({ ...base, note: "B1" });
+    });
+    await act(async () => {
+      b1.resolve({ ok: true, link: mapMeetingWorkflowLinkToUi(linkDto) });
+      await b1Promise;
+    });
+    expect(result.current.busy).toBe(false);
+
+    // 回到 A：A1 的 pending/busy 仍在；显式放弃后才允许发 A2
+    rerender({ meetingId: "meeting-A" });
+    expect(result.current.busy).toBe(true);
+    act(() => {
+      result.current.abandonPendingWrite();
+    });
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.busy).toBe(false);
+
+    let a2Promise!: Promise<unknown>;
+    act(() => {
+      a2Promise = result.current.resubmit({ ...base, note: "A2" });
+    });
+    const a2Key = keys[2]!;
+    expect(a2Key).not.toBe(a1Key);
+    await act(async () => {
+      a2.resolve({ ok: false, status: 503, error: "A2 未知", network: true });
+      await a2Promise;
+    });
+
+    // 必须先断言 A2 pending 已存在，再让 A1 迟到
+    expect(result.current.pendingWrite?.identity).toContain("A2");
+    expect(result.current.pendingWrite?.identity).not.toContain("A1");
+    expect(result.current.failure?.message).toContain("A2 未知");
+
+    await act(async () => {
+      a1.resolve({ ok: true, link: mapMeetingWorkflowLinkToUi(linkDto) });
+      await a1Promise;
+    });
+
+    // A1 迟到成功只属于旧操作，不能清空 A2 的 pending/failure/key
+    expect(result.current.pendingWrite?.identity).toContain("A2");
+    expect(result.current.failure?.message).toContain("A2 未知");
+    expect(result.current.busy).toBe(false);
+
+    // A2 同 identity 重试仍复用 A2 的键（未被 A1 迟到清掉）
+    await act(async () => {
+      await result.current.resubmit({ ...base, note: "A2" });
+    });
+    expect(transport.resubmit).toHaveBeenCalledTimes(4);
+    expect(keys[3]).toBe(a2Key);
+  });
+
+  it("A1 迟到结果未知不能覆盖 A2 pending/failure；同 identity 新操作也不被清", async () => {
+    const a1 = deferred<{ ok: false; status: number; error: string; network: boolean }>();
+    const a2 = deferred<{ ok: false; status: number; error: string; network: boolean }>();
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input: { note?: string }, key: string) => {
+        keys.push(key);
+        return input.note === "A1" ? a1.promise : a2.promise;
+      }),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+    const base = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    let a1Promise!: Promise<unknown>;
+    act(() => { a1Promise = result.current.resubmit({ ...base, note: "A1" }); });
+    rerender({ meetingId: "meeting-B" });
+    rerender({ meetingId: "meeting-A" });
+    act(() => { result.current.abandonPendingWrite(); });
+
+    let a2Promise!: Promise<unknown>;
+    act(() => { a2Promise = result.current.resubmit({ ...base, note: "A2" }); });
+    const a2Key = keys[1]!;
+    await act(async () => {
+      a2.resolve({ ok: false, status: 503, error: "A2 未知", network: true });
+      await a2Promise;
+    });
+    expect(result.current.pendingWrite?.identity).toContain("A2");
+
+    await act(async () => {
+      a1.resolve({ ok: false, status: 503, error: "A1 迟到未知", network: true });
+      await a1Promise;
+    });
+    expect(result.current.pendingWrite?.identity).toContain("A2");
+    expect(result.current.failure?.message).toContain("A2 未知");
+    expect(result.current.failure?.message).not.toContain("A1 迟到未知");
+
+    await act(async () => {
+      await result.current.resubmit({ ...base, note: "A2" });
+    });
+    expect(keys[2]).toBe(a2Key);
+  });
+
+  it("A1 放弃后 A2 与 A1 同 identity：A1 迟到成功仍不清 A2 pending/新键", async () => {
+    const a1 = deferred<{ ok: true; link: ReturnType<typeof mapMeetingWorkflowLinkToUi> }>();
+    const a2 = deferred<{ ok: false; status: number; error: string; network: boolean }>();
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((_input: unknown, key: string) => {
+        keys.push(key);
+        return keys.length === 1 ? a1.promise : a2.promise;
+      }),
+    };
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+    const base = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+      note: "同 identity",
+    };
+    let a1Promise!: Promise<unknown>;
+    act(() => { a1Promise = result.current.resubmit(base); });
+    const oldKey = keys[0]!;
+    rerender({ meetingId: "meeting-B" });
+    rerender({ meetingId: "meeting-A" });
+    act(() => { result.current.abandonPendingWrite(); });
+
+    let a2Promise!: Promise<unknown>;
+    act(() => { a2Promise = result.current.resubmit(base); });
+    const newKey = keys[1]!;
+    expect(newKey).not.toBe(oldKey);
+
+    await act(async () => {
+      a2.resolve({ ok: false, status: 503, error: "同 identity 未知", network: true });
+      await a2Promise;
+    });
+    expect(result.current.pendingWrite?.identity).toContain("同 identity");
+
+    await act(async () => {
+      a1.resolve({ ok: true, link: mapMeetingWorkflowLinkToUi(linkDto) });
+      await a1Promise;
+    });
+    expect(result.current.pendingWrite?.identity).toContain("同 identity");
+    expect(result.current.failure?.message).toContain("同 identity 未知");
+
+    await act(async () => {
+      await result.current.resubmit(base);
+    });
+    expect(keys[2]).toBe(newKey);
+  });
+
   it("读取失败时 reconcile 不得清除 pending（由面板保证；hook 仍可对账）", async () => {
     const transport = {
       submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),

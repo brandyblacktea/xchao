@@ -106,10 +106,10 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     generation: 0,
   });
   const actionSeq = useRef(0);
-  const inFlight = useRef(false);
   const keys = useRef<Map<string, string>>(new Map());
   const pendingWriteRef = useRef<MeetingWorkflowPendingWrite | null>(null);
   const pendingByScope = useRef<Map<string, MeetingWorkflowPendingWrite | null>>(new Map());
+  const pendingSeqByScope = useRef<Map<string, number | null>>(new Map());
   const keysByScope = useRef<Map<string, Map<string, string>>>(new Map());
   const unknownFailureByScope = useRef<Map<string, WorkflowFailureInfo>>(new Map());
   interface InFlightWrite {
@@ -121,19 +121,26 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     keyId: string;
     key: string;
   }
-  const inFlightWriteRef = useRef<InFlightWrite | null>(null);
+  /** R4：在途写按 scope 归属，避免一个 scope 的请求覆盖另一个 scope 的在途记录。 */
+  const inFlightByScope = useRef<Map<string, InFlightWrite>>(new Map());
 
   const viewScope = `${options.userId ?? ""}\u0000${options.saveId}\u0000${options.meetingId}`;
   const prevScopeKey = useRef(viewScope);
   if (prevScopeKey.current !== viewScope) {
     const leavingScope = prevScopeKey.current;
-    const leavingInflight = inFlightWriteRef.current;
+    const leavingInflight = inFlightByScope.current.get(leavingScope) ?? null;
     const leavingPending =
       pendingWriteRef.current ??
       (leavingInflight?.scopeKey === leavingScope
         ? { identity: leavingInflight.identity, kind: leavingInflight.kind }
         : null);
+    const leavingPendingSeq = pendingWriteRef.current
+      ? pendingSeqByScope.current.get(leavingScope) ?? null
+      : leavingInflight?.scopeKey === leavingScope
+        ? leavingInflight.seq
+        : null;
     pendingByScope.current.set(leavingScope, leavingPending);
+    pendingSeqByScope.current.set(leavingScope, leavingPendingSeq);
     keysByScope.current.set(leavingScope, new Map(keys.current));
 
     prevScopeKey.current = viewScope;
@@ -145,7 +152,6 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       generation: scopeGen.current,
     };
     actionSeq.current += 1;
-    inFlight.current = false;
 
     const restoredPending = pendingByScope.current.get(viewScope) ?? null;
     const restoredKeysRaw = keysByScope.current.get(viewScope);
@@ -159,8 +165,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     }
     keys.current = migratedKeys;
     pendingWriteRef.current = restoredPending;
-    const resumedInflight = inFlightWriteRef.current?.scopeKey === viewScope;
-    inFlight.current = resumedInflight;
+    const resumedInflight = inFlightByScope.current.has(viewScope);
     setBusy(resumedInflight);
     setStaleSuccess(false);
     setPendingWrite(restoredPending);
@@ -190,12 +195,19 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     return `${scope.userId}\u0000${scope.saveId}\u0000${scope.meetingId}`;
   }, []);
 
-  const setPendingForScope = useCallback((scope: Scope, pending: MeetingWorkflowPendingWrite | null): void => {
+  const setPendingForScope = useCallback((
+    scope: Scope,
+    pending: MeetingWorkflowPendingWrite | null,
+    seq: number | null = null,
+  ): void => {
     const scopeKey = pendingScopeKey(scope);
     pendingWriteRef.current = pending;
     pendingByScope.current.set(scopeKey, pending);
     if (pending === null) {
       unknownFailureByScope.current.delete(scopeKey);
+      pendingSeqByScope.current.delete(scopeKey);
+    } else {
+      pendingSeqByScope.current.set(scopeKey, seq);
     }
     setPendingWrite(pending);
   }, [pendingScopeKey]);
@@ -218,8 +230,18 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     keyId: string,
     key: string,
     result: MeetingWorkflowWriteResult,
-  ): void => {
+    seq: number,
+  ): boolean => {
     const scopeKey = pendingScopeKey(scope);
+    // 旧回包只能处理仍属于自己的 pending/key/failure；后续 A2 的记录不能被清空。
+    const active = inFlightByScope.current.get(scopeKey);
+    if (active && active.seq !== seq) return false;
+    const currentPending = pendingByScope.current.get(scopeKey) ?? null;
+    if (currentPending && (
+      currentPending.identity !== identity
+      || currentPending.kind !== kind
+      || pendingSeqByScope.current.get(scopeKey) !== seq
+    )) return false;
     const storeKeys = () => {
       let scopedKeys = keysByScope.current.get(scopeKey);
       if (!scopedKeys) {
@@ -233,20 +255,24 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       if (meetingWorkflowWriteRotatesIdempotencyKey(result)) {
         storeKeys().delete(`${scope.generation}:${keyId}`);
         pendingByScope.current.set(scopeKey, null);
+        pendingSeqByScope.current.delete(scopeKey);
         unknownFailureByScope.current.delete(scopeKey);
-        return;
+        return true;
       }
       if (meetingWorkflowWriteOutcomeUnknown(result)) {
         storeKeys().set(`${scope.generation}:${keyId}`, key);
         pendingByScope.current.set(scopeKey, { identity, kind });
+        pendingSeqByScope.current.set(scopeKey, seq);
         unknownFailureByScope.current.set(scopeKey, unknownFailureInfo(result));
       }
-      return;
+      return true;
     }
 
     storeKeys().delete(`${scope.generation}:${keyId}`);
     pendingByScope.current.set(scopeKey, null);
+    pendingSeqByScope.current.delete(scopeKey);
     unknownFailureByScope.current.delete(scopeKey);
+    return true;
   }, [pendingScopeKey, unknownFailureInfo]);
 
   const syncViewStateFromScopeStorage = useCallback((): void => {
@@ -268,12 +294,19 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
 
   const abandonPendingWrite = useCallback((): void => {
     const pending = pendingWriteRef.current;
+    const scope = scopeRef.current;
+    const scopeKey = pendingScopeKey(scope);
     if (pending) {
-      rotateKeyForIdentity(scopeRef.current, pending.identity);
+      rotateKeyForIdentity(scope, pending.identity);
+      const active = inFlightByScope.current.get(scopeKey);
+      if (active && active.identity === pending.identity) {
+        inFlightByScope.current.delete(scopeKey);
+      }
     }
-    setPendingForScope(scopeRef.current, null);
+    setPendingForScope(scope, null);
     setFailure(null);
-  }, [rotateKeyForIdentity, setPendingForScope]);
+    setBusy(inFlightByScope.current.has(scopeKey));
+  }, [pendingScopeKey, rotateKeyForIdentity, setPendingForScope]);
 
   const runWrite = useCallback(async (
     identity: string,
@@ -294,7 +327,8 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       return { ok: false, needsReconciliation: true, info };
     }
 
-    if (inFlight.current) {
+    const currentScopeKey = pendingScopeKey(scopeRef.current);
+    if (inFlightByScope.current.has(currentScopeKey)) {
       return { ok: false };
     }
 
@@ -303,14 +337,13 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     const captured = { generation: scope.generation, seq };
     const capturedScope = { ...scope };
     const capturedScopeKey = pendingScopeKey(capturedScope);
-    inFlight.current = true;
     setBusy(true);
     setFailure(null);
     setStaleSuccess(false);
 
     try {
       const key = keyFor(scope, keyId);
-      inFlightWriteRef.current = {
+      inFlightByScope.current.set(capturedScopeKey, {
         scopeKey: capturedScopeKey,
         scope: capturedScope,
         identity,
@@ -318,18 +351,18 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
         seq: captured.seq,
         keyId,
         key,
-      };
+      });
       const result = await operation(scope, key);
 
       const generationStale = scopeRef.current.generation !== captured.generation;
       const seqStale = !guard(captured);
 
       if (generationStale) {
-        applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result);
+        const applied = applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result, captured.seq);
         const sameViewScope = pendingScopeKey(scopeRef.current) === capturedScopeKey;
         if (sameViewScope) {
           syncViewStateFromScopeStorage();
-          if (!result.ok && meetingWorkflowWriteOutcomeUnknown(result)) {
+          if (applied && !result.ok && meetingWorkflowWriteOutcomeUnknown(result)) {
             const unknownInfo = unknownFailureInfo(result);
             setFailure(unknownInfo);
             return { ok: false, stale: true, info: unknownInfo, outcomeUnknown: true };
@@ -341,16 +374,21 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       if (!result.ok) {
         const info = meetingWorkflowFailureInfo(result);
         if (meetingWorkflowWriteRotatesIdempotencyKey(result)) {
+          if (seqStale) {
+            applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result, captured.seq);
+            syncViewStateFromScopeStorage();
+            return { ok: false, stale: true, info };
+          }
           rotateKeyForIdentity(scope, identity);
           setPendingForScope(scope, null);
         } else if (meetingWorkflowWriteOutcomeUnknown(result)) {
-          setPendingForScope(scope, { identity, kind });
           const unknownInfo = unknownFailureInfo(result);
           if (seqStale) {
-            applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result);
+            const applied = applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result, captured.seq);
             syncViewStateFromScopeStorage();
-            return { ok: false, stale: true, outcomeUnknown: true };
+            return { ok: false, stale: true, outcomeUnknown: applied };
           }
+          setPendingForScope(scope, { identity, kind }, captured.seq);
           setFailure(unknownInfo);
           return { ok: false, info: unknownInfo, outcomeUnknown: true };
         }
@@ -362,9 +400,9 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       }
 
       if (seqStale) {
-        applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result);
+        const applied = applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result, captured.seq);
         syncViewStateFromScopeStorage();
-        setStaleSuccess(true);
+        if (applied) setStaleSuccess(true);
         return { ok: false, stale: true, link: result.link };
       }
 
@@ -372,33 +410,17 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       setPendingForScope(scope, null);
       return { ok: true, link: result.link };
     } finally {
-      const inflight = inFlightWriteRef.current;
+      const inflight = inFlightByScope.current.get(capturedScopeKey);
       const completingOperation =
-        inflight !== null &&
-        inflight.seq === captured.seq &&
-        inflight.scope.generation === captured.generation;
+        inflight !== undefined
+        && inflight.seq === captured.seq
+        && inflight.scope.generation === captured.generation
+        && inflight.identity === identity;
       if (completingOperation) {
-        inFlightWriteRef.current = null;
+        inFlightByScope.current.delete(capturedScopeKey);
       }
-
-      const viewScopeKey = pendingScopeKey(scopeRef.current);
-      const stillInFlightForView = inFlightWriteRef.current?.scopeKey === viewScopeKey;
-
-      if (stillInFlightForView) {
-        inFlight.current = true;
-        setBusy(true);
-      } else if (guard(captured)) {
-        inFlight.current = false;
-        setBusy(false);
-      } else if (scopeRef.current.generation === captured.generation) {
-        inFlight.current = false;
-        setBusy(false);
-      } else {
-        inFlight.current = false;
-        if (viewScopeKey === capturedScopeKey && completingOperation) {
-          setBusy(false);
-        }
-      }
+      // 只刷新当前视图 busy；旧 scope 的 finally 不解锁其他 scope 或新操作。
+      setBusy(inFlightByScope.current.has(pendingScopeKey(scopeRef.current)));
     }
   }, [
     applyWriteResultToScopeStorage,
