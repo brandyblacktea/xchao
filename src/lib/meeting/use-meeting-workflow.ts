@@ -106,6 +106,9 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     generation: 0,
   });
   const actionSeq = useRef(0);
+  /** 每个 scope 当前仍有权写回的操作序号；新操作/放弃/对账会失效旧序号。 */
+  const ownedOperationSeq = useRef<Map<string, number>>(new Map());
+  const ownershipToken = useRef(0);
   const keys = useRef<Map<string, string>>(new Map());
   const pendingWriteRef = useRef<MeetingWorkflowPendingWrite | null>(null);
   const pendingByScope = useRef<Map<string, MeetingWorkflowPendingWrite | null>>(new Map());
@@ -223,6 +226,11 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     };
   }, []);
 
+  const invalidateScopeOperation = useCallback((scopeKey: string): void => {
+    ownershipToken.current += 1;
+    ownedOperationSeq.current.set(scopeKey, -ownershipToken.current);
+  }, []);
+
   const applyWriteResultToScopeStorage = useCallback((
     scope: Scope,
     identity: string,
@@ -233,7 +241,8 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     seq: number,
   ): boolean => {
     const scopeKey = pendingScopeKey(scope);
-    // 旧回包只能处理仍属于自己的 pending/key/failure；后续 A2 的记录不能被清空。
+    // 每个 scope 只有当前操作所有权；abandon/new/reconcile 后旧序号永久失效。
+    if (ownedOperationSeq.current.get(scopeKey) !== seq) return false;
     const active = inFlightByScope.current.get(scopeKey);
     if (active && active.seq !== seq) return false;
     const currentPending = pendingByScope.current.get(scopeKey) ?? null;
@@ -289,8 +298,10 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
   }, [pendingScopeKey]);
 
   const reconcilePendingWrite = useCallback((): void => {
-    setPendingForScope(scopeRef.current, null);
-  }, [setPendingForScope]);
+    const scope = scopeRef.current;
+    invalidateScopeOperation(pendingScopeKey(scope));
+    setPendingForScope(scope, null);
+  }, [invalidateScopeOperation, pendingScopeKey, setPendingForScope]);
 
   const abandonPendingWrite = useCallback((): void => {
     const pending = pendingWriteRef.current;
@@ -303,10 +314,11 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
         inFlightByScope.current.delete(scopeKey);
       }
     }
+    invalidateScopeOperation(scopeKey);
     setPendingForScope(scope, null);
     setFailure(null);
     setBusy(inFlightByScope.current.has(scopeKey));
-  }, [pendingScopeKey, rotateKeyForIdentity, setPendingForScope]);
+  }, [invalidateScopeOperation, pendingScopeKey, rotateKeyForIdentity, setPendingForScope]);
 
   const runWrite = useCallback(async (
     identity: string,
@@ -337,6 +349,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     const captured = { generation: scope.generation, seq };
     const capturedScope = { ...scope };
     const capturedScopeKey = pendingScopeKey(capturedScope);
+    ownedOperationSeq.current.set(capturedScopeKey, seq);
     setBusy(true);
     setFailure(null);
     setStaleSuccess(false);
@@ -389,6 +402,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
             return { ok: false, stale: true, outcomeUnknown: applied };
           }
           setPendingForScope(scope, { identity, kind }, captured.seq);
+          unknownFailureByScope.current.set(pendingScopeKey(scope), unknownInfo);
           setFailure(unknownInfo);
           return { ok: false, info: unknownInfo, outcomeUnknown: true };
         }

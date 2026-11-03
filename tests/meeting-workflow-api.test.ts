@@ -14,6 +14,7 @@ import {
   scopedMeetingWorkflowKeyId,
   meetingWorkflowWriteOutcomeUnknown,
   meetingWorkflowWriteRotatesIdempotencyKey,
+  type MeetingWorkflowWriteResult,
 } from "@/lib/meeting/meeting-workflow-api";
 import { useMeetingWorkflow } from "@/lib/meeting/use-meeting-workflow";
 
@@ -1058,6 +1059,127 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     });
     expect(keys[2]).toBe(newKey);
   });
+
+  type AbandonA2Mode = "none" | "success" | "unknown";
+  type OldResultMode = "success" | "unknown" | "definitive_failure";
+  const abandonRows = (["none", "success", "unknown"] as const).flatMap((a2) =>
+    (["success", "unknown", "definitive_failure"] as const).flatMap((oldResult) =>
+      (a2 === "unknown" ? ([false, true] as const) : ([false] as const)).flatMap((sameIdentity) =>
+        ([false, true] as const).map((resolveInB) => ({ a2, oldResult, sameIdentity, resolveInB })),
+      ),
+    ),
+  );
+
+  it.each(abandonRows)(
+    "abandon 后 A1 迟到：a2=$a2 same=$sameIdentity old=$oldResult resolveInB=$resolveInB 不回填/不清 A2",
+    async (row) => {
+      const a1 = deferred<MeetingWorkflowWriteResult>();
+      const b1 = deferred<MeetingWorkflowWriteResult>();
+      const a2 = deferred<MeetingWorkflowWriteResult>();
+      const calls: { note: string; key: string }[] = [];
+      const transport = {
+        submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+        resubmit: vi.fn((input: { note?: string }, key: string): Promise<MeetingWorkflowWriteResult> => {
+          calls.push({ note: input.note ?? "", key });
+          if (calls.length === 1) return a1.promise;
+          if (input.note === "B1") return b1.promise;
+          if (calls.length === 3 && row.a2 !== "none") return a2.promise;
+          return Promise.resolve({ ok: true as const, link: mapMeetingWorkflowLinkToUi(linkDto) });
+        }),
+      };
+
+      const { result, rerender } = renderHook(
+        (props: { meetingId: string }) =>
+          useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+        { initialProps: { meetingId: "meeting-A" } },
+      );
+      const base = {
+        resolutionId: "res-1",
+        predecessorWorkflowId: "wf-1",
+        expectedRevision: 1,
+        sourceResolutionVersion: 2,
+      };
+      const a1Note = "A1";
+      const a2Note = row.sameIdentity ? "A1" : "A2";
+
+      let a1Promise!: Promise<unknown>;
+      act(() => { a1Promise = result.current.resubmit({ ...base, note: a1Note }); });
+      const a1Key = calls[0]!.key;
+
+      // B1 与 A1 并发，随后回 A 显式放弃 A1
+      rerender({ meetingId: "meeting-B" });
+      let b1Promise!: Promise<unknown>;
+      act(() => { b1Promise = result.current.resubmit({ ...base, note: "B1" }); });
+      await act(async () => {
+        b1.resolve({ ok: true, link: mapMeetingWorkflowLinkToUi(linkDto) });
+        await b1Promise;
+      });
+      rerender({ meetingId: "meeting-A" });
+      expect(result.current.busy).toBe(true);
+      act(() => { result.current.abandonPendingWrite(); });
+      expect(result.current.pendingWrite).toBeNull();
+      expect(result.current.busy).toBe(false);
+
+      let a2Key = "";
+      if (row.a2 !== "none") {
+        let a2Promise!: Promise<unknown>;
+        act(() => { a2Promise = result.current.resubmit({ ...base, note: a2Note }); });
+        a2Key = calls[2]!.key;
+        if (row.a2 === "success") {
+          await act(async () => {
+            a2.resolve({ ok: true, link: mapMeetingWorkflowLinkToUi(linkDto) });
+            await a2Promise;
+          });
+          expect(result.current.pendingWrite).toBeNull();
+        } else {
+          await act(async () => {
+            a2.resolve({ ok: false, status: 503, error: "A2 未知", network: true });
+            await a2Promise;
+          });
+          expect(result.current.pendingWrite?.identity).toContain(a2Note);
+          expect(result.current.failure?.message).toContain("A2 未知");
+        }
+      }
+
+      // 旧 A1 迟到；可选择在 B 视图或 A 视图收到
+      if (row.resolveInB) rerender({ meetingId: "meeting-B" });
+      await act(async () => {
+        if (row.oldResult === "success") a1.resolve({ ok: true, link: mapMeetingWorkflowLinkToUi(linkDto) });
+        else if (row.oldResult === "unknown") a1.resolve({ ok: false, status: 503, error: "A1 迟到未知", network: true });
+        else a1.resolve({ ok: false, status: 400, error: "A1 明确失败" });
+        await a1Promise;
+      });
+
+      if (row.resolveInB) {
+        expect(result.current.pendingWrite).toBeNull();
+        expect(result.current.failure).toBeNull();
+        expect(result.current.busy).toBe(false);
+      }
+      rerender({ meetingId: "meeting-A" });
+
+      // A1 迟到后只保留 A2 的未决结果；不得复活 A1 pending/failure
+      if (row.a2 === "unknown") {
+        expect(result.current.pendingWrite?.identity).toContain(a2Note);
+        expect(result.current.failure?.message).toContain("A2 未知");
+      } else {
+        expect(result.current.pendingWrite).toBeNull();
+        expect(result.current.failure).toBeNull();
+      }
+
+      // 同 identity 重试键语义
+      const retryNote = row.a2 === "none" ? a1Note : a2Note;
+      const beforeRetry = calls.length;
+      await act(async () => {
+        await result.current.resubmit({ ...base, note: retryNote });
+      });
+      expect(calls.length).toBe(beforeRetry + 1);
+      if (row.a2 === "unknown") {
+        expect(calls[beforeRetry]!.key).toBe(a2Key);
+      } else {
+        expect(calls[beforeRetry]!.key).not.toBe(row.a2 === "none" ? a1Key : a2Key);
+      }
+    },
+  );
 
   it("读取失败时 reconcile 不得清除 pending（由面板保证；hook 仍可对账）", async () => {
     const transport = {
