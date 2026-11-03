@@ -8,6 +8,7 @@ import {
   MEETING_WORKFLOW_API_AVAILABLE,
   createMeetingWorkflowTransport,
   meetingWorkflowFailureInfo,
+  meetingWorkflowWriteRotatesIdempotencyKey,
   newMeetingWorkflowIdempotencyKey,
   parseWorkflowLinksFromMeetingDetail,
   scopedMeetingWorkflowKeyId,
@@ -145,6 +146,9 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       if (!result.ok) {
         const info = meetingWorkflowFailureInfo(result);
         setFailure(info);
+        if (meetingWorkflowWriteRotatesIdempotencyKey(result)) {
+          keys.current.delete(`${scope.generation}:${keyId}`);
+        }
         return { ok: false, info };
       }
 
@@ -170,7 +174,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     resolutionId: string;
     expectedRevision: number;
   }): Promise<MeetingWorkflowActionOutcome> => {
-    const keyId = scopedMeetingWorkflowKeyId(input.resolutionId, "submit");
+    const keyId = scopedMeetingWorkflowKeyId(input.resolutionId, "submit", input.expectedRevision);
     return runWrite(keyId, (scope, key) =>
       transport.submit(
         {
@@ -190,7 +194,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     note: string;
     expectedRevision: number;
   }): Promise<MeetingWorkflowActionOutcome> => {
-    const keyId = scopedMeetingWorkflowKeyId(input.resolutionId, "resubmit");
+    const keyId = scopedMeetingWorkflowKeyId(input.resolutionId, "resubmit", input.expectedRevision);
     return runWrite(keyId, (scope, key) =>
       transport.resubmit(
         {
@@ -208,7 +212,13 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
 
   const linksFromDetail = useCallback((meetingDetail: unknown) => {
     if (!isRecord(meetingDetail)) return undefined;
-    return parseWorkflowLinksFromMeetingDetail(meetingDetail.workflowLinks);
+    const meetingId = readString(meetingDetail.meetingId) ?? readNestedMeetingId(meetingDetail);
+    const saveId = readString(meetingDetail.saveId) ?? readNestedSaveId(meetingDetail);
+    const context =
+      meetingId !== null
+        ? { meetingId, saveId: saveId ?? undefined }
+        : undefined;
+    return parseWorkflowLinksFromMeetingDetail(meetingDetail.workflowLinks, context);
   }, []);
 
   return {
@@ -226,4 +236,20 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function readNestedMeetingId(detail: Record<string, unknown>): string | null {
+  const meeting = detail.meeting;
+  if (!isRecord(meeting)) return null;
+  return readString(meeting.id);
+}
+
+function readNestedSaveId(detail: Record<string, unknown>): string | null {
+  const meeting = detail.meeting;
+  if (!isRecord(meeting)) return null;
+  return readString(meeting.saveId);
 }

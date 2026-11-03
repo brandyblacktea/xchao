@@ -40,8 +40,18 @@ const STATUS_CN: Record<string, string> = {
 };
 
 function normalizeMeetingData(raw: MeetingData): MeetingData {
-  const links = parseWorkflowLinksFromMeetingDetail(raw);
-  return links ? { ...raw, workflowLinks: links } : raw;
+  if (raw.workflowLinks === undefined || raw.workflowLinks === null) {
+    return raw;
+  }
+  const links = parseWorkflowLinksFromMeetingDetail(raw.workflowLinks, {
+    meetingId: raw.meeting.id,
+    saveId: raw.meeting.saveId,
+  });
+  if (!links) {
+    const { workflowLinks: _drop, ...rest } = raw;
+    return rest;
+  }
+  return { ...raw, workflowLinks: links };
 }
 
 export function MeetingPanel({

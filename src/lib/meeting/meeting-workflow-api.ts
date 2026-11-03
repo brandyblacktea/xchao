@@ -36,6 +36,7 @@ const WORKFLOW_STATUSES = [
   "awaiting_drafter",
   "awaiting_review",
   "approved",
+  "awaiting_seal",
   "rejected",
   "withdrawn",
   "voided",
@@ -350,9 +351,16 @@ export function mapMeetingWorkflowLinkToUi(dto: MeetingWorkflowLinkApiDto): Meet
   };
 }
 
+export interface ParseWorkflowLinksContext {
+  /** 会议详情所属 meeting；与 link.source.meetingId 不一致的项丢弃，防跨会议串链。 */
+  meetingId: string;
+  saveId?: string;
+}
+
 /** 从会议详情 `data.workflowLinks` 解析；缺字段或非法项跳过整条 link。 */
 export function parseWorkflowLinksFromMeetingDetail(
   raw: unknown,
+  context?: ParseWorkflowLinksContext,
 ): Record<string, MeetingWorkflowLinkData> | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isRecord(raw)) return undefined;
@@ -360,10 +368,10 @@ export function parseWorkflowLinksFromMeetingDetail(
   for (const [key, value] of Object.entries(raw)) {
     const dto = parseMeetingWorkflowLinkApiDto(value);
     if (!dto) continue;
+    if (key !== dto.resolutionId) continue;
+    if (key !== dto.source.resolutionId) continue;
+    if (context && dto.source.meetingId !== context.meetingId) continue;
     out[key] = mapMeetingWorkflowLinkToUi(dto);
-    if (dto.resolutionId !== key) {
-      out[dto.resolutionId] = out[key];
-    }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -398,6 +406,17 @@ export function newMeetingWorkflowIdempotencyKey(): string {
 export function scopedMeetingWorkflowKeyId(
   resolutionId: string,
   kind: MeetingWorkflowActionApiDto["kind"],
+  expectedRevision: number,
 ): string {
-  return `${resolutionId}:${kind}`;
+  return `${resolutionId}:${kind}:${expectedRevision}`;
+}
+
+/** 409 / 修订冲突后须轮换幂等键；网络重试同 expectedRevision 仍复用。 */
+export function meetingWorkflowWriteRotatesIdempotencyKey(
+  result: Extract<MeetingWorkflowWriteResult, { ok: false }>,
+): boolean {
+  if (result.status === 409) return true;
+  if (result.errorCode === "MEETING_WORKFLOW_REVISION_CONFLICT") return true;
+  if (result.errorCode === "MEETING_WORKFLOW_IDEMPOTENCY_CONFLICT") return true;
+  return false;
 }

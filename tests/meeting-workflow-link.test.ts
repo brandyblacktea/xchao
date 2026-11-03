@@ -132,6 +132,12 @@ describe("拟旨流转状态与按钮文案", () => {
     expect(screen.queryByRole("button", { name: /交拟旨/ })).toBeNull();
   });
 
+  it("awaiting_seal：与 approved 同样只展示等待后续，不提供执行入口", () => {
+    renderLink(linkWith("awaiting_seal"));
+    expect(screen.getByText(/已批准；等待后续用印\/传达，尚未执行/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /执行/ })).toBeNull();
+  });
+
   it("rejected：明确修订后重提，显示与旧决议/前驱的关系，不提供原样重交", () => {
     const link = linkWith("rejected", {
       workflow: {

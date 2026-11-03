@@ -168,6 +168,7 @@ export type MeetingWorkflowStatus =
   | "awaiting_drafter"
   | "awaiting_review"
   | "approved"
+  | "awaiting_seal"
   | "rejected"
   | "withdrawn"
   | "voided"

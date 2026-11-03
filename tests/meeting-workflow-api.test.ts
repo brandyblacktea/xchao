@@ -10,6 +10,7 @@ import {
   parseMeetingWorkflowLinkApiDto,
   parseWorkflowLinksFromMeetingDetail,
   scopedMeetingWorkflowKeyId,
+  meetingWorkflowWriteRotatesIdempotencyKey,
 } from "@/lib/meeting/meeting-workflow-api";
 import { useMeetingWorkflow } from "@/lib/meeting/use-meeting-workflow";
 
@@ -45,12 +46,66 @@ describe("meeting-workflow-api · DTO 映射", () => {
   });
 
   it("从 meeting detail 跳过非法项、保留合法项", () => {
-    const mapped = parseWorkflowLinksFromMeetingDetail({
-      "res-1": linkDto,
-      bad: { resolutionId: "x" },
-    });
+    const mapped = parseWorkflowLinksFromMeetingDetail(
+      {
+        "res-1": linkDto,
+        bad: { resolutionId: "x" },
+      },
+      { meetingId: "m-1" },
+    );
     expect(mapped?.["res-1"]?.source.meetingTitle).toBe("浙江赈济");
     expect(Object.keys(mapped ?? {})).toEqual(["res-1"]);
+  });
+
+  it("外层 key 与内层 resolutionId 不一致时整条丢弃", () => {
+    const r1Dto = { ...linkDto, resolutionId: "res-1", source: { ...linkDto.source, resolutionId: "res-1" } };
+    const mapped = parseWorkflowLinksFromMeetingDetail(
+      { "res-2": r1Dto },
+      { meetingId: "m-1" },
+    );
+    expect(mapped).toBeUndefined();
+  });
+
+  it("source.meetingId 与会议上下文不一致时丢弃，防跨会议串链", () => {
+    const mapped = parseWorkflowLinksFromMeetingDetail(
+      { "res-1": linkDto },
+      { meetingId: "other-meeting" },
+    );
+    expect(mapped).toBeUndefined();
+  });
+
+  it("awaiting_seal 状态可解析", () => {
+    const dto = parseMeetingWorkflowLinkApiDto({
+      ...linkDto,
+      workflow: {
+        id: "wf-seal",
+        revision: 1,
+        status: "awaiting_seal",
+        routeMode: "drafter",
+        sourceType: "meeting_resolution",
+        sourceResolutionVersion: 2,
+        execution: { state: "waiting_seal" },
+      },
+    });
+    expect(dto?.workflow?.status).toBe("awaiting_seal");
+  });
+
+  it("409 类失败应轮换幂等键", () => {
+    expect(
+      meetingWorkflowWriteRotatesIdempotencyKey({
+        ok: false,
+        status: 409,
+        error: "conflict",
+      }),
+    ).toBe(true);
+    expect(
+      meetingWorkflowWriteRotatesIdempotencyKey({
+        ok: false,
+        status: 500,
+        error: "network",
+        network: true,
+      }),
+    ).toBe(false);
   });
 
   it("A 未合并时 API 不可用且 transport 拒绝写", async () => {
@@ -192,6 +247,40 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
 
     expect(keys.length).toBe(2);
     expect(keys[0]).toBe(keys[1]);
-    expect(scopedMeetingWorkflowKeyId("res-1", "submit")).toBe("res-1:submit");
+    expect(scopedMeetingWorkflowKeyId("res-1", "submit", 0)).toBe("res-1:submit:0");
+  });
+
+  it("409 后 expectedRevision 变更须使用新幂等键，同 revision 网络重试仍复用", async () => {
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn((_input, key) => {
+        keys.push(key);
+        const attempt = keys.length;
+        if (attempt === 1) {
+          return Promise.resolve({
+            ok: false as const,
+            status: 409,
+            error: "修订冲突",
+            errorCode: "MEETING_WORKFLOW_REVISION_CONFLICT" as const,
+          });
+        }
+        return Promise.resolve({ ok: true as const, link: mapMeetingWorkflowLinkToUi(linkDto) });
+      }),
+      resubmit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "m-1", userId: "user-1", transport }),
+    );
+
+    await act(async () => {
+      await result.current.submit({ resolutionId: "res-1", expectedRevision: 1 });
+    });
+    await act(async () => {
+      await result.current.submit({ resolutionId: "res-1", expectedRevision: 2 });
+    });
+
+    expect(keys.length).toBe(2);
+    expect(keys[0]).not.toBe(keys[1]);
   });
 });

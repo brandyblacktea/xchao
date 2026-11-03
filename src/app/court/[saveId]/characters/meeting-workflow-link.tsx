@@ -30,6 +30,7 @@ const STATUS_LABEL: Record<MeetingWorkflowStatus, string> = {
   awaiting_drafter: "已交拟旨，等待拟旨人拟稿",
   awaiting_review: "待御览（尚未批准）",
   approved: "已批准",
+  awaiting_seal: "已准行，待用印（尚未执行）",
   rejected: "已驳回；不能原样重交",
   withdrawn: "已撤回；可重新提交",
   voided: "已作废；禁止重启执行",
@@ -69,7 +70,7 @@ function actionLabel(action: MeetingWorkflowActionData, status: MeetingWorkflowS
 
 function statusLine(workflow: MeetingWorkflowLinkData["workflow"]): string {
   if (!workflow) return "尚未交拟旨；纪要与建议都不是批准。";
-  if (workflow.status === "approved") {
+  if (workflow.status === "approved" || workflow.status === "awaiting_seal") {
     return workflow.routeMode === "drafter"
       ? "已批准；等待后续用印/传达，尚未执行。"
       : "已批准（fast 路径）；本面板不提供执行入口。";
