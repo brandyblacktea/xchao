@@ -540,7 +540,7 @@ describe("p2-drafter-core R5/R6 送审与撤回竞态", () => {
     gate.release();
     const withdrawR = await withdrawP;
     expect(withdrawR.ok).toBe(false);
-    if (!withdrawR.ok) expect(withdrawR.errorCode).toBe("REVISION_MISMATCH");
+    if (!withdrawR.ok) expect(["REVISION_MISMATCH", "AUTHORITY_DENIED"]).toContain(withdrawR.errorCode);
     const att = await store.getAttempt("att-r6");
     expect(att?.status).toBe("active");
     const row = await store.getWorkflow("wf-1");
@@ -676,13 +676,44 @@ describe("p2-drafter-core R7/R8 授权绑定与事务回滚", () => {
   it("R8：事务回调抛错时回滚送审写入", async () => {
     const store = new InMemoryDrafterStore();
     store.seed(baseRow({ edictBody: "稿" }));
+    const authority = allowAuthority();
+    const auth = {
+      grant: grantFromContext(
+        {
+          userId: "u1",
+          saveId: "s1",
+          workflowId: "wf-1",
+          drafterCharacterId: "c1",
+          drafterAppointmentId: "ap1",
+          orgRevision: 10,
+          node: "submit_review",
+          contentRevision: 3,
+          sourceVersion: 1,
+        },
+        1,
+      ),
+      ctx: {
+        userId: "u1",
+        saveId: "s1",
+        workflowId: "wf-1",
+        drafterCharacterId: "c1",
+        drafterAppointmentId: "ap1",
+        orgRevision: 10,
+        node: "submit_review" as const,
+        contentRevision: 3,
+        sourceVersion: 1,
+      },
+    };
     await expect(
-      store.runInWorkflowTransaction("wf-1", scope, async (tx) => {
-        const r = await tx.atomicSubmitForReview({
-          expectedContentRevision: 3,
-          expectedSourceVersion: 1,
-          expectedOrgRevision: 10,
-        });
+      store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
+        const r = tx.atomicSubmitForReview(
+          {
+            expectedContentRevision: 3,
+            expectedSourceVersion: 1,
+            expectedOrgRevision: 10,
+          },
+          auth,
+        );
         expect(r.ok).toBe(true);
         throw new Error("rollback-submit");
       }),
@@ -693,8 +724,34 @@ describe("p2-drafter-core R7/R8 授权绑定与事务回滚", () => {
   it("R8：事务回调抛错时回滚撤回与 attempt supersede", async () => {
     const store = new InMemoryDrafterStore();
     store.seed(baseRow());
-    await store.runInWorkflowTransaction("wf-1", scope, async (tx) => {
-      await tx.tryInsertActiveAttempt(
+    const authority = allowAuthority();
+    const draftAuth = {
+      grant: grantFromContext(
+        {
+          userId: "u1",
+          saveId: "s1",
+          workflowId: "wf-1",
+          drafterCharacterId: "c1",
+          drafterAppointmentId: "ap1",
+          orgRevision: 10,
+          node: "draft_edict",
+          contentRevision: 3,
+        },
+        1,
+      ),
+      ctx: {
+        userId: "u1",
+        saveId: "s1",
+        workflowId: "wf-1",
+        drafterCharacterId: "c1",
+        drafterAppointmentId: "ap1",
+        orgRevision: 10,
+        node: "draft_edict" as const,
+        contentRevision: 3,
+      },
+    };
+    await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
+      tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         {
           attemptId: "att-r8",
@@ -706,20 +763,157 @@ describe("p2-drafter-core R7/R8 授权绑定与事务回滚", () => {
           status: "active",
           createdAtMs: 1,
         },
+        draftAuth,
       );
     });
+    const withdrawAuth = {
+      grant: grantFromContext(
+        {
+          userId: "u1",
+          saveId: "s1",
+          workflowId: "wf-1",
+          drafterCharacterId: "c1",
+          drafterAppointmentId: "ap1",
+          orgRevision: 10,
+          node: "withdraw",
+          contentRevision: 3,
+        },
+        2,
+      ),
+      ctx: {
+        userId: "u1",
+        saveId: "s1",
+        workflowId: "wf-1",
+        drafterCharacterId: "c1",
+        drafterAppointmentId: "ap1",
+        orgRevision: 10,
+        node: "withdraw" as const,
+        contentRevision: 3,
+      },
+    };
     await expect(
-      store.runInWorkflowTransaction("wf-1", scope, async (tx) => {
-        const r = await tx.atomicWithdraw({
-          expectedContentRevision: 3,
-          expectedOrgRevision: 10,
-          allowedStatuses: ["awaiting_drafter"],
-        });
+      store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
+        const r = tx.atomicWithdraw(
+          {
+            expectedContentRevision: 3,
+            expectedOrgRevision: 10,
+            allowedStatuses: ["awaiting_drafter"],
+          },
+          withdrawAuth,
+        );
         expect(r.ok).toBe(true);
         throw new Error("rollback-withdraw");
       }),
     ).rejects.toThrow("rollback-withdraw");
     expect((await store.getWorkflow("wf-1"))?.status).toBe("awaiting_drafter");
     expect((await store.getAttempt("att-r8"))?.status).toBe("active");
+  });
+});
+
+describe("p2-drafter-core R9/R10 事务授权边界与模型版本", () => {
+  const scope = { userId: "u1", saveId: "s1" };
+
+  it("R9：atomic 送审口同步返回，撤权后复检拒绝且零写", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "稿" }));
+    let seq = 0;
+    const revoked = new Set<number>();
+    const authority: DrafterAuthorityPort = {
+      check: async (ctx) => ({ ok: true, grant: grantFromContext(ctx, ++seq) }),
+      revalidateGrant(grant) {
+        if (revoked.has(grant.issuanceId)) return { ok: false, reason: "已撤权" };
+        return { ok: true };
+      },
+    };
+    const deps = { store, authority };
+    const submitP = submitEdictForReview(deps, scope, "wf-1");
+    await Promise.resolve();
+    revoked.add(1);
+    const submitR = await submitP;
+    expect(submitR.ok).toBe(false);
+    if (!submitR.ok) expect(submitR.errorCode).toBe("AUTHORITY_DENIED");
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.status).toBe("awaiting_drafter");
+  });
+
+  it("R9：事务 atomic 方法不得返回 Promise（禁止复检后 async 间隙）", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "稿" }));
+    const authority = allowAuthority();
+    await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
+      const r = tx.atomicSubmitForReview(
+        {
+          expectedContentRevision: 3,
+          expectedSourceVersion: 1,
+          expectedOrgRevision: 10,
+        },
+        {
+          grant: grantFromContext(
+            {
+              userId: "u1",
+              saveId: "s1",
+              workflowId: "wf-1",
+              drafterCharacterId: "c1",
+              drafterAppointmentId: "ap1",
+              orgRevision: 10,
+              node: "submit_review",
+              contentRevision: 3,
+              sourceVersion: 1,
+            },
+            1,
+          ),
+          ctx: {
+            userId: "u1",
+            saveId: "s1",
+            workflowId: "wf-1",
+            drafterCharacterId: "c1",
+            drafterAppointmentId: "ap1",
+            orgRevision: 10,
+            node: "submit_review",
+            contentRevision: 3,
+            sourceVersion: 1,
+          },
+        },
+      );
+      expect(r).not.toBeInstanceOf(Promise);
+      expect(r.ok).toBe(true);
+    });
+  });
+
+  it("R10：rev=3 attempt base=3 传 expectedContentRevision=999 零写", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ contentRevision: 3 }));
+    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-r10" };
+    await startModelGeneration(deps, scope, "wf-1", "fp");
+    const bad = await applyModelGenerationResult(deps, scope, {
+      workflowId: "wf-1",
+      attemptId: "att-r10",
+      expectedContentRevision: 999,
+      body: "错版本",
+    });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.errorCode).toBe("REVISION_MISMATCH");
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.contentRevision).toBe(3);
+    expect(row?.edictBody).toBeNull();
+    expect((await store.getAttempt("att-r10"))?.status).toBe("active");
+  });
+
+  it("R10：正确 expectedContentRevision 写回成功", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-ok" };
+    await startModelGeneration(deps, scope, "wf-1", "fp");
+    const okR = await applyModelGenerationResult(deps, scope, {
+      workflowId: "wf-1",
+      attemptId: "att-ok",
+      expectedContentRevision: 3,
+      body: "模型稿",
+    });
+    expect(okR.ok).toBe(true);
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.edictBody).toBe("模型稿");
+    expect(row?.contentRevision).toBe(4);
+    expect((await store.getAttempt("att-ok"))?.status).toBe("completed");
   });
 });

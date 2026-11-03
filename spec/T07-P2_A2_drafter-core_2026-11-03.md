@@ -5,9 +5,10 @@
 ## 已含
 
 - 拟旨状态：`awaiting_drafter` → `awaiting_review` → `awaiting_seal`（批准后 **不可执行**）
-- **R7** `DrafterAuthorityGrant` + 锁内 `revalidateGrant`；CAS 绑定 `contentRevision`/`sourceVersion`/`orgRevision`
-- 全部写路径经 `runInWorkflowTransaction`：check → 事务内 revalidate → atomic（grant 快照 CAS）
+- **R7/R9** `DrafterAuthorityGrant` + 事务 **同步** atomic 内 `revalidateForAtomicWrite`（与 CAS 同一边界；禁止复检后 await 再写）
+- 全部写路径经 `runInWorkflowTransaction(workflowId, scope, authority, fn)`：check（锁外）→ 事务内 atomic（grant 绑定 + CAS）
 - **R8** 事务异常回滚 workflow + attempt 快照（内存假件；非 PG WAL）
+- **R10** `applyModelGenerationResult` 严格使用调用方 `expectedContentRevision`（与 attempt base / workflow 一致；不一致零写）
 - R5/R6 `atomicSubmitForReview` / `atomicWithdraw`；R1–R4 回归（唯一 attempt、改派清稿等）
 - 模型调用在锁外；`InMemoryDrafterStore` 进程内锁 + 快照回滚
 

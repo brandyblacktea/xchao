@@ -2,12 +2,13 @@
  * T07-P2 A2 拟旨领域服务（纯逻辑 + 可注入端口）。
  */
 
-import { grantFromContext, revalidateAuthorityGrant } from "@/lib/workflow/p2-drafter-core/authority-grant";
+import { grantFromContext } from "@/lib/workflow/p2-drafter-core/authority-grant";
 import { isP2DrafterExecutionEligible } from "@/lib/workflow/p2-drafter-core/execution-guard";
 import type {
   DrafterAuthorityContext,
   DrafterAuthorityGrant,
   DrafterAuthorityPort,
+  DrafterAtomicAuthorityBinding,
   DrafterCoreResult,
   DrafterStorePort,
   DrafterWorkflowSnapshot,
@@ -54,16 +55,6 @@ async function obtainAuthorityGrant(
   }
 }
 
-function revalidateGrantOrDeny(
-  authority: DrafterAuthorityPort,
-  grant: DrafterAuthorityGrant,
-  ctx: DrafterAuthorityContext,
-): DrafterCoreResult<void> {
-  const r = revalidateAuthorityGrant(authority, grant, ctx);
-  if (!r.ok) return { ok: false, errorCode: "AUTHORITY_DENIED", message: r.reason };
-  return ok(undefined);
-}
-
 function authorityCtx(
   row: DrafterWorkflowSnapshot,
   node: DrafterAuthorityContext["node"],
@@ -79,6 +70,14 @@ function authorityCtx(
     node,
     ...extra,
   };
+}
+
+function bindAuth(grant: DrafterAuthorityGrant, ctx: DrafterAuthorityContext): DrafterAtomicAuthorityBinding {
+  return { grant, ctx };
+}
+
+function authorityDeniedFromAtomic(reason: string): DrafterCoreResult<never> {
+  return { ok: false, errorCode: "AUTHORITY_DENIED", message: reason };
 }
 
 export type DrafterCoreDeps = {
@@ -104,21 +103,19 @@ export async function startModelGeneration(
   const grantR = await obtainAuthorityGrant(deps.authority, ctx);
   if (!grantR.ok) return grantR;
 
-  return deps.store.runInWorkflowTransaction(workflowId, scope, async (tx) => {
+  return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
     const live = tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
     if (live.status !== "awaiting_drafter") {
       return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨状态" } as const;
     }
-    const liveCtx = authorityCtx(live, "draft_edict", { contentRevision: grantR.value.contentRevision });
-    const rev = revalidateGrantOrDeny(deps.authority, grantR.value, liveCtx);
-    if (!rev.ok) return rev;
+    const liveCtx = authorityCtx(live, "draft_edict", { contentRevision: live.contentRevision });
 
     const attemptId = deps.newAttemptId?.() ?? defaultNewAttemptId();
     const attempt: GenerationAttempt = {
       attemptId,
       workflowId,
-      baseContentRevision: grantR.value.contentRevision ?? live.contentRevision,
+      baseContentRevision: live.contentRevision,
       baseOrgRevision: live.orgRevision,
       baseSourceVersion: live.sourceVersion,
       inputFingerprint,
@@ -126,11 +123,13 @@ export async function startModelGeneration(
       createdAtMs: deps.nowMs?.() ?? Date.now(),
     };
 
-    const inserted = await tx.tryInsertActiveAttempt(
-      { expectedContentRevision: grantR.value.contentRevision ?? live.contentRevision, requiredStatus: "awaiting_drafter" },
+    const inserted = tx.tryInsertActiveAttempt(
+      { expectedContentRevision: live.contentRevision, requiredStatus: "awaiting_drafter" },
       attempt,
+      bindAuth(grantR.value, liveCtx),
     );
     if (!inserted.ok) {
+      if (inserted.kind === "AUTHORITY_DENIED") return authorityDeniedFromAtomic(inserted.reason);
       if (inserted.kind === "GENERATION_IN_PROGRESS") {
         return { ok: false, errorCode: "GENERATION_IN_PROGRESS", message: "已有进行中的生成" } as const;
       }
@@ -162,16 +161,17 @@ export async function applyHandwrittenEdict(
   const grantR = await obtainAuthorityGrant(deps.authority, ctx);
   if (!grantR.ok) return grantR;
 
-  return deps.store.runInWorkflowTransaction(workflowId, scope, async (tx) => {
+  return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
     const live = tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
-    const rev = revalidateGrantOrDeny(deps.authority, grantR.value, authorityCtx(live, "handwrite", { contentRevision: grantR.value.contentRevision }));
-    if (!rev.ok) return rev;
-    const upd = await tx.atomicHandwriteEdict(
-      { expectedContentRevision: grantR.value.contentRevision ?? live.contentRevision, requiredStatus: "awaiting_drafter" },
+    const liveCtx = authorityCtx(live, "handwrite", { contentRevision: live.contentRevision });
+    const upd = tx.atomicHandwriteEdict(
+      { expectedContentRevision: live.contentRevision, requiredStatus: "awaiting_drafter" },
       body,
+      bindAuth(grantR.value, liveCtx),
     );
     if (!upd.ok) {
+      if (upd.kind === "AUTHORITY_DENIED") return authorityDeniedFromAtomic(upd.reason);
       if (upd.kind === "REVISION_MISMATCH") {
         return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason } as const;
       }
@@ -215,36 +215,35 @@ export async function reassignDrafter(
   );
   if (!newGrant.ok) return newGrant;
 
-  return deps.store.runInWorkflowTransaction(workflowId, scope, async (tx) => {
+  return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
     const live = tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
-    const opRev = revalidateGrantOrDeny(
-      deps.authority,
-      operatorGrant.value,
-      authorityCtx(live, "reassign", {
-        contentRevision: operatorGrant.value.contentRevision,
-        nextDrafterCharacterId: next.drafterCharacterId,
-        nextDrafterAppointmentId: next.drafterAppointmentId,
-      }),
-    );
-    if (!opRev.ok) return opRev;
-    const ndRev = revalidateGrantOrDeny(
-      deps.authority,
-      newGrant.value,
-      authorityCtx(live, "draft_edict", {
-        drafterCharacterId: next.drafterCharacterId,
-        drafterAppointmentId: next.drafterAppointmentId,
-        orgRevision: next.orgRevision,
-        contentRevision: newGrant.value.contentRevision,
-      }),
-    );
-    if (!ndRev.ok) return ndRev;
 
-    const upd = await tx.atomicReassignClearDraft(
-      { expectedContentRevision: operatorGrant.value.contentRevision ?? live.contentRevision, requiredStatus: "awaiting_drafter" },
+    const upd = tx.atomicReassignClearDraft(
+      { expectedContentRevision: live.contentRevision, requiredStatus: "awaiting_drafter" },
       next,
+      {
+        operator: bindAuth(
+          operatorGrant.value,
+          authorityCtx(live, "reassign", {
+            contentRevision: live.contentRevision,
+            nextDrafterCharacterId: next.drafterCharacterId,
+            nextDrafterAppointmentId: next.drafterAppointmentId,
+          }),
+        ),
+        newDrafter: bindAuth(
+          newGrant.value,
+          authorityCtx(live, "draft_edict", {
+            drafterCharacterId: next.drafterCharacterId,
+            drafterAppointmentId: next.drafterAppointmentId,
+            orgRevision: next.orgRevision,
+            contentRevision: live.contentRevision,
+          }),
+        ),
+      },
     );
     if (!upd.ok) {
+      if (upd.kind === "AUTHORITY_DENIED") return authorityDeniedFromAtomic(upd.reason);
       return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason } as const;
     }
     return ok(upd.row);
@@ -268,22 +267,21 @@ export async function withdrawDrafterWorkflow(
   );
   if (!grantR.ok) return grantR;
 
-  return deps.store.runInWorkflowTransaction(workflowId, scope, async (tx) => {
+  return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
     const live = tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
-    const rev = revalidateGrantOrDeny(
-      deps.authority,
-      grantR.value,
-      authorityCtx(live, "withdraw", { contentRevision: grantR.value.contentRevision }),
-    );
-    if (!rev.ok) return rev;
+    const liveCtx = authorityCtx(live, "withdraw", { contentRevision: live.contentRevision });
 
-    const withdrawn = await tx.atomicWithdraw({
-      expectedContentRevision: grantR.value.contentRevision ?? live.contentRevision,
-      expectedOrgRevision: grantR.value.orgRevision,
-      allowedStatuses: ["awaiting_drafter", "awaiting_review"],
-    });
+    const withdrawn = tx.atomicWithdraw(
+      {
+        expectedContentRevision: live.contentRevision,
+        expectedOrgRevision: live.orgRevision,
+        allowedStatuses: ["awaiting_drafter", "awaiting_review"],
+      },
+      bindAuth(grantR.value, liveCtx),
+    );
     if (!withdrawn.ok) {
+      if (withdrawn.kind === "AUTHORITY_DENIED") return authorityDeniedFromAtomic(withdrawn.reason);
       if (withdrawn.kind === "REVISION_MISMATCH") {
         return { ok: false, errorCode: "REVISION_MISMATCH", message: withdrawn.reason } as const;
       }
@@ -311,25 +309,24 @@ export async function applyModelGenerationResult(
   }
   const grantR = await obtainAuthorityGrant(
     deps.authority,
-    authorityCtx(row, "draft_edict", { contentRevision: row.contentRevision }),
+    authorityCtx(row, "draft_edict", { contentRevision: input.expectedContentRevision }),
   );
   if (!grantR.ok) return grantR;
+  if (
+    grantR.value.contentRevision != null &&
+    grantR.value.contentRevision !== input.expectedContentRevision
+  ) {
+    return { ok: false, errorCode: "REVISION_MISMATCH", message: "调用方预期版本与授权不一致" };
+  }
 
-  return deps.store.runInWorkflowTransaction(input.workflowId, scope, async (tx) => {
+  return deps.store.runInWorkflowTransaction(input.workflowId, scope, deps.authority, async (tx) => {
     const live = tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
-    const rev = revalidateGrantOrDeny(
-      deps.authority,
-      grantR.value,
-      authorityCtx(live, "draft_edict", { contentRevision: grantR.value.contentRevision }),
-    );
-    if (!rev.ok) return rev;
+    const liveCtx = authorityCtx(live, "draft_edict", { contentRevision: input.expectedContentRevision });
 
-    const committed = await tx.atomicCommitModelGeneration({
-      ...input,
-      expectedContentRevision: grantR.value.contentRevision ?? live.contentRevision,
-    });
+    const committed = tx.atomicCommitModelGeneration(input, bindAuth(grantR.value, liveCtx));
     if (!committed.ok) {
+      if (committed.kind === "AUTHORITY_DENIED") return authorityDeniedFromAtomic(committed.reason);
       if (committed.kind === "ATTEMPT_STALE") {
         return { ok: false, errorCode: "ATTEMPT_STALE", message: committed.reason } as const;
       }
@@ -364,7 +361,7 @@ export async function submitEdictForReview(
   const grantR = await obtainAuthorityGrant(deps.authority, submitCtx);
   if (!grantR.ok) return grantR;
 
-  return deps.store.runInWorkflowTransaction(workflowId, scope, async (tx) => {
+  return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
     const live = tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
     if (live.status !== "awaiting_drafter") {
@@ -377,15 +374,17 @@ export async function submitEdictForReview(
       contentRevision: live.contentRevision,
       sourceVersion: live.sourceVersion,
     });
-    const rev = revalidateGrantOrDeny(deps.authority, grantR.value, liveCtx);
-    if (!rev.ok) return rev;
 
-    const committed = await tx.atomicSubmitForReview({
-      expectedContentRevision: grantR.value.contentRevision ?? live.contentRevision,
-      expectedSourceVersion: grantR.value.sourceVersion ?? live.sourceVersion,
-      expectedOrgRevision: grantR.value.orgRevision,
-    });
+    const committed = tx.atomicSubmitForReview(
+      {
+        expectedContentRevision: live.contentRevision,
+        expectedSourceVersion: live.sourceVersion,
+        expectedOrgRevision: live.orgRevision,
+      },
+      bindAuth(grantR.value, liveCtx),
+    );
     if (!committed.ok) {
+      if (committed.kind === "AUTHORITY_DENIED") return authorityDeniedFromAtomic(committed.reason);
       if (committed.kind === "GENERATION_IN_PROGRESS") {
         return { ok: false, errorCode: "GENERATION_IN_PROGRESS", message: "生成未完成" } as const;
       }
@@ -416,20 +415,17 @@ export async function approveEdictAwaitingSeal(
   );
   if (!grantR.ok) return grantR;
 
-  return deps.store.runInWorkflowTransaction(workflowId, scope, async (tx) => {
+  return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
     const live = tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
-    const rev = revalidateGrantOrDeny(
-      deps.authority,
-      grantR.value,
-      authorityCtx(live, "approve_review", { contentRevision: grantR.value.contentRevision }),
-    );
-    if (!rev.ok) return rev;
+    const liveCtx = authorityCtx(live, "approve_review", { contentRevision: live.contentRevision });
 
-    const upd = await tx.atomicApproveAwaitingSeal({
-      expectedContentRevision: grantR.value.contentRevision ?? live.contentRevision,
-    });
+    const upd = tx.atomicApproveAwaitingSeal(
+      { expectedContentRevision: live.contentRevision },
+      bindAuth(grantR.value, liveCtx),
+    );
     if (!upd.ok) {
+      if (upd.kind === "AUTHORITY_DENIED") return authorityDeniedFromAtomic(upd.reason);
       return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason } as const;
     }
     if (isP2DrafterExecutionEligible(upd.row)) {
@@ -439,4 +435,5 @@ export async function approveEdictAwaitingSeal(
   });
 }
 
-export { isP2DrafterExecutionEligible, grantFromContext, revalidateAuthorityGrant };
+export { isP2DrafterExecutionEligible } from "@/lib/workflow/p2-drafter-core/execution-guard";
+export { grantFromContext, revalidateAuthorityGrant, revalidateForAtomicWrite } from "@/lib/workflow/p2-drafter-core/authority-grant";

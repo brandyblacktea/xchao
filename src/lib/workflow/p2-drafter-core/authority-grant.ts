@@ -6,6 +6,7 @@ import type {
   DrafterAuthorityContext,
   DrafterAuthorityGrant,
   DrafterAuthorityPort,
+  DrafterAtomicAuthorityBinding,
 } from "@/lib/workflow/p2-drafter-core/types";
 
 export function grantFromContext(ctx: DrafterAuthorityContext, issuanceId: number): DrafterAuthorityGrant {
@@ -46,5 +47,15 @@ export function revalidateAuthorityGrant(
   if (ctx.sourceVersion != null && grant.sourceVersion != null && grant.sourceVersion !== ctx.sourceVersion) {
     return { ok: false, reason: "sourceVersion 已变化" };
   }
+  return { ok: true };
+}
+
+/** R9：事务 atomic 写前同步复检（须紧接 CAS，中间不得 await）。 */
+export function revalidateForAtomicWrite(
+  authority: DrafterAuthorityPort,
+  binding: DrafterAtomicAuthorityBinding,
+): { ok: true } | { ok: false; reason: string; kind: "AUTHORITY_DENIED" } {
+  const r = revalidateAuthorityGrant(authority, binding.grant, binding.ctx);
+  if (!r.ok) return { ok: false, reason: r.reason, kind: "AUTHORITY_DENIED" };
   return { ok: true };
 }

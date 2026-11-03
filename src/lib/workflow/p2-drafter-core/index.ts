@@ -1,4 +1,5 @@
 export type {
+  DrafterAtomicAuthorityBinding,
   DrafterAuthorityContext,
   DrafterAuthorityGrant,
   DrafterAuthorityNode,
@@ -19,6 +20,11 @@ export {
   isP2DrafterExecutionEligible,
 } from "@/lib/workflow/p2-drafter-core/execution-guard";
 export {
+  grantFromContext,
+  revalidateAuthorityGrant,
+  revalidateForAtomicWrite,
+} from "@/lib/workflow/p2-drafter-core/authority-grant";
+export {
   applyHandwrittenEdict,
   applyModelGenerationResult,
   approveEdictAwaitingSeal,
@@ -27,6 +33,4 @@ export {
   submitEdictForReview,
   withdrawDrafterWorkflow,
   type DrafterCoreDeps,
-  grantFromContext,
-  revalidateAuthorityGrant,
 } from "@/lib/workflow/p2-drafter-core/service";

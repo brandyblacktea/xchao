@@ -3,6 +3,8 @@
  */
 
 import type {
+  DrafterAuthorityPort,
+  DrafterAtomicAuthorityBinding,
   DrafterStorePort,
   DrafterWorkflowSnapshot,
   DrafterWorkflowStatus,
@@ -10,6 +12,7 @@ import type {
   GenerationAttempt,
   ScopeKey,
 } from "@/lib/workflow/p2-drafter-core/types";
+import { revalidateForAtomicWrite } from "@/lib/workflow/p2-drafter-core/authority-grant";
 
 function isTerminalAttemptStatus(status: GenerationAttempt["status"]): boolean {
   return status === "completed" || status === "failed" || status === "superseded";
@@ -414,6 +417,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
   async runInWorkflowTransaction<T>(
     workflowId: string,
     scope: ScopeKey,
+    authority: DrafterAuthorityPort,
     fn: (tx: DrafterWorkflowTransaction) => Promise<T>,
   ): Promise<T> {
     return this.withLock(async () => {
@@ -429,28 +433,42 @@ export class InMemoryDrafterStore implements DrafterStorePort {
             const a = store.getActiveAttemptUnlocked(workflowId);
             return a ? { ...a } : null;
           },
-          tryInsertActiveAttempt(guard, attempt) {
-            return Promise.resolve(
-              store.tryInsertActiveAttemptUnlocked(workflowId, scope, guard, attempt),
-            );
+          tryInsertActiveAttempt(guard, attempt, auth) {
+            const rev = revalidateForAtomicWrite(authority, auth);
+            if (!rev.ok) return rev;
+            return store.tryInsertActiveAttemptUnlocked(workflowId, scope, guard, attempt);
           },
-          atomicHandwriteEdict(guard, body) {
-            return Promise.resolve(store.atomicHandwriteEdictUnlocked(workflowId, scope, guard, body));
+          atomicHandwriteEdict(guard, body, auth) {
+            const rev = revalidateForAtomicWrite(authority, auth);
+            if (!rev.ok) return rev;
+            return store.atomicHandwriteEdictUnlocked(workflowId, scope, guard, body);
           },
-          atomicReassignClearDraft(guard, next) {
-            return Promise.resolve(store.atomicReassignClearDraftUnlocked(workflowId, scope, guard, next));
+          atomicReassignClearDraft(guard, next, auth) {
+            const opRev = revalidateForAtomicWrite(authority, auth.operator);
+            if (!opRev.ok) return opRev;
+            const ndRev = revalidateForAtomicWrite(authority, auth.newDrafter);
+            if (!ndRev.ok) return ndRev;
+            return store.atomicReassignClearDraftUnlocked(workflowId, scope, guard, next);
           },
-          atomicCommitModelGeneration(input) {
-            return Promise.resolve(store.atomicCommitModelGenerationUnlocked(workflowId, scope, input));
+          atomicCommitModelGeneration(input, auth) {
+            const rev = revalidateForAtomicWrite(authority, auth);
+            if (!rev.ok) return rev;
+            return store.atomicCommitModelGenerationUnlocked(workflowId, scope, input);
           },
-          atomicSubmitForReview(guard) {
-            return Promise.resolve(store.atomicSubmitForReviewUnlocked(workflowId, scope, guard));
+          atomicSubmitForReview(guard, auth) {
+            const rev = revalidateForAtomicWrite(authority, auth);
+            if (!rev.ok) return rev;
+            return store.atomicSubmitForReviewUnlocked(workflowId, scope, guard);
           },
-          atomicWithdraw(guard) {
-            return Promise.resolve(store.atomicWithdrawUnlocked(workflowId, scope, guard));
+          atomicWithdraw(guard, auth) {
+            const rev = revalidateForAtomicWrite(authority, auth);
+            if (!rev.ok) return rev;
+            return store.atomicWithdrawUnlocked(workflowId, scope, guard);
           },
-          atomicApproveAwaitingSeal(guard) {
-            return Promise.resolve(store.atomicApproveAwaitingSealUnlocked(workflowId, scope, guard));
+          atomicApproveAwaitingSeal(guard, auth) {
+            const rev = revalidateForAtomicWrite(authority, auth);
+            if (!rev.ok) return rev;
+            return store.atomicApproveAwaitingSealUnlocked(workflowId, scope, guard);
           },
         };
         return await fn(tx);
