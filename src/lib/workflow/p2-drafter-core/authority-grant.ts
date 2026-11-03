@@ -1,12 +1,16 @@
 /**
- * R7：权限签发与锁内复检绑定（非客户端自报版本）。
+ * R7/R11/R12：权限签发与锁内 atomic 复检（非客户端自报；fail-closed）。
  */
 
 import type {
   DrafterAuthorityContext,
   DrafterAuthorityGrant,
+  DrafterAuthorityNode,
   DrafterAuthorityPort,
   DrafterAtomicAuthorityBinding,
+  DrafterOperationBound,
+  DrafterWorkflowSnapshot,
+  ScopeKey,
 } from "@/lib/workflow/p2-drafter-core/types";
 
 export function grantFromContext(ctx: DrafterAuthorityContext, issuanceId: number): DrafterAuthorityGrant {
@@ -21,7 +25,52 @@ export function grantFromContext(ctx: DrafterAuthorityContext, issuanceId: numbe
   };
 }
 
-/** 锁内同步复检：grant 仍有效且与当前 ctx 绑定字段一致。 */
+/** 操作起点（check 前）从 workflow 读取的版本快照；CAS 与锁内复检均用 bound，不用 live 自适应。 */
+export function operationBoundFromRow(
+  row: DrafterWorkflowSnapshot,
+  extra: Partial<DrafterOperationBound> = {},
+): DrafterOperationBound {
+  return {
+    contentRevision: row.contentRevision,
+    orgRevision: row.orgRevision,
+    sourceVersion: row.sourceVersion,
+    ...extra,
+  };
+}
+
+export function bindAtomicAuthority(
+  grant: DrafterAuthorityGrant,
+  bound: DrafterOperationBound,
+): DrafterAtomicAuthorityBinding {
+  return { grant, bound };
+}
+
+function buildAtomicRevalidateCtx(
+  live: DrafterWorkflowSnapshot,
+  requiredNode: DrafterAuthorityNode,
+  bound: DrafterOperationBound,
+): DrafterAuthorityContext {
+  const drafterCharacterId = bound.expectedDrafterCharacterId ?? live.drafterCharacterId;
+  const drafterAppointmentId =
+    bound.expectedDrafterAppointmentId !== undefined
+      ? bound.expectedDrafterAppointmentId
+      : live.drafterAppointmentId;
+  return {
+    userId: live.userId,
+    saveId: live.saveId,
+    workflowId: live.workflowId,
+    drafterCharacterId,
+    drafterAppointmentId,
+    orgRevision: bound.orgRevision,
+    node: requiredNode,
+    contentRevision: bound.contentRevision,
+    sourceVersion: bound.sourceVersion,
+    nextDrafterCharacterId: bound.nextDrafterCharacterId,
+    nextDrafterAppointmentId: bound.nextDrafterAppointmentId,
+  };
+}
+
+/** 锁内同步复检：grant 仍有效且与当前 ctx 绑定字段一致（非 atomic 路径）。 */
 export function revalidateAuthorityGrant(
   authority: DrafterAuthorityPort,
   grant: DrafterAuthorityGrant,
@@ -50,12 +99,69 @@ export function revalidateAuthorityGrant(
   return { ok: true };
 }
 
-/** R9：事务 atomic 写前同步复检（须紧接 CAS，中间不得 await）。 */
+/**
+ * R9/R11/R12：事务 atomic 写前同步复检。
+ * 从 live+scope+requiredNode 构造 ctx，禁止仅信调用方自带 node/版本；grant 缺必需版本 fail-closed。
+ */
 export function revalidateForAtomicWrite(
   authority: DrafterAuthorityPort,
   binding: DrafterAtomicAuthorityBinding,
+  scope: ScopeKey,
+  live: DrafterWorkflowSnapshot,
+  requiredNode: DrafterAuthorityNode,
 ): { ok: true } | { ok: false; reason: string; kind: "AUTHORITY_DENIED" } {
-  const r = revalidateAuthorityGrant(authority, binding.grant, binding.ctx);
+  if (live.userId !== scope.userId || live.saveId !== scope.saveId) {
+    return { ok: false, reason: "跨用户或跨存档", kind: "AUTHORITY_DENIED" };
+  }
+  if (binding.grant.node !== requiredNode) {
+    return { ok: false, reason: "权限节点与操作不匹配", kind: "AUTHORITY_DENIED" };
+  }
+
+  const { grant, bound } = binding;
+
+  if (grant.contentRevision == null) {
+    return { ok: false, reason: "grant 缺 contentRevision", kind: "AUTHORITY_DENIED" };
+  }
+  if (grant.contentRevision !== bound.contentRevision) {
+    return { ok: false, reason: "grant contentRevision 与操作快照不一致", kind: "AUTHORITY_DENIED" };
+  }
+  if (grant.orgRevision !== bound.orgRevision) {
+    return { ok: false, reason: "grant orgRevision 与操作快照不一致", kind: "AUTHORITY_DENIED" };
+  }
+
+  if (requiredNode === "submit_review") {
+    if (bound.sourceVersion == null) {
+      return { ok: false, reason: "送审缺 sourceVersion 快照", kind: "AUTHORITY_DENIED" };
+    }
+    if (grant.sourceVersion == null) {
+      return { ok: false, reason: "grant 缺 sourceVersion", kind: "AUTHORITY_DENIED" };
+    }
+    if (grant.sourceVersion !== bound.sourceVersion) {
+      return { ok: false, reason: "grant sourceVersion 与操作快照不一致", kind: "AUTHORITY_DENIED" };
+    }
+  }
+
+  const expectedDrafterId = bound.expectedDrafterCharacterId ?? live.drafterCharacterId;
+  const expectedAppt =
+    bound.expectedDrafterAppointmentId !== undefined
+      ? bound.expectedDrafterAppointmentId
+      : live.drafterAppointmentId;
+  if (grant.drafterCharacterId !== expectedDrafterId) {
+    return { ok: false, reason: "拟旨人与操作快照不一致", kind: "AUTHORITY_DENIED" };
+  }
+  if (grant.drafterAppointmentId !== expectedAppt) {
+    return { ok: false, reason: "任职与操作快照不一致", kind: "AUTHORITY_DENIED" };
+  }
+
+  if (requiredNode === "reassign") {
+    if (!bound.nextDrafterCharacterId) {
+      return { ok: false, reason: "改派缺目标拟旨人", kind: "AUTHORITY_DENIED" };
+    }
+  }
+
+  const ctx = buildAtomicRevalidateCtx(live, requiredNode, bound);
+  const r = authority.revalidateGrant(grant, ctx);
   if (!r.ok) return { ok: false, reason: r.reason, kind: "AUTHORITY_DENIED" };
+
   return { ok: true };
 }

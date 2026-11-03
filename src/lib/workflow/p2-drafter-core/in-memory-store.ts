@@ -434,39 +434,53 @@ export class InMemoryDrafterStore implements DrafterStorePort {
             return a ? { ...a } : null;
           },
           tryInsertActiveAttempt(guard, attempt, auth) {
-            const rev = revalidateForAtomicWrite(authority, auth);
+            const loaded = store.loadWorkflow(workflowId, scope);
+            if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "draft_edict");
             if (!rev.ok) return rev;
             return store.tryInsertActiveAttemptUnlocked(workflowId, scope, guard, attempt);
           },
           atomicHandwriteEdict(guard, body, auth) {
-            const rev = revalidateForAtomicWrite(authority, auth);
+            const loaded = store.loadWorkflow(workflowId, scope);
+            if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "handwrite");
             if (!rev.ok) return rev;
             return store.atomicHandwriteEdictUnlocked(workflowId, scope, guard, body);
           },
           atomicReassignClearDraft(guard, next, auth) {
-            const opRev = revalidateForAtomicWrite(authority, auth.operator);
+            const loaded = store.loadWorkflow(workflowId, scope);
+            if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const opRev = revalidateForAtomicWrite(authority, auth.operator, scope, loaded.row, "reassign");
             if (!opRev.ok) return opRev;
-            const ndRev = revalidateForAtomicWrite(authority, auth.newDrafter);
+            const ndRev = revalidateForAtomicWrite(authority, auth.newDrafter, scope, loaded.row, "draft_edict");
             if (!ndRev.ok) return ndRev;
             return store.atomicReassignClearDraftUnlocked(workflowId, scope, guard, next);
           },
           atomicCommitModelGeneration(input, auth) {
-            const rev = revalidateForAtomicWrite(authority, auth);
+            const loaded = store.loadWorkflow(workflowId, scope);
+            if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "draft_edict");
             if (!rev.ok) return rev;
             return store.atomicCommitModelGenerationUnlocked(workflowId, scope, input);
           },
           atomicSubmitForReview(guard, auth) {
-            const rev = revalidateForAtomicWrite(authority, auth);
+            const loaded = store.loadWorkflow(workflowId, scope);
+            if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "submit_review");
             if (!rev.ok) return rev;
             return store.atomicSubmitForReviewUnlocked(workflowId, scope, guard);
           },
           atomicWithdraw(guard, auth) {
-            const rev = revalidateForAtomicWrite(authority, auth);
+            const loaded = store.loadWorkflow(workflowId, scope);
+            if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "withdraw");
             if (!rev.ok) return rev;
             return store.atomicWithdrawUnlocked(workflowId, scope, guard);
           },
           atomicApproveAwaitingSeal(guard, auth) {
-            const rev = revalidateForAtomicWrite(authority, auth);
+            const loaded = store.loadWorkflow(workflowId, scope);
+            if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "approve_review");
             if (!rev.ok) return rev;
             return store.atomicApproveAwaitingSealUnlocked(workflowId, scope, guard);
           },

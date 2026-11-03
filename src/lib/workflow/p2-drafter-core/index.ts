@@ -1,5 +1,6 @@
 export type {
   DrafterAtomicAuthorityBinding,
+  DrafterOperationBound,
   DrafterAuthorityContext,
   DrafterAuthorityGrant,
   DrafterAuthorityNode,
@@ -20,7 +21,9 @@ export {
   isP2DrafterExecutionEligible,
 } from "@/lib/workflow/p2-drafter-core/execution-guard";
 export {
+  bindAtomicAuthority,
   grantFromContext,
+  operationBoundFromRow,
   revalidateAuthorityGrant,
   revalidateForAtomicWrite,
 } from "@/lib/workflow/p2-drafter-core/authority-grant";

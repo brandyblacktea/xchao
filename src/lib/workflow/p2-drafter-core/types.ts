@@ -85,10 +85,22 @@ export type DrafterAuthorityPort = {
   ): { ok: true } | { ok: false; reason: string };
 };
 
-/** 事务 atomic 写前须绑定的 grant + 当前 live 上下文（R9：与 CAS 同一同步边界复检，禁止 await 间隙） */
+/** 操作起点版本快照（R11：CAS 与复检基准，非 live 自适应） */
+export type DrafterOperationBound = {
+  contentRevision: number;
+  orgRevision: number;
+  sourceVersion?: number;
+  nextDrafterCharacterId?: string;
+  nextDrafterAppointmentId?: string | null;
+  /** 改派新人 draft_edict  grant 拟旨人须与此一致（live 仍为旧人） */
+  expectedDrafterCharacterId?: string;
+  expectedDrafterAppointmentId?: string | null;
+};
+
+/** 事务 atomic 写前须绑定的 grant + 操作快照（R9/R11/R12） */
 export type DrafterAtomicAuthorityBinding = {
   grant: DrafterAuthorityGrant;
-  ctx: DrafterAuthorityContext;
+  bound: DrafterOperationBound;
 };
 
 export type DrafterAtomicAuthorityDenied = {
