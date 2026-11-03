@@ -150,13 +150,27 @@ describe("调用前 fail-closed 门禁（输入前，不构造 prompt）", () =>
       kind: "skip",
       reason: "source_empty",
     });
+    expect(prepareProactiveContact({ ...baseInput, source: { ...validSource, sourceRef: "   \t\n" } })).toEqual({
+      kind: "skip",
+      reason: "source_ref_empty",
+    });
     for (const result of [
       prepareProactiveContact({ ...baseInput, source: null }),
       prepareProactiveContact({ ...baseInput, source: { ...validSource, status: "revoked" } }),
       prepareProactiveContact({ ...baseInput, source: { ...validSource, text: "" } }),
+      prepareProactiveContact({ ...baseInput, source: { ...validSource, sourceRef: "  " } }),
     ]) {
       expect("prompt" in result).toBe(false);
     }
+  });
+
+  it("有效来源正文非空但 sourceRef 纯空白：skip 且无 prompt，builder 抛错", () => {
+    const gate = prepareProactiveContact({ ...baseInput, source: { ...validSource, sourceRef: "\n\t  " } });
+    expect(gate).toEqual({ kind: "skip", reason: "source_ref_empty" });
+    expect("prompt" in gate).toBe(false);
+    expect(() =>
+      buildProactiveContactPrompt({ ...baseInput, source: { ...validSource, sourceRef: "" } }),
+    ).toThrow(ProactiveContactSkippedError);
   });
 
   it("builder 对 skip 输入抛 ProactiveContactSkippedError，不返回 prompt", () => {

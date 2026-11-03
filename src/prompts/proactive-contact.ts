@@ -35,7 +35,7 @@ export type ProactiveSourceStatus = "valid" | "revoked" | "conflicting" | "missi
 export interface ProactiveSourceSnapshot {
   /** 只允许服务端已确认可见的公开事件/本角色收件/职责内待办 */
   kind: "public_event" | "self_inbox" | "own_todo";
-  /** 服务端来源引用；仅用于服务端回查，不是授权证明 */
+  /** 服务端来源引用；非空仅是结构前提，未来服务端仍须验证真实性、归属、可见性与最新状态 */
   sourceRef: string;
   /** 服务端筛选后的快照文本；撤销/冲突/缺失时不渲染其内容 */
   text: string;
@@ -265,15 +265,18 @@ function renderProactiveContactUser(normalized: ProactiveContactInput): string {
  * 是否构造 prompt。skip 分支不渲染、不构造任何供模型调用的 prompt。
  *
  * 注意：这只是本模块的纯门禁。未来服务接入仍必须取**最新服务端**来源/权限/开关
- * 状态，在调用前和投递前重新执行门禁；不能把本提示词或模型自报 shouldContact
- * 当作授权。来源相关性、频率等产品参数不在本门禁里裁决。
+ * 状态，在调用前和投递前重新执行门禁；调用前 skip → 零调用；调用中状态变化 →
+ * 重检 skip、禁止写回与投递，已发生调用与费用如实记录（取消/追回不本模块承诺）。
+ * 不能把本提示词或模型自报 shouldContact 当作授权。非空 sourceRef 只是结构前提，
+ * 真实性/归属/可见性须服务端验证。来源相关性、频率等产品参数不在本门禁里裁决。
  */
 export type ProactiveContactSkipReason =
   | "player_disabled"
   | "source_missing"
   | "source_revoked"
   | "source_conflicting"
-  | "source_empty";
+  | "source_empty"
+  | "source_ref_empty";
 
 export type ProactiveContactGateResult =
   | { kind: "skip"; reason: ProactiveContactSkipReason }
@@ -298,6 +301,8 @@ export function prepareProactiveContact(input: ProactiveContactInput): Proactive
   if (source.status === "conflicting") return { kind: "skip", reason: "source_conflicting" };
   // 3) 有效来源但正文为空：不把空来源当联系理由。
   if (source.text.trim().length === 0) return { kind: "skip", reason: "source_empty" };
+  // 4) 有效来源且正文非空，但来源引用纯空白：无法稳定回查/去重，不构造 prompt。
+  if (source.sourceRef.trim().length === 0) return { kind: "skip", reason: "source_ref_empty" };
   return { kind: "ready", prompt: { system: PROACTIVE_CONTACT_SYS, user: renderProactiveContactUser(normalized) } };
 }
 
