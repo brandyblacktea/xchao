@@ -118,26 +118,46 @@ function hasRevisionFork(rows: LegacyWorkflowRow[]): boolean {
   return false;
 }
 
-function chainIdsFromRow(rows: LegacyWorkflowRow[], start: LegacyWorkflowRow): Set<string> {
-  const ids = new Set<string>();
-  let cur: LegacyWorkflowRow | undefined = start;
-  const guard = new Set<string>();
-  while (cur) {
-    if (guard.has(cur.id)) break;
-    guard.add(cur.id);
-    ids.add(cur.id);
-    if (!cur.parentWorkflowId) break;
-    cur = rowById(rows, cur.parentWorkflowId);
-  }
-  return ids;
+/** voided 为永久占位，不参与修订链闭合证明（§2.6.3）。 */
+function rowsForChainClosure(rows: LegacyWorkflowRow[]): LegacyWorkflowRow[] {
+  return rows.filter((r) => r.status !== "voided");
 }
 
-/** R31：有唯一活动稿时，组内每一行都须落在该链上。 */
-function orphanRowsOutsideActiveChain(rows: LegacyWorkflowRow[]): boolean {
-  const nonTerminal = rows.filter((r) => isNonTerminal(r.status));
-  if (nonTerminal.length !== 1) return false;
-  const chain = chainIdsFromRow(rows, nonTerminal[0]!);
-  return rows.some((r) => !chain.has(r.id));
+/**
+ * R31/R32：整组（除 voided 占位外）须为唯一根、无分叉、全覆盖的单链；
+ * 与是否有活动稿无关。
+ */
+function lacksSingleChainClosure(rows: LegacyWorkflowRow[]): boolean {
+  const chainRows = rowsForChainClosure(rows);
+  if (chainRows.length <= 1) return false;
+  const roots = chainRows.filter((r) => !r.parentWorkflowId);
+  if (roots.length !== 1) return true;
+  const children = childrenByParent(chainRows);
+  const visited = new Set<string>();
+  let cur: LegacyWorkflowRow | undefined = roots[0];
+  while (cur) {
+    if (visited.has(cur.id)) return true;
+    visited.add(cur.id);
+    const kids = children.get(cur.id) ?? [];
+    if (kids.length > 1) return true;
+    cur = kids[0];
+  }
+  return visited.size !== chainRows.length;
+}
+
+function singleChainTail(chainRows: LegacyWorkflowRow[]): LegacyWorkflowRow | null {
+  if (chainRows.length === 0) return null;
+  if (lacksSingleChainClosure(chainRows)) return null;
+  const roots = chainRows.filter((r) => !r.parentWorkflowId);
+  if (roots.length !== 1) return null;
+  const children = childrenByParent(chainRows);
+  let cur: LegacyWorkflowRow = roots[0]!;
+  while (true) {
+    const kids = children.get(cur.id) ?? [];
+    if (kids.length === 0) return cur;
+    if (kids.length > 1) return null;
+    cur = kids[0]!;
+  }
 }
 
 function validateParentLinks(rows: LegacyWorkflowRow[]): boolean {
@@ -180,7 +200,7 @@ export function detectLegacyGroupConflict(rows: LegacyWorkflowRow[]): boolean {
   const nonTerminal = rows.filter((r) => isNonTerminal(r.status));
   if (nonTerminal.length >= 2) return true;
 
-  if (orphanRowsOutsideActiveChain(rows)) return true;
+  if (lacksSingleChainClosure(rows)) return true;
 
   const hasVoided = rows.some((r) => r.status === "voided");
   if (hasVoided && nonTerminal.length >= 1) return true;
@@ -206,6 +226,8 @@ export function detectLegacyGroupConflict(rows: LegacyWorkflowRow[]): boolean {
     );
     if (roots.length >= 2) return true;
   }
+
+  if (withdrawn.filter((r) => !r.parentWorkflowId).length >= 2) return true;
 
   if (executed.length > 0 && approvedNE.length > 0 && !hasVoided) return true;
 
@@ -234,6 +256,10 @@ export function deriveLegacyRootState(rows: LegacyWorkflowRow[]): string {
   if (rows.some(isApprovedNotExecuted)) return "approved";
   const open = rows.filter((r) => isNonTerminal(r.status));
   if (open.length === 1) return "open";
+  const chainRows = rowsForChainClosure(rows);
+  const tail = singleChainTail(chainRows);
+  if (tail?.status === "withdrawn") return "withdrawn";
+  if (tail?.status === "rejected") return "rejected";
   if (rows.some((r) => r.status === "rejected")) return "rejected";
   if (rows.some((r) => r.status === "withdrawn")) return "withdrawn";
   return "conflict_frozen";

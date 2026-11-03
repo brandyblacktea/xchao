@@ -291,6 +291,116 @@ describe("t07-p2 legacy R31", () => {
   });
 });
 
+type LegacyRowFixture = Parameters<typeof deriveLegacyRootState>[0];
+
+describe("t07-p2 legacy R32 无活动稿整组单链", () => {
+  const trust = "explicit_revision" as const;
+  const g = "grant";
+
+  it.each([
+    {
+      name: "M27 独立 rejected + 独立 withdrawn → frozen/null",
+      rows: [
+        { id: "r", status: "rejected", intentType: g, createdAtMs: 1 },
+        { id: "w", status: "withdrawn", intentType: g, createdAtMs: 2 },
+      ] satisfies LegacyRowFixture,
+      conflict: true,
+      state: "conflict_frozen",
+      current: null,
+    },
+    {
+      name: "M28 两个独立 withdrawn → frozen",
+      rows: [
+        { id: "w1", status: "withdrawn", intentType: g, createdAtMs: 1 },
+        { id: "w2", status: "withdrawn", intentType: g, createdAtMs: 2 },
+      ] satisfies LegacyRowFixture,
+      conflict: true,
+      state: "conflict_frozen",
+      current: null,
+    },
+    {
+      name: "M29 可信 r→w 无活动 → withdrawn",
+      rows: [
+        { id: "r", status: "rejected", intentType: g, createdAtMs: 1 },
+        {
+          id: "w",
+          status: "withdrawn",
+          parentWorkflowId: "r",
+          intentType: g,
+          createdAtMs: 2,
+          inheritTrust: trust,
+        },
+      ] satisfies LegacyRowFixture,
+      conflict: false,
+      state: "withdrawn",
+      current: null,
+    },
+    {
+      name: "M30 voided + 无关 rejected 仍 voided 占位",
+      rows: [
+        { id: "a", status: "rejected", intentType: g, createdAtMs: 1 },
+        { id: "v", status: "voided", createdAtMs: 2 },
+      ] satisfies LegacyRowFixture,
+      conflict: false,
+      state: "voided",
+      current: null,
+    },
+    {
+      name: "M31 无关 approved + 可信 r→w → frozen",
+      rows: [
+        { id: "ap", status: "approved", createdAtMs: 0 },
+        { id: "r", status: "rejected", intentType: g, createdAtMs: 1 },
+        {
+          id: "w",
+          status: "withdrawn",
+          parentWorkflowId: "r",
+          intentType: g,
+          createdAtMs: 2,
+          inheritTrust: trust,
+        },
+      ] satisfies LegacyRowFixture,
+      conflict: true,
+      state: "conflict_frozen",
+      current: null,
+    },
+    {
+      name: "M32 可信 r→w→d 无分叉 → open",
+      rows: [
+        { id: "r", status: "rejected", intentType: g, createdAtMs: 1 },
+        {
+          id: "w",
+          status: "withdrawn",
+          parentWorkflowId: "r",
+          intentType: g,
+          createdAtMs: 2,
+          inheritTrust: trust,
+        },
+        {
+          id: "d",
+          status: "awaiting_drafter",
+          parentWorkflowId: "w",
+          intentType: g,
+          createdAtMs: 3,
+          inheritTrust: trust,
+        },
+      ] satisfies LegacyRowFixture,
+      conflict: false,
+      state: "open",
+      current: "d",
+    },
+  ] as const)("$name", ({ rows, conflict, state, current }) => {
+    expect(detectLegacyGroupConflict(rows)).toBe(conflict);
+    expect(deriveLegacyRootState(rows)).toBe(state);
+    expect(deriveLegacyCurrentWorkflowId(rows)).toBe(current);
+  });
+
+  it("legacy 已执行单行仍 executed", () => {
+    expect(
+      deriveLegacyRootState([{ id: "x", status: "approved", executedVersion: 1, createdAtMs: 1 }]),
+    ).toBe("executed");
+  });
+});
+
 describe("t07-p2 meeting R17", () => {
   const existing = [
     { resolutionId: "r1", matterLineId: "line-1", sourceMessageIds: ["m1", "m2"] },
