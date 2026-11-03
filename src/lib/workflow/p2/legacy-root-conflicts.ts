@@ -1,5 +1,5 @@
 /**
- * T07-P2 legacy 同源组冲突（R18–R31）。
+ * T07-P2 legacy 同源组冲突（R18–R33）。
  */
 
 export type LegacyWorkflowRow = {
@@ -213,8 +213,16 @@ export function detectLegacyGroupConflict(rows: LegacyWorkflowRow[]): boolean {
   if (executed.length > 0 && nonTerminal.length >= 1) return true;
 
   if (approvedNE.length > 0 && rejected.length > 0) {
-    const linked = rejected.some((rej) =>
-      approvedNE.some((a) => isValidRevisionParent(rows, rej, a.id)),
+    /** F2：须存在可信 rejected→…→approved 方向（approved 为 rejected/withdrawn 的后继，非反向） */
+    const linked = approvedNE.some((a) =>
+      rejected.some((r) => isValidRevisionParent(rows, a, r.id)),
+    );
+    if (!linked) return true;
+  }
+
+  if (approvedNE.length > 0 && withdrawn.length > 0) {
+    const linked = approvedNE.some((a) =>
+      withdrawn.some((w) => isValidRevisionParent(rows, a, w.id)),
     );
     if (!linked) return true;
   }
