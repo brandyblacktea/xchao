@@ -18,9 +18,9 @@
 
 ```bash
 npm run typecheck
-npx vitest run tests/p2-drafter-core.test.ts tests/p2-drafter-core-pg.test.ts
+npx vitest run tests/p2-drafter-core.test.ts tests/p2-drafter-core-pg.test.ts tests/p2-drafter-core-pg-dual.test.ts
 # 隔离 PG（勿用 PGlite 冒充）：
-DATABASE_URL=postgres://…/xchao_p2_drafter T07_P2_A2_DRAFTER_PG=1 npx vitest run tests/p2-drafter-core-pg.test.ts
+DATABASE_URL=postgres://…/xchao_p2_drafter T07_P2_A2_DRAFTER_PG=1 npx vitest run tests/p2-drafter-core-pg.test.ts tests/p2-drafter-core-pg-dual.test.ts
 ```
 
-Cloud 无隔离 PG：**12 项 R15-PG skip**；不宣称 PG 验收通过。
+Cloud 无隔离 PG：**R15-PG 12 项 + R16-DUAL 10 项 skip**；不宣称 PG 验收通过。fixture 与 A1 差见 `spec/T07-P2_A2_PG_wiring_gap_2026-11-03.md`。

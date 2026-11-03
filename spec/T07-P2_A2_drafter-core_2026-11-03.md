@@ -12,6 +12,7 @@
 - 全部写路径经 `runInWorkflowTransaction(workflowId, scope, authority, fn)`：check（锁外）→ 事务内 atomic（grant + bound + CAS）
 - **R14** attempt 端口 + 事务全量回滚（内存 `@ d1bbf68`）
 - **R15** `PgDrafterStore` / `PgDrafterAuthorityPort` + `a2_drafter_*` 隔离 PG 夹具（见 `spec/审阅_PR87_A2_R15_PostgreSQL_2026-11-03.md`）
+- **R16** 双连接屏障 PG 回归（`tests/p2-drafter-core-pg-dual.test.ts`；A1 接线差 `spec/T07-P2_A2_PG_wiring_gap_2026-11-03.md`）
 - 事务口 **async**（PG 同连接 SQL；内存假件同步实现）
 - **R10** `applyModelGenerationResult` 严格使用调用方 `expectedContentRevision`
 - R5/R6 `atomicSubmitForReview` / `atomicWithdraw`；R1–R4 回归
