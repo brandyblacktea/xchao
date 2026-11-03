@@ -16,6 +16,14 @@ function ok<T>(value: T): DrafterCoreResult<T> {
   return { ok: true, value };
 }
 
+function defaultNewAttemptId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") {
+    return `att-${c.randomUUID()}`;
+  }
+  return `att-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 async function assertScope(
   store: DrafterStorePort,
   workflowId: string,
@@ -31,10 +39,24 @@ async function assertScope(
 
 async function assertAuthority(
   authority: DrafterAuthorityPort,
+  ctx: Parameters<DrafterAuthorityPort["check"]>[0],
+): Promise<DrafterCoreResult<void>> {
+  try {
+    const r = await authority.check(ctx);
+    if (!r.ok) return { ok: false, errorCode: "AUTHORITY_DENIED", message: r.reason };
+    return ok(undefined);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "权限端口异常";
+    return { ok: false, errorCode: "AUTHORITY_DENIED", message };
+  }
+}
+
+function authorityCtx(
   row: DrafterWorkflowSnapshot,
   node: Parameters<DrafterAuthorityPort["check"]>[0]["node"],
-): Promise<DrafterCoreResult<void>> {
-  const r = await authority.check({
+  extra?: Partial<Parameters<DrafterAuthorityPort["check"]>[0]>,
+): Parameters<DrafterAuthorityPort["check"]>[0] {
+  return {
     userId: row.userId,
     saveId: row.saveId,
     workflowId: row.workflowId,
@@ -42,9 +64,8 @@ async function assertAuthority(
     drafterAppointmentId: row.drafterAppointmentId,
     orgRevision: row.orgRevision,
     node,
-  });
-  if (!r.ok) return { ok: false, errorCode: "AUTHORITY_DENIED", message: r.reason };
-  return ok(undefined);
+    ...extra,
+  };
 }
 
 export type DrafterCoreDeps = {
@@ -66,15 +87,10 @@ export async function startModelGeneration(
   if (row.status !== "awaiting_drafter") {
     return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨状态" };
   }
-  const auth = await assertAuthority(deps.authority, row, "draft_edict");
+  const auth = await assertAuthority(deps.authority, authorityCtx(row, "draft_edict"));
   if (!auth.ok) return auth;
 
-  const active = await deps.store.getActiveAttempt(workflowId);
-  if (active) {
-    return { ok: false, errorCode: "GENERATION_IN_PROGRESS", message: "已有进行中的生成" };
-  }
-
-  const attemptId = deps.newAttemptId?.() ?? `att-${workflowId}-${row.contentRevision}`;
+  const attemptId = deps.newAttemptId?.() ?? defaultNewAttemptId();
   const attempt: GenerationAttempt = {
     attemptId,
     workflowId,
@@ -85,8 +101,32 @@ export async function startModelGeneration(
     status: "active",
     createdAtMs: deps.nowMs?.() ?? Date.now(),
   };
-  await deps.store.insertAttempt(attempt);
-  return ok({ attemptId, contentRevision: row.contentRevision });
+
+  const inserted = await deps.store.tryInsertActiveAttempt(workflowId, scope, {
+    expectedContentRevision: row.contentRevision,
+    requiredStatus: "awaiting_drafter",
+  }, attempt);
+
+  if (!inserted.ok) {
+    if (inserted.kind === "GENERATION_IN_PROGRESS") {
+      return { ok: false, errorCode: "GENERATION_IN_PROGRESS", message: "已有进行中的生成" };
+    }
+    if (inserted.kind === "ATTEMPT_ID_CONFLICT") {
+      return { ok: false, errorCode: "ATTEMPT_ID_CONFLICT", message: "attempt ID 冲突" };
+    }
+    if (inserted.kind === "REVISION_MISMATCH") {
+      return { ok: false, errorCode: "REVISION_MISMATCH", message: "版本已变化" };
+    }
+    if (inserted.kind === "SCOPE_MISMATCH") {
+      return { ok: false, errorCode: "SCOPE_MISMATCH", message: "跨用户或跨存档" };
+    }
+    if (inserted.kind === "INVALID_STATE") {
+      return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨状态" };
+    }
+    return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" };
+  }
+
+  return ok({ attemptId: inserted.attempt.attemptId, contentRevision: row.contentRevision });
 }
 
 export async function applyHandwrittenEdict(
@@ -101,17 +141,26 @@ export async function applyHandwrittenEdict(
   if (row.status !== "awaiting_drafter") {
     return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨状态" };
   }
-  const auth = await assertAuthority(deps.authority, row, "handwrite");
+  const auth = await assertAuthority(deps.authority, authorityCtx(row, "handwrite"));
   if (!auth.ok) return auth;
 
-  await deps.store.supersedeActiveAttempts(workflowId);
-  const upd = await deps.store.updateWorkflow(workflowId, scope, {
-    expectedContentRevision: row.contentRevision,
-    edictBody: body,
-    contentRevision: row.contentRevision + 1,
-  });
+  const upd = await deps.store.atomicHandwriteEdict(
+    workflowId,
+    scope,
+    { expectedContentRevision: row.contentRevision, requiredStatus: "awaiting_drafter" },
+    body,
+  );
   if (!upd.ok) {
-    return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason };
+    if (upd.kind === "REVISION_MISMATCH") {
+      return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason };
+    }
+    if (upd.kind === "SCOPE_MISMATCH") {
+      return { ok: false, errorCode: "SCOPE_MISMATCH", message: "跨用户或跨存档" };
+    }
+    if (upd.kind === "INVALID_STATE") {
+      return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨状态" };
+    }
+    return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" };
   }
   return ok(upd.row);
 }
@@ -128,18 +177,41 @@ export async function reassignDrafter(
   if (row.status !== "awaiting_drafter") {
     return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨状态" };
   }
-  const auth = await assertAuthority(deps.authority, row, "reassign");
-  if (!auth.ok) return auth;
 
-  await deps.store.supersedeActiveAttempts(workflowId);
-  const upd = await deps.store.updateWorkflow(workflowId, scope, {
-    expectedContentRevision: row.contentRevision,
-    drafterCharacterId: next.drafterCharacterId,
-    drafterAppointmentId: next.drafterAppointmentId,
-    orgRevision: next.orgRevision,
-    contentRevision: row.contentRevision + 1,
-  });
-  if (!upd.ok) return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason };
+  const operatorAuth = await assertAuthority(
+    deps.authority,
+    authorityCtx(row, "reassign", {
+      nextDrafterCharacterId: next.drafterCharacterId,
+      nextDrafterAppointmentId: next.drafterAppointmentId,
+    }),
+  );
+  if (!operatorAuth.ok) return operatorAuth;
+
+  const newDrafterAuth = await assertAuthority(
+    deps.authority,
+    authorityCtx(row, "draft_edict", {
+      drafterCharacterId: next.drafterCharacterId,
+      drafterAppointmentId: next.drafterAppointmentId,
+      orgRevision: next.orgRevision,
+    }),
+  );
+  if (!newDrafterAuth.ok) return newDrafterAuth;
+
+  const upd = await deps.store.atomicReassignClearDraft(
+    workflowId,
+    scope,
+    { expectedContentRevision: row.contentRevision, requiredStatus: "awaiting_drafter" },
+    next,
+  );
+  if (!upd.ok) {
+    if (upd.kind === "REVISION_MISMATCH") {
+      return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason };
+    }
+    if (upd.kind === "SCOPE_MISMATCH") {
+      return { ok: false, errorCode: "SCOPE_MISMATCH", message: "跨用户或跨存档" };
+    }
+    return { ok: false, errorCode: "INVALID_STATE", message: upd.reason };
+  }
   return ok(upd.row);
 }
 
@@ -154,7 +226,7 @@ export async function withdrawDrafterWorkflow(
   if (row.status !== "awaiting_drafter" && row.status !== "awaiting_review") {
     return { ok: false, errorCode: "INVALID_STATE", message: "当前状态不可撤回" };
   }
-  const auth = await assertAuthority(deps.authority, row, "withdraw");
+  const auth = await assertAuthority(deps.authority, authorityCtx(row, "withdraw"));
   if (!auth.ok) return auth;
 
   await deps.store.supersedeActiveAttempts(workflowId);
@@ -184,37 +256,29 @@ export async function applyModelGenerationResult(
     return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨状态" };
   }
 
-  const attempt = await deps.store.getAttempt(input.attemptId);
-  if (!attempt || attempt.workflowId !== input.workflowId) {
-    return { ok: false, errorCode: "ATTEMPT_STALE", message: "attempt 不存在" };
-  }
-  if (attempt.status !== "active") {
-    return { ok: false, errorCode: "ATTEMPT_STALE", message: "attempt 已失效" };
-  }
-  if (row.contentRevision !== input.expectedContentRevision) {
-    return { ok: false, errorCode: "REVISION_MISMATCH", message: "版本已变化" };
-  }
-  if (
-    attempt.baseContentRevision !== row.contentRevision ||
-    attempt.baseOrgRevision !== row.orgRevision ||
-    attempt.baseSourceVersion !== row.sourceVersion
-  ) {
-    return { ok: false, errorCode: "ATTEMPT_STALE", message: "基准版本不一致" };
-  }
-
-  const auth = await assertAuthority(deps.authority, row, "draft_edict");
+  const auth = await assertAuthority(deps.authority, authorityCtx(row, "draft_edict"));
   if (!auth.ok) return auth;
 
-  const marked = await deps.store.markAttempt(input.attemptId, { status: "completed" });
-  if (!marked.ok) return { ok: false, errorCode: "ATTEMPT_NOT_ACTIVE", message: marked.reason };
-
-  const upd = await deps.store.updateWorkflow(input.workflowId, scope, {
-    expectedContentRevision: row.contentRevision,
-    edictBody: input.body,
-    contentRevision: row.contentRevision + 1,
-  });
-  if (!upd.ok) return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason };
-  return ok(upd.row);
+  const committed = await deps.store.atomicCommitModelGeneration(input.workflowId, scope, input);
+  if (!committed.ok) {
+    if (committed.kind === "ATTEMPT_STALE") {
+      return { ok: false, errorCode: "ATTEMPT_STALE", message: committed.reason };
+    }
+    if (committed.kind === "ATTEMPT_NOT_ACTIVE") {
+      return { ok: false, errorCode: "ATTEMPT_NOT_ACTIVE", message: committed.reason };
+    }
+    if (committed.kind === "REVISION_MISMATCH") {
+      return { ok: false, errorCode: "REVISION_MISMATCH", message: committed.reason };
+    }
+    if (committed.kind === "SCOPE_MISMATCH") {
+      return { ok: false, errorCode: "SCOPE_MISMATCH", message: "跨用户或跨存档" };
+    }
+    if (committed.kind === "INVALID_STATE") {
+      return { ok: false, errorCode: "INVALID_STATE", message: committed.reason };
+    }
+    return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" };
+  }
+  return ok(committed.row);
 }
 
 export async function submitEdictForReview(
@@ -235,6 +299,16 @@ export async function submitEdictForReview(
   if (active) {
     return { ok: false, errorCode: "GENERATION_IN_PROGRESS", message: "生成未完成" };
   }
+
+  const auth = await assertAuthority(
+    deps.authority,
+    authorityCtx(row, "submit_review", {
+      contentRevision: row.contentRevision,
+      sourceVersion: row.sourceVersion,
+    }),
+  );
+  if (!auth.ok) return auth;
+
   const upd = await deps.store.updateWorkflow(workflowId, scope, {
     expectedContentRevision: row.contentRevision,
     status: "awaiting_review",
@@ -256,7 +330,7 @@ export async function approveEdictAwaitingSeal(
   if (row.status !== "awaiting_review") {
     return { ok: false, errorCode: "INVALID_STATE", message: "非待御览" };
   }
-  const auth = await assertAuthority(deps.authority, row, "approve_review");
+  const auth = await assertAuthority(deps.authority, authorityCtx(row, "approve_review"));
   if (!auth.ok) return auth;
 
   const upd = await deps.store.updateWorkflow(workflowId, scope, {

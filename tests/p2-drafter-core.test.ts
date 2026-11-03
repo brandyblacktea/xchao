@@ -39,6 +39,28 @@ function denyAuthority(reason = "缺拟旨权"): DrafterAuthorityPort {
   return { check: async () => ({ ok: false, reason }) };
 }
 
+/** 改派：操作者有权；新人须通过 draft_edict 校验 */
+function reassignAuthority(opts: {
+  operatorOk?: boolean;
+  newDrafterIds?: Set<string>;
+}): DrafterAuthorityPort {
+  const { operatorOk = true, newDrafterIds = new Set(["c2"]) } = opts;
+  return {
+    check: async (ctx) => {
+      if (ctx.node === "reassign") {
+        return operatorOk ? { ok: true } : { ok: false, reason: "无改派权" };
+      }
+      if (ctx.node === "draft_edict") {
+        if (ctx.drafterCharacterId === "c1") return { ok: true };
+        return newDrafterIds.has(ctx.drafterCharacterId)
+          ? { ok: true }
+          : { ok: false, reason: "新人无拟旨权" };
+      }
+      return { ok: true };
+    },
+  };
+}
+
 describe("p2-drafter-core 执行门禁", () => {
   it("awaiting_seal 不可执行", () => {
     expect(isP2DrafterExecutionEligible({ routeMode: "drafter", status: "awaiting_seal" })).toBe(false);
@@ -117,13 +139,49 @@ describe("p2-drafter-core 权限 fail-closed", () => {
     const r = await applyHandwrittenEdict(deps, { userId: "u1", saveId: "s1" }, "wf-1", "x");
     expect(r.ok).toBe(false);
   });
+
+  it("R1：有稿但送审缺拟旨权时零状态变化", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "已有稿", contentRevision: 5 }));
+    const deps = { store, authority: denyAuthority("送审缺权") };
+    const scope = { userId: "u1", saveId: "s1" };
+    const before = await store.getWorkflow("wf-1");
+    const r = await submitEdictForReview(deps, scope, "wf-1");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errorCode).toBe("AUTHORITY_DENIED");
+    const after = await store.getWorkflow("wf-1");
+    expect(after?.status).toBe(before?.status);
+    expect(after?.contentRevision).toBe(before?.contentRevision);
+    expect(after?.edictBody).toBe(before?.edictBody);
+  });
+
+  it("送审权限端口抛错 fail-closed", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "稿" }));
+    const authority: DrafterAuthorityPort = {
+      check: async (ctx) => {
+        if (ctx.node === "submit_review") throw new Error("端口宕机");
+        return { ok: true };
+      },
+    };
+    const deps = { store, authority };
+    const r = await submitEdictForReview(deps, { userId: "u1", saveId: "s1" }, "wf-1");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errorCode).toBe("AUTHORITY_DENIED");
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.status).toBe("awaiting_drafter");
+  });
 });
 
 describe("p2-drafter-core 改派/撤回", () => {
-  it("改派递增 revision 并 supersedes 生成", async () => {
+  it("改派递增 revision、清正文并 supersedes 生成", async () => {
     const store = new InMemoryDrafterStore();
-    store.seed(baseRow());
-    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-1" };
+    store.seed(baseRow({ edictBody: "旧拟旨人正文" }));
+    const deps = {
+      store,
+      authority: reassignAuthority({ newDrafterIds: new Set(["c2"]) }),
+      newAttemptId: () => "att-1",
+    };
     const scope = { userId: "u1", saveId: "s1" };
     await startModelGeneration(deps, scope, "wf-1", "fp");
     const r = await reassignDrafter(deps, scope, "wf-1", {
@@ -132,7 +190,68 @@ describe("p2-drafter-core 改派/撤回", () => {
       orgRevision: 11,
     });
     expect(r.ok).toBe(true);
-    if (r.ok) expect(r.value.drafterCharacterId).toBe("c2");
+    if (r.ok) {
+      expect(r.value.drafterCharacterId).toBe("c2");
+      expect(r.value.edictBody).toBeNull();
+    }
+    const att = await store.getAttempt("att-1");
+    expect(att?.status).toBe("superseded");
+  });
+
+  it("R3：新人无拟旨权拒绝改派", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const deps = {
+      store,
+      authority: reassignAuthority({ newDrafterIds: new Set(["c-allowed-only"]) }),
+    };
+    const r = await reassignDrafter(
+      deps,
+      { userId: "u1", saveId: "s1" },
+      "wf-1",
+      { drafterCharacterId: "c2", drafterAppointmentId: "ap2", orgRevision: 11 },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errorCode).toBe("AUTHORITY_DENIED");
+  });
+
+  it("R3：旧人失权仍可改派（操作者改派权独立）", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const authority: DrafterAuthorityPort = {
+      check: async (ctx) => {
+        if (ctx.node === "reassign") return { ok: true };
+        if (ctx.node === "draft_edict" && ctx.drafterCharacterId === "c1") {
+          return { ok: false, reason: "旧拟旨人已失权" };
+        }
+        if (ctx.node === "draft_edict" && ctx.drafterCharacterId === "c2") {
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    };
+    const deps = { store, authority };
+    const r = await reassignDrafter(
+      deps,
+      { userId: "u1", saveId: "s1" },
+      "wf-1",
+      { drafterCharacterId: "c2", drafterAppointmentId: "ap2", orgRevision: 11 },
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it("改派后旧正文不可直接送审", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "旧稿" }));
+    const deps = { store, authority: reassignAuthority({}) };
+    const scope = { userId: "u1", saveId: "s1" };
+    await reassignDrafter(deps, scope, "wf-1", {
+      drafterCharacterId: "c2",
+      drafterAppointmentId: "ap2",
+      orgRevision: 11,
+    });
+    const submit = await submitEdictForReview(deps, scope, "wf-1");
+    expect(submit.ok).toBe(false);
   });
 
   it("撤回后不可送审", async () => {
@@ -163,6 +282,51 @@ describe("p2-drafter-core 模型迟到与版本", () => {
     });
     expect(late.ok).toBe(false);
   });
+
+  it("R2：failed 后同 revision 重试须新 ID，旧回包不得写回", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    let seq = 0;
+    const deps = {
+      store,
+      authority: allowAuthority(),
+      newAttemptId: () => `att-retry-${++seq}`,
+    };
+    const scope = { userId: "u1", saveId: "s1" };
+    const first = await startModelGeneration(deps, scope, "wf-1", "fp-a");
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    await store.markAttempt(first.value.attemptId, { status: "failed" });
+
+    const second = await startModelGeneration(deps, scope, "wf-1", "fp-b");
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.value.attemptId).not.toBe(first.value.attemptId);
+
+    const stale = await applyModelGenerationResult(deps, scope, {
+      workflowId: "wf-1",
+      attemptId: first.value.attemptId,
+      expectedContentRevision: 3,
+      body: "旧模型冒充",
+    });
+    expect(stale.ok).toBe(false);
+    if (!stale.ok) expect(stale.errorCode).toBe("ATTEMPT_STALE");
+
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.edictBody).toBeNull();
+  });
+
+  it("R2：attempt ID 冲突拒绝", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-dup" };
+    const scope = { userId: "u1", saveId: "s1" };
+    expect((await startModelGeneration(deps, scope, "wf-1", "a")).ok).toBe(true);
+    await store.markAttempt("att-dup", { status: "failed" });
+    const again = await startModelGeneration(deps, scope, "wf-1", "b");
+    expect(again.ok).toBe(false);
+    if (!again.ok) expect(again.errorCode).toBe("ATTEMPT_ID_CONFLICT");
+  });
 });
 
 describe("p2-drafter-core 跨 scope", () => {
@@ -182,17 +346,86 @@ describe("p2-drafter-core 跨 scope", () => {
     const r = await applyHandwrittenEdict(deps, { userId: "u1", saveId: "s2" }, "wf-1", "x");
     expect(r.ok).toBe(false);
   });
+
+  it("改派跨 scope 拒绝", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const deps = { store, authority: reassignAuthority({}) };
+    const r = await reassignDrafter(
+      deps,
+      { userId: "u2", saveId: "s1" },
+      "wf-1",
+      { drafterCharacterId: "c2", drafterAppointmentId: "ap2", orgRevision: 11 },
+    );
+    expect(r.ok).toBe(false);
+  });
 });
 
 describe("p2-drafter-core 生成互斥", () => {
   it("双 start 第二次 GENERATION_IN_PROGRESS", async () => {
     const store = new InMemoryDrafterStore();
     store.seed(baseRow());
-    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-1" };
+    let n = 0;
+    const deps = {
+      store,
+      authority: allowAuthority(),
+      newAttemptId: () => `att-${++n}`,
+    };
     const scope = { userId: "u1", saveId: "s1" };
     expect((await startModelGeneration(deps, scope, "wf-1", "a")).ok).toBe(true);
     const second = await startModelGeneration(deps, scope, "wf-1", "b");
     expect(second.ok).toBe(false);
     if (!second.ok) expect(second.errorCode).toBe("GENERATION_IN_PROGRESS");
+  });
+
+  it("R4：并发双 start 仅一 active", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    let n = 0;
+    const deps = {
+      store,
+      authority: allowAuthority(),
+      newAttemptId: () => `att-par-${++n}`,
+    };
+    const scope = { userId: "u1", saveId: "s1" };
+    const [a, b] = await Promise.all([
+      startModelGeneration(deps, scope, "wf-1", "x"),
+      startModelGeneration(deps, scope, "wf-1", "y"),
+    ]);
+    const okCount = [a, b].filter((r) => r.ok).length;
+    expect(okCount).toBe(1);
+    const active = await store.getActiveAttempt("wf-1");
+    expect(active).not.toBeNull();
+  });
+
+  it("R4：supersede 后迟到回包不得 completed", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-late" };
+    const scope = { userId: "u1", saveId: "s1" };
+    await startModelGeneration(deps, scope, "wf-1", "fp");
+    await applyHandwrittenEdict(deps, scope, "wf-1", "手写保留");
+    const late = await applyModelGenerationResult(deps, scope, {
+      workflowId: "wf-1",
+      attemptId: "att-late",
+      expectedContentRevision: 3,
+      body: "不应写入",
+    });
+    expect(late.ok).toBe(false);
+    const att = await store.getAttempt("att-late");
+    expect(att?.status).toBe("superseded");
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.edictBody).toBe("手写保留");
+  });
+
+  it("R4：终态 attempt 不可 mark 为 completed", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-term" };
+    const scope = { userId: "u1", saveId: "s1" };
+    await startModelGeneration(deps, scope, "wf-1", "fp");
+    await store.markAttempt("att-term", { status: "superseded" });
+    const m = await store.markAttempt("att-term", { status: "completed" });
+    expect(m.ok).toBe(false);
   });
 });

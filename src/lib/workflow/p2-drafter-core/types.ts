@@ -1,8 +1,8 @@
 /**
  * T07-P2 A2：拟旨领域核心类型与端口（未接 DB/生产）。
  *
- * 原子性说明：本模块假定「读-改-写」在真实系统中须由单条 DB 事务 + 行锁完成；
- * 内存假件仅串行模拟，不能证明 PostgreSQL 并发安全。
+ * 原子性说明：真实系统须单条 DB 事务 + 行锁；`InMemoryDrafterStore` 用进程内锁模拟
+ * 原子边界，不能证明 PostgreSQL 并发安全（隔离 PG 验证为接线门槛）。
  */
 
 export type DrafterWorkflowStatus =
@@ -38,7 +38,13 @@ export type GenerationAttempt = {
   createdAtMs: number;
 };
 
-export type DrafterAuthorityNode = "draft_edict" | "handwrite" | "reassign" | "withdraw" | "approve_review";
+export type DrafterAuthorityNode =
+  | "draft_edict"
+  | "handwrite"
+  | "reassign"
+  | "withdraw"
+  | "approve_review"
+  | "submit_review";
 
 export type DrafterAuthorityContext = {
   userId: string;
@@ -48,6 +54,13 @@ export type DrafterAuthorityContext = {
   drafterAppointmentId: string | null;
   orgRevision: number;
   node: DrafterAuthorityNode;
+  /** submit_review：须与 workflow 当前 revision 一致 */
+  contentRevision?: number;
+  /** submit_review：须与 workflow 当前 sourceVersion 一致 */
+  sourceVersion?: number;
+  /** reassign：目标新拟旨人（操作者改派权与新人拟旨权分开校验） */
+  nextDrafterCharacterId?: string;
+  nextDrafterAppointmentId?: string | null;
 };
 
 export type DrafterAuthorityPort = {
@@ -58,7 +71,7 @@ export type ScopeKey = { userId: string; saveId: string };
 
 export type DrafterStorePort = {
   getWorkflow(workflowId: string): Promise<DrafterWorkflowSnapshot | null>;
-  /** 未来 DB：须 FOR UPDATE + 同事务内改 revision/attempt。 */
+
   updateWorkflow(
     workflowId: string,
     scope: ScopeKey,
@@ -77,13 +90,85 @@ export type DrafterStorePort = {
   ): Promise<{ ok: true; row: DrafterWorkflowSnapshot } | { ok: false; reason: string }>;
 
   getActiveAttempt(workflowId: string): Promise<GenerationAttempt | null>;
-  insertAttempt(attempt: GenerationAttempt): Promise<void>;
+
+  /**
+   * 仅允许插入新 ID；禁止覆盖已有 attempt（R2）。
+   * 服务层应优先使用 `tryInsertActiveAttempt` 等原子口。
+   */
+  insertAttempt(
+    attempt: GenerationAttempt,
+  ): Promise<{ ok: true } | { ok: false; reason: string }>;
+
   supersedeActiveAttempts(workflowId: string, exceptAttemptId?: string): Promise<void>;
+
+  /**
+   * 终态（completed/failed/superseded）不可再变更（R4）。
+   */
   markAttempt(
     attemptId: string,
     patch: { status: AttemptStatus },
   ): Promise<{ ok: true; attempt: GenerationAttempt } | { ok: false; reason: string }>;
+
   getAttempt(attemptId: string): Promise<GenerationAttempt | null>;
+
+  /**
+   * 原子：在 workflow 锁内确认 scope/状态/revision 且无 active attempt 后插入（R4）。
+   */
+  tryInsertActiveAttempt(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    attempt: GenerationAttempt,
+  ): Promise<
+    | { ok: true; attempt: GenerationAttempt }
+    | { ok: false; reason: string; kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "GENERATION_IN_PROGRESS" | "ATTEMPT_ID_CONFLICT" }
+  >;
+
+  /** 原子：supersede active attempts + CAS 写回正文/revision（R4）。 */
+  atomicHandwriteEdict(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    body: string,
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | { ok: false; reason: string; kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" }
+  >;
+
+  /** 原子：改派 + 清失效正文 + supersede attempts（#84 §4.3 / R3）。 */
+  atomicReassignClearDraft(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    next: {
+      drafterCharacterId: string;
+      drafterAppointmentId: string | null;
+      orgRevision: number;
+    },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | { ok: false; reason: string; kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" }
+  >;
+
+  /**
+   * 原子：workflow CAS 写回成功后方可将 attempt 标 completed；失败则 attempt 保持 active（R4）。
+   */
+  atomicCommitModelGeneration(
+    workflowId: string,
+    scope: ScopeKey,
+    input: {
+      attemptId: string;
+      expectedContentRevision: number;
+      body: string;
+    },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot; attempt: GenerationAttempt }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "ATTEMPT_STALE" | "ATTEMPT_NOT_ACTIVE";
+      }
+  >;
 };
 
 export type DrafterCoreErrorCode =
@@ -93,6 +178,7 @@ export type DrafterCoreErrorCode =
   | "REVISION_MISMATCH"
   | "ATTEMPT_STALE"
   | "ATTEMPT_NOT_ACTIVE"
+  | "ATTEMPT_ID_CONFLICT"
   | "GENERATION_IN_PROGRESS"
   | "NOT_FOUND";
 

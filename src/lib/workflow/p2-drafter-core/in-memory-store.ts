@@ -1,20 +1,52 @@
 /**
- * 内存假件：单进程串行，**非**真实事务/权限验证。
+ * 内存假件：进程内锁模拟原子边界，**非**真实 PostgreSQL 事务/权限验证。
  */
 
 import type {
   DrafterStorePort,
   DrafterWorkflowSnapshot,
+  DrafterWorkflowStatus,
   GenerationAttempt,
   ScopeKey,
 } from "@/lib/workflow/p2-drafter-core/types";
 
+function isTerminalAttemptStatus(status: GenerationAttempt["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "superseded";
+}
+
 export class InMemoryDrafterStore implements DrafterStorePort {
   private workflows = new Map<string, DrafterWorkflowSnapshot>();
   private attempts = new Map<string, GenerationAttempt>();
+  private lockChain: Promise<void> = Promise.resolve();
 
   seed(workflow: DrafterWorkflowSnapshot): void {
     this.workflows.set(workflow.workflowId, { ...workflow });
+  }
+
+  private async withLock<T>(fn: () => Promise<T> | T): Promise<T> {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const prev = this.lockChain;
+    this.lockChain = prev.then(() => gate);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private loadWorkflow(workflowId: string, scope: ScopeKey):
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | { ok: false; kind: "NOT_FOUND" | "SCOPE_MISMATCH"; reason: string } {
+    const row = this.workflows.get(workflowId);
+    if (!row) return { ok: false, kind: "NOT_FOUND", reason: "NOT_FOUND" };
+    if (row.userId !== scope.userId || row.saveId !== scope.saveId) {
+      return { ok: false, kind: "SCOPE_MISMATCH", reason: "SCOPE_MISMATCH" };
+    }
+    return { ok: true, row };
   }
 
   async getWorkflow(workflowId: string): Promise<DrafterWorkflowSnapshot | null> {
@@ -25,36 +57,25 @@ export class InMemoryDrafterStore implements DrafterStorePort {
   async updateWorkflow(
     workflowId: string,
     scope: ScopeKey,
-    patch: Partial<
-      Pick<
-        DrafterWorkflowSnapshot,
-        | "status"
-        | "contentRevision"
-        | "drafterCharacterId"
-        | "drafterAppointmentId"
-        | "orgRevision"
-        | "sourceVersion"
-        | "edictBody"
-      >
-    > & { expectedContentRevision: number },
+    patch: Parameters<DrafterStorePort["updateWorkflow"]>[2],
   ): Promise<{ ok: true; row: DrafterWorkflowSnapshot } | { ok: false; reason: string }> {
-    const row = this.workflows.get(workflowId);
-    if (!row) return { ok: false, reason: "NOT_FOUND" };
-    if (row.userId !== scope.userId || row.saveId !== scope.saveId) {
-      return { ok: false, reason: "SCOPE_MISMATCH" };
-    }
-    if (row.contentRevision !== patch.expectedContentRevision) {
-      return { ok: false, reason: "REVISION_MISMATCH" };
-    }
-    const { expectedContentRevision: _, ...rest } = patch;
-    const nextRev = rest.contentRevision ?? row.contentRevision + 1;
-    const next: DrafterWorkflowSnapshot = {
-      ...row,
-      ...rest,
-      contentRevision: nextRev,
-    };
-    this.workflows.set(workflowId, next);
-    return { ok: true, row: { ...next } };
+    return this.withLock(() => {
+      const loaded = this.loadWorkflow(workflowId, scope);
+      if (!loaded.ok) return { ok: false, reason: loaded.reason };
+      const row = loaded.row;
+      if (row.contentRevision !== patch.expectedContentRevision) {
+        return { ok: false, reason: "REVISION_MISMATCH" };
+      }
+      const { expectedContentRevision: _, ...rest } = patch;
+      const nextRev = rest.contentRevision ?? row.contentRevision + 1;
+      const next: DrafterWorkflowSnapshot = {
+        ...row,
+        ...rest,
+        contentRevision: nextRev,
+      };
+      this.workflows.set(workflowId, next);
+      return { ok: true, row: { ...next } };
+    });
   }
 
   async getActiveAttempt(workflowId: string): Promise<GenerationAttempt | null> {
@@ -64,11 +85,19 @@ export class InMemoryDrafterStore implements DrafterStorePort {
     return null;
   }
 
-  async insertAttempt(attempt: GenerationAttempt): Promise<void> {
-    this.attempts.set(attempt.attemptId, { ...attempt });
+  async insertAttempt(
+    attempt: GenerationAttempt,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    return this.withLock(() => {
+      if (this.attempts.has(attempt.attemptId)) {
+        return { ok: false, reason: "ATTEMPT_ID_CONFLICT" };
+      }
+      this.attempts.set(attempt.attemptId, { ...attempt });
+      return { ok: true };
+    });
   }
 
-  async supersedeActiveAttempts(workflowId: string, exceptAttemptId?: string): Promise<void> {
+  private supersedeActiveAttemptsUnlocked(workflowId: string, exceptAttemptId?: string): void {
     for (const [id, a] of this.attempts) {
       if (a.workflowId === workflowId && a.status === "active" && id !== exceptAttemptId) {
         this.attempts.set(id, { ...a, status: "superseded" });
@@ -76,19 +105,189 @@ export class InMemoryDrafterStore implements DrafterStorePort {
     }
   }
 
+  async supersedeActiveAttempts(workflowId: string, exceptAttemptId?: string): Promise<void> {
+    await this.withLock(() => {
+      this.supersedeActiveAttemptsUnlocked(workflowId, exceptAttemptId);
+    });
+  }
+
   async markAttempt(
     attemptId: string,
     patch: { status: GenerationAttempt["status"] },
   ): Promise<{ ok: true; attempt: GenerationAttempt } | { ok: false; reason: string }> {
-    const a = this.attempts.get(attemptId);
-    if (!a) return { ok: false, reason: "NOT_FOUND" };
-    const next = { ...a, ...patch };
-    this.attempts.set(attemptId, next);
-    return { ok: true, attempt: { ...next } };
+    return this.withLock(() => {
+      const a = this.attempts.get(attemptId);
+      if (!a) return { ok: false, reason: "NOT_FOUND" };
+      if (isTerminalAttemptStatus(a.status)) {
+        return { ok: false, reason: "ATTEMPT_TERMINAL" };
+      }
+      if (a.status !== "active" && patch.status === "completed") {
+        return { ok: false, reason: "ATTEMPT_NOT_ACTIVE" };
+      }
+      const next = { ...a, ...patch };
+      this.attempts.set(attemptId, next);
+      return { ok: true, attempt: { ...next } };
+    });
   }
 
   async getAttempt(attemptId: string): Promise<GenerationAttempt | null> {
     const a = this.attempts.get(attemptId);
     return a ? { ...a } : null;
+  }
+
+  async tryInsertActiveAttempt(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    attempt: GenerationAttempt,
+  ): Promise<
+    | { ok: true; attempt: GenerationAttempt }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "GENERATION_IN_PROGRESS" | "ATTEMPT_ID_CONFLICT";
+      }
+  > {
+    return this.withLock(() => {
+      const loaded = this.loadWorkflow(workflowId, scope);
+      if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+      const row = loaded.row;
+      if (row.status !== guard.requiredStatus) {
+        return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
+      }
+      if (row.contentRevision !== guard.expectedContentRevision) {
+        return { ok: false, reason: "REVISION_MISMATCH", kind: "REVISION_MISMATCH" };
+      }
+      for (const a of this.attempts.values()) {
+        if (a.workflowId === workflowId && a.status === "active") {
+          return { ok: false, reason: "GENERATION_IN_PROGRESS", kind: "GENERATION_IN_PROGRESS" };
+        }
+      }
+      if (this.attempts.has(attempt.attemptId)) {
+        return { ok: false, reason: "ATTEMPT_ID_CONFLICT", kind: "ATTEMPT_ID_CONFLICT" };
+      }
+      this.attempts.set(attempt.attemptId, { ...attempt });
+      return { ok: true, attempt: { ...attempt } };
+    });
+  }
+
+  async atomicHandwriteEdict(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    body: string,
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | { ok: false; reason: string; kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" }
+  > {
+    return this.withLock(() => {
+      const loaded = this.loadWorkflow(workflowId, scope);
+      if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+      const row = loaded.row;
+      if (row.status !== guard.requiredStatus) {
+        return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
+      }
+      if (row.contentRevision !== guard.expectedContentRevision) {
+        return { ok: false, reason: "REVISION_MISMATCH", kind: "REVISION_MISMATCH" };
+      }
+      this.supersedeActiveAttemptsUnlocked(workflowId);
+      const next: DrafterWorkflowSnapshot = {
+        ...row,
+        edictBody: body,
+        contentRevision: row.contentRevision + 1,
+      };
+      this.workflows.set(workflowId, next);
+      return { ok: true, row: { ...next } };
+    });
+  }
+
+  async atomicReassignClearDraft(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    next: {
+      drafterCharacterId: string;
+      drafterAppointmentId: string | null;
+      orgRevision: number;
+    },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | { ok: false; reason: string; kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" }
+  > {
+    return this.withLock(() => {
+      const loaded = this.loadWorkflow(workflowId, scope);
+      if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+      const row = loaded.row;
+      if (row.status !== guard.requiredStatus) {
+        return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
+      }
+      if (row.contentRevision !== guard.expectedContentRevision) {
+        return { ok: false, reason: "REVISION_MISMATCH", kind: "REVISION_MISMATCH" };
+      }
+      this.supersedeActiveAttemptsUnlocked(workflowId);
+      const updated: DrafterWorkflowSnapshot = {
+        ...row,
+        drafterCharacterId: next.drafterCharacterId,
+        drafterAppointmentId: next.drafterAppointmentId,
+        orgRevision: next.orgRevision,
+        edictBody: null,
+        contentRevision: row.contentRevision + 1,
+      };
+      this.workflows.set(workflowId, updated);
+      return { ok: true, row: { ...updated } };
+    });
+  }
+
+  async atomicCommitModelGeneration(
+    workflowId: string,
+    scope: ScopeKey,
+    input: {
+      attemptId: string;
+      expectedContentRevision: number;
+      body: string;
+    },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot; attempt: GenerationAttempt }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "ATTEMPT_STALE" | "ATTEMPT_NOT_ACTIVE";
+      }
+  > {
+    return this.withLock(() => {
+      const loaded = this.loadWorkflow(workflowId, scope);
+      if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+      const row = loaded.row;
+      if (row.status !== "awaiting_drafter") {
+        return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
+      }
+      const attempt = this.attempts.get(input.attemptId);
+      if (!attempt || attempt.workflowId !== workflowId) {
+        return { ok: false, reason: "ATTEMPT_STALE", kind: "ATTEMPT_STALE" };
+      }
+      if (attempt.status !== "active") {
+        return { ok: false, reason: "ATTEMPT_STALE", kind: "ATTEMPT_STALE" };
+      }
+      if (row.contentRevision !== input.expectedContentRevision) {
+        return { ok: false, reason: "REVISION_MISMATCH", kind: "REVISION_MISMATCH" };
+      }
+      if (
+        attempt.baseContentRevision !== row.contentRevision ||
+        attempt.baseOrgRevision !== row.orgRevision ||
+        attempt.baseSourceVersion !== row.sourceVersion
+      ) {
+        return { ok: false, reason: "ATTEMPT_STALE", kind: "ATTEMPT_STALE" };
+      }
+
+      const nextRow: DrafterWorkflowSnapshot = {
+        ...row,
+        edictBody: input.body,
+        contentRevision: row.contentRevision + 1,
+      };
+      this.workflows.set(workflowId, nextRow);
+      const completed = { ...attempt, status: "completed" as const };
+      this.attempts.set(input.attemptId, completed);
+      return { ok: true, row: { ...nextRow }, attempt: { ...completed } };
+    });
   }
 }
