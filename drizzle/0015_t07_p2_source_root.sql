@@ -101,10 +101,12 @@ CREATE TRIGGER workflow_source_root_wf_ref
 -- 旧入口 status 写与 oral 回填/对账共享 advisory 键空间 150015：
 --   · 未关联 oral/summon → 单键 150015；已关联 → (150015, hashtext(source_root_id))。
 -- 行级 BEFORE 在 PG 中行锁已持有后才跑；回填须 **先** FOR UPDATE oral 行，**再** xact_lock(150015)，
--- 且不得在持 session 150015 时等待行锁，与旧入口「行锁 → xact advisory」交错才会 40P01。
+-- 且不得使用 session 150015 在等行锁，与旧入口「行锁 → xact advisory」交错才会 40P01。
+-- intent 空白语义与 TS `isMeaningfulIntent`（String.prototype.trim）对齐：含 tab/换行/Unicode 空白视为缺失 → fail-closed。
 CREATE OR REPLACE FUNCTION public.t07_p2_intent_semantically_present(t text)
 RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
-  SELECT t IS NOT NULL AND btrim(t) <> '';
+  SELECT t IS NOT NULL
+    AND length(regexp_replace(t, '^[[:space:]]+|[[:space:]]+$', '', 'g')) > 0;
 $$;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.t07_p2_legacy_oral_advisory_barrier_trg()
 RETURNS trigger LANGUAGE plpgsql AS $$

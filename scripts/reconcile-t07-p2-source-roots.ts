@@ -496,6 +496,8 @@ async function main(): Promise<void> {
   }
 
   const sql = postgres(url, { max: 3, prepare: false, onnotice: () => {} });
+  /** 事务 apply 须固定单连接，避免 pool>1 时 session/xact 锁落在不同连接上自等待。 */
+  const sqlApply = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
   try {
     const tableExists = await sql<{ n: number }[]>`
       select count(*)::int as n from information_schema.tables
@@ -559,8 +561,8 @@ async function main(): Promise<void> {
     // CAS 基准取自初次扫描；锁内若已变化则拒绝，并以**数据库当前状态**重算后重试，
     // 绝不沿用旧计划覆盖新状态。
     const initial = await planApplyFromDb(sql);
-    const outcome = await applyFixesTx(sql, initial.specs, {
-      replan: async () => (await planApplyFromDb(sql)).specs,
+    const outcome = await applyFixesTx(sqlApply, initial.specs, {
+      replan: async () => (await planApplyFromDb(sqlApply)).specs,
     });
     if (!outcome.ok) {
       console.error(`FAIL  对账未完成（${outcome.attempts} 次尝试）：${outcome.reason}`);
@@ -582,6 +584,7 @@ async function main(): Promise<void> {
     }
     console.log("OK  写入后复查零漂移（幂等）");
   } finally {
+    await sqlApply.end({ timeout: 1 });
     await sql.end({ timeout: 1 });
   }
 }

@@ -36,6 +36,13 @@ export type RawOralWorkflowRow = {
 };
 
 export function mapRawOralWorkflowRow(r: RawOralWorkflowRow): OralWorkflowRow {
+  const executedRaw = r.executed_version;
+  const executedVersion =
+    executedRaw == null
+      ? null
+      : typeof executedRaw === "number"
+        ? executedRaw
+        : Number(executedRaw);
   return {
     id: r.id,
     userId: r.user_id,
@@ -49,7 +56,8 @@ export function mapRawOralWorkflowRow(r: RawOralWorkflowRow): OralWorkflowRow {
     oracleText: r.oracle_text,
     title: r.title,
     createdAt: parseOralWorkflowCreatedAt(r.created_at),
-    executedVersion: r.executed_version,
+    executedVersion:
+      executedVersion != null && Number.isFinite(executedVersion) ? executedVersion : null,
     parentWorkflowId: r.parent_workflow_id,
     parentInheritTrust: r.parent_inherit_trust,
   };

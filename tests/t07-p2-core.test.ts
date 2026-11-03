@@ -144,6 +144,23 @@ describe("t07-p2 legacy R28–R30", () => {
     expect(deriveLegacyCurrentWorkflowId(rows)).toBeNull();
   });
 
+  it("R28b: tab-only intent on trusted chain → frozen (align SQL trim whitespace)", () => {
+    const tab = "\t";
+    const rows = [
+      { id: "r", status: "rejected", intentType: tab, createdAtMs: 1 },
+      {
+        id: "d",
+        status: "draft",
+        parentWorkflowId: "r",
+        intentType: tab,
+        createdAtMs: 2,
+        inheritTrust: "explicit_revision" as const,
+      },
+    ];
+    expect(detectLegacyGroupConflict(rows)).toBe(true);
+    expect(deriveLegacyRootState(rows)).toBe("conflict_frozen");
+  });
+
   it("R29: executed approved + orphan draft → frozen, current null", () => {
     const rows = [
       { id: "a", status: "approved", executedVersion: 1, createdAtMs: 1 },

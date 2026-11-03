@@ -264,11 +264,19 @@ async function main(): Promise<void> {
     );
 
     const sqlB = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-    await sqlB`select pg_advisory_lock(150015)`;
+    const holdXact = sqlB.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(150015)`;
+      await new Promise((r) => setTimeout(r, 800));
+    });
+    await new Promise((r) => setTimeout(r, 40));
     const blocked = await runT07P20015OralBackfill(sql);
-    await sqlB`select pg_advisory_unlock(150015)`;
+    await holdXact.catch(() => undefined);
     await sqlB.end({ timeout: 1 });
-    check("并发：持锁时回填 fail-closed", blocked.ok === false, JSON.stringify(blocked));
+    check(
+      "并发：全局 xact 占用时回填 fail-closed",
+      blocked.ok === false && blocked.reason.includes("150015"),
+      JSON.stringify(blocked),
+    );
 
     const backfill1 = await runT07P20015OralBackfill(sql);
     check(
@@ -635,6 +643,76 @@ async function main(): Promise<void> {
       }),
     );
     check("并发：重试回填成功", (await runT07P20015OralBackfill(sql)).ok === true);
+
+    // R7：真 PG 双连接锁序屏障（回填 vs 未关联 legacy UPDATE），两种起脚顺序均不得 40P01。
+    await reset(sql);
+    await migrate(db, { migrationsFolder: fullDrizzleDir });
+    await seedBase(sql);
+    const WF_BAR = "e5000000-0000-4000-8000-000000000070";
+    await sql`
+      insert into public.governance_workflow
+        (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+         source_message_id, source_mode, created_at)
+      values (${WF_BAR}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'bar', '旨', '{}'::jsonb, 'draft', 1,
+              ${MSG}, 'single_message', '2026-08-01T00:00:00Z'::timestamptz)
+    `;
+
+    async function runLockBarrier(backfillFirst: boolean): Promise<{ code: string; bfOk: boolean }> {
+      await reset(sql);
+      await migrate(db, { migrationsFolder: fullDrizzleDir });
+      await seedBase(sql);
+      await sql`
+        insert into public.governance_workflow
+          (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+           source_message_id, source_mode, created_at)
+        values (${WF_BAR}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'bar', '旨', '{}'::jsonb, 'draft', 1,
+                ${MSG}, 'single_message', '2026-08-01T00:00:00Z'::timestamptz)
+      `;
+      const sqlBf = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      const sqlLeg = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS = "400";
+      let code = "";
+      let bfOk = false;
+      try {
+        if (backfillFirst) {
+          const bfP = runT07P20015OralBackfill(sqlBf);
+          await new Promise((r) => setTimeout(r, 60));
+          await sqlLeg`update public.governance_workflow set status = 'withdrawn' where id = ${WF_BAR}`
+            .catch((e) => {
+              code = errCode(e);
+            });
+          const bfRes = await bfP;
+          bfOk = bfRes.ok === true;
+        } else {
+          const updP = sqlLeg`update public.governance_workflow set status = 'withdrawn' where id = ${WF_BAR}`;
+          await new Promise((r) => setTimeout(r, 20));
+          const bfP = runT07P20015OralBackfill(sqlBf);
+          await updP.catch((e) => {
+            code = errCode(e);
+          });
+          const bfRes = await bfP;
+          bfOk = bfRes.ok === true;
+        }
+      } finally {
+        delete process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS;
+        await sqlBf.end({ timeout: 1 });
+        await sqlLeg.end({ timeout: 1 });
+      }
+      return { code, bfOk };
+    }
+
+    const barrierBfFirst = await runLockBarrier(true);
+    check(
+      "R7 锁序屏障 A：回填先持行锁 → legacy UPDATE 串行（无 40P01）",
+      !barrierBfFirst.code.includes("40P01") && barrierBfFirst.bfOk,
+      JSON.stringify(barrierBfFirst),
+    );
+    const barrierLegFirst = await runLockBarrier(false);
+    check(
+      "R7 锁序屏障 B：legacy UPDATE 先行 → 回填等待（无 40P01）",
+      !barrierLegFirst.code.includes("40P01") && barrierLegFirst.bfOk,
+      JSON.stringify(barrierLegFirst),
+    );
 
     await reset(sql);
     partial = buildPartialDir(14);

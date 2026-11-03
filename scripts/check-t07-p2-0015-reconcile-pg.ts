@@ -26,6 +26,7 @@ import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 
 import { runT07P20015OralBackfill } from "@/db/t07-p2-0015-backfill";
+import { deriveLegacyRootState } from "@/lib/workflow/p2/legacy-root-conflicts";
 import { mapRawOralWorkflowRow } from "@/lib/workflow/p2/oral-row-map";
 import {
   groupOralWorkflowRows,
@@ -305,15 +306,16 @@ async function main(): Promise<void> {
       const specs = (await buildSpecs(sql)).specs;
       check("T3 夹具：存在一条可修正漂移", specs.length === 1, JSON.stringify(specs));
 
+      const sqlHold = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      const sqlApply = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const other = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-      // 先用另一连接占住根锁，让 apply 排队；排队期间旧入口把活动稿撤回。
-      const hold = sql.begin(async (tx) => {
+      const hold = sqlHold.begin(async (tx) => {
         await tx`select pg_advisory_xact_lock(150015, hashtext(${rootId}::text))`;
         await new Promise((r) => setTimeout(r, 150));
       });
       await new Promise((r) => setTimeout(r, 30));
-      const applyPromise = applyFixesTx(sql, specs, {
-        replan: async () => (await planApplyFromDb(sql)).specs,
+      const applyPromise = applyFixesTx(sqlApply, specs, {
+        replan: async () => (await planApplyFromDb(sqlApply)).specs,
       });
       await hold;
       // 撤回到旧入口路径（持同一根锁），随后 apply 才能继续。
@@ -327,6 +329,8 @@ async function main(): Promise<void> {
       })();
       const res = await applyPromise;
       await other.end({ timeout: 1 });
+      await sqlApply.end({ timeout: 1 });
+      await sqlHold.end({ timeout: 1 });
       const root = (await loadRoots(sql)).get(rootId)!;
       // 最终根必须由触发器/重算决定，且与 workflow 真实状态一致（withdrawn、current=null），
       // 并且与「按库内真实组重算」的计划逐字段相等（不留任何漂移）。
@@ -346,9 +350,10 @@ async function main(): Promise<void> {
       const specs = (await buildSpecs(sql)).specs;
       check("T4 夹具：存在一条可修正漂移", specs.length === 1, JSON.stringify(specs));
 
+      const sqlHold = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const sqlApply = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
       const other = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-      const hold = sqlApply.begin(async (tx) => {
+      const hold = sqlHold.begin(async (tx) => {
         await tx`select pg_advisory_xact_lock(150015, hashtext(${rootId}::text))`;
         await new Promise((r) => setTimeout(r, 150));
       });
@@ -361,6 +366,7 @@ async function main(): Promise<void> {
       const res = await applyPromise;
       await other.end({ timeout: 1 });
       await sqlApply.end({ timeout: 1 });
+      await sqlHold.end({ timeout: 1 });
       const root = (await loadRoots(sql)).get(rootId)!;
       const coherent = await rootMatchesPlan(sql, rootId);
       check(
@@ -815,6 +821,110 @@ async function main(): Promise<void> {
         "T14 空串 intent 可信链 → SQL conflict_frozen/current=null",
         derived[0]?.root_state === "conflict_frozen" && derived[0]?.current_id === null,
         JSON.stringify(derived[0]),
+      );
+    }
+
+    // ── T15 tab-only intent：SQL 与 TS 同 fail-closed（btrim≠trim 回归）────
+    {
+      await reset(sql);
+      await migrate(db, { migrationsFolder: fullDrizzleDir });
+      const tab = "\t";
+      const payload = JSON.stringify([
+        {
+          id: "r",
+          status: "rejected",
+          intent_type: tab,
+          parent_workflow_id: null,
+          created_ms: 1000,
+          executed_version: null,
+          parent_inherit_trust: null,
+        },
+        {
+          id: "d",
+          status: "draft",
+          intent_type: tab,
+          parent_workflow_id: "r",
+          created_ms: 2000,
+          executed_version: null,
+          parent_inherit_trust: "explicit_revision",
+        },
+      ]);
+      const derived = (await sql`
+        select root_state, current_id from public.t07_p2_legacy_root_derive(${payload}::jsonb)
+      `) as unknown as { root_state: string; current_id: string | null }[];
+      const tsState = deriveLegacyRootState([
+        {
+          id: "r",
+          status: "rejected",
+          intentType: tab,
+          createdAtMs: 1000,
+          parentWorkflowId: null,
+          inheritTrust: null,
+        },
+        {
+          id: "d",
+          status: "draft",
+          intentType: tab,
+          parentWorkflowId: "r",
+          createdAtMs: 2000,
+          inheritTrust: "explicit_revision",
+        },
+      ]);
+      check(
+        "T15 tab-only intent：SQL/TS 均 conflict_frozen",
+        derived[0]?.root_state === "conflict_frozen" &&
+          derived[0]?.current_id === null &&
+          tsState === "conflict_frozen",
+        JSON.stringify({ sql: derived[0], tsState }),
+      );
+    }
+
+    // ── T16 连接池 max>1：apply 仍须单连接完成（无自等待）────────────────
+    {
+      const { rootId } = await fixtureDrifted();
+      const specs = (await buildSpecs(sql)).specs;
+      const sqlPool = postgres(url, { max: 4, prepare: false, onnotice: () => {} });
+      const sqlApplyOne = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      const t0 = Date.now();
+      const res = await applyFixesTx(sqlApplyOne, specs, {
+        replan: async () => (await planApplyFromDb(sqlApplyOne)).specs,
+      });
+      const elapsed = Date.now() - t0;
+      await sqlPool.end({ timeout: 1 });
+      await sqlApplyOne.end({ timeout: 1 });
+      const root = (await loadRoots(sql)).get(rootId)!;
+      check(
+        "T16 pool max>1 环境：单连接 apply 有界完成",
+        res.ok && root.state === "withdrawn" && elapsed < 8000,
+        JSON.stringify({ res, elapsed, root }),
+      );
+    }
+
+    // ── T17  aborted tx 释放 xact 锁（无泄锁）────────────────────────────
+    {
+      await reset(sql);
+      await migrate(db, { migrationsFolder: fullDrizzleDir });
+      await seedBase(sql);
+      const mRel = await seedMessage(sql, 71, "旨释锁");
+      await insertWf(sql, {
+        id: wfId(71), messageId: mRel, status: "draft", createdAt: "2026-09-01T00:00:00Z",
+      });
+      const sqlAbort = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+      let threw = false;
+      try {
+        await sqlAbort.begin(async (tx) => {
+          await tx`select pg_advisory_xact_lock(150015)`;
+          throw new Error("abort");
+        });
+      } catch {
+        threw = true;
+      }
+      const bf = await runT07P20015OralBackfill(sql);
+      await sqlAbort.end({ timeout: 1 });
+      check(
+        "T17  aborted tx 后 xact 锁可再取（回填不被永久阻塞）",
+        threw && bf.ok === true && bf.skipped === false,
+        JSON.stringify({ threw, bf }),
       );
     }
 

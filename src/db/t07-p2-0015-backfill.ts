@@ -1,9 +1,10 @@
 /**
  * T07-P2 0015：正式 oral 来源根回填（`db:migrate` 之后；完整来源组 + 幂等重试）。
  *
- * 锁序（部署窗口）：session try pg_try_advisory_lock(150015) 互斥多回填进程 → 单事务内
- * **先** FOR UPDATE 全部 pending oral 行 → **再** pg_advisory_xact_lock(150015) 并释放 session 锁
- * → 规划 → upsert。旧入口在持行锁后取 xact advisory；回填不得在持 session 150015 时等行锁。
+ * 锁序（部署窗口，与旧入口一致：「行锁 → xact advisory」）：
+ * 单事务内 **先** FOR UPDATE 全部 pending oral 行 → **再** pg_try_advisory_xact_lock(150015)（失败则整事务回滚 fail-closed）
+ * → 规划 → upsert。旧入口 BEFORE 触发器在已持 workflow 行锁后取 xact advisory。
+ * **禁止** session 级 pg_advisory_lock(150015) 在 FOR UPDATE 之前或之外持有，否则与旧 UPDATE 交错会 40P01。
  * 旧实例并发写：legacy 唯一索引 + advisory lock；组签名变化 fail-closed 可重试；已 protocol=2 行不降级 revision。
  */
 
@@ -84,11 +85,6 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
     };
   }
 
-  const locked = await sql<{ ok: boolean }[]>`select pg_try_advisory_lock(${ADVISORY_KEY}) as ok`;
-  if (!locked[0]?.ok) {
-    return { ok: false, reason: "0015 回填已有其它连接在执行（advisory lock 150015）" };
-  }
-
   try {
     const txResult = (await sql.begin(async (tx) => {
       await tx.unsafe(`
@@ -100,8 +96,14 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
           )
         for update
       `);
-      await tx`select pg_advisory_xact_lock(${ADVISORY_KEY})`;
-      await tx`select pg_advisory_unlock(${ADVISORY_KEY})`;
+      const xactLocked = await tx<{ ok: boolean }[]>`
+        select pg_try_advisory_xact_lock(${ADVISORY_KEY}) as ok
+      `;
+      if (!xactLocked[0]?.ok) {
+        throw new Error(
+          "0015 回填：全局 xact advisory 150015 已被占用（与旧入口/其它回填交错），fail-closed",
+        );
+      }
 
       const raw = (await tx.unsafe(ORAL_SELECT)) as unknown as RawOralDbRow[];
       const oralRows = mapOralDbRows(raw);
@@ -252,7 +254,5 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     return { ok: false, reason: message };
-  } finally {
-    await sql`select pg_advisory_unlock(${ADVISORY_KEY})`;
   }
 }
