@@ -175,6 +175,11 @@ function normalizeInput(raw: unknown): ProactiveContactInput {
   };
 }
 
+/** 服务端门禁/指纹用：与 prompt 构造相同的输入规范化（fail-closed）。 */
+export function normalizeProactiveContactInput(raw: unknown): ProactiveContactInput {
+  return normalizeInput(raw);
+}
+
 export const PROACTIVE_CONTACT_SYS =
   "你是X朝的一个角色。服务端会把该角色有权看到的一份来源快照、身份与玩家允许的上下文交给你。"
   + "只有当这份可见来源有效、足够且玩家允许时，你才可以主动给皇上写一条自然、简短的联系消息；否则必须保持安静。"
