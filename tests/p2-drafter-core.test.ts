@@ -429,3 +429,123 @@ describe("p2-drafter-core 生成互斥", () => {
     expect(m.ok).toBe(false);
   });
 });
+
+describe("p2-drafter-core R5/R6 送审与撤回竞态", () => {
+  const scope = { userId: "u1", saveId: "s1" };
+
+  function authorityGate(node: "submit_review" | "withdraw" | "draft_edict") {
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const authority: DrafterAuthorityPort = {
+      check: async (ctx) => {
+        if (ctx.node === node) await blocked;
+        return { ok: true };
+      },
+    };
+    return { authority, release: () => release() };
+  }
+
+  it("R5：送审权限暂停期间 start 成功，atomic 拒绝且仍 awaiting_drafter", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "可送审稿" }));
+    const gate = authorityGate("submit_review");
+    const deps = { store, authority: gate.authority, newAttemptId: () => "att-r5" };
+
+    const submitP = submitEdictForReview(deps, scope, "wf-1");
+    await Promise.resolve();
+    await Promise.resolve();
+    const startR = await startModelGeneration(deps, scope, "wf-1", "fp");
+    expect(startR.ok).toBe(true);
+    gate.release();
+    const submitR = await submitP;
+    expect(submitR.ok).toBe(false);
+    if (!submitR.ok) expect(submitR.errorCode).toBe("GENERATION_IN_PROGRESS");
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.status).toBe("awaiting_drafter");
+    expect(row?.contentRevision).toBe(3);
+    expect(await store.getActiveAttempt("wf-1")).not.toBeNull();
+  });
+
+  it("R5 反向：start 权限暂停期间送审成功，随后 start 不得 active 于 awaiting_review", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "稿" }));
+    const gate = authorityGate("draft_edict");
+    const deps = {
+      store,
+      authority: gate.authority,
+      newAttemptId: () => "att-r5b",
+    };
+
+    const startP = startModelGeneration(deps, scope, "wf-1", "fp");
+    await Promise.resolve();
+    await Promise.resolve();
+    const submitR = await submitEdictForReview(
+      { store, authority: allowAuthority() },
+      scope,
+      "wf-1",
+    );
+    expect(submitR.ok).toBe(true);
+    gate.release();
+    const startR = await startP;
+    expect(startR.ok).toBe(false);
+    if (!startR.ok) expect(["INVALID_STATE", "GENERATION_IN_PROGRESS"]).toContain(startR.errorCode);
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.status).toBe("awaiting_review");
+    expect(await store.getActiveAttempt("wf-1")).toBeNull();
+  });
+
+  it("R6：撤回权限暂停期间手写+start，CAS 失败且不 supersede 新 attempt", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const gate = authorityGate("withdraw");
+    const deps = { store, authority: gate.authority, newAttemptId: () => "att-r6" };
+
+    const withdrawP = withdrawDrafterWorkflow(deps, scope, "wf-1");
+    await Promise.resolve();
+    await Promise.resolve();
+    const hw = await applyHandwrittenEdict({ store, authority: allowAuthority() }, scope, "wf-1", "新稿");
+    expect(hw.ok).toBe(true);
+    const startR = await startModelGeneration(
+      { store, authority: allowAuthority(), newAttemptId: () => "att-r6" },
+      scope,
+      "wf-1",
+      "fp",
+    );
+    expect(startR.ok).toBe(true);
+    gate.release();
+    const withdrawR = await withdrawP;
+    expect(withdrawR.ok).toBe(false);
+    if (!withdrawR.ok) expect(withdrawR.errorCode).toBe("REVISION_MISMATCH");
+    const att = await store.getAttempt("att-r6");
+    expect(att?.status).toBe("active");
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.status).toBe("awaiting_drafter");
+  });
+
+  it("R6：撤回权限暂停期间插入 active，atomic 一并 supersede 后 withdrawn", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const gate = authorityGate("withdraw");
+    const deps = { store, authority: gate.authority, newAttemptId: () => "att-r6b" };
+
+    const withdrawP = withdrawDrafterWorkflow(deps, scope, "wf-1");
+    await Promise.resolve();
+    await Promise.resolve();
+    const startR = await startModelGeneration(
+      { store, authority: allowAuthority(), newAttemptId: () => "att-r6b" },
+      scope,
+      "wf-1",
+      "fp",
+    );
+    expect(startR.ok).toBe(true);
+    gate.release();
+    const withdrawR = await withdrawP;
+    expect(withdrawR.ok).toBe(true);
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.status).toBe("withdrawn");
+    const att = await store.getAttempt("att-r6b");
+    expect(att?.status).toBe("superseded");
+  });
+});

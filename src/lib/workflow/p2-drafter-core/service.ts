@@ -229,14 +229,23 @@ export async function withdrawDrafterWorkflow(
   const auth = await assertAuthority(deps.authority, authorityCtx(row, "withdraw"));
   if (!auth.ok) return auth;
 
-  await deps.store.supersedeActiveAttempts(workflowId);
-  const upd = await deps.store.updateWorkflow(workflowId, scope, {
+  const withdrawn = await deps.store.atomicWithdraw(workflowId, scope, {
     expectedContentRevision: row.contentRevision,
-    status: "withdrawn",
-    contentRevision: row.contentRevision + 1,
+    allowedStatuses: ["awaiting_drafter", "awaiting_review"],
   });
-  if (!upd.ok) return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason };
-  return ok(upd.row);
+  if (!withdrawn.ok) {
+    if (withdrawn.kind === "REVISION_MISMATCH") {
+      return { ok: false, errorCode: "REVISION_MISMATCH", message: withdrawn.reason };
+    }
+    if (withdrawn.kind === "SCOPE_MISMATCH") {
+      return { ok: false, errorCode: "SCOPE_MISMATCH", message: "跨用户或跨存档" };
+    }
+    if (withdrawn.kind === "INVALID_STATE") {
+      return { ok: false, errorCode: "INVALID_STATE", message: withdrawn.reason };
+    }
+    return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" };
+  }
+  return ok(withdrawn.row);
 }
 
 export async function applyModelGenerationResult(
@@ -295,10 +304,6 @@ export async function submitEdictForReview(
   if (!row.edictBody?.trim()) {
     return { ok: false, errorCode: "INVALID_STATE", message: "无稿不可送审" };
   }
-  const active = await deps.store.getActiveAttempt(workflowId);
-  if (active) {
-    return { ok: false, errorCode: "GENERATION_IN_PROGRESS", message: "生成未完成" };
-  }
 
   const auth = await assertAuthority(
     deps.authority,
@@ -309,13 +314,26 @@ export async function submitEdictForReview(
   );
   if (!auth.ok) return auth;
 
-  const upd = await deps.store.updateWorkflow(workflowId, scope, {
+  const committed = await deps.store.atomicSubmitForReview(workflowId, scope, {
     expectedContentRevision: row.contentRevision,
-    status: "awaiting_review",
-    contentRevision: row.contentRevision + 1,
+    expectedSourceVersion: row.sourceVersion,
   });
-  if (!upd.ok) return { ok: false, errorCode: "REVISION_MISMATCH", message: upd.reason };
-  return ok(upd.row);
+  if (!committed.ok) {
+    if (committed.kind === "GENERATION_IN_PROGRESS") {
+      return { ok: false, errorCode: "GENERATION_IN_PROGRESS", message: "生成未完成" };
+    }
+    if (committed.kind === "REVISION_MISMATCH") {
+      return { ok: false, errorCode: "REVISION_MISMATCH", message: committed.reason };
+    }
+    if (committed.kind === "SCOPE_MISMATCH") {
+      return { ok: false, errorCode: "SCOPE_MISMATCH", message: "跨用户或跨存档" };
+    }
+    if (committed.kind === "INVALID_STATE") {
+      return { ok: false, errorCode: "INVALID_STATE", message: committed.reason };
+    }
+    return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" };
+  }
+  return ok(committed.row);
 }
 
 /** 御览批准 → 待用印（不取得执行资格）。 */

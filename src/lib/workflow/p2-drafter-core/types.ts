@@ -169,6 +169,88 @@ export type DrafterStorePort = {
         kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "ATTEMPT_STALE" | "ATTEMPT_NOT_ACTIVE";
       }
   >;
+
+  /**
+   * 原子：送审 CAS — 锁内复检 scope/status/revision/source/正文且无 active，再 awaiting_review（R5）。
+   */
+  atomicSubmitForReview(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; expectedSourceVersion: number },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | {
+        ok: false;
+        reason: string;
+        kind:
+          | "NOT_FOUND"
+          | "SCOPE_MISMATCH"
+          | "INVALID_STATE"
+          | "REVISION_MISMATCH"
+          | "GENERATION_IN_PROGRESS";
+      }
+  >;
+
+  /**
+   * 原子：撤回 — 锁内复检 scope/status/revision 后 supersede + withdrawn；失败零写入（R6）。
+   */
+  atomicWithdraw(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: {
+      expectedContentRevision: number;
+      allowedStatuses: DrafterWorkflowStatus[];
+    },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH";
+      }
+  >;
+
+  /**
+   * 单一 workflow 锁内执行 fn（可 await 权限端口），模拟 PG 同事务复检。
+   * 真实接线须 FOR UPDATE + 锁内可信 authority 版本 CAS；模型调用仍在锁外。
+   */
+  runInWorkflowTransaction<T>(
+    workflowId: string,
+    scope: ScopeKey,
+    fn: (tx: DrafterWorkflowTransaction) => Promise<T>,
+  ): Promise<T>;
+};
+
+export type DrafterWorkflowTransaction = {
+  readWorkflow(): DrafterWorkflowSnapshot | null;
+  getActiveAttempt(): GenerationAttempt | null;
+  atomicSubmitForReview(guard: {
+    expectedContentRevision: number;
+    expectedSourceVersion: number;
+  }): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | {
+        ok: false;
+        reason: string;
+        kind:
+          | "NOT_FOUND"
+          | "SCOPE_MISMATCH"
+          | "INVALID_STATE"
+          | "REVISION_MISMATCH"
+          | "GENERATION_IN_PROGRESS";
+      }
+  >;
+  atomicWithdraw(guard: {
+    expectedContentRevision: number;
+    allowedStatuses: DrafterWorkflowStatus[];
+  }): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH";
+      }
+  >;
 };
 
 export type DrafterCoreErrorCode =

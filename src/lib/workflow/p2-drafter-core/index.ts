@@ -7,6 +7,7 @@ export type {
   DrafterStorePort,
   DrafterWorkflowSnapshot,
   DrafterWorkflowStatus,
+  DrafterWorkflowTransaction,
   GenerationAttempt,
   ScopeKey,
 } from "@/lib/workflow/p2-drafter-core/types";

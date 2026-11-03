@@ -6,6 +6,7 @@ import type {
   DrafterStorePort,
   DrafterWorkflowSnapshot,
   DrafterWorkflowStatus,
+  DrafterWorkflowTransaction,
   GenerationAttempt,
   ScopeKey,
 } from "@/lib/workflow/p2-drafter-core/types";
@@ -235,6 +236,148 @@ export class InMemoryDrafterStore implements DrafterStorePort {
       };
       this.workflows.set(workflowId, updated);
       return { ok: true, row: { ...updated } };
+    });
+  }
+
+  private getActiveAttemptUnlocked(workflowId: string): GenerationAttempt | null {
+    for (const a of this.attempts.values()) {
+      if (a.workflowId === workflowId && a.status === "active") return a;
+    }
+    return null;
+  }
+
+  private atomicSubmitForReviewUnlocked(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; expectedSourceVersion: number },
+  ):
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | {
+        ok: false;
+        reason: string;
+        kind:
+          | "NOT_FOUND"
+          | "SCOPE_MISMATCH"
+          | "INVALID_STATE"
+          | "REVISION_MISMATCH"
+          | "GENERATION_IN_PROGRESS";
+      } {
+    const loaded = this.loadWorkflow(workflowId, scope);
+    if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+    const row = loaded.row;
+    if (row.status !== "awaiting_drafter") {
+      return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
+    }
+    if (row.contentRevision !== guard.expectedContentRevision) {
+      return { ok: false, reason: "REVISION_MISMATCH", kind: "REVISION_MISMATCH" };
+    }
+    if (row.sourceVersion !== guard.expectedSourceVersion) {
+      return { ok: false, reason: "REVISION_MISMATCH", kind: "REVISION_MISMATCH" };
+    }
+    if (!row.edictBody?.trim()) {
+      return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
+    }
+    if (this.getActiveAttemptUnlocked(workflowId)) {
+      return { ok: false, reason: "GENERATION_IN_PROGRESS", kind: "GENERATION_IN_PROGRESS" };
+    }
+    const next: DrafterWorkflowSnapshot = {
+      ...row,
+      status: "awaiting_review",
+      contentRevision: row.contentRevision + 1,
+    };
+    this.workflows.set(workflowId, next);
+    return { ok: true, row: { ...next } };
+  }
+
+  private atomicWithdrawUnlocked(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; allowedStatuses: DrafterWorkflowStatus[] },
+  ):
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH";
+      } {
+    const loaded = this.loadWorkflow(workflowId, scope);
+    if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+    const row = loaded.row;
+    if (!guard.allowedStatuses.includes(row.status)) {
+      return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
+    }
+    if (row.contentRevision !== guard.expectedContentRevision) {
+      return { ok: false, reason: "REVISION_MISMATCH", kind: "REVISION_MISMATCH" };
+    }
+    this.supersedeActiveAttemptsUnlocked(workflowId);
+    const next: DrafterWorkflowSnapshot = {
+      ...row,
+      status: "withdrawn",
+      contentRevision: row.contentRevision + 1,
+    };
+    this.workflows.set(workflowId, next);
+    return { ok: true, row: { ...next } };
+  }
+
+  async atomicSubmitForReview(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; expectedSourceVersion: number },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | {
+        ok: false;
+        reason: string;
+        kind:
+          | "NOT_FOUND"
+          | "SCOPE_MISMATCH"
+          | "INVALID_STATE"
+          | "REVISION_MISMATCH"
+          | "GENERATION_IN_PROGRESS";
+      }
+  > {
+    return this.withLock(() => this.atomicSubmitForReviewUnlocked(workflowId, scope, guard));
+  }
+
+  async atomicWithdraw(
+    workflowId: string,
+    scope: ScopeKey,
+    guard: { expectedContentRevision: number; allowedStatuses: DrafterWorkflowStatus[] },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH";
+      }
+  > {
+    return this.withLock(() => this.atomicWithdrawUnlocked(workflowId, scope, guard));
+  }
+
+  async runInWorkflowTransaction<T>(
+    workflowId: string,
+    scope: ScopeKey,
+    fn: (tx: DrafterWorkflowTransaction) => Promise<T>,
+  ): Promise<T> {
+    return this.withLock(async () => {
+      const store = this;
+      const tx: DrafterWorkflowTransaction = {
+        readWorkflow() {
+          const loaded = store.loadWorkflow(workflowId, scope);
+          return loaded.ok ? { ...loaded.row } : null;
+        },
+        getActiveAttempt() {
+          const a = store.getActiveAttemptUnlocked(workflowId);
+          return a ? { ...a } : null;
+        },
+        atomicSubmitForReview(guard) {
+          return Promise.resolve(store.atomicSubmitForReviewUnlocked(workflowId, scope, guard));
+        },
+        atomicWithdraw(guard) {
+          return Promise.resolve(store.atomicWithdrawUnlocked(workflowId, scope, guard));
+        },
+      };
+      return fn(tx);
     });
   }
 
