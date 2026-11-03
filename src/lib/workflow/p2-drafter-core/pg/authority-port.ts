@@ -10,6 +10,9 @@ import type {
 type IssuanceRow = {
   issuance_id: string;
   revoked_at: Date | null;
+  save_id: string;
+  user_id: string;
+  workflow_id: string;
   node: string;
   org_revision: number;
   drafter_character_id: string;
@@ -18,14 +21,30 @@ type IssuanceRow = {
   source_version: number | null;
 };
 
+function eqNullable<T>(a: T | null | undefined, b: T | null | undefined): boolean {
+  return (a ?? null) === (b ?? null);
+}
+
 export async function revalidateGrantInTx(
   tx: postgres.TransactionSql,
   grant: DrafterAuthorityGrant,
   ctx: DrafterAuthorityContext,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const ent = await tx<{ n: number }[]>`
+    select 1 as n from a2_drafter_entitlement
+    where save_id = ${ctx.saveId}
+      and user_id = ${ctx.userId}
+      and character_id = ${grant.drafterCharacterId}
+      and node = ${grant.node}
+    for update
+  `;
+  if (!ent.length) {
+    return { ok: false, reason: "缺拟旨权" };
+  }
+
   const rs = await tx<IssuanceRow[]>`
-    select issuance_id, revoked_at, node, org_revision, drafter_character_id,
-           drafter_appointment_id, content_revision, source_version
+    select issuance_id, revoked_at, save_id, user_id, workflow_id, node, org_revision,
+           drafter_character_id, drafter_appointment_id, content_revision, source_version
     from a2_drafter_authority_issuance
     where issuance_id = ${grant.issuanceId}
     for update
@@ -33,6 +52,12 @@ export async function revalidateGrantInTx(
   const row = rs[0];
   if (!row) return { ok: false, reason: "签发不存在" };
   if (row.revoked_at) return { ok: false, reason: "权限已撤" };
+  if (row.save_id !== ctx.saveId || row.user_id !== ctx.userId) {
+    return { ok: false, reason: "签发 scope 不匹配" };
+  }
+  if (row.workflow_id !== ctx.workflowId) {
+    return { ok: false, reason: "签发 workflow 不匹配" };
+  }
   if (row.node !== grant.node || row.node !== ctx.node) {
     return { ok: false, reason: "权限节点不匹配" };
   }
@@ -42,8 +67,14 @@ export async function revalidateGrantInTx(
   if (row.drafter_character_id !== grant.drafterCharacterId) {
     return { ok: false, reason: "拟旨人已变化" };
   }
-  if (row.drafter_appointment_id !== grant.drafterAppointmentId) {
+  if (!eqNullable(row.drafter_appointment_id, grant.drafterAppointmentId)) {
     return { ok: false, reason: "任职已变化" };
+  }
+  if (!eqNullable(row.content_revision, grant.contentRevision)) {
+    return { ok: false, reason: "签发 contentRevision 与 grant 不一致" };
+  }
+  if (!eqNullable(row.source_version, grant.sourceVersion)) {
+    return { ok: false, reason: "签发 sourceVersion 与 grant 不一致" };
   }
   if (
     ctx.contentRevision != null &&
@@ -57,6 +88,12 @@ export async function revalidateGrantInTx(
     grant.sourceVersion != null &&
     grant.sourceVersion !== ctx.sourceVersion
   ) {
+    return { ok: false, reason: "sourceVersion 已变化" };
+  }
+  if (row.content_revision != null && ctx.contentRevision != null && row.content_revision !== ctx.contentRevision) {
+    return { ok: false, reason: "contentRevision 已变化" };
+  }
+  if (row.source_version != null && ctx.sourceVersion != null && row.source_version !== ctx.sourceVersion) {
     return { ok: false, reason: "sourceVersion 已变化" };
   }
   return { ok: true };

@@ -78,6 +78,19 @@ export async function revokeIssuance(sql: postgres.Sql, issuanceId: number): Pro
   `;
 }
 
+export async function revokeEntitlement(
+  sql: postgres.Sql,
+  opts: { saveId: string; userId: string; characterId: string; node: string },
+): Promise<void> {
+  await sql`
+    delete from a2_drafter_entitlement
+    where save_id = ${opts.saveId}
+      and user_id = ${opts.userId}
+      and character_id = ${opts.characterId}
+      and node = ${opts.node}
+  `;
+}
+
 export async function bumpWorkflowRevisionCasFail(
   sql: postgres.Sql,
   workflowId: string,

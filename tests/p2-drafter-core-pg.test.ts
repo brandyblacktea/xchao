@@ -27,6 +27,7 @@ import {
   bumpWorkflowRevisionCasFail,
   grantEntitlement,
   resetA2DrafterFixture,
+  revokeEntitlement,
   revokeIssuance,
   seedA2DrafterWorkflow,
 } from "@/lib/workflow/p2-drafter-core/pg/fixture";
@@ -133,6 +134,56 @@ describe.skipIf(!pgReady)("p2-drafter-core R15 PostgreSQL 事务/授权", () => 
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.kind).toBe("AUTHORITY_DENIED");
     expect((await store.getWorkflow(row.workflowId))?.status).toBe("awaiting_drafter");
+
+    await revokeEntitlement(sql, {
+      saveId: row.saveId,
+      userId: row.userId,
+      characterId: row.drafterCharacterId,
+      node: "submit_review",
+    });
+    const entRevoked = await store.runInWorkflowTransaction(row.workflowId, scope, authority, async (tx) => {
+      const grant2 = await authority.check({
+        userId: row.userId,
+        saveId: row.saveId,
+        workflowId: row.workflowId,
+        drafterCharacterId: row.drafterCharacterId,
+        drafterAppointmentId: row.drafterAppointmentId,
+        orgRevision: row.orgRevision,
+        node: "submit_review",
+        contentRevision: bound.contentRevision,
+        sourceVersion: bound.sourceVersion,
+      });
+      expect(grant2.ok).toBe(false);
+      return tx.atomicSubmitForReview(
+        {
+          expectedContentRevision: bound.contentRevision,
+          expectedSourceVersion: bound.sourceVersion!,
+          expectedOrgRevision: bound.orgRevision,
+        },
+        bindAtomicAuthority(grantR.grant, bound),
+      );
+    });
+    expect(entRevoked.ok).toBe(false);
+    await grantEntitlement(sql, {
+      saveId: row.saveId,
+      userId: row.userId,
+      characterId: row.drafterCharacterId,
+      node: "submit_review",
+    });
+
+    const forgedGrant = { ...grantR.grant, contentRevision: 999 };
+    const forged = await store.runInWorkflowTransaction(row.workflowId, scope, authority, async (tx) =>
+      tx.atomicSubmitForReview(
+        {
+          expectedContentRevision: bound.contentRevision,
+          expectedSourceVersion: bound.sourceVersion!,
+          expectedOrgRevision: bound.orgRevision,
+        },
+        bindAtomicAuthority(forgedGrant, bound),
+      ),
+    );
+    expect(forged.ok).toBe(false);
+    if (!forged.ok) expect(forged.kind).toBe("AUTHORITY_DENIED");
   });
 
   it("R15-PG-03 撤回与 revision 冲突", async () => {
@@ -197,6 +248,20 @@ describe.skipIf(!pgReady)("p2-drafter-core R15 PostgreSQL 事务/授权", () => 
       body: "迟到",
     });
     expect(late.ok).toBe(false);
+
+    const wfDrift = "f6000000-0000-4000-8000-00000000004b";
+    await seedA2DrafterWorkflow(sql, baseRow({ workflowId: wfDrift }));
+    const driftDeps = { store, authority, newAttemptId: () => "att-drift" };
+    expect((await startModelGeneration(driftDeps, scope, wfDrift, "fp2")).ok).toBe(true);
+    expect(await bumpWorkflowRevisionCasFail(sql, wfDrift, 3, { orgRevision: 99 })).toBe(true);
+    const driftLate = await applyModelGenerationResult(driftDeps, scope, {
+      workflowId: wfDrift,
+      attemptId: "att-drift",
+      expectedContentRevision: 3,
+      body: "漂移",
+    });
+    expect(driftLate.ok).toBe(false);
+    if (!driftLate.ok) expect(driftLate.errorCode).toBe("ATTEMPT_STALE");
   });
 
   it("R15-PG-05 改派后新人 entitlement 缺失拒绝", async () => {
@@ -394,5 +459,20 @@ describe.skipIf(!pgReady)("p2-drafter-core R15 PostgreSQL 事务/授权", () => 
     const ap = await approveEdictAwaitingSeal(deps, scope, wf);
     expect(ap.ok).toBe(true);
     if (ap.ok) expect(ap.value.status).toBe("awaiting_seal");
+
+    await seedA2DrafterWorkflow(
+      sql,
+      baseRow({ workflowId: wf, status: "awaiting_drafter", contentRevision: 3, edictBody: "旧拟旨人正文" }),
+    );
+    const re = await reassignDrafter(deps, scope, wf, {
+      drafterCharacterId: "c2",
+      drafterAppointmentId: null,
+      orgRevision: 11,
+    });
+    expect(re.ok).toBe(true);
+    if (re.ok) {
+      expect(re.value.drafterAppointmentId).toBeNull();
+      expect(re.value.edictBody).toBeNull();
+    }
   });
 });

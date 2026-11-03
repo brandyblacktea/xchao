@@ -1,6 +1,6 @@
 /**
  * A2 PostgreSQL 事务 store（临时 a2_drafter_* fixture；非 A1 governance_workflow）。
- * 锁序：save FOR UPDATE → workflow FOR UPDATE → issuance FOR UPDATE（各 atomic）→ CAS UPDATE。
+ * 锁序：save FOR UPDATE → workflow FOR UPDATE → attempt FOR UPDATE → entitlement/issuance FOR UPDATE（各 atomic）→ CAS UPDATE。
  */
 import type postgres from "postgres";
 
@@ -150,16 +150,22 @@ async function casUpdateWorkflow(
     >
   >,
 ): Promise<DrafterWorkflowSnapshot | null> {
-  const nextRev = patch.contentRevision ?? expectedRevision + 1;
+  const touchStatus = "status" in patch;
+  const touchDrafterChar = "drafterCharacterId" in patch;
+  const touchDrafterAppt = "drafterAppointmentId" in patch;
+  const touchOrg = "orgRevision" in patch;
+  const touchSource = "sourceVersion" in patch;
+  const touchEdict = "edictBody" in patch;
+  const nextRev = "contentRevision" in patch ? patch.contentRevision! : expectedRevision + 1;
   const rs = await tx<WfRow[]>`
     update a2_drafter_workflow
-    set status = coalesce(${patch.status ?? null}, status),
+    set status = case when ${touchStatus} then ${touchStatus ? patch.status! : null} else status end,
         content_revision = ${nextRev},
-        drafter_character_id = coalesce(${patch.drafterCharacterId ?? null}, drafter_character_id),
-        drafter_appointment_id = coalesce(${patch.drafterAppointmentId ?? null}, drafter_appointment_id),
-        org_revision = coalesce(${patch.orgRevision ?? null}, org_revision),
-        source_version = coalesce(${patch.sourceVersion ?? null}, source_version),
-        edict_body = coalesce(${patch.edictBody ?? null}, edict_body)
+        drafter_character_id = case when ${touchDrafterChar} then ${touchDrafterChar ? patch.drafterCharacterId! : null} else drafter_character_id end,
+        drafter_appointment_id = case when ${touchDrafterAppt} then ${patch.drafterAppointmentId ?? null} else drafter_appointment_id end,
+        org_revision = case when ${touchOrg} then ${touchOrg ? patch.orgRevision! : null} else org_revision end,
+        source_version = case when ${touchSource} then ${touchSource ? patch.sourceVersion! : null} else source_version end,
+        edict_body = case when ${touchEdict} then ${patch.edictBody ?? null} else edict_body end
     where id = ${workflowId}
       and save_id = ${scope.saveId}
       and user_id = ${scope.userId}
@@ -355,12 +361,25 @@ export class PgDrafterStore implements DrafterStorePort {
             revalidateGrantInTx(tx, g, c),
           );
           if (!rev.ok) return rev;
+          if (live.status !== "awaiting_drafter") {
+            return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
+          }
           const att = await getActiveAttemptTx(tx, workflowId);
           if (!att || att.attemptId !== input.attemptId) {
             return { ok: false, reason: "ATTEMPT_STALE", kind: "ATTEMPT_STALE" };
           }
+          if (att.status !== "active") {
+            return { ok: false, reason: "ATTEMPT_STALE", kind: "ATTEMPT_STALE" };
+          }
           if (live.contentRevision !== input.expectedContentRevision) {
             return { ok: false, reason: "REVISION_MISMATCH", kind: "REVISION_MISMATCH" };
+          }
+          if (
+            att.baseContentRevision !== live.contentRevision ||
+            att.baseOrgRevision !== live.orgRevision ||
+            att.baseSourceVersion !== live.sourceVersion
+          ) {
+            return { ok: false, reason: "ATTEMPT_STALE", kind: "ATTEMPT_STALE" };
           }
           const row = await casUpdateWorkflow(tx, workflowId, scope, input.expectedContentRevision, {
             edictBody: input.body,

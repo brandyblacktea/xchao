@@ -218,6 +218,16 @@ describe("p2-drafter-core 改派/撤回", () => {
     }
     const att = await store.getAttempt("att-1");
     expect(att?.status).toBe("superseded");
+
+    const nullAppt = await reassignDrafter(deps, scope, "wf-1", {
+      drafterCharacterId: "c2",
+      drafterAppointmentId: null,
+      orgRevision: 12,
+    });
+    expect(nullAppt.ok).toBe(true);
+    const cleared = await store.getWorkflow("wf-1");
+    expect(cleared?.drafterAppointmentId).toBeNull();
+    expect(cleared?.edictBody).toBeNull();
   });
 
   it("R3：新人无拟旨权拒绝改派", async () => {
@@ -281,10 +291,18 @@ describe("p2-drafter-core 改派/撤回", () => {
   it("撤回后不可送审", async () => {
     const store = new InMemoryDrafterStore();
     store.seed(baseRow({ edictBody: "已有稿" }));
-    const deps = { store, authority: allowAuthority() };
+    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-wd" };
     const scope = { userId: "u1", saveId: "s1" };
+    await startModelGeneration(deps, scope, "wf-1", "fp");
     const w = await withdrawDrafterWorkflow(deps, scope, "wf-1");
     expect(w.ok).toBe(true);
+    const late = await applyModelGenerationResult(deps, scope, {
+      workflowId: "wf-1",
+      attemptId: "att-wd",
+      expectedContentRevision: 3,
+      body: "不应写入",
+    });
+    expect(late.ok).toBe(false);
     const review = await submitEdictForReview(deps, scope, "wf-1");
     expect(review.ok).toBe(false);
   });
@@ -1579,6 +1597,18 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.kind).toBe("REVISION_MISMATCH");
     });
+    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-org-drift" };
+    await startModelGeneration(deps, scope, "wf-1", "fp");
+    const live = await store.getWorkflow("wf-1");
+    store.seed({ ...live!, orgRevision: 99 });
+    const late = await applyModelGenerationResult(deps, scope, {
+      workflowId: "wf-1",
+      attemptId: "att-org-drift",
+      expectedContentRevision: 3,
+      body: "漂移",
+    });
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.errorCode).toBe("ATTEMPT_STALE");
   });
 
   it("R14：伪造 baseSourceVersion 拒绝", async () => {
