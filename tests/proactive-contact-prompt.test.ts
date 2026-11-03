@@ -40,6 +40,15 @@ const baseInput: ProactiveContactInput = {
     preferenceNote: "最近可谈赈济，但不要催问进度。",
     allowedContext: [{ label: "玩家偏好", text: "可在浙江赈济一事上主动说一句。" }],
   },
+  trustedScope: {
+    userId: "10000000-0000-0000-0000-000000000001",
+    saveId: "20000000-0000-0000-0000-000000000001",
+    characterId: "c_gu_xizhu",
+  },
+  trustedVersions: {
+    sourceAuthRevision: 3,
+    playerGateRevision: 1,
+  },
 };
 
 const validOutput = {

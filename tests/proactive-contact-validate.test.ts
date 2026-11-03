@@ -48,6 +48,20 @@ const baseInput = {
     preferenceNote: null,
     allowedContext: [],
   },
+  trustedScope: {
+    userId: "10000000-0000-0000-0000-000000000001",
+    saveId: "20000000-0000-0000-0000-000000000001",
+    characterId: "c_gu_xizhu",
+  },
+  trustedVersions: {
+    sourceAuthRevision: 3,
+    playerGateRevision: 1,
+  },
+};
+
+const alternateSaveScope = {
+  ...baseInput.trustedScope,
+  saveId: "30000000-0000-0000-0000-000000000099",
 };
 
 function bindingFor(input: typeof baseInput): ProactiveContactGenerationBinding {
@@ -119,6 +133,29 @@ describe("generation binding", () => {
       }),
     ).toBe(false);
   });
+
+  it("同正文不同存档 scope → 不匹配", () => {
+    const bound = bindingFor(baseInput);
+    expect(
+      proactiveContactGenerationBindingMatches(bound, { ...baseInput, trustedScope: alternateSaveScope }),
+    ).toBe(false);
+  });
+
+  it("单调版本递增后绑定失效；版本回退 fail-closed", () => {
+    const bound = bindingFor(baseInput);
+    expect(
+      proactiveContactGenerationBindingMatches(bound, {
+        ...baseInput,
+        trustedVersions: { ...baseInput.trustedVersions, sourceAuthRevision: 4 },
+      }),
+    ).toBe(false);
+    expect(
+      proactiveContactGenerationBindingMatches(bound, {
+        ...baseInput,
+        trustedVersions: { ...baseInput.trustedVersions, sourceAuthRevision: 2 },
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("assessProactiveContactBeforeDelivery", () => {
@@ -181,6 +218,28 @@ describe("assessProactiveContactBeforeDelivery", () => {
         binding,
         trustedSend,
       ),
+    ).toEqual({ kind: "skip", reason: "generation_context_changed" });
+  });
+
+  it("来源撤销后恢复（ABA）revision 递增 → generation_context_changed", () => {
+    const binding = bindingFor(baseInput);
+    expect(
+      assessProactiveContactBeforeDelivery(
+        {
+          ...baseInput,
+          source: validSource,
+          trustedVersions: { ...baseInput.trustedVersions, sourceAuthRevision: 4 },
+        },
+        binding,
+        trustedSend,
+      ),
+    ).toEqual({ kind: "skip", reason: "generation_context_changed" });
+  });
+
+  it("同正文不同存档 → generation_context_changed", () => {
+    const binding = bindingFor(baseInput);
+    expect(
+      assessProactiveContactBeforeDelivery({ ...baseInput, trustedScope: alternateSaveScope }, binding, trustedSend),
     ).toEqual({ kind: "skip", reason: "generation_context_changed" });
   });
 

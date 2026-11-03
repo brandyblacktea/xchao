@@ -62,12 +62,36 @@ export interface ProactivePlayerContext {
   allowedContext?: Array<{ label?: string | null; text: string }>;
 }
 
+/**
+ * 服务端在同一事务内鉴权后的租户/存档/角色 scope。
+ * 不得由客户端自报当作权限；未来真实接线须在调用前与投递前重验。
+ */
+export interface ProactiveContactTrustedScope {
+  userId: string;
+  saveId: string;
+  /** 角色稳定键（如 characterId 或 legacy 兼容键） */
+  characterId: string;
+}
+
+/**
+ * 来源授权与玩家开关的单调版本（epoch/revision）。
+ * 撤销、重签、关闭再打开须递增；投递绑定必须与生成时一致，且不得低于绑定值。
+ */
+export interface ProactiveContactTrustedVersions {
+  sourceAuthRevision: number;
+  playerGateRevision: number;
+}
+
 export interface ProactiveContactInput {
   mode: "proactive_contact";
   identity: ProactiveIdentity;
   /** 来源缺失时为 null/undefined；撤销/冲突由服务端标记 */
   source?: ProactiveSourceSnapshot | null;
   player: ProactivePlayerContext;
+  /** 服务端可信 scope；同正文不同 user/save/角色须区分 */
+  trustedScope: ProactiveContactTrustedScope;
+  /** 服务端单调版本；ABA 恢复后 revision 变化须 fail-closed */
+  trustedVersions: ProactiveContactTrustedVersions;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -82,6 +106,19 @@ function assertKnownKeys(value: Record<string, unknown>, allowed: readonly strin
 
 function asString(value: unknown, path: string): string {
   if (typeof value !== "string") throw new ProactiveContactInputError(`${path} 必须为字符串`);
+  return value;
+}
+
+function asNonEmptyString(value: unknown, path: string): string {
+  const text = asString(value, path).trim();
+  if (text.length === 0) throw new ProactiveContactInputError(`${path} 不能为空`);
+  return text;
+}
+
+function asNonNegativeInt(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ProactiveContactInputError(`${path} 必须为非负整数`);
+  }
   return value;
 }
 
@@ -140,6 +177,25 @@ function normalizeIdentity(raw: unknown): ProactiveIdentity {
   };
 }
 
+function normalizeTrustedScope(raw: unknown): ProactiveContactTrustedScope {
+  if (!isPlainObject(raw)) throw new ProactiveContactInputError("trustedScope 必须为对象");
+  assertKnownKeys(raw, ["userId", "saveId", "characterId"], "trustedScope");
+  return {
+    userId: asNonEmptyString(raw.userId, "trustedScope.userId"),
+    saveId: asNonEmptyString(raw.saveId, "trustedScope.saveId"),
+    characterId: asNonEmptyString(raw.characterId, "trustedScope.characterId"),
+  };
+}
+
+function normalizeTrustedVersions(raw: unknown): ProactiveContactTrustedVersions {
+  if (!isPlainObject(raw)) throw new ProactiveContactInputError("trustedVersions 必须为对象");
+  assertKnownKeys(raw, ["sourceAuthRevision", "playerGateRevision"], "trustedVersions");
+  return {
+    sourceAuthRevision: asNonNegativeInt(raw.sourceAuthRevision, "trustedVersions.sourceAuthRevision"),
+    playerGateRevision: asNonNegativeInt(raw.playerGateRevision, "trustedVersions.playerGateRevision"),
+  };
+}
+
 function normalizePlayer(raw: unknown): ProactivePlayerContext {
   if (!isPlainObject(raw)) throw new ProactiveContactInputError("player 必须为对象");
   assertKnownKeys(raw, ["allowsContact", "preferenceNote", "allowedContext"], "player");
@@ -165,13 +221,15 @@ function normalizePlayer(raw: unknown): ProactivePlayerContext {
 
 function normalizeInput(raw: unknown): ProactiveContactInput {
   if (!isPlainObject(raw)) throw new ProactiveContactInputError("主动联系输入必须为对象");
-  assertKnownKeys(raw, ["mode", "identity", "source", "player"], "input");
+  assertKnownKeys(raw, ["mode", "identity", "source", "player", "trustedScope", "trustedVersions"], "input");
   if (raw.mode !== "proactive_contact") throw new ProactiveContactInputError("mode 必须为 proactive_contact");
   return {
     mode: raw.mode,
     identity: normalizeIdentity(raw.identity),
     source: normalizeSource(raw.source),
     player: normalizePlayer(raw.player),
+    trustedScope: normalizeTrustedScope(raw.trustedScope),
+    trustedVersions: normalizeTrustedVersions(raw.trustedVersions),
   };
 }
 

@@ -17,6 +17,8 @@ import {
   proactiveContactOutputSchema,
   type ProactiveContactInput,
   type ProactiveContactOutput,
+  type ProactiveContactTrustedScope,
+  type ProactiveContactTrustedVersions,
   type ProactiveIdentity,
   type ProactivePlayerContext,
   type ProactiveSourceSnapshot,
@@ -74,6 +76,21 @@ export type TrustedProactiveContactModelOutput = ProactiveContactOutput & {
   readonly [trustedProactiveContactModelOutputBrand]: true;
 };
 
+function fingerprintScope(scope: ProactiveContactTrustedScope): string {
+  return JSON.stringify({
+    userId: scope.userId,
+    saveId: scope.saveId,
+    characterId: scope.characterId,
+  });
+}
+
+function fingerprintTrustedVersions(versions: ProactiveContactTrustedVersions): string {
+  return JSON.stringify({
+    sourceAuthRevision: versions.sourceAuthRevision,
+    playerGateRevision: versions.playerGateRevision,
+  });
+}
+
 function fingerprintSource(source: ProactiveSourceSnapshot | null | undefined): string {
   if (!source) return "source:null";
   return JSON.stringify({
@@ -115,10 +132,12 @@ function fingerprintPlayerGate(player: ProactivePlayerContext): string {
 }
 
 /**
- * 模型调用开始时绑定：来源快照、角色身份、玩家开关/允许上下文。
- * 投递前必须与当前服务端状态一致，否则禁止投递（含有效来源 A→B 切换、撤销、在途变更）。
+ * 模型调用开始时绑定：可信 scope、单调授权版本、来源快照、角色身份、玩家开关/允许上下文。
+ * 投递前必须与当前服务端状态一致，否则禁止投递（含跨档/跨角色、ABA 恢复、有效来源 A→B 切换、撤销、在途变更）。
  */
 export interface ProactiveContactGenerationBinding {
+  scopeFingerprint: string;
+  trustedVersionsFingerprint: string;
   sourceFingerprint: string;
   identityFingerprint: string;
   playerGateFingerprint: string;
@@ -127,18 +146,35 @@ export interface ProactiveContactGenerationBinding {
 export function captureProactiveContactGenerationBinding(input: ProactiveContactInput): ProactiveContactGenerationBinding {
   const normalized = normalizeProactiveContactInput(input);
   return {
+    scopeFingerprint: fingerprintScope(normalized.trustedScope),
+    trustedVersionsFingerprint: fingerprintTrustedVersions(normalized.trustedVersions),
     sourceFingerprint: fingerprintSource(normalized.source),
     identityFingerprint: fingerprintIdentity(normalized.identity),
     playerGateFingerprint: fingerprintPlayerGate(normalized.player),
   };
 }
 
+function trustedVersionsNotStale(
+  bound: ProactiveContactGenerationBinding,
+  current: ProactiveContactTrustedVersions,
+): boolean {
+  const boundVersions = JSON.parse(bound.trustedVersionsFingerprint) as ProactiveContactTrustedVersions;
+  return (
+    current.sourceAuthRevision >= boundVersions.sourceAuthRevision &&
+    current.playerGateRevision >= boundVersions.playerGateRevision
+  );
+}
+
 export function proactiveContactGenerationBindingMatches(
   bound: ProactiveContactGenerationBinding,
   currentInput: ProactiveContactInput,
 ): boolean {
-  const current = captureProactiveContactGenerationBinding(currentInput);
+  const normalized = normalizeProactiveContactInput(currentInput);
+  if (!trustedVersionsNotStale(bound, normalized.trustedVersions)) return false;
+  const current = captureProactiveContactGenerationBinding(normalized);
   return (
+    bound.scopeFingerprint === current.scopeFingerprint &&
+    bound.trustedVersionsFingerprint === current.trustedVersionsFingerprint &&
     bound.sourceFingerprint === current.sourceFingerprint &&
     bound.identityFingerprint === current.identityFingerprint &&
     bound.playerGateFingerprint === current.playerGateFingerprint
@@ -188,7 +224,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 /**
  * 投递前重检：
  * 1) 当前输入过 fail-closed 门禁（撤销/冲突/玩家关闭等）；
- * 2) 当前输入指纹与生成时绑定一致（防跨来源/身份/开关/content 漂移）；
+ * 2) 当前输入指纹与生成时绑定一致（防跨 user/save/角色、版本回退、跨来源/身份/开关/content 漂移）；
  * 3) 模型输出在边界内复验（长度/空白/多余字段不可绕过）。
  */
 export type ProactiveContactDeliverySkipReason =
