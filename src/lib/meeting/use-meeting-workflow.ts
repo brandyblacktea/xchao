@@ -15,6 +15,7 @@ import {
   meetingWorkflowWriteOutcomeUnknown,
   meetingWorkflowWriteRotatesIdempotencyKey,
   newMeetingWorkflowIdempotencyKey,
+  normalizeMeetingWorkflowNote,
   parseWorkflowLinksFromMeetingDetail,
   type MeetingWorkflowResubmitInput,
   type MeetingWorkflowSubmitInput,
@@ -58,7 +59,7 @@ export interface UseMeetingWorkflow {
   pendingWrite: MeetingWorkflowPendingWrite | null;
   clearFailure: () => void;
   clearStaleSuccess: () => void;
-  /** 对账后清除 pending，同 identity 重试仍复用原键。 */
+  /** 读取成功并确认状态后清除 pending；同 identity 重试仍复用原键。 */
   reconcilePendingWrite: () => void;
   /** 显式放弃原请求并轮换该 identity 的幂等键（用于改用新说明/新操作）。 */
   abandonPendingWrite: () => void;
@@ -108,10 +109,16 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
   const inFlight = useRef(false);
   const keys = useRef<Map<string, string>>(new Map());
   const pendingWriteRef = useRef<MeetingWorkflowPendingWrite | null>(null);
+  const pendingByScope = useRef<Map<string, MeetingWorkflowPendingWrite | null>>(new Map());
+  const keysByScope = useRef<Map<string, Map<string, string>>>(new Map());
 
   const viewScope = `${options.userId ?? ""}\u0000${options.saveId}\u0000${options.meetingId}`;
   const prevScopeKey = useRef(viewScope);
   if (prevScopeKey.current !== viewScope) {
+    const leavingScope = prevScopeKey.current;
+    pendingByScope.current.set(leavingScope, pendingWriteRef.current);
+    keysByScope.current.set(leavingScope, new Map(keys.current));
+
     prevScopeKey.current = viewScope;
     scopeGen.current += 1;
     scopeRef.current = {
@@ -122,12 +129,23 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     };
     actionSeq.current += 1;
     inFlight.current = false;
-    keys.current.clear();
-    pendingWriteRef.current = null;
+
+    const restoredPending = pendingByScope.current.get(viewScope) ?? null;
+    const restoredKeysRaw = keysByScope.current.get(viewScope);
+    const migratedKeys = new Map<string, string>();
+    if (restoredKeysRaw) {
+      for (const [scoped, key] of restoredKeysRaw) {
+        const sep = scoped.indexOf(":");
+        const keyId = sep >= 0 ? scoped.slice(sep + 1) : scoped;
+        migratedKeys.set(`${scopeGen.current}:${keyId}`, key);
+      }
+    }
+    keys.current = migratedKeys;
+    pendingWriteRef.current = restoredPending;
     setBusy(false);
     setFailure(null);
     setStaleSuccess(false);
-    setPendingWrite(null);
+    setPendingWrite(restoredPending);
   }
 
   const guard = useCallback((captured: { generation: number; seq: number }): boolean => {
@@ -147,20 +165,28 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     keys.current.delete(`${scope.generation}:${meetingWorkflowWriteKeyId(identity)}`);
   }, []);
 
-  const reconcilePendingWrite = useCallback((): void => {
-    pendingWriteRef.current = null;
-    setPendingWrite(null);
+  const pendingScopeKey = useCallback((scope: Scope): string => {
+    return `${scope.userId}\u0000${scope.saveId}\u0000${scope.meetingId}`;
   }, []);
+
+  const setPendingForScope = useCallback((scope: Scope, pending: MeetingWorkflowPendingWrite | null): void => {
+    pendingWriteRef.current = pending;
+    pendingByScope.current.set(pendingScopeKey(scope), pending);
+    setPendingWrite(pending);
+  }, [pendingScopeKey]);
+
+  const reconcilePendingWrite = useCallback((): void => {
+    setPendingForScope(scopeRef.current, null);
+  }, [setPendingForScope]);
 
   const abandonPendingWrite = useCallback((): void => {
     const pending = pendingWriteRef.current;
     if (pending) {
       rotateKeyForIdentity(scopeRef.current, pending.identity);
     }
-    pendingWriteRef.current = null;
-    setPendingWrite(null);
+    setPendingForScope(scopeRef.current, null);
     setFailure(null);
-  }, [rotateKeyForIdentity]);
+  }, [rotateKeyForIdentity, setPendingForScope]);
 
   const runWrite = useCallback(async (
     identity: string,
@@ -206,11 +232,9 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
         const info = meetingWorkflowFailureInfo(result);
         if (meetingWorkflowWriteRotatesIdempotencyKey(result)) {
           rotateKeyForIdentity(scope, identity);
-          pendingWriteRef.current = null;
-          setPendingWrite(null);
+          setPendingForScope(scope, null);
         } else if (meetingWorkflowWriteOutcomeUnknown(result)) {
-          pendingWriteRef.current = { identity, kind };
-          setPendingWrite({ identity, kind });
+          setPendingForScope(scope, { identity, kind });
           const unknownInfo: WorkflowFailureInfo = {
             ...info,
             message: info.message
@@ -231,8 +255,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       }
 
       rotateKeyForIdentity(scope, identity);
-      pendingWriteRef.current = null;
-      setPendingWrite(null);
+      setPendingForScope(scope, null);
       return { ok: true, link: result.link };
     } finally {
       if (guard(captured)) {
@@ -243,7 +266,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
         setBusy(false);
       }
     }
-  }, [guard, keyFor, rotateKeyForIdentity]);
+  }, [guard, keyFor, rotateKeyForIdentity, setPendingForScope]);
 
   const submit = useCallback(async (input: {
     resolutionId: string;
@@ -281,6 +304,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     sourceResolutionVersion: number;
   }): Promise<MeetingWorkflowActionOutcome> => {
     const scope = scopeRef.current;
+    const note = normalizeMeetingWorkflowNote(input.note);
     const identity = buildMeetingWorkflowWriteIdentity({
       userId: scope.userId,
       saveId: scope.saveId,
@@ -290,7 +314,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       expectedRevision: input.expectedRevision,
       sourceResolutionVersion: input.sourceResolutionVersion,
       predecessorWorkflowId: input.predecessorWorkflowId,
-      note: input.note,
+      note,
     });
     return runWrite(identity, "resubmit", (s, key) =>
       transport.resubmit(
@@ -300,7 +324,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
           resolutionId: input.resolutionId,
           expectedRevision: input.expectedRevision,
           predecessorWorkflowId: input.predecessorWorkflowId,
-          note: input.note,
+          note,
         } satisfies MeetingWorkflowResubmitInput,
         key,
       ),

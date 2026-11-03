@@ -151,7 +151,10 @@ describe("meeting-workflow-api · DTO 映射", () => {
     expect(
       buildMeetingWorkflowWriteIdentity({ ...base, sourceResolutionVersion: 3, note: "说明甲" }),
     ).not.toBe(a);
-    expect(normalizeMeetingWorkflowNote("  甲\u00a0乙  ")).toBe("甲 乙");
+    expect(normalizeMeetingWorkflowNote("  甲\u00a0乙  ")).toBe("甲\u00a0乙");
+    expect(
+      buildMeetingWorkflowWriteIdentity({ ...base, note: "甲  乙" }),
+    ).not.toBe(buildMeetingWorkflowWriteIdentity({ ...base, note: "甲 乙" }));
   });
 
   it("A 未合并时 API 不可用且 transport 拒绝写", async () => {
@@ -500,5 +503,126 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     expect(identityParts({ kind: "submit" })).not.toBe(
       identityParts({ kind: "resubmit", note: "x", predecessorWorkflowId: "p" }),
     );
+  });
+
+  it("观察：中间空白不同则 identity 与幂等键均不同", async () => {
+    const keys: string[] = [];
+    const bodies: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input, key) => {
+        keys.push(key);
+        bodies.push(input.note);
+        return Promise.resolve({
+          ok: false as const,
+          status: 500,
+          error: "网络",
+          network: true,
+        });
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "m-1", userId: "user-1", transport }),
+    );
+
+    const base = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    await act(async () => {
+      await result.current.resubmit({ ...base, note: "甲  乙" });
+    });
+    await act(async () => {
+      result.current.abandonPendingWrite();
+      await result.current.resubmit({ ...base, note: "甲 乙" });
+    });
+
+    expect(keys.length).toBe(2);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(bodies).toEqual(["甲  乙", "甲 乙"]);
+  });
+
+  it("A→B→A：结果未知 pending 与幂等键在回到 A 时恢复", async () => {
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((_input, key) => {
+        keys.push(key);
+        return Promise.resolve({
+          ok: false as const,
+          status: 503,
+          error: "未知",
+          network: true,
+        });
+      }),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    const input = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      note: "待对账说明",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    await act(async () => {
+      await result.current.resubmit(input);
+    });
+    expect(result.current.pendingWrite?.kind).toBe("resubmit");
+    const keyOnA = keys[0]!;
+
+    rerender({ meetingId: "meeting-B" });
+    expect(result.current.pendingWrite).toBeNull();
+
+    rerender({ meetingId: "meeting-A" });
+    expect(result.current.pendingWrite?.kind).toBe("resubmit");
+
+    await act(async () => {
+      await result.current.resubmit(input);
+    });
+    expect(keys.length).toBe(2);
+    expect(keys[1]).toBe(keyOnA);
+  });
+
+  it("读取失败时 reconcile 不得清除 pending（由面板保证；hook 仍可对账）", async () => {
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn(async () => ({
+        ok: false as const,
+        status: 500,
+        error: "网络",
+        network: true,
+      })),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "m-1", userId: "user-1", transport }),
+    );
+
+    await act(async () => {
+      await result.current.resubmit({
+        resolutionId: "res-1",
+        predecessorWorkflowId: "wf-1",
+        note: "说明",
+        expectedRevision: 1,
+        sourceResolutionVersion: 2,
+      });
+    });
+    expect(result.current.pendingWrite).not.toBeNull();
+    // 面板仅在 load 成功后才调用 reconcile；hook 单测仍验证对账清除语义。
+    act(() => {
+      result.current.reconcilePendingWrite();
+    });
+    expect(result.current.pendingWrite).toBeNull();
   });
 });

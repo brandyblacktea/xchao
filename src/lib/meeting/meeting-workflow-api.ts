@@ -406,9 +406,9 @@ export function newMeetingWorkflowIdempotencyKey(): string {
   return newWorkflowIdempotencyKey();
 }
 
-/** 修订说明规范化：前后空白与连续空白折叠，避免肉眼相同但键不同。 */
+/** 修订说明规范化：仅去首尾空白；不折叠中间空白，避免不同正文复用同一幂等身份。 */
 export function normalizeMeetingWorkflowNote(note: string): string {
-  return note.trim().replace(/\s+/g, " ");
+  return note.trim();
 }
 
 export interface MeetingWorkflowWriteIdentityInput {

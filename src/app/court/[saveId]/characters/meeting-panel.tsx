@@ -146,7 +146,7 @@ export function MeetingPanel({
     setBusy(null);
   }, [viewScope]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<boolean> => {
     const captured = {
       scope: viewScope,
       epoch: scopeEpoch.current,
@@ -161,13 +161,15 @@ export function MeetingPanel({
     try {
       const response = await fetch(`/api/saves/${saveId}/meetings/${meetingId}`, { signal: controller.signal });
       const body = (await response.json()) as { ok: boolean; data?: MeetingData; error?: string };
-      if (!requestGuard(captured)) return;
+      if (!requestGuard(captured)) return false;
       if (!body.ok || !body.data) throw new Error(body.error ?? "读取会议失败");
       setData(normalizeMeetingData(body.data));
+      return true;
     } catch (err) {
-      if (!requestGuard(captured)) return;
-      if (controller.signal.aborted) return;
+      if (!requestGuard(captured)) return false;
+      if (controller.signal.aborted) return false;
       setError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       if (requestGuard(captured)) setLoading(false);
     }
@@ -409,7 +411,6 @@ export function MeetingPanel({
             return;
           }
           if (outcome.ok) {
-            meetingWorkflow.reconcilePendingWrite();
             void load();
           }
         }
@@ -433,7 +434,6 @@ export function MeetingPanel({
             return;
           }
           if (outcome.ok) {
-            meetingWorkflow.reconcilePendingWrite();
             void load();
           }
         }
@@ -607,8 +607,15 @@ export function MeetingPanel({
                     type="button"
                     className="border border-[var(--color-gold)] px-2 py-1"
                     onClick={() => {
-                      void load();
-                      meetingWorkflow.reconcilePendingWrite();
+                      void (async () => {
+                        const ok = await load();
+                        if (ok) {
+                          meetingWorkflow.reconcilePendingWrite();
+                          setNotice(null);
+                        } else {
+                          setNotice("读取失败，无法确认对账；请检查网络后重试，勿在未确认状态下清除待对账。");
+                        }
+                      })();
                     }}
                   >
                     已对账，可重试同内容
