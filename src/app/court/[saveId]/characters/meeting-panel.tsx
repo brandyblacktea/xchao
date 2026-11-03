@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useShowInnerVoice } from "@/lib/chat/use-show-inner-voice";
+import { parseWorkflowLinksFromMeetingDetail } from "@/lib/meeting/meeting-workflow-api";
+import { useMeetingWorkflow } from "@/lib/meeting/use-meeting-workflow";
 
 import { StageTextBody } from "./stage-text";
 import type {
@@ -37,6 +39,11 @@ const STATUS_CN: Record<string, string> = {
   failed: "有失败",
 };
 
+function normalizeMeetingData(raw: MeetingData): MeetingData {
+  const links = parseWorkflowLinksFromMeetingDetail(raw);
+  return links ? { ...raw, workflowLinks: links } : raw;
+}
+
 export function MeetingPanel({
   userId,
   saveId,
@@ -67,6 +74,7 @@ export function MeetingPanel({
   const [busy, setBusy] = useState<string | null>(null);
   /** R4：每项操作的 finally 只释放自己 claim 的 busy，避免发言与暂停交错时旧 finally 提前解锁。 */
   /** R5：scope/卸载变更递增 token 使旧 claim 失效；不得重置为 0，也不得用 dataSeq 代替所有权。 */
+  const meetingWorkflow = useMeetingWorkflow({ saveId, meetingId, userId });
   const busyTokenRef = useRef(0);
   const beginBusy = useCallback((label: string): number => {
     const token = ++busyTokenRef.current;
@@ -145,7 +153,7 @@ export function MeetingPanel({
       const body = (await response.json()) as { ok: boolean; data?: MeetingData; error?: string };
       if (!requestGuard(captured)) return;
       if (!body.ok || !body.data) throw new Error(body.error ?? "读取会议失败");
-      setData(body.data);
+      setData(normalizeMeetingData(body.data));
     } catch (err) {
       if (!requestGuard(captured)) return;
       if (controller.signal.aborted) return;
@@ -194,7 +202,7 @@ export function MeetingPanel({
         return { data: null, ok: false, error: null, stale: true };
       }
       if (body.data) {
-        setData(body.data);
+        setData(normalizeMeetingData(body.data));
         onChanged?.();
       }
       return { data: body.data ?? null, ok: body.ok, error: body.error ?? null, stale: false };
@@ -371,6 +379,29 @@ export function MeetingPanel({
 
   // A 的 P2 投影可由会议详情字段或父层注入；未接入时两者都为空，不渲染动作。
   const links = workflowLinks ?? data.workflowLinks;
+  const workflowSubmit =
+    onWorkflowSubmit
+    ?? (meetingWorkflow.apiAvailable
+      ? async (input: { resolutionId: string; expectedRevision: number }) => {
+          const outcome = await meetingWorkflow.submit(input);
+          if (outcome.stale) return;
+          if (outcome.ok) void load();
+        }
+      : undefined);
+  const workflowResubmit =
+    onWorkflowResubmit
+    ?? (meetingWorkflow.apiAvailable
+      ? async (input: {
+          resolutionId: string;
+          predecessorWorkflowId: string;
+          note: string;
+          expectedRevision: number;
+        }) => {
+          const outcome = await meetingWorkflow.resubmit(input);
+          if (outcome.stale) return;
+          if (outcome.ok) void load();
+        }
+      : undefined);
   const joined = data.participants.filter((p) => p.status === "joined");
   const current = data.currentRound;
   const canStart = current === null || ["done", "failed", "canceled"].includes(current.status);
@@ -546,8 +577,8 @@ export function MeetingPanel({
                       resolution={draft}
                       link={links[draft.id]}
                       busy={busy !== null}
-                      onSubmit={onWorkflowSubmit}
-                      onResubmit={onWorkflowResubmit}
+                      onSubmit={workflowSubmit}
+                      onResubmit={workflowResubmit}
                       onRefresh={() => void load()}
                     />
                   )}
