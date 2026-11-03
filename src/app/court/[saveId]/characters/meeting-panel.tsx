@@ -389,13 +389,29 @@ export function MeetingPanel({
 
   // A 的 P2 投影可由会议详情字段或父层注入；未接入时两者都为空，不渲染动作。
   const links = workflowLinks ?? data.workflowLinks;
+  const sourceVersionFor = (resolutionId: string): number => {
+    const fromLink = links?.[resolutionId]?.source.resolutionVersion;
+    if (typeof fromLink === "number") return fromLink;
+    const draft = data.resolutions.find((r) => r.id === resolutionId);
+    return draft?.version ?? 0;
+  };
   const workflowSubmit =
     onWorkflowSubmit
     ?? (meetingWorkflow.apiAvailable
       ? async (input: { resolutionId: string; expectedRevision: number }) => {
-          const outcome = await meetingWorkflow.submit(input);
+          const outcome = await meetingWorkflow.submit({
+            ...input,
+            sourceResolutionVersion: sourceVersionFor(input.resolutionId),
+          });
           if (outcome.stale) return;
-          if (outcome.ok) void load();
+          if (outcome.needsReconciliation) {
+            setNotice(meetingWorkflow.failure?.message ?? "请先对账或放弃上次请求。");
+            return;
+          }
+          if (outcome.ok) {
+            meetingWorkflow.reconcilePendingWrite();
+            void load();
+          }
         }
       : undefined);
   const workflowResubmit =
@@ -407,9 +423,19 @@ export function MeetingPanel({
           note: string;
           expectedRevision: number;
         }) => {
-          const outcome = await meetingWorkflow.resubmit(input);
+          const outcome = await meetingWorkflow.resubmit({
+            ...input,
+            sourceResolutionVersion: sourceVersionFor(input.resolutionId),
+          });
           if (outcome.stale) return;
-          if (outcome.ok) void load();
+          if (outcome.needsReconciliation) {
+            setNotice(meetingWorkflow.failure?.message ?? "请先对账或放弃上次请求。");
+            return;
+          }
+          if (outcome.ok) {
+            meetingWorkflow.reconcilePendingWrite();
+            void load();
+          }
         }
       : undefined);
   const joined = data.participants.filter((p) => p.status === "joined");
@@ -570,6 +596,33 @@ export function MeetingPanel({
         {data.resolutions.length > 0 && (
           <div className="mt-5">
             <h4 className="text-sm font-medium">决议草稿</h4>
+            {meetingWorkflow.apiAvailable && meetingWorkflow.pendingWrite && (
+              <div
+                role="alert"
+                className="mt-2 border border-[var(--color-cinnabar)]/40 bg-[var(--color-paper)] p-2 text-xs text-[var(--color-ink-soft)]"
+              >
+                <p>上次 workflow 提交结果未知，可能已在服务端完成。请先「重新读取」对账；若要修改说明后再提交，请先放弃上次请求（勿换幂等键冒充新操作）。</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className="border border-[var(--color-gold)] px-2 py-1"
+                    onClick={() => {
+                      void load();
+                      meetingWorkflow.reconcilePendingWrite();
+                    }}
+                  >
+                    已对账，可重试同内容
+                  </button>
+                  <button
+                    type="button"
+                    className="border border-[var(--color-gold)] px-2 py-1"
+                    onClick={() => meetingWorkflow.abandonPendingWrite()}
+                  >
+                    放弃上次请求
+                  </button>
+                </div>
+              </div>
+            )}
             <ul className="mt-2 space-y-2">
               {data.resolutions.map((draft) => (
                 <li key={draft.id} className="border border-[var(--color-gold)]/30 p-2 text-sm">

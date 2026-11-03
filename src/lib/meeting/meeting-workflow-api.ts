@@ -4,10 +4,13 @@
  * **A 的 workflow API 未合并前**：本模块只做 DTO 解析/映射与可注入写传输层；
  * 不得把 `MEETING_WORKFLOW_API_AVAILABLE` 当作已接通，也不在此注册或调用未交付的路由。
  *
- * ## 幂等与安全刷新（R3，与 `meeting-workflow-link` 对齐）
+ * ## 幂等与安全刷新（R3 + 网络不确定边界，与 `meeting-workflow-link` 对齐）
  *
- * - 写操作（交拟旨 / 修订后重提）须由调用方持 **Idempotency-Key**：网络重试复用同键，成功或
- *   409 冲突后换新键；键作用域为 `(userId, saveId, meetingId, resolutionId, actionKind)`。
+ * - **原请求身份**（`buildMeetingWorkflowWriteIdentity`）：同一完整规范化 payload + 来源版本
+ *   （scope、resolution、kind、expectedRevision、sourceResolutionVersion、前驱、修订 note）绑定
+ *   一个缓存 Idempotency-Key；仅网络/5xx 等**结果未知**时复用同键重试，不得换键冒充新操作。
+ * - 结果未知时保留 `pendingWrite`：玩家改 note/前驱/版本须先刷新对账或显式放弃原请求，禁止
+ *   不同正文复用原键；409/修订冲突/幂等冲突则轮换键。
  * - 服务端 CAS 以 `expectedRevision` + 来源版本为准；迟到成功回包不得覆盖新 scope——UI 层用
  *   scope 代次 + 操作序号丢弃 DOM 更新，并提示「重新读取」；hook 层用 generation + actionSeq
  *   丢弃状态写回并返回 `{ stale: true }`。
@@ -403,6 +406,44 @@ export function newMeetingWorkflowIdempotencyKey(): string {
   return newWorkflowIdempotencyKey();
 }
 
+/** 修订说明规范化：前后空白与连续空白折叠，避免肉眼相同但键不同。 */
+export function normalizeMeetingWorkflowNote(note: string): string {
+  return note.trim().replace(/\s+/g, " ");
+}
+
+export interface MeetingWorkflowWriteIdentityInput {
+  userId: string;
+  saveId: string;
+  meetingId: string;
+  resolutionId: string;
+  kind: (typeof ACTION_KINDS)[number];
+  expectedRevision: number;
+  /** 决议来源版本（A 投影 `source.resolutionVersion` 或草稿 version）。 */
+  sourceResolutionVersion: number;
+  predecessorWorkflowId?: string;
+  note?: string;
+}
+
+/** 稳定原请求身份；同 identity 的网络重试可复用 Idempotency-Key。 */
+export function buildMeetingWorkflowWriteIdentity(input: MeetingWorkflowWriteIdentityInput): string {
+  const notePart = input.kind === "resubmit"
+    ? normalizeMeetingWorkflowNote(input.note ?? "")
+    : "";
+  const predecessor = input.kind === "resubmit" ? (input.predecessorWorkflowId ?? "") : "";
+  return [
+    input.userId,
+    input.saveId,
+    input.meetingId,
+    input.resolutionId,
+    input.kind,
+    String(input.expectedRevision),
+    String(input.sourceResolutionVersion),
+    predecessor,
+    notePart,
+  ].join("\u0001");
+}
+
+/** @deprecated 仅用于文档/测试摘要；缓存键请用 `buildMeetingWorkflowWriteIdentity`。 */
 export function scopedMeetingWorkflowKeyId(
   resolutionId: string,
   kind: MeetingWorkflowActionApiDto["kind"],
@@ -411,7 +452,11 @@ export function scopedMeetingWorkflowKeyId(
   return `${resolutionId}:${kind}:${expectedRevision}`;
 }
 
-/** 409 / 修订冲突后须轮换幂等键；网络重试同 expectedRevision 仍复用。 */
+export function meetingWorkflowWriteKeyId(identity: string): string {
+  return identity;
+}
+
+/** 409 / 修订冲突后须轮换幂等键；网络重试同 identity 仍复用。 */
 export function meetingWorkflowWriteRotatesIdempotencyKey(
   result: Extract<MeetingWorkflowWriteResult, { ok: false }>,
 ): boolean {
@@ -420,3 +465,19 @@ export function meetingWorkflowWriteRotatesIdempotencyKey(
   if (result.errorCode === "MEETING_WORKFLOW_IDEMPOTENCY_CONFLICT") return true;
   return false;
 }
+
+/** 响应丢失/网络/5xx：服务端可能已提交，不得换键或当作安全失败。 */
+export function meetingWorkflowWriteOutcomeUnknown(
+  result: Extract<MeetingWorkflowWriteResult, { ok: false }>,
+): boolean {
+  if (meetingWorkflowWriteRotatesIdempotencyKey(result)) return false;
+  if (result.network) return true;
+  if (result.status >= 500) return true;
+  return false;
+}
+
+export const MEETING_WORKFLOW_PENDING_UNKNOWN_HINT =
+  "上次提交结果未知（可能已在服务端完成）。请先「重新读取」对账；若要修改说明或前驱后再提交，请先放弃上次请求，勿换幂等键冒充新操作。";
+
+export const MEETING_WORKFLOW_IDENTITY_MISMATCH_MESSAGE =
+  "仍有结果未知的原请求：修改说明、前驱或版本后不能复用原幂等键。请先重新读取对账，或显式放弃上次请求后再提交新内容。";

@@ -5,11 +5,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MeetingWorkflowLinkApiDto } from "@/lib/meeting/meeting-workflow-api";
 import {
   MEETING_WORKFLOW_API_AVAILABLE,
+  buildMeetingWorkflowWriteIdentity,
   createDisabledMeetingWorkflowTransport,
   mapMeetingWorkflowLinkToUi,
+  normalizeMeetingWorkflowNote,
   parseMeetingWorkflowLinkApiDto,
   parseWorkflowLinksFromMeetingDetail,
   scopedMeetingWorkflowKeyId,
+  meetingWorkflowWriteOutcomeUnknown,
   meetingWorkflowWriteRotatesIdempotencyKey,
 } from "@/lib/meeting/meeting-workflow-api";
 import { useMeetingWorkflow } from "@/lib/meeting/use-meeting-workflow";
@@ -108,6 +111,49 @@ describe("meeting-workflow-api · DTO 映射", () => {
     ).toBe(false);
   });
 
+  it("网络/5xx 视为结果未知，409 不算未知", () => {
+    expect(
+      meetingWorkflowWriteOutcomeUnknown({
+        ok: false,
+        status: 500,
+        error: "x",
+        network: true,
+      }),
+    ).toBe(true);
+    expect(
+      meetingWorkflowWriteOutcomeUnknown({
+        ok: false,
+        status: 409,
+        error: "conflict",
+      }),
+    ).toBe(false);
+  });
+
+  it("原请求身份随 note、前驱、来源版本变化", () => {
+    const base = {
+      userId: "u1",
+      saveId: "s1",
+      meetingId: "m1",
+      resolutionId: "r1",
+      kind: "resubmit" as const,
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+      predecessorWorkflowId: "wf-old",
+    };
+    const a = buildMeetingWorkflowWriteIdentity({ ...base, note: "说明甲" });
+    const b = buildMeetingWorkflowWriteIdentity({ ...base, note: "说明乙" });
+    const c = buildMeetingWorkflowWriteIdentity({ ...base, note: "说明甲" });
+    expect(a).not.toBe(b);
+    expect(a).toBe(c);
+    expect(
+      buildMeetingWorkflowWriteIdentity({ ...base, predecessorWorkflowId: "wf-other" }),
+    ).not.toBe(a);
+    expect(
+      buildMeetingWorkflowWriteIdentity({ ...base, sourceResolutionVersion: 3, note: "说明甲" }),
+    ).not.toBe(a);
+    expect(normalizeMeetingWorkflowNote("  甲\u00a0乙  ")).toBe("甲 乙");
+  });
+
   it("A 未合并时 API 不可用且 transport 拒绝写", async () => {
     expect(MEETING_WORKFLOW_API_AVAILABLE).toBe(false);
     const transport = createDisabledMeetingWorkflowTransport();
@@ -126,6 +172,19 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   return { promise, resolve };
 }
 
+function identityParts(overrides?: Partial<Parameters<typeof buildMeetingWorkflowWriteIdentity>[0]>) {
+  return buildMeetingWorkflowWriteIdentity({
+    userId: "user-1",
+    saveId: "save-1",
+    meetingId: "m-1",
+    resolutionId: "res-1",
+    kind: "submit",
+    expectedRevision: 0,
+    sourceResolutionVersion: 2,
+    ...overrides,
+  });
+}
+
 describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
   it("scope 切换后旧写回包标记 stale 且不写 failure", async () => {
     const first = deferred<ReturnType<typeof mapMeetingWorkflowLinkToUi>>();
@@ -142,7 +201,11 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
 
     let pending!: Promise<{ ok: boolean; stale?: boolean }>;
     act(() => {
-      pending = result.current.submit({ resolutionId: "res-1", expectedRevision: 0 });
+      pending = result.current.submit({
+        resolutionId: "res-1",
+        expectedRevision: 0,
+        sourceResolutionVersion: 2,
+      });
     });
     expect(result.current.busy).toBe(true);
 
@@ -172,11 +235,11 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
 
     let first!: Promise<unknown>;
     act(() => {
-      first = result.current.submit({ resolutionId: "res-1", expectedRevision: 0 });
+      first = result.current.submit({ resolutionId: "res-1", expectedRevision: 0, sourceResolutionVersion: 2 });
     });
     let second!: Promise<unknown>;
     act(() => {
-      second = result.current.submit({ resolutionId: "res-1", expectedRevision: 0 });
+      second = result.current.submit({ resolutionId: "res-1", expectedRevision: 0, sourceResolutionVersion: 2 });
     });
     expect(transport.submit).toHaveBeenCalledTimes(1);
 
@@ -206,7 +269,7 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     );
 
     await act(async () => {
-      const outcome = await result.current.submit({ resolutionId: "res-1", expectedRevision: 0 });
+      const outcome = await result.current.submit({ resolutionId: "res-1", expectedRevision: 0, sourceResolutionVersion: 2 });
       expect(outcome.ok).toBe(false);
       expect(outcome.stale).toBeUndefined();
     });
@@ -239,10 +302,10 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     );
 
     await act(async () => {
-      await result.current.submit({ resolutionId: "res-1", expectedRevision: 0 });
+      await result.current.submit({ resolutionId: "res-1", expectedRevision: 0, sourceResolutionVersion: 2 });
     });
     await act(async () => {
-      await result.current.submit({ resolutionId: "res-1", expectedRevision: 0 });
+      await result.current.submit({ resolutionId: "res-1", expectedRevision: 0, sourceResolutionVersion: 2 });
     });
 
     expect(keys.length).toBe(2);
@@ -274,13 +337,168 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     );
 
     await act(async () => {
-      await result.current.submit({ resolutionId: "res-1", expectedRevision: 1 });
+      await result.current.submit({ resolutionId: "res-1", expectedRevision: 1, sourceResolutionVersion: 2 });
     });
     await act(async () => {
-      await result.current.submit({ resolutionId: "res-1", expectedRevision: 2 });
+      await result.current.submit({ resolutionId: "res-1", expectedRevision: 2, sourceResolutionVersion: 2 });
     });
 
     expect(keys.length).toBe(2);
     expect(keys[0]).not.toBe(keys[1]);
+  });
+
+  it("结果未知后改 note 再 resubmit 须对账，不得复用原键", async () => {
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((_input, key) => {
+        keys.push(key);
+        return Promise.resolve({
+          ok: false as const,
+          status: 500,
+          error: "网络异常",
+          network: true,
+        });
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "m-1", userId: "user-1", transport }),
+    );
+
+    const resubmitBase = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    await act(async () => {
+      await result.current.resubmit({ ...resubmitBase, note: "说明 A" });
+    });
+    expect(result.current.pendingWrite?.kind).toBe("resubmit");
+    expect(keys.length).toBe(1);
+
+    await act(async () => {
+      const outcome = await result.current.resubmit({ ...resubmitBase, note: "说明 B" });
+      expect(outcome.needsReconciliation).toBe(true);
+    });
+    expect(transport.resubmit).toHaveBeenCalledTimes(1);
+    expect(keys.length).toBe(1);
+  });
+
+  it("结果未知后同 note 重试复用键", async () => {
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((_input, key) => {
+        keys.push(key);
+        return Promise.resolve({
+          ok: false as const,
+          status: 503,
+          error: "暂不可用",
+          network: true,
+        });
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "m-1", userId: "user-1", transport }),
+    );
+
+    const input = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      note: "同一段说明",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    await act(async () => {
+      await result.current.resubmit(input);
+    });
+    await act(async () => {
+      result.current.reconcilePendingWrite();
+      await result.current.resubmit(input);
+    });
+    expect(keys.length).toBe(2);
+    expect(keys[0]).toBe(keys[1]);
+  });
+
+  it("放弃 pending 后同正文使用新幂等键", async () => {
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((_input, key) => {
+        keys.push(key);
+        return Promise.resolve({
+          ok: false as const,
+          status: 500,
+          error: "网络",
+          network: true,
+        });
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "m-1", userId: "user-1", transport }),
+    );
+
+    const input = {
+      resolutionId: "res-1",
+      predecessorWorkflowId: "wf-1",
+      note: "说明",
+      expectedRevision: 1,
+      sourceResolutionVersion: 2,
+    };
+
+    await act(async () => {
+      await result.current.resubmit(input);
+    });
+    await act(async () => {
+      result.current.abandonPendingWrite();
+      await result.current.resubmit(input);
+    });
+    expect(keys.length).toBe(2);
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+
+  it("不同 identity 在无 pending 时使用不同幂等键", async () => {
+    const keys: string[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((_input, key) => {
+        keys.push(key);
+        return Promise.resolve({ ok: true as const, link: mapMeetingWorkflowLinkToUi(linkDto) });
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "m-1", userId: "user-1", transport }),
+    );
+
+    await act(async () => {
+      await result.current.resubmit({
+        resolutionId: "res-1",
+        predecessorWorkflowId: "wf-1",
+        note: "甲",
+        expectedRevision: 1,
+        sourceResolutionVersion: 2,
+      });
+    });
+    await act(async () => {
+      await result.current.resubmit({
+        resolutionId: "res-1",
+        predecessorWorkflowId: "wf-1",
+        note: "乙",
+        expectedRevision: 1,
+        sourceResolutionVersion: 2,
+      });
+    });
+    expect(keys.length).toBe(2);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(identityParts({ kind: "submit" })).not.toBe(
+      identityParts({ kind: "resubmit", note: "x", predecessorWorkflowId: "p" }),
+    );
   });
 });
