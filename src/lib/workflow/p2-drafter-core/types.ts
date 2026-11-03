@@ -63,8 +63,26 @@ export type DrafterAuthorityContext = {
   nextDrafterAppointmentId?: string | null;
 };
 
+export type DrafterAuthorityGrant = {
+  /** 单次 check 签发序号；撤权须使 revalidate 失败 */
+  issuanceId: number;
+  node: DrafterAuthorityNode;
+  orgRevision: number;
+  drafterCharacterId: string;
+  drafterAppointmentId: string | null;
+  contentRevision?: number;
+  sourceVersion?: number;
+};
+
 export type DrafterAuthorityPort = {
-  check(ctx: DrafterAuthorityContext): Promise<{ ok: true } | { ok: false; reason: string }>;
+  check(
+    ctx: DrafterAuthorityContext,
+  ): Promise<{ ok: true; grant: DrafterAuthorityGrant } | { ok: false; reason: string }>;
+  /** 锁内同步复检 grant 未被撤且仍适用（R7；真实 PG 须同事务读 authority 源） */
+  revalidateGrant(
+    grant: DrafterAuthorityGrant,
+    ctx: DrafterAuthorityContext,
+  ): { ok: true } | { ok: false; reason: string };
 };
 
 export type ScopeKey = { userId: string; saveId: string };
@@ -176,7 +194,7 @@ export type DrafterStorePort = {
   atomicSubmitForReview(
     workflowId: string,
     scope: ScopeKey,
-    guard: { expectedContentRevision: number; expectedSourceVersion: number },
+    guard: { expectedContentRevision: number; expectedSourceVersion: number; expectedOrgRevision: number },
   ): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot }
     | {
@@ -199,6 +217,7 @@ export type DrafterStorePort = {
     scope: ScopeKey,
     guard: {
       expectedContentRevision: number;
+      expectedOrgRevision: number;
       allowedStatuses: DrafterWorkflowStatus[];
     },
   ): Promise<
@@ -211,8 +230,8 @@ export type DrafterStorePort = {
   >;
 
   /**
-   * 单一 workflow 锁内执行 fn（可 await 权限端口），模拟 PG 同事务复检。
-   * 真实接线须 FOR UPDATE + 锁内可信 authority 版本 CAS；模型调用仍在锁外。
+   * 单一 workflow 事务：锁内 fn + 异常时回滚 workflow/attempt 快照（R8）。
+   * 真实 PG 须 BEGIN…COMMIT/ROLLBACK + FOR UPDATE。
    */
   runInWorkflowTransaction<T>(
     workflowId: string,
@@ -224,9 +243,51 @@ export type DrafterStorePort = {
 export type DrafterWorkflowTransaction = {
   readWorkflow(): DrafterWorkflowSnapshot | null;
   getActiveAttempt(): GenerationAttempt | null;
+  tryInsertActiveAttempt(
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    attempt: GenerationAttempt,
+  ): Promise<
+    | { ok: true; attempt: GenerationAttempt }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "GENERATION_IN_PROGRESS" | "ATTEMPT_ID_CONFLICT";
+      }
+  >;
+  atomicHandwriteEdict(
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    body: string,
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | { ok: false; reason: string; kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" }
+  >;
+  atomicReassignClearDraft(
+    guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
+    next: {
+      drafterCharacterId: string;
+      drafterAppointmentId: string | null;
+      orgRevision: number;
+    },
+  ): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | { ok: false; reason: string; kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" }
+  >;
+  atomicCommitModelGeneration(input: {
+    attemptId: string;
+    expectedContentRevision: number;
+    body: string;
+  }): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot; attempt: GenerationAttempt }
+    | {
+        ok: false;
+        reason: string;
+        kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "ATTEMPT_STALE" | "ATTEMPT_NOT_ACTIVE";
+      }
+  >;
   atomicSubmitForReview(guard: {
     expectedContentRevision: number;
     expectedSourceVersion: number;
+    expectedOrgRevision: number;
   }): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot }
     | {
@@ -242,6 +303,7 @@ export type DrafterWorkflowTransaction = {
   >;
   atomicWithdraw(guard: {
     expectedContentRevision: number;
+    expectedOrgRevision: number;
     allowedStatuses: DrafterWorkflowStatus[];
   }): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot }
@@ -250,6 +312,10 @@ export type DrafterWorkflowTransaction = {
         reason: string;
         kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH";
       }
+  >;
+  atomicApproveAwaitingSeal(guard: { expectedContentRevision: number }): Promise<
+    | { ok: true; row: DrafterWorkflowSnapshot }
+    | { ok: false; reason: string; kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" }
   >;
 };
 

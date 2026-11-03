@@ -1,5 +1,6 @@
 export type {
   DrafterAuthorityContext,
+  DrafterAuthorityGrant,
   DrafterAuthorityNode,
   DrafterAuthorityPort,
   DrafterCoreErrorCode,
@@ -26,4 +27,6 @@ export {
   submitEdictForReview,
   withdrawDrafterWorkflow,
   type DrafterCoreDeps,
+  grantFromContext,
+  revalidateAuthorityGrant,
 } from "@/lib/workflow/p2-drafter-core/service";

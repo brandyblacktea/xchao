@@ -10,6 +10,8 @@ import {
   startModelGeneration,
   submitEdictForReview,
   withdrawDrafterWorkflow,
+  grantFromContext,
+  revalidateAuthorityGrant,
   type DrafterAuthorityPort,
   type DrafterWorkflowSnapshot,
 } from "@/lib/workflow/p2-drafter-core";
@@ -32,11 +34,18 @@ function baseRow(over: Partial<DrafterWorkflowSnapshot> = {}): DrafterWorkflowSn
 }
 
 function allowAuthority(): DrafterAuthorityPort {
-  return { check: async () => ({ ok: true }) };
+  let seq = 0;
+  return {
+    check: async (ctx) => ({ ok: true, grant: grantFromContext(ctx, ++seq) }),
+    revalidateGrant: () => ({ ok: true }),
+  };
 }
 
 function denyAuthority(reason = "缺拟旨权"): DrafterAuthorityPort {
-  return { check: async () => ({ ok: false, reason }) };
+  return {
+    check: async () => ({ ok: false, reason }),
+    revalidateGrant: () => ({ ok: false, reason }),
+  };
 }
 
 /** 改派：操作者有权；新人须通过 draft_edict 校验 */
@@ -45,19 +54,25 @@ function reassignAuthority(opts: {
   newDrafterIds?: Set<string>;
 }): DrafterAuthorityPort {
   const { operatorOk = true, newDrafterIds = new Set(["c2"]) } = opts;
+  let seq = 0;
   return {
     check: async (ctx) => {
       if (ctx.node === "reassign") {
-        return operatorOk ? { ok: true } : { ok: false, reason: "无改派权" };
+        return operatorOk
+          ? { ok: true, grant: grantFromContext(ctx, ++seq) }
+          : { ok: false, reason: "无改派权" };
       }
       if (ctx.node === "draft_edict") {
-        if (ctx.drafterCharacterId === "c1") return { ok: true };
+        if (ctx.drafterCharacterId === "c1") {
+          return { ok: true, grant: grantFromContext(ctx, ++seq) };
+        }
         return newDrafterIds.has(ctx.drafterCharacterId)
-          ? { ok: true }
+          ? { ok: true, grant: grantFromContext(ctx, ++seq) }
           : { ok: false, reason: "新人无拟旨权" };
       }
-      return { ok: true };
+      return { ok: true, grant: grantFromContext(ctx, ++seq) };
     },
+    revalidateGrant: () => ({ ok: true }),
   };
 }
 
@@ -131,8 +146,11 @@ describe("p2-drafter-core 权限 fail-closed", () => {
     const store = new InMemoryDrafterStore();
     store.seed(baseRow());
     let allowed = true;
+    let seq = 0;
     const authority: DrafterAuthorityPort = {
-      check: async () => (allowed ? { ok: true } : { ok: false, reason: "已失权" }),
+      check: async (ctx) =>
+        allowed ? { ok: true, grant: grantFromContext(ctx, ++seq) } : { ok: false, reason: "已失权" },
+      revalidateGrant: () => (allowed ? { ok: true } : { ok: false, reason: "已失权" }),
     };
     const deps = { store, authority };
     allowed = false;
@@ -161,8 +179,9 @@ describe("p2-drafter-core 权限 fail-closed", () => {
     const authority: DrafterAuthorityPort = {
       check: async (ctx) => {
         if (ctx.node === "submit_review") throw new Error("端口宕机");
-        return { ok: true };
+        return { ok: true, grant: grantFromContext(ctx, 1) };
       },
+      revalidateGrant: () => ({ ok: true }),
     };
     const deps = { store, authority };
     const r = await submitEdictForReview(deps, { userId: "u1", saveId: "s1" }, "wf-1");
@@ -218,17 +237,19 @@ describe("p2-drafter-core 改派/撤回", () => {
   it("R3：旧人失权仍可改派（操作者改派权独立）", async () => {
     const store = new InMemoryDrafterStore();
     store.seed(baseRow());
+    let seq = 0;
     const authority: DrafterAuthorityPort = {
       check: async (ctx) => {
-        if (ctx.node === "reassign") return { ok: true };
+        if (ctx.node === "reassign") return { ok: true, grant: grantFromContext(ctx, ++seq) };
         if (ctx.node === "draft_edict" && ctx.drafterCharacterId === "c1") {
           return { ok: false, reason: "旧拟旨人已失权" };
         }
         if (ctx.node === "draft_edict" && ctx.drafterCharacterId === "c2") {
-          return { ok: true };
+          return { ok: true, grant: grantFromContext(ctx, ++seq) };
         }
-        return { ok: true };
+        return { ok: true, grant: grantFromContext(ctx, ++seq) };
       },
+      revalidateGrant: () => ({ ok: true }),
     };
     const deps = { store, authority };
     const r = await reassignDrafter(
@@ -435,14 +456,16 @@ describe("p2-drafter-core R5/R6 送审与撤回竞态", () => {
 
   function authorityGate(node: "submit_review" | "withdraw" | "draft_edict") {
     let release!: () => void;
+    let seq = 0;
     const blocked = new Promise<void>((resolve) => {
       release = resolve;
     });
     const authority: DrafterAuthorityPort = {
       check: async (ctx) => {
         if (ctx.node === node) await blocked;
-        return { ok: true };
+        return { ok: true, grant: grantFromContext(ctx, ++seq) };
       },
+      revalidateGrant: () => ({ ok: true }),
     };
     return { authority, release: () => release() };
   }
@@ -547,5 +570,156 @@ describe("p2-drafter-core R5/R6 送审与撤回竞态", () => {
     expect(row?.status).toBe("withdrawn");
     const att = await store.getAttempt("att-r6b");
     expect(att?.status).toBe("superseded");
+  });
+});
+
+describe("p2-drafter-core R7/R8 授权绑定与事务回滚", () => {
+  const scope = { userId: "u1", saveId: "s1" };
+
+  function revocableSubmitAuthority() {
+    let seq = 0;
+    const revoked = new Set<number>();
+    let pendingIssuanceId: number | null = null;
+    let releaseGate!: () => void;
+    let gate = new Promise<void>((r) => {
+      releaseGate = r;
+    });
+
+    const authority: DrafterAuthorityPort = {
+      check: async (ctx) => {
+        const grant = grantFromContext(ctx, ++seq);
+        if (ctx.node === "submit_review") {
+          pendingIssuanceId = grant.issuanceId;
+          await gate;
+        }
+        return { ok: true, grant };
+      },
+      revalidateGrant(grant, ctx) {
+        if (revoked.has(grant.issuanceId)) return { ok: false, reason: "已撤权" };
+        if (grant.node !== ctx.node) return { ok: false, reason: "节点不匹配" };
+        if (grant.orgRevision !== ctx.orgRevision) return { ok: false, reason: "组织版本已变化" };
+        if (grant.contentRevision != null && ctx.contentRevision != null && grant.contentRevision !== ctx.contentRevision) {
+          return { ok: false, reason: "contentRevision 已变化" };
+        }
+        if (grant.sourceVersion != null && ctx.sourceVersion != null && grant.sourceVersion !== ctx.sourceVersion) {
+          return { ok: false, reason: "sourceVersion 已变化" };
+        }
+        return { ok: true };
+      },
+    };
+
+    return {
+      authority,
+      revokePending() {
+        if (pendingIssuanceId != null) revoked.add(pendingIssuanceId);
+      },
+      releaseGate: () => releaseGate(),
+    };
+  }
+
+  it("R7：check 返回后撤权，锁内 revalidate 拒绝送审且零写入", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "稿" }));
+    const rev = revocableSubmitAuthority();
+    const deps = { store, authority: rev.authority };
+
+    const submitP = submitEdictForReview(deps, scope, "wf-1");
+    await Promise.resolve();
+    await Promise.resolve();
+    rev.revokePending();
+    rev.releaseGate();
+    const submitR = await submitP;
+    expect(submitR.ok).toBe(false);
+    if (!submitR.ok) expect(submitR.errorCode).toBe("AUTHORITY_DENIED");
+    const row = await store.getWorkflow("wf-1");
+    expect(row?.status).toBe("awaiting_drafter");
+    expect(row?.contentRevision).toBe(3);
+  });
+
+  it("R7：撤回路径同样受撤权 revalidate 保护", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    let seq = 0;
+    const revoked = new Set<number>();
+    let pending: number | null = null;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const authority: DrafterAuthorityPort = {
+      check: async (ctx) => {
+        const grant = grantFromContext(ctx, ++seq);
+        if (ctx.node === "withdraw") {
+          pending = grant.issuanceId;
+          await gate;
+        }
+        return { ok: true, grant };
+      },
+      revalidateGrant(grant, ctx) {
+        if (revoked.has(grant.issuanceId)) return { ok: false, reason: "已撤权" };
+        if (grant.orgRevision !== ctx.orgRevision) return { ok: false, reason: "组织版本已变化" };
+        return { ok: true };
+      },
+    };
+    const deps = { store, authority };
+    const withdrawP = withdrawDrafterWorkflow(deps, scope, "wf-1");
+    await Promise.resolve();
+    await Promise.resolve();
+    if (pending != null) revoked.add(pending);
+    release();
+    const w = await withdrawP;
+    expect(w.ok).toBe(false);
+    if (!w.ok) expect(w.errorCode).toBe("AUTHORITY_DENIED");
+    expect((await store.getWorkflow("wf-1"))?.status).toBe("awaiting_drafter");
+  });
+
+  it("R8：事务回调抛错时回滚送审写入", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ edictBody: "稿" }));
+    await expect(
+      store.runInWorkflowTransaction("wf-1", scope, async (tx) => {
+        const r = await tx.atomicSubmitForReview({
+          expectedContentRevision: 3,
+          expectedSourceVersion: 1,
+          expectedOrgRevision: 10,
+        });
+        expect(r.ok).toBe(true);
+        throw new Error("rollback-submit");
+      }),
+    ).rejects.toThrow("rollback-submit");
+    expect((await store.getWorkflow("wf-1"))?.status).toBe("awaiting_drafter");
+  });
+
+  it("R8：事务回调抛错时回滚撤回与 attempt supersede", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    await store.runInWorkflowTransaction("wf-1", scope, async (tx) => {
+      await tx.tryInsertActiveAttempt(
+        { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+        {
+          attemptId: "att-r8",
+          workflowId: "wf-1",
+          baseContentRevision: 3,
+          baseOrgRevision: 10,
+          baseSourceVersion: 1,
+          inputFingerprint: "fp",
+          status: "active",
+          createdAtMs: 1,
+        },
+      );
+    });
+    await expect(
+      store.runInWorkflowTransaction("wf-1", scope, async (tx) => {
+        const r = await tx.atomicWithdraw({
+          expectedContentRevision: 3,
+          expectedOrgRevision: 10,
+          allowedStatuses: ["awaiting_drafter"],
+        });
+        expect(r.ok).toBe(true);
+        throw new Error("rollback-withdraw");
+      }),
+    ).rejects.toThrow("rollback-withdraw");
+    expect((await store.getWorkflow("wf-1"))?.status).toBe("awaiting_drafter");
+    expect((await store.getAttempt("att-r8"))?.status).toBe("active");
   });
 });
