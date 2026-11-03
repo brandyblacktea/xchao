@@ -8,6 +8,7 @@
 - **R7/R9** 事务 **同步** atomic 内 `revalidateForAtomicWrite`（与 CAS 同一边界；禁止复检后 await 再写）
 - **R11** `DrafterOperationBound`：check 前快照 `contentRevision`/`sourceVersion`/`orgRevision`；grant 缺必需版本 **fail-closed**；CAS 用 **bound** 非 live 自适应
 - **R12** atomic 复检按 **requiredNode + live scope + bound** 构造 ctx；`grant.node` 须与操作一致（防 tx 口误用 draft_edict 送审）
+- **R13** 事务 atomic 端口：`validateAtomicPortBinding` / `validateAtomicReassignPort` 锁内对齐 live、CAS guard、bound、grant 与改派 **next**；禁止分片版本或错目标仍写入（非 service 独检）
 - 全部写路径经 `runInWorkflowTransaction(workflowId, scope, authority, fn)`：check（锁外）→ 事务内 atomic（grant + bound + CAS）
 - **R8** 事务异常回滚 workflow + attempt 快照（内存假件；非 PG WAL）
 - **R10** `applyModelGenerationResult` 严格使用调用方 `expectedContentRevision`

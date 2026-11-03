@@ -26,6 +26,8 @@ export {
   operationBoundFromRow,
   revalidateAuthorityGrant,
   revalidateForAtomicWrite,
+  validateAtomicPortBinding,
+  validateAtomicReassignPort,
 } from "@/lib/workflow/p2-drafter-core/authority-grant";
 export {
   applyHandwrittenEdict,

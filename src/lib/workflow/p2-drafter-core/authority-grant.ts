@@ -45,6 +45,144 @@ export function bindAtomicAuthority(
   return { grant, bound };
 }
 
+export type AtomicCasGuard = {
+  expectedContentRevision: number;
+  expectedSourceVersion?: number;
+  expectedOrgRevision?: number;
+};
+
+export type AtomicPortReject = {
+  ok: false;
+  reason: string;
+  kind: "AUTHORITY_DENIED" | "REVISION_MISMATCH";
+};
+
+function denyAtomic(reason: string, kind: "AUTHORITY_DENIED" | "REVISION_MISMATCH"): AtomicPortReject {
+  return { ok: false, reason, kind };
+}
+
+/**
+ * R13：事务 atomic 端口内，根据锁内 live + CAS guard + 调用方声称的 bound/grant 做一致性校验。
+ * 禁止 bound/grant 一套版本、guard 另一套仍写入；改派 next 须与 operator/newDrafter 快照一致。
+ */
+export function validateAtomicPortBinding(
+  live: DrafterWorkflowSnapshot,
+  scope: ScopeKey,
+  binding: DrafterAtomicAuthorityBinding,
+  guard: AtomicCasGuard,
+  opts?: { requireSourceVersion?: boolean },
+): { ok: true } | AtomicPortReject {
+  if (live.userId !== scope.userId || live.saveId !== scope.saveId) {
+    return denyAtomic("跨用户或跨存档", "AUTHORITY_DENIED");
+  }
+  const { bound, grant } = binding;
+  if (bound.contentRevision !== live.contentRevision) {
+    return denyAtomic("锁内 contentRevision 与操作快照不一致", "REVISION_MISMATCH");
+  }
+  if (bound.orgRevision !== live.orgRevision) {
+    return denyAtomic("锁内 orgRevision 与操作快照不一致", "REVISION_MISMATCH");
+  }
+  if (opts?.requireSourceVersion) {
+    if (bound.sourceVersion == null || live.sourceVersion !== bound.sourceVersion) {
+      return denyAtomic("锁内 sourceVersion 与操作快照不一致", "REVISION_MISMATCH");
+    }
+  }
+  if (guard.expectedContentRevision !== bound.contentRevision) {
+    return denyAtomic("CAS guard 与操作快照 contentRevision 不一致", "AUTHORITY_DENIED");
+  }
+  if (guard.expectedContentRevision !== live.contentRevision) {
+    return denyAtomic("CAS guard 与锁内 workflow 不一致", "REVISION_MISMATCH");
+  }
+  if (guard.expectedOrgRevision != null && guard.expectedOrgRevision !== bound.orgRevision) {
+    return denyAtomic("CAS guard 与操作快照 orgRevision 不一致", "AUTHORITY_DENIED");
+  }
+  if (guard.expectedSourceVersion != null) {
+    if (bound.sourceVersion == null || guard.expectedSourceVersion !== bound.sourceVersion) {
+      return denyAtomic("CAS guard 与操作快照 sourceVersion 不一致", "AUTHORITY_DENIED");
+    }
+  }
+  if (grant.contentRevision != null && grant.contentRevision !== bound.contentRevision) {
+    return denyAtomic("grant 与操作快照 contentRevision 不一致", "AUTHORITY_DENIED");
+  }
+  if (grant.orgRevision !== bound.orgRevision) {
+    return denyAtomic("grant 与操作快照 orgRevision 不一致", "AUTHORITY_DENIED");
+  }
+  if (
+    opts?.requireSourceVersion &&
+    grant.sourceVersion != null &&
+    grant.sourceVersion !== bound.sourceVersion
+  ) {
+    return denyAtomic("grant 与操作快照 sourceVersion 不一致", "AUTHORITY_DENIED");
+  }
+  if (grant.drafterCharacterId !== live.drafterCharacterId) {
+    return denyAtomic("grant 拟旨人与锁内 workflow 不一致", "AUTHORITY_DENIED");
+  }
+  if (grant.drafterAppointmentId !== live.drafterAppointmentId) {
+    return denyAtomic("grant 任职与锁内 workflow 不一致", "AUTHORITY_DENIED");
+  }
+  return { ok: true };
+}
+
+export function validateAtomicReassignPort(
+  live: DrafterWorkflowSnapshot,
+  scope: ScopeKey,
+  guard: AtomicCasGuard,
+  next: {
+    drafterCharacterId: string;
+    drafterAppointmentId: string | null;
+    orgRevision: number;
+  },
+  operator: DrafterAtomicAuthorityBinding,
+  newDrafter: DrafterAtomicAuthorityBinding,
+): { ok: true } | AtomicPortReject {
+  const opPrep = validateAtomicPortBinding(live, scope, operator, guard);
+  if (!opPrep.ok) return opPrep;
+  const { bound: opBound, grant: opGrant } = operator;
+  if (!opBound.nextDrafterCharacterId) {
+    return denyAtomic("改派操作快照缺目标拟旨人", "AUTHORITY_DENIED");
+  }
+  if (
+    next.drafterCharacterId !== opBound.nextDrafterCharacterId ||
+    next.drafterAppointmentId !== opBound.nextDrafterAppointmentId
+  ) {
+    return denyAtomic("改派写入目标与操作者授权快照不一致", "AUTHORITY_DENIED");
+  }
+  if (opGrant.node !== "reassign") {
+    return denyAtomic("操作者 grant 节点不正确", "AUTHORITY_DENIED");
+  }
+
+  const ndBound = newDrafter.bound;
+  const ndGrant = newDrafter.grant;
+  if (ndBound.expectedDrafterCharacterId !== next.drafterCharacterId) {
+    return denyAtomic("新人 bound 与写入目标不一致", "AUTHORITY_DENIED");
+  }
+  if (ndBound.expectedDrafterAppointmentId !== next.drafterAppointmentId) {
+    return denyAtomic("新人 bound 任职与写入目标不一致", "AUTHORITY_DENIED");
+  }
+  if (ndBound.orgRevision !== next.orgRevision) {
+    return denyAtomic("新人 bound org 与写入目标不一致", "AUTHORITY_DENIED");
+  }
+  if (ndBound.contentRevision !== live.contentRevision) {
+    return denyAtomic("新人 bound content 与锁内 workflow 不一致", "REVISION_MISMATCH");
+  }
+  if (ndGrant.drafterCharacterId !== next.drafterCharacterId) {
+    return denyAtomic("新人 grant 与写入目标不一致", "AUTHORITY_DENIED");
+  }
+  if (ndGrant.drafterAppointmentId !== next.drafterAppointmentId) {
+    return denyAtomic("新人 grant 任职与写入目标不一致", "AUTHORITY_DENIED");
+  }
+  if (ndGrant.orgRevision !== next.orgRevision) {
+    return denyAtomic("新人 grant org 与写入目标不一致", "AUTHORITY_DENIED");
+  }
+  if (ndGrant.contentRevision != null && ndGrant.contentRevision !== live.contentRevision) {
+    return denyAtomic("新人 grant content 与锁内 workflow 不一致", "AUTHORITY_DENIED");
+  }
+  if (ndGrant.node !== "draft_edict") {
+    return denyAtomic("新人 grant 节点不正确", "AUTHORITY_DENIED");
+  }
+  return { ok: true };
+}
+
 function buildAtomicRevalidateCtx(
   live: DrafterWorkflowSnapshot,
   requiredNode: DrafterAuthorityNode,

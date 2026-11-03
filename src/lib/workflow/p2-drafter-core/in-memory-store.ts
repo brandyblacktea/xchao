@@ -12,7 +12,11 @@ import type {
   GenerationAttempt,
   ScopeKey,
 } from "@/lib/workflow/p2-drafter-core/types";
-import { revalidateForAtomicWrite } from "@/lib/workflow/p2-drafter-core/authority-grant";
+import {
+  revalidateForAtomicWrite,
+  validateAtomicPortBinding,
+  validateAtomicReassignPort,
+} from "@/lib/workflow/p2-drafter-core/authority-grant";
 
 function isTerminalAttemptStatus(status: GenerationAttempt["status"]): boolean {
   return status === "completed" || status === "failed" || status === "superseded";
@@ -436,6 +440,11 @@ export class InMemoryDrafterStore implements DrafterStorePort {
           tryInsertActiveAttempt(guard, attempt, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const prep = validateAtomicPortBinding(loaded.row, scope, auth, {
+              expectedContentRevision: guard.expectedContentRevision,
+              expectedOrgRevision: auth.bound.orgRevision,
+            });
+            if (!prep.ok) return prep;
             const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "draft_edict");
             if (!rev.ok) return rev;
             return store.tryInsertActiveAttemptUnlocked(workflowId, scope, guard, attempt);
@@ -443,6 +452,11 @@ export class InMemoryDrafterStore implements DrafterStorePort {
           atomicHandwriteEdict(guard, body, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const prep = validateAtomicPortBinding(loaded.row, scope, auth, {
+              expectedContentRevision: guard.expectedContentRevision,
+              expectedOrgRevision: auth.bound.orgRevision,
+            });
+            if (!prep.ok) return prep;
             const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "handwrite");
             if (!rev.ok) return rev;
             return store.atomicHandwriteEdictUnlocked(workflowId, scope, guard, body);
@@ -450,6 +464,8 @@ export class InMemoryDrafterStore implements DrafterStorePort {
           atomicReassignClearDraft(guard, next, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const prep = validateAtomicReassignPort(loaded.row, scope, guard, next, auth.operator, auth.newDrafter);
+            if (!prep.ok) return prep;
             const opRev = revalidateForAtomicWrite(authority, auth.operator, scope, loaded.row, "reassign");
             if (!opRev.ok) return opRev;
             const ndRev = revalidateForAtomicWrite(authority, auth.newDrafter, scope, loaded.row, "draft_edict");
@@ -459,6 +475,11 @@ export class InMemoryDrafterStore implements DrafterStorePort {
           atomicCommitModelGeneration(input, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const prep = validateAtomicPortBinding(loaded.row, scope, auth, {
+              expectedContentRevision: input.expectedContentRevision,
+              expectedOrgRevision: auth.bound.orgRevision,
+            });
+            if (!prep.ok) return prep;
             const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "draft_edict");
             if (!rev.ok) return rev;
             return store.atomicCommitModelGenerationUnlocked(workflowId, scope, input);
@@ -466,6 +487,8 @@ export class InMemoryDrafterStore implements DrafterStorePort {
           atomicSubmitForReview(guard, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const prep = validateAtomicPortBinding(loaded.row, scope, auth, guard, { requireSourceVersion: true });
+            if (!prep.ok) return prep;
             const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "submit_review");
             if (!rev.ok) return rev;
             return store.atomicSubmitForReviewUnlocked(workflowId, scope, guard);
@@ -473,6 +496,11 @@ export class InMemoryDrafterStore implements DrafterStorePort {
           atomicWithdraw(guard, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const prep = validateAtomicPortBinding(loaded.row, scope, auth, {
+              expectedContentRevision: guard.expectedContentRevision,
+              expectedOrgRevision: guard.expectedOrgRevision,
+            });
+            if (!prep.ok) return prep;
             const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "withdraw");
             if (!rev.ok) return rev;
             return store.atomicWithdrawUnlocked(workflowId, scope, guard);
@@ -480,6 +508,8 @@ export class InMemoryDrafterStore implements DrafterStorePort {
           atomicApproveAwaitingSeal(guard, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
+            const prep = validateAtomicPortBinding(loaded.row, scope, auth, guard);
+            if (!prep.ok) return prep;
             const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "approve_review");
             if (!rev.ok) return rev;
             return store.atomicApproveAwaitingSealUnlocked(workflowId, scope, guard);
