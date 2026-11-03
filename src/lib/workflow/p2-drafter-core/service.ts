@@ -105,7 +105,7 @@ export async function startModelGeneration(
   if (!grantR.ok) return grantR;
 
   return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
-    const live = tx.readWorkflow();
+    const live = await tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
     if (live.status !== "awaiting_drafter") {
       return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨状态" } as const;
@@ -123,7 +123,7 @@ export async function startModelGeneration(
       createdAtMs: deps.nowMs?.() ?? Date.now(),
     };
 
-    const inserted = tx.tryInsertActiveAttempt(
+    const inserted = await tx.tryInsertActiveAttempt(
       { expectedContentRevision: bound.contentRevision, requiredStatus: "awaiting_drafter" },
       attempt,
       bindAtomicAuthority(grantR.value, bound),
@@ -165,9 +165,9 @@ export async function applyHandwrittenEdict(
   if (!grantR.ok) return grantR;
 
   return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
-    const live = tx.readWorkflow();
+    const live = await tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
-    const upd = tx.atomicHandwriteEdict(
+    const upd = await tx.atomicHandwriteEdict(
       { expectedContentRevision: bound.contentRevision, requiredStatus: "awaiting_drafter" },
       body,
       bindAtomicAuthority(grantR.value, bound),
@@ -231,10 +231,10 @@ export async function reassignDrafter(
   if (!newGrant.ok) return newGrant;
 
   return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
-    const live = tx.readWorkflow();
+    const live = await tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
 
-    const upd = tx.atomicReassignClearDraft(
+    const upd = await tx.atomicReassignClearDraft(
       { expectedContentRevision: bound.contentRevision, requiredStatus: "awaiting_drafter" },
       next,
       {
@@ -269,10 +269,10 @@ export async function withdrawDrafterWorkflow(
   if (!grantR.ok) return grantR;
 
   return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
-    const live = tx.readWorkflow();
+    const live = await tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
 
-    const withdrawn = tx.atomicWithdraw(
+    const withdrawn = await tx.atomicWithdraw(
       {
         expectedContentRevision: bound.contentRevision,
         expectedOrgRevision: bound.orgRevision,
@@ -324,10 +324,10 @@ export async function applyModelGenerationResult(
   }
 
   return deps.store.runInWorkflowTransaction(input.workflowId, scope, deps.authority, async (tx) => {
-    const live = tx.readWorkflow();
+    const live = await tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
 
-    const committed = tx.atomicCommitModelGeneration(input, bindAtomicAuthority(grantR.value, bound));
+    const committed = await tx.atomicCommitModelGeneration(input, bindAtomicAuthority(grantR.value, bound));
     if (!committed.ok) {
       if (committed.kind === "AUTHORITY_DENIED") return authorityDeniedFromAtomic(committed.reason);
       if (committed.kind === "ATTEMPT_STALE") {
@@ -368,7 +368,7 @@ export async function submitEdictForReview(
   if (!grantR.ok) return grantR;
 
   return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
-    const live = tx.readWorkflow();
+    const live = await tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
     if (live.status !== "awaiting_drafter") {
       return { ok: false, errorCode: "INVALID_STATE", message: "非待拟旨" } as const;
@@ -377,7 +377,7 @@ export async function submitEdictForReview(
       return { ok: false, errorCode: "INVALID_STATE", message: "无稿不可送审" } as const;
     }
 
-    const committed = tx.atomicSubmitForReview(
+    const committed = await tx.atomicSubmitForReview(
       {
         expectedContentRevision: bound.contentRevision,
         expectedSourceVersion: bound.sourceVersion!,
@@ -419,10 +419,10 @@ export async function approveEdictAwaitingSeal(
   if (!grantR.ok) return grantR;
 
   return deps.store.runInWorkflowTransaction(workflowId, scope, deps.authority, async (tx) => {
-    const live = tx.readWorkflow();
+    const live = await tx.readWorkflow();
     if (!live) return { ok: false, errorCode: "NOT_FOUND", message: "workflow 不存在" } as const;
 
-    const upd = tx.atomicApproveAwaitingSeal(
+    const upd = await tx.atomicApproveAwaitingSeal(
       { expectedContentRevision: bound.contentRevision },
       bindAtomicAuthority(grantR.value, bound),
     );

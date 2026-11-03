@@ -429,15 +429,15 @@ export class InMemoryDrafterStore implements DrafterStorePort {
       const store = this;
       try {
         const tx: DrafterWorkflowTransaction = {
-          readWorkflow() {
+          async readWorkflow() {
             const loaded = store.loadWorkflow(workflowId, scope);
             return loaded.ok ? { ...loaded.row } : null;
           },
-          getActiveAttempt() {
+          async getActiveAttempt() {
             const a = store.getActiveAttemptUnlocked(workflowId);
             return a ? { ...a } : null;
           },
-          tryInsertActiveAttempt(guard, attempt, auth) {
+          async tryInsertActiveAttempt(guard, attempt, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
             const attemptPrep = validateActiveAttemptPortBinding(loaded.row, scope, guard, attempt, auth);
@@ -446,7 +446,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
             if (!rev.ok) return rev;
             return store.tryInsertActiveAttemptUnlocked(workflowId, scope, guard, attemptPrep.attempt);
           },
-          atomicHandwriteEdict(guard, body, auth) {
+          async atomicHandwriteEdict(guard, body, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
             const prep = validateAtomicPortBinding(loaded.row, scope, auth, {
@@ -458,7 +458,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
             if (!rev.ok) return rev;
             return store.atomicHandwriteEdictUnlocked(workflowId, scope, guard, body);
           },
-          atomicReassignClearDraft(guard, next, auth) {
+          async atomicReassignClearDraft(guard, next, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
             const prep = validateAtomicReassignPort(loaded.row, scope, guard, next, auth.operator, auth.newDrafter);
@@ -469,7 +469,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
             if (!ndRev.ok) return ndRev;
             return store.atomicReassignClearDraftUnlocked(workflowId, scope, guard, next);
           },
-          atomicCommitModelGeneration(input, auth) {
+          async atomicCommitModelGeneration(input, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
             const prep = validateAtomicPortBinding(loaded.row, scope, auth, {
@@ -481,7 +481,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
             if (!rev.ok) return rev;
             return store.atomicCommitModelGenerationUnlocked(workflowId, scope, input);
           },
-          atomicSubmitForReview(guard, auth) {
+          async atomicSubmitForReview(guard, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
             const prep = validateAtomicPortBinding(loaded.row, scope, auth, guard, { requireSourceVersion: true });
@@ -490,7 +490,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
             if (!rev.ok) return rev;
             return store.atomicSubmitForReviewUnlocked(workflowId, scope, guard);
           },
-          atomicWithdraw(guard, auth) {
+          async atomicWithdraw(guard, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
             const prep = validateAtomicPortBinding(loaded.row, scope, auth, {
@@ -502,7 +502,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
             if (!rev.ok) return rev;
             return store.atomicWithdrawUnlocked(workflowId, scope, guard);
           },
-          atomicApproveAwaitingSeal(guard, auth) {
+          async atomicApproveAwaitingSeal(guard, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
             const prep = validateAtomicPortBinding(loaded.row, scope, auth, guard);

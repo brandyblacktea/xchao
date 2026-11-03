@@ -366,3 +366,72 @@ export function revalidateForAtomicWrite(
 
   return { ok: true };
 }
+
+/**
+ * R15 PG：与 {@link revalidateForAtomicWrite} 相同前置校验；issuance 复检须同事务 await SQL。
+ */
+export async function revalidateForAtomicWriteInTx(
+  binding: DrafterAtomicAuthorityBinding,
+  scope: ScopeKey,
+  live: DrafterWorkflowSnapshot,
+  requiredNode: DrafterAuthorityNode,
+  revalidateIssuance: (
+    grant: DrafterAuthorityGrant,
+    ctx: DrafterAuthorityContext,
+  ) => Promise<{ ok: true } | { ok: false; reason: string }>,
+): Promise<{ ok: true } | { ok: false; reason: string; kind: "AUTHORITY_DENIED" }> {
+  if (live.userId !== scope.userId || live.saveId !== scope.saveId) {
+    return { ok: false, reason: "跨用户或跨存档", kind: "AUTHORITY_DENIED" };
+  }
+  if (binding.grant.node !== requiredNode) {
+    return { ok: false, reason: "权限节点与操作不匹配", kind: "AUTHORITY_DENIED" };
+  }
+
+  const { grant, bound } = binding;
+
+  if (grant.contentRevision == null) {
+    return { ok: false, reason: "grant 缺 contentRevision", kind: "AUTHORITY_DENIED" };
+  }
+  if (grant.contentRevision !== bound.contentRevision) {
+    return { ok: false, reason: "grant contentRevision 与操作快照不一致", kind: "AUTHORITY_DENIED" };
+  }
+  if (grant.orgRevision !== bound.orgRevision) {
+    return { ok: false, reason: "grant orgRevision 与操作快照不一致", kind: "AUTHORITY_DENIED" };
+  }
+
+  if (requiredNode === "submit_review") {
+    if (bound.sourceVersion == null) {
+      return { ok: false, reason: "送审缺 sourceVersion 快照", kind: "AUTHORITY_DENIED" };
+    }
+    if (grant.sourceVersion == null) {
+      return { ok: false, reason: "grant 缺 sourceVersion", kind: "AUTHORITY_DENIED" };
+    }
+    if (grant.sourceVersion !== bound.sourceVersion) {
+      return { ok: false, reason: "grant sourceVersion 与操作快照不一致", kind: "AUTHORITY_DENIED" };
+    }
+  }
+
+  const expectedDrafterId = bound.expectedDrafterCharacterId ?? live.drafterCharacterId;
+  const expectedAppt =
+    bound.expectedDrafterAppointmentId !== undefined
+      ? bound.expectedDrafterAppointmentId
+      : live.drafterAppointmentId;
+  if (grant.drafterCharacterId !== expectedDrafterId) {
+    return { ok: false, reason: "拟旨人与操作快照不一致", kind: "AUTHORITY_DENIED" };
+  }
+  if (grant.drafterAppointmentId !== expectedAppt) {
+    return { ok: false, reason: "任职与操作快照不一致", kind: "AUTHORITY_DENIED" };
+  }
+
+  if (requiredNode === "reassign") {
+    if (!bound.nextDrafterCharacterId) {
+      return { ok: false, reason: "改派缺目标拟旨人", kind: "AUTHORITY_DENIED" };
+    }
+  }
+
+  const ctx = buildAtomicRevalidateCtx(live, requiredNode, bound);
+  const r = await revalidateIssuance(grant, ctx);
+  if (!r.ok) return { ok: false, reason: r.reason, kind: "AUTHORITY_DENIED" };
+
+  return { ok: true };
+}

@@ -699,7 +699,7 @@ describe("p2-drafter-core R7/R8 授权绑定与事务回滚", () => {
     );
     await expect(
       store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-        const r = tx.atomicSubmitForReview(
+        const r = await tx.atomicSubmitForReview(
           {
             expectedContentRevision: 3,
             expectedSourceVersion: 1,
@@ -735,7 +735,7 @@ describe("p2-drafter-core R7/R8 授权绑定与事务回滚", () => {
       { contentRevision: 3, orgRevision: 10, sourceVersion: 1 },
     );
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      tx.tryInsertActiveAttempt(
+      await tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         {
           attemptId: "att-r8",
@@ -768,7 +768,7 @@ describe("p2-drafter-core R7/R8 授权绑定与事务回滚", () => {
     );
     await expect(
       store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-        const r = tx.atomicWithdraw(
+        const r = await tx.atomicWithdraw(
           {
             expectedContentRevision: 3,
             expectedOrgRevision: 10,
@@ -816,7 +816,7 @@ describe("p2-drafter-core R9/R10 事务授权边界与模型版本", () => {
     store.seed(baseRow({ edictBody: "稿" }));
     const authority = allowAuthority();
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const r = tx.atomicSubmitForReview(
+      const r = await tx.atomicSubmitForReview(
         {
           expectedContentRevision: 3,
           expectedSourceVersion: 1,
@@ -931,7 +931,7 @@ describe("p2-drafter-core R11/R12 版本绑定与 atomic 节点", () => {
     const row = (await store.getWorkflow("wf-1"))!;
     const bound = operationBoundFromRow(row);
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const r = tx.atomicSubmitForReview(
+      const r = await tx.atomicSubmitForReview(
         {
           expectedContentRevision: bound.contentRevision,
           expectedSourceVersion: bound.sourceVersion!,
@@ -986,7 +986,7 @@ describe("p2-drafter-core R11/R12 版本绑定与 atomic 节点", () => {
       { userId: "u2", saveId: "s1" },
       authority,
       async (tx) => {
-        const r = tx.atomicSubmitForReview(
+        const r = await tx.atomicSubmitForReview(
           {
             expectedContentRevision: bound.contentRevision,
             expectedSourceVersion: bound.sourceVersion!,
@@ -1082,7 +1082,7 @@ describe("p2-drafter-core R13 atomic 端口授权与 CAS 绑定", () => {
       expectedDrafterAppointmentId: "ap2",
     };
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const r = tx.atomicReassignClearDraft(
+      const r = await tx.atomicReassignClearDraft(
         { expectedContentRevision: row.contentRevision, requiredStatus: "awaiting_drafter" },
         { drafterCharacterId: "c3", drafterAppointmentId: "ap3", orgRevision: 11 },
         {
@@ -1118,7 +1118,7 @@ describe("p2-drafter-core R13 atomic 端口授权与 CAS 绑定", () => {
       1,
     );
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const r = tx.atomicSubmitForReview(
+      const r = await tx.atomicSubmitForReview(
         {
           expectedContentRevision: 4,
           expectedSourceVersion: 1,
@@ -1145,7 +1145,7 @@ describe("p2-drafter-core R13 atomic 端口授权与 CAS 绑定", () => {
       nextDrafterAppointmentId: "ap2",
     });
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const r = tx.atomicReassignClearDraft(
+      const r = await tx.atomicReassignClearDraft(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         { drafterCharacterId: "c2", drafterAppointmentId: "ap2", orgRevision: 11 },
         {
@@ -1206,7 +1206,7 @@ describe("p2-drafter-core R13 atomic 端口授权与 CAS 绑定", () => {
       nextDrafterAppointmentId: null,
     });
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const okR = tx.atomicReassignClearDraft(
+      const okR = await tx.atomicReassignClearDraft(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         { drafterCharacterId: "c2", drafterAppointmentId: null, orgRevision: 11 },
         {
@@ -1268,7 +1268,7 @@ describe("p2-drafter-core R13 atomic 端口授权与 CAS 绑定", () => {
       nextDrafterAppointmentId: "ap2",
     });
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const r = tx.atomicReassignClearDraft(
+      const r = await tx.atomicReassignClearDraft(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         { drafterCharacterId: "c2", drafterAppointmentId: "ap-wrong", orgRevision: 11 },
         {
@@ -1348,7 +1348,7 @@ describe("p2-drafter-core R13 atomic 端口授权与 CAS 绑定", () => {
     );
     revoked.add(1);
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const r = tx.atomicSubmitForReview(
+      const r = await tx.atomicSubmitForReview(
         {
           expectedContentRevision: bound.contentRevision,
           expectedSourceVersion: bound.sourceVersion!,
@@ -1368,7 +1368,7 @@ describe("p2-drafter-core R13 atomic 端口授权与 CAS 绑定", () => {
     const authority = allowAuthority();
     await expect(
       store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-        const r = tx.atomicSubmitForReview(
+        const r = await tx.atomicSubmitForReview(
           {
             expectedContentRevision: 4,
             expectedSourceVersion: 1,
@@ -1477,7 +1477,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     const row = (await store.getWorkflow("wf-1"))!;
     const authority = allowAuthority();
     await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-      const r = tx.tryInsertActiveAttempt(
+      const r = await tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         baseAttempt({ workflowId: "wf-2", attemptId: "att-cross-wf" }),
         draftInsertBinding(row),
@@ -1497,7 +1497,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     const authority = allowAuthority();
     await expect(
       store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-        const r = tx.tryInsertActiveAttempt(
+        const r = await tx.tryInsertActiveAttempt(
           { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
           baseAttempt({ workflowId: "wf-2", attemptId: "att-leak" }),
           draftInsertBinding(row),
@@ -1524,7 +1524,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.kind).toBe("SCOPE_MISMATCH");
     await store.runInWorkflowTransaction("wf-1", { userId: "u-other", saveId: "s1" }, authority, async (tx) => {
-      const txr = tx.tryInsertActiveAttempt(
+      const txr = await tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         baseAttempt(),
         draftInsertBinding(row),
@@ -1540,7 +1540,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     const row = (await store.getWorkflow("wf-1"))!;
     const authority = allowAuthority();
     await store.runInWorkflowTransaction("wf-1", { userId: "u1", saveId: "s-other" }, authority, async (tx) => {
-      const r = tx.tryInsertActiveAttempt(
+      const r = await tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         baseAttempt(),
         draftInsertBinding(row),
@@ -1555,7 +1555,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     store.seed(baseRow());
     const row = (await store.getWorkflow("wf-1"))!;
     await store.runInWorkflowTransaction("wf-1", scope, allowAuthority(), async (tx) => {
-      const r = tx.tryInsertActiveAttempt(
+      const r = await tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         baseAttempt({ baseContentRevision: 99 }),
         draftInsertBinding(row),
@@ -1571,7 +1571,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     store.seed(baseRow());
     const row = (await store.getWorkflow("wf-1"))!;
     await store.runInWorkflowTransaction("wf-1", scope, allowAuthority(), async (tx) => {
-      const r = tx.tryInsertActiveAttempt(
+      const r = await tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         baseAttempt({ baseOrgRevision: 99 }),
         draftInsertBinding(row),
@@ -1586,7 +1586,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     store.seed(baseRow());
     const row = (await store.getWorkflow("wf-1"))!;
     await store.runInWorkflowTransaction("wf-1", scope, allowAuthority(), async (tx) => {
-      const r = tx.tryInsertActiveAttempt(
+      const r = await tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         baseAttempt({ baseSourceVersion: 99 }),
         draftInsertBinding(row),
@@ -1604,7 +1604,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     );
     const row = (await store.getWorkflow("wf-1"))!;
     await store.runInWorkflowTransaction("wf-1", scope, allowAuthority(), async (tx) => {
-      const r = tx.tryInsertActiveAttempt(
+      const r = await tx.tryInsertActiveAttempt(
         { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
         baseAttempt({ attemptId: "att-dup" }),
         draftInsertBinding(row),
@@ -1650,7 +1650,7 @@ describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
     const authority = allowAuthority();
     await expect(
       store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
-        const ins = tx.tryInsertActiveAttempt(
+        const ins = await tx.tryInsertActiveAttempt(
           { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
           baseAttempt({ attemptId: "att-tx-roll" }),
           draftInsertBinding(row),

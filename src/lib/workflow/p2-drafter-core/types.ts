@@ -266,13 +266,13 @@ export type DrafterStorePort = {
 };
 
 export type DrafterWorkflowTransaction = {
-  readWorkflow(): DrafterWorkflowSnapshot | null;
-  getActiveAttempt(): GenerationAttempt | null;
+  readWorkflow(): Promise<DrafterWorkflowSnapshot | null>;
+  getActiveAttempt(): Promise<GenerationAttempt | null>;
   tryInsertActiveAttempt(
     guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
     attempt: GenerationAttempt,
     auth: DrafterAtomicAuthorityBinding,
-  ):
+  ): Promise<
     | { ok: true; attempt: GenerationAttempt }
     | {
         ok: false;
@@ -285,18 +285,20 @@ export type DrafterWorkflowTransaction = {
           | "GENERATION_IN_PROGRESS"
           | "ATTEMPT_ID_CONFLICT"
           | "AUTHORITY_DENIED";
-      };
+      }
+  >;
   atomicHandwriteEdict(
     guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
     body: string,
     auth: DrafterAtomicAuthorityBinding,
-  ):
+  ): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot }
     | {
         ok: false;
         reason: string;
         kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "AUTHORITY_DENIED";
-      };
+      }
+  >;
   atomicReassignClearDraft(
     guard: { expectedContentRevision: number; requiredStatus: DrafterWorkflowStatus },
     next: {
@@ -305,13 +307,14 @@ export type DrafterWorkflowTransaction = {
       orgRevision: number;
     },
     auth: { operator: DrafterAtomicAuthorityBinding; newDrafter: DrafterAtomicAuthorityBinding },
-  ):
+  ): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot }
     | {
         ok: false;
         reason: string;
         kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "AUTHORITY_DENIED";
-      };
+      }
+  >;
   atomicCommitModelGeneration(
     input: {
       attemptId: string;
@@ -319,7 +322,7 @@ export type DrafterWorkflowTransaction = {
       body: string;
     },
     auth: DrafterAtomicAuthorityBinding,
-  ):
+  ): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot; attempt: GenerationAttempt }
     | {
         ok: false;
@@ -332,7 +335,8 @@ export type DrafterWorkflowTransaction = {
           | "ATTEMPT_STALE"
           | "ATTEMPT_NOT_ACTIVE"
           | "AUTHORITY_DENIED";
-      };
+      }
+  >;
   atomicSubmitForReview(
     guard: {
       expectedContentRevision: number;
@@ -340,7 +344,7 @@ export type DrafterWorkflowTransaction = {
       expectedOrgRevision: number;
     },
     auth: DrafterAtomicAuthorityBinding,
-  ):
+  ): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot }
     | {
         ok: false;
@@ -352,7 +356,8 @@ export type DrafterWorkflowTransaction = {
           | "REVISION_MISMATCH"
           | "GENERATION_IN_PROGRESS"
           | "AUTHORITY_DENIED";
-      };
+      }
+  >;
   atomicWithdraw(
     guard: {
       expectedContentRevision: number;
@@ -360,23 +365,25 @@ export type DrafterWorkflowTransaction = {
       allowedStatuses: DrafterWorkflowStatus[];
     },
     auth: DrafterAtomicAuthorityBinding,
-  ):
+  ): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot }
     | {
         ok: false;
         reason: string;
         kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "AUTHORITY_DENIED";
-      };
+      }
+  >;
   atomicApproveAwaitingSeal(
     guard: { expectedContentRevision: number },
     auth: DrafterAtomicAuthorityBinding,
-  ):
+  ): Promise<
     | { ok: true; row: DrafterWorkflowSnapshot }
     | {
         ok: false;
         reason: string;
         kind: "NOT_FOUND" | "SCOPE_MISMATCH" | "INVALID_STATE" | "REVISION_MISMATCH" | "AUTHORITY_DENIED";
-      };
+      }
+  >;
 };
 
 export type DrafterCoreErrorCode =

@@ -28,7 +28,12 @@ export {
   revalidateForAtomicWrite,
   validateAtomicPortBinding,
   validateAtomicReassignPort,
+  validateActiveAttemptPortBinding,
+  revalidateForAtomicWriteInTx,
 } from "@/lib/workflow/p2-drafter-core/authority-grant";
+export { isA2DrafterPgTestEnv } from "@/lib/workflow/p2-drafter-core/pg/env";
+export { PgDrafterAuthorityPort, revalidateGrantInTx } from "@/lib/workflow/p2-drafter-core/pg/authority-port";
+export { PgDrafterStore } from "@/lib/workflow/p2-drafter-core/pg/store";
 export {
   applyHandwrittenEdict,
   applyModelGenerationResult,

@@ -10,7 +10,9 @@
 - **R12** atomic 复检按 **requiredNode + live scope + bound** 构造 ctx；`grant.node` 须与操作一致（防 tx 口误用 draft_edict 送审）
 - **R13** 事务 atomic 端口：`validateAtomicPortBinding` / `validateAtomicReassignPort` 锁内对齐 live、CAS guard、bound、grant 与改派 **next**；禁止分片版本或错目标仍写入（非 service 独检）
 - 全部写路径经 `runInWorkflowTransaction(workflowId, scope, authority, fn)`：check（锁外）→ 事务内 atomic（grant + bound + CAS）
-- **R8** 事务异常回滚 workflow + attempt 快照（内存假件；非 PG WAL）
+- **R14** attempt 端口 + 事务全量回滚（内存 `@ d1bbf68`）
+- **R15** `PgDrafterStore` / `PgDrafterAuthorityPort` + `a2_drafter_*` 隔离 PG 夹具（见 `spec/审阅_PR87_A2_R15_PostgreSQL_2026-11-03.md`）
+- 事务口 **async**（PG 同连接 SQL；内存假件同步实现）
 - **R10** `applyModelGenerationResult` 严格使用调用方 `expectedContentRevision`
 - R5/R6 `atomicSubmitForReview` / `atomicWithdraw`；R1–R4 回归
 - 模型调用在锁外；`InMemoryDrafterStore` 进程内锁 + 快照回滚
