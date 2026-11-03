@@ -1,14 +1,18 @@
 /**
  * T07-P2 0015：正式 oral 来源根回填（`db:migrate` 之后；完整来源组 + 幂等重试）。
  *
- * 锁序（部署窗口）：advisory lock → 单事务 → 按组读全量 oral 成员 → upsert 根 → 链接/修正 revision_no。
- * 旧实例并发写：legacy 唯一索引 + 本锁；失败可重试，不覆盖已有 revision_no 冲突。
+ * 锁序（部署窗口）：advisory lock 150015 → 单事务 → 锁定待回填 oral 行 → 全组规划 → upsert 根 → 链接。
+ * 旧实例并发写：legacy 唯一索引 + advisory lock；组签名变化 fail-closed 可重试；已 protocol=2 行不降级 revision。
  */
 
 import type postgres from "postgres";
 
 import { mapRawOralWorkflowRow, type RawOralWorkflowRow } from "@/lib/workflow/p2/oral-row-map";
-import { planOralSourceRootBackfillIncremental } from "@/lib/workflow/p2/source-root-backfill";
+import {
+  groupOralWorkflowRows,
+  oralGroupMemberSignature,
+  planOralSourceRootBackfillIncremental,
+} from "@/lib/workflow/p2/source-root-backfill";
 
 const ADVISORY_KEY = 150015;
 
@@ -39,13 +43,28 @@ export async function countPendingOralBackfill(sql: postgres.Sql): Promise<numbe
 const ORAL_SELECT = `
   select id, user_id, save_id, source_mode, source_message_id, conversation_id, summon_no,
          intent_type, status, oracle_text, title, created_at, executed_version,
-         parent_workflow_id, parent_inherit_trust, source_root_id, revision_no
+         parent_workflow_id, parent_inherit_trust, source_root_id, revision_no, protocol_version
   from public.governance_workflow
   where (
     (source_mode = 'single_message' and source_message_id is not null)
     or (source_mode = 'summon' and conversation_id is not null and summon_no is not null)
   )
 `;
+
+type RawOralDbRow = RawOralWorkflowRow & {
+  source_root_id: string | null;
+  revision_no: number;
+  protocol_version: number;
+};
+
+function mapOralDbRows(raw: RawOralDbRow[]) {
+  return raw.map((r) => ({
+    ...mapRawOralWorkflowRow(r),
+    sourceRootId: r.source_root_id,
+    revisionNo: r.revision_no,
+    protocolVersion: r.protocol_version,
+  }));
+}
 
 export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<BackfillResult> {
   const pending = await countPendingOralBackfill(sql);
@@ -65,20 +84,35 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
 
   const locked = await sql<{ ok: boolean }[]>`select pg_try_advisory_lock(${ADVISORY_KEY}) as ok`;
   if (!locked[0]?.ok) {
-    return { ok: false, reason: "0015 回填已有其它连接在执行（advisory lock）" };
+    return { ok: false, reason: "0015 回填已有其它连接在执行（advisory lock 150015）" };
   }
 
   try {
     const txResult = (await sql.begin(async (tx) => {
-      const raw = await tx.unsafe(ORAL_SELECT) as unknown as (RawOralWorkflowRow & {
-        source_root_id: string | null;
-        revision_no: number;
-      })[];
-      const oralRows = raw.map((r) => ({
-        ...mapRawOralWorkflowRow(r),
-        sourceRootId: r.source_root_id,
-        revisionNo: r.revision_no,
-      }));
+      await tx.unsafe(`
+        select id from public.governance_workflow
+        where source_root_id is null
+          and (
+            (source_mode = 'single_message' and source_message_id is not null)
+            or (source_mode = 'summon' and conversation_id is not null and summon_no is not null)
+          )
+        for update
+      `);
+
+      const raw = (await tx.unsafe(ORAL_SELECT)) as unknown as RawOralDbRow[];
+      const oralRows = mapOralDbRows(raw);
+      const testDelayMs = Number(process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS ?? 0);
+      if (testDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, testDelayMs));
+      }
+      const byGroup = groupOralWorkflowRows(oralRows);
+      const groupSigBefore = new Map<string, string>();
+      for (const [gk, group] of byGroup) {
+        if (group.some((r) => r.sourceRootId == null)) {
+          groupSigBefore.set(gk, oralGroupMemberSignature(group));
+        }
+      }
+
       const plans = planOralSourceRootBackfillIncremental(oralRows);
       if (plans.length === 0) {
         return {
@@ -92,6 +126,22 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
             workflowsRevisionAdjusted: 0,
           },
         };
+      }
+
+      for (const plan of plans) {
+        for (const wf of plan.workflows) {
+          const row = raw.find((r) => r.id === wf.workflowId);
+          if (
+            row &&
+            row.source_root_id != null &&
+            row.protocol_version >= 2 &&
+            row.revision_no !== wf.revisionNo
+          ) {
+            throw new Error(
+              `已 protocol_version=${row.protocol_version} 的 workflow ${wf.workflowId} 不得被回填重编号 revision`,
+            );
+          }
+        }
       }
 
       let rootsUpserted = 0;
@@ -124,16 +174,26 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
         for (const wf of plan.workflows) {
           const linked = await tx<{ id: string }[]>`
             update public.governance_workflow
-            set source_root_id = ${rootId},
-                revision_no = ${wf.revisionNo},
-                root_workflow_id = ${wf.rootWorkflowId},
-                protocol_version = 1
+            set source_root_id = coalesce(source_root_id, ${rootId}),
+                revision_no = case
+                  when source_root_id is not null and protocol_version >= 2 then revision_no
+                  else ${wf.revisionNo}
+                end,
+                root_workflow_id = coalesce(root_workflow_id, ${wf.rootWorkflowId}),
+                protocol_version = case
+                  when source_root_id is not null then protocol_version
+                  else 1
+                end
             where id = ${wf.workflowId}
               and save_id = ${plan.saveId}
               and user_id = ${plan.userId}
               and (
                 source_root_id is null
-                or (source_root_id = ${rootId} and revision_no is distinct from ${wf.revisionNo})
+                or (
+                  source_root_id = ${rootId}
+                  and protocol_version = 1
+                  and revision_no is distinct from ${wf.revisionNo}
+                )
               )
             returning id
           `;
@@ -142,6 +202,15 @@ export async function runT07P20015OralBackfill(sql: postgres.Sql): Promise<Backf
             if (wasNew) workflowsLinked += linked.length;
             else workflowsRevisionAdjusted += linked.length;
           }
+        }
+      }
+
+      const rawAfter = (await tx.unsafe(ORAL_SELECT)) as unknown as RawOralDbRow[];
+      const byGroupAfter = groupOralWorkflowRows(mapOralDbRows(rawAfter));
+      for (const [gk, sig] of groupSigBefore) {
+        const afterGroup = byGroupAfter.get(gk);
+        if (!afterGroup || oralGroupMemberSignature(afterGroup) !== sig) {
+          throw new Error(`回填期间来源组 ${gk} 成员已变化（旧实例写入/撤回）；请重试`);
         }
       }
 

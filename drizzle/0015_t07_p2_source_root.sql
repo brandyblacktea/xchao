@@ -66,16 +66,26 @@ DECLARE cur record;
 DECLARE lat record;
 BEGIN
   IF NEW.current_workflow_id IS NOT NULL THEN
-    SELECT user_id, save_id INTO cur FROM public.governance_workflow WHERE id = NEW.current_workflow_id;
+    SELECT user_id, save_id, source_root_id INTO cur
+    FROM public.governance_workflow WHERE id = NEW.current_workflow_id;
     IF NOT FOUND OR cur.user_id IS DISTINCT FROM NEW.user_id OR cur.save_id IS DISTINCT FROM NEW.save_id THEN
       RAISE EXCEPTION 'current_workflow_id 不在来源根 user/save 范围'
         USING ERRCODE = '23503';
     END IF;
+    IF cur.source_root_id IS NOT NULL AND cur.source_root_id IS DISTINCT FROM NEW.id THEN
+      RAISE EXCEPTION 'current_workflow_id 不属于本来源根'
+        USING ERRCODE = '23503';
+    END IF;
   END IF;
   IF NEW.latest_workflow_id IS NOT NULL THEN
-    SELECT user_id, save_id INTO lat FROM public.governance_workflow WHERE id = NEW.latest_workflow_id;
+    SELECT user_id, save_id, source_root_id INTO lat
+    FROM public.governance_workflow WHERE id = NEW.latest_workflow_id;
     IF NOT FOUND OR lat.user_id IS DISTINCT FROM NEW.user_id OR lat.save_id IS DISTINCT FROM NEW.save_id THEN
       RAISE EXCEPTION 'latest_workflow_id 不在来源根 user/save 范围'
+        USING ERRCODE = '23503';
+    END IF;
+    IF lat.source_root_id IS NOT NULL AND lat.source_root_id IS DISTINCT FROM NEW.id THEN
+      RAISE EXCEPTION 'latest_workflow_id 不属于本来源根'
         USING ERRCODE = '23503';
     END IF;
   END IF;

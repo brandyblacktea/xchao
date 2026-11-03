@@ -29,6 +29,8 @@ export type OralWorkflowRow = {
   /** 已回填时来自库；规划时可选 */
   sourceRootId?: string | null;
   revisionNo?: number | null;
+  /** 已关联 P2 行须保留 protocol/revision（0015 回填不降级） */
+  protocolVersion?: number | null;
 };
 
 export type SourceIdentity = {
@@ -83,6 +85,35 @@ export type BackfillRootPlan = {
 };
 
 /** 将 oral 行按来源身份分组（含已关联与未关联）。 */
+export function oralGroupMemberSignature(group: OralWorkflowRow[]): string {
+  return [...group]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((r) => `${r.id}:${r.status}:${r.sourceRootId ?? ""}:${r.revisionNo ?? ""}:${r.protocolVersion ?? ""}`)
+    .join("|");
+}
+
+function assignGroupRevisionNumbers(
+  sorted: OralWorkflowRow[],
+): { workflowId: string; revisionNo: number; rootWorkflowId: string }[] {
+  const rootWfId = sorted[0]!.id;
+  let maxRev = 0;
+  for (const r of sorted) {
+    if (r.sourceRootId != null && r.revisionNo != null) {
+      maxRev = Math.max(maxRev, r.revisionNo);
+    }
+  }
+  const out: { workflowId: string; revisionNo: number; rootWorkflowId: string }[] = [];
+  for (const r of sorted) {
+    if (r.sourceRootId != null && r.revisionNo != null) {
+      out.push({ workflowId: r.id, revisionNo: r.revisionNo, rootWorkflowId: rootWfId });
+    } else {
+      maxRev += 1;
+      out.push({ workflowId: r.id, revisionNo: maxRev, rootWorkflowId: rootWfId });
+    }
+  }
+  return out;
+}
+
 export function groupOralWorkflowRows(rows: OralWorkflowRow[]): Map<string, OralWorkflowRow[]> {
   const byGroup = new Map<string, OralWorkflowRow[]>();
   for (const row of rows) {
@@ -108,8 +139,8 @@ export function planOralSourceRootBackfill(rows: OralWorkflowRow[]): BackfillRoo
     const legacyRows = sorted.map(toLegacyRow);
     const state = deriveLegacyRootState(legacyRows);
     const current = deriveLegacyCurrentWorkflowId(legacyRows);
-    const rootWfId = sorted[0]!.id;
     const latestWfId = sorted[sorted.length - 1]!.id;
+    const workflows = assignGroupRevisionNumbers(sorted);
     plans.push({
       groupKey: gk,
       userId: first.userId,
@@ -125,12 +156,8 @@ export function planOralSourceRootBackfill(rows: OralWorkflowRow[]): BackfillRoo
       state,
       currentWorkflowId: current,
       latestWorkflowId: latestWfId,
-      revisionCount: sorted.length,
-      workflows: sorted.map((r, i) => ({
-        workflowId: r.id,
-        revisionNo: i + 1,
-        rootWorkflowId: rootWfId,
-      })),
+      revisionCount: Math.max(sorted.length, ...workflows.map((w) => w.revisionNo)),
+      workflows,
     });
   }
   return plans;

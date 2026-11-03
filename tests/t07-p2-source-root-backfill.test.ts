@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  oralGroupMemberSignature,
   oralSourceIdentity,
   planOralSourceRootBackfill,
   planOralSourceRootBackfillIncremental,
@@ -75,6 +76,29 @@ describe("t07-p2 source-root backfill plan", () => {
     ]);
     expect(plans).toHaveLength(1);
     expect(plans[0]!.workflows.some((w) => w.workflowId === "b")).toBe(true);
+  });
+
+  it("已关联 revision=7 protocol=2 增量规划保留序号", () => {
+    const plans = planOralSourceRootBackfillIncremental([
+      row({
+        id: "p2",
+        status: "approved",
+        sourceRootId: "root-1",
+        revisionNo: 7,
+        protocolVersion: 2,
+        createdAt: new Date(1),
+      }),
+      row({ id: "w2", status: "draft", createdAt: new Date(2) }),
+    ]);
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.workflows.find((w) => w.workflowId === "p2")!.revisionNo).toBe(7);
+    expect(plans[0]!.workflows.find((w) => w.workflowId === "w2")!.revisionNo).toBe(8);
+  });
+
+  it("oralGroupMemberSignature 检测组成员变化", () => {
+    const g1 = [row({ id: "a", status: "draft" })];
+    const g2 = [row({ id: "a", status: "withdrawn" })];
+    expect(oralGroupMemberSignature(g1)).not.toBe(oralGroupMemberSignature(g2));
   });
 
   it("oralSourceIdentity 召见键", () => {

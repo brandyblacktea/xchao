@@ -275,12 +275,105 @@ async function main(): Promise<void> {
     check("approved 行回填", (await runT07P20015OralBackfill(sql)).ok === true);
 
     await sql`
+      update public.governance_workflow
+      set protocol_version = 2, revision_no = 7
+      where id = 'f5000000-0000-4000-8000-000000000001'
+    `;
+    check("protocol=2 幂等重跑 skipped", (await runT07P20015OralBackfill(sql)).ok === true);
+    const p2Row = (await sql`
+      select revision_no, protocol_version from public.governance_workflow
+      where id = 'f5000000-0000-4000-8000-000000000001'
+    `) as unknown as { revision_no: number; protocol_version: number }[];
+    check(
+      "已关联 approved 保持 revision=7 protocol=2",
+      p2Row[0]!.revision_no === 7 && p2Row[0]!.protocol_version === 2,
+      JSON.stringify(p2Row[0]),
+    );
+
+    const rootA = (await sql`
+      select id, current_workflow_id from public.workflow_source_root where save_id = ${SAVE} limit 1
+    `) as unknown as { id: string; current_workflow_id: string }[];
+    const MSG_B = "d5000000-0000-4000-8000-000000000010";
+    await sql`insert into public.message
+              (id, conversation_id, user_id, save_id, role, body, seq, summon_no, round_no, idempotency_key, status)
+              values (${MSG_B}, ${CONV}, ${USER}, ${SAVE}, 'player', '旨B', 10, 1, 10, 'k10', 'done')`;
+    const WF_B = "f5000000-0000-4000-8000-000000000020";
+    await sql`
       insert into public.governance_workflow
         (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
-         source_message_id, source_mode)
-      values ('f5000000-0000-4000-8000-000000000002', ${SAVE}, ${USER}, 'chat', 'oral_edict', 'dup', '旨', '{}'::jsonb, 'draft', 1,
-              ${MSG}, 'single_message')
+         source_message_id, source_mode, created_at)
+      values (${WF_B}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'B', '旨', '{}'::jsonb, 'draft', 1,
+              ${MSG_B}, 'single_message', '2026-02-02T00:00:00Z'::timestamptz)
     `;
+    let crossRoot = "";
+    try {
+      await sql`
+        insert into public.workflow_source_root
+          (user_id, save_id, source_kind, source_key, source_fingerprint, source_snapshot, state,
+           current_workflow_id, latest_workflow_id, revision_count)
+        values (${USER}, ${SAVE}, 'single_message', ${`single:${MSG_B}`}, 'fpb', '{}'::jsonb, 'open',
+                ${rootA[0]!.current_workflow_id}, ${WF_B}, 1)
+      `;
+    } catch (e) {
+      crossRoot = String((e as { code?: unknown }).code ?? "");
+    }
+    check("R6：异根 current 指向它根 workflow 23503", crossRoot === "23503", crossRoot);
+
+    await reset(sql);
+    await migrate(db, { migrationsFolder: fullDrizzleDir });
+    await seedBase(sql);
+    const WF_RACE = "e5000000-0000-4000-8000-000000000050";
+    await sql`
+      insert into public.governance_workflow
+        (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+         source_message_id, source_mode, created_at)
+      values (${WF_RACE}, ${SAVE}, ${USER}, 'chat', 'oral_edict', 'race', '旨', '{}'::jsonb, 'draft', 1,
+              ${MSG}, 'single_message', '2026-03-01T00:00:00Z'::timestamptz)
+    `;
+    const sqlRace = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+    process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS = "250";
+    const racePromise = runT07P20015OralBackfill(sqlRace);
+    await new Promise((r) => setTimeout(r, 40));
+    await sql`update public.governance_workflow set status = 'withdrawn' where id = ${WF_RACE}`;
+    const raceResult = await racePromise;
+    delete process.env.T07_P2_0015_BACKFILL_TEST_DELAY_MS;
+    await sqlRace.end({ timeout: 1 });
+    check(
+      "并发：回填期间撤回 fail-closed 可重试",
+      raceResult.ok === false && /成员已变化|重试|未关联/.test(raceResult.reason ?? ""),
+      JSON.stringify(raceResult),
+    );
+    const raceRetry = await runT07P20015OralBackfill(sql);
+    check("并发：重试回填成功", raceRetry.ok === true, JSON.stringify(raceRetry));
+
+    await reset(sql);
+    partial = buildPartialDir(14);
+    await migrate(db, { migrationsFolder: partial });
+    await seedBase(sql);
+    await sql`
+      insert into public.governance_workflow
+        (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+         source_message_id, source_mode, executed_version)
+      values ('f5000000-0000-4000-8000-000000000001', ${SAVE}, ${USER}, 'chat', 'oral_edict', 'approved', '旨', '{}'::jsonb, 'approved', 1,
+              ${MSG}, 'single_message', 7)
+    `;
+    await migrate(db, { migrationsFolder: fullDrizzleDir });
+    check("0014→0015 增量", (await countMigrations(sql)) === 16);
+    check("approved 行回填", (await runT07P20015OralBackfill(sql)).ok === true);
+
+    let dupDraftCode = "";
+    try {
+      await sql`
+        insert into public.governance_workflow
+          (id, save_id, user_id, source_type, intent_type, title, oracle_text, action_payload, status, revision,
+           source_message_id, source_mode)
+        values ('f5000000-0000-4000-8000-000000000002', ${SAVE}, ${USER}, 'chat', 'oral_edict', 'dup', '旨', '{}'::jsonb, 'draft', 1,
+                ${MSG}, 'single_message')
+      `;
+    } catch (e) {
+      dupDraftCode = String((e as { code?: unknown }).code ?? "");
+    }
+    check("R4：重复草稿 legacy 23505", dupDraftCode === "23505", dupDraftCode);
     let downOk = true;
     try {
       await sql.unsafe(downSql);
