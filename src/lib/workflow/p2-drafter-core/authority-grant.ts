@@ -10,6 +10,8 @@ import type {
   DrafterAtomicAuthorityBinding,
   DrafterOperationBound,
   DrafterWorkflowSnapshot,
+  DrafterWorkflowStatus,
+  GenerationAttempt,
   ScopeKey,
 } from "@/lib/workflow/p2-drafter-core/types";
 
@@ -121,6 +123,67 @@ export function validateAtomicPortBinding(
     return denyAtomic("grant 任职与锁内 workflow 不一致", "AUTHORITY_DENIED");
   }
   return { ok: true };
+}
+
+export type ActiveAttemptPortGuard = {
+  expectedContentRevision: number;
+  requiredStatus: DrafterWorkflowStatus;
+};
+
+/**
+ * R14：事务内 tryInsertActiveAttempt — 从锁内 workflow 派生并校验 attempt 归属与 base 版本。
+ * 禁止 attempt.workflowId 与事务端口不一致；越界 fail-closed 零写。
+ */
+export function validateActiveAttemptPortBinding(
+  live: DrafterWorkflowSnapshot,
+  scope: ScopeKey,
+  guard: ActiveAttemptPortGuard,
+  attempt: GenerationAttempt,
+  binding: DrafterAtomicAuthorityBinding,
+): { ok: true; attempt: GenerationAttempt } | AtomicPortReject {
+  if (live.userId !== scope.userId || live.saveId !== scope.saveId) {
+    return denyAtomic("跨用户或跨存档", "AUTHORITY_DENIED");
+  }
+  if (attempt.workflowId !== live.workflowId) {
+    return denyAtomic("attempt workflow 与锁内事务端口不一致", "AUTHORITY_DENIED");
+  }
+  if (attempt.status !== "active") {
+    return denyAtomic("attempt 须为 active", "AUTHORITY_DENIED");
+  }
+  if (live.status !== guard.requiredStatus) {
+    return denyAtomic("workflow 状态与 guard 不一致", "AUTHORITY_DENIED");
+  }
+  const prep = validateAtomicPortBinding(live, scope, binding, {
+    expectedContentRevision: guard.expectedContentRevision,
+    expectedOrgRevision: binding.bound.orgRevision,
+  });
+  if (!prep.ok) return prep;
+  const { bound } = binding;
+  if (attempt.baseContentRevision !== guard.expectedContentRevision) {
+    return denyAtomic("attempt baseContentRevision 与 CAS 不一致", "AUTHORITY_DENIED");
+  }
+  if (attempt.baseContentRevision !== live.contentRevision) {
+    return denyAtomic("attempt baseContentRevision 与锁内 workflow 不一致", "REVISION_MISMATCH");
+  }
+  if (attempt.baseOrgRevision !== live.orgRevision || attempt.baseOrgRevision !== bound.orgRevision) {
+    return denyAtomic("attempt baseOrgRevision 与锁内/快照不一致", "REVISION_MISMATCH");
+  }
+  if (attempt.baseSourceVersion !== live.sourceVersion) {
+    return denyAtomic("attempt baseSourceVersion 与锁内 workflow 不一致", "REVISION_MISMATCH");
+  }
+  if (bound.sourceVersion != null && attempt.baseSourceVersion !== bound.sourceVersion) {
+    return denyAtomic("attempt baseSourceVersion 与操作快照不一致", "AUTHORITY_DENIED");
+  }
+  return {
+    ok: true,
+    attempt: {
+      ...attempt,
+      workflowId: live.workflowId,
+      baseContentRevision: live.contentRevision,
+      baseOrgRevision: live.orgRevision,
+      baseSourceVersion: live.sourceVersion,
+    },
+  };
 }
 
 export function validateAtomicReassignPort(

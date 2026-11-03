@@ -14,6 +14,7 @@ import type {
 } from "@/lib/workflow/p2-drafter-core/types";
 import {
   revalidateForAtomicWrite,
+  validateActiveAttemptPortBinding,
   validateAtomicPortBinding,
   validateAtomicReassignPort,
 } from "@/lib/workflow/p2-drafter-core/authority-grant";
@@ -357,28 +358,27 @@ export class InMemoryDrafterStore implements DrafterStorePort {
     return { ok: true, row: { ...next } };
   }
 
-  private captureWorkflowSnapshot(workflowId: string): {
+  /** R14：事务回滚须恢复全局 attempts，不能只恢复当前 workflowId（跨端口写入泄漏）。 */
+  private captureTransactionSnapshot(workflowId: string): {
     workflow: DrafterWorkflowSnapshot | null;
-    attempts: Map<string, GenerationAttempt>;
+    allAttempts: Map<string, GenerationAttempt>;
   } {
     const wf = this.workflows.get(workflowId);
-    const attempts = new Map<string, GenerationAttempt>();
+    const allAttempts = new Map<string, GenerationAttempt>();
     for (const [id, a] of this.attempts) {
-      if (a.workflowId === workflowId) attempts.set(id, { ...a });
+      allAttempts.set(id, { ...a });
     }
-    return { workflow: wf ? { ...wf } : null, attempts };
+    return { workflow: wf ? { ...wf } : null, allAttempts };
   }
 
-  private restoreWorkflowSnapshot(
+  private restoreTransactionSnapshot(
     workflowId: string,
-    snap: { workflow: DrafterWorkflowSnapshot | null; attempts: Map<string, GenerationAttempt> },
+    snap: { workflow: DrafterWorkflowSnapshot | null; allAttempts: Map<string, GenerationAttempt> },
   ): void {
     if (snap.workflow) this.workflows.set(workflowId, { ...snap.workflow });
     else this.workflows.delete(workflowId);
-    for (const [id, a] of this.attempts) {
-      if (a.workflowId === workflowId) this.attempts.delete(id);
-    }
-    for (const [id, a] of snap.attempts) {
+    this.attempts.clear();
+    for (const [id, a] of snap.allAttempts) {
       this.attempts.set(id, { ...a });
     }
   }
@@ -425,7 +425,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
     fn: (tx: DrafterWorkflowTransaction) => Promise<T>,
   ): Promise<T> {
     return this.withLock(async () => {
-      const snapshot = this.captureWorkflowSnapshot(workflowId);
+      const snapshot = this.captureTransactionSnapshot(workflowId);
       const store = this;
       try {
         const tx: DrafterWorkflowTransaction = {
@@ -440,14 +440,11 @@ export class InMemoryDrafterStore implements DrafterStorePort {
           tryInsertActiveAttempt(guard, attempt, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
             if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
-            const prep = validateAtomicPortBinding(loaded.row, scope, auth, {
-              expectedContentRevision: guard.expectedContentRevision,
-              expectedOrgRevision: auth.bound.orgRevision,
-            });
-            if (!prep.ok) return prep;
+            const attemptPrep = validateActiveAttemptPortBinding(loaded.row, scope, guard, attempt, auth);
+            if (!attemptPrep.ok) return attemptPrep;
             const rev = revalidateForAtomicWrite(authority, auth, scope, loaded.row, "draft_edict");
             if (!rev.ok) return rev;
-            return store.tryInsertActiveAttemptUnlocked(workflowId, scope, guard, attempt);
+            return store.tryInsertActiveAttemptUnlocked(workflowId, scope, guard, attemptPrep.attempt);
           },
           atomicHandwriteEdict(guard, body, auth) {
             const loaded = store.loadWorkflow(workflowId, scope);
@@ -517,7 +514,7 @@ export class InMemoryDrafterStore implements DrafterStorePort {
         };
         return await fn(tx);
       } catch (e) {
-        this.restoreWorkflowSnapshot(workflowId, snapshot);
+        this.restoreTransactionSnapshot(workflowId, snapshot);
         throw e;
       }
     });
@@ -538,6 +535,9 @@ export class InMemoryDrafterStore implements DrafterStorePort {
     const loaded = this.loadWorkflow(workflowId, scope);
     if (!loaded.ok) return { ok: false, reason: loaded.reason, kind: loaded.kind };
     const row = loaded.row;
+    if (attempt.workflowId !== workflowId) {
+      return { ok: false, reason: "attempt workflow 与端口不一致", kind: "SCOPE_MISMATCH" };
+    }
     if (row.status !== guard.requiredStatus) {
       return { ok: false, reason: "INVALID_STATE", kind: "INVALID_STATE" };
     }

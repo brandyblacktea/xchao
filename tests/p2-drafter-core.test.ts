@@ -16,6 +16,7 @@ import {
   operationBoundFromRow,
   type DrafterAuthorityPort,
   type DrafterWorkflowSnapshot,
+  type GenerationAttempt,
 } from "@/lib/workflow/p2-drafter-core";
 
 function baseRow(over: Partial<DrafterWorkflowSnapshot> = {}): DrafterWorkflowSnapshot {
@@ -1430,5 +1431,245 @@ describe("p2-drafter-core R13 atomic 端口授权与 CAS 绑定", () => {
         )
       ).ok,
     ).toBe(true);
+  });
+});
+
+describe("p2-drafter-core R14 attempt 端口绑定与事务回滚", () => {
+  const scope = { userId: "u1", saveId: "s1" };
+
+  function draftInsertBinding(row: DrafterWorkflowSnapshot, issuanceId = 1) {
+    const bound = operationBoundFromRow(row);
+    const grant = grantFromContext(
+      {
+        userId: row.userId,
+        saveId: row.saveId,
+        workflowId: row.workflowId,
+        drafterCharacterId: row.drafterCharacterId,
+        drafterAppointmentId: row.drafterAppointmentId,
+        orgRevision: row.orgRevision,
+        node: "draft_edict",
+        contentRevision: row.contentRevision,
+        sourceVersion: row.sourceVersion,
+      },
+      issuanceId,
+    );
+    return bindAtomicAuthority(grant, bound);
+  }
+
+  function baseAttempt(over: Partial<GenerationAttempt> = {}): GenerationAttempt {
+    return {
+      attemptId: "att-r14",
+      workflowId: "wf-1",
+      baseContentRevision: 3,
+      baseOrgRevision: 10,
+      baseSourceVersion: 1,
+      inputFingerprint: "fp",
+      status: "active",
+      createdAtMs: 1,
+      ...over,
+    };
+  }
+
+  it("R14：事务 wf-1 却 attempt.workflowId=wf-2 拒绝且 wf-2 零写", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ workflowId: "wf-1" }));
+    store.seed(baseRow({ workflowId: "wf-2" }));
+    const row = (await store.getWorkflow("wf-1"))!;
+    const authority = allowAuthority();
+    await store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
+      const r = tx.tryInsertActiveAttempt(
+        { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+        baseAttempt({ workflowId: "wf-2", attemptId: "att-cross-wf" }),
+        draftInsertBinding(row),
+      );
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.kind).toBe("AUTHORITY_DENIED");
+    });
+    expect(await store.getActiveAttempt("wf-2")).toBeNull();
+    expect(await store.getAttempt("att-cross-wf")).toBeNull();
+  });
+
+  it("R14 Sol 观察：错 workflow 插入后抛错时 other 不得残留 active", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ workflowId: "wf-1" }));
+    store.seed(baseRow({ workflowId: "wf-2" }));
+    const row = (await store.getWorkflow("wf-1"))!;
+    const authority = allowAuthority();
+    await expect(
+      store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
+        const r = tx.tryInsertActiveAttempt(
+          { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+          baseAttempt({ workflowId: "wf-2", attemptId: "att-leak" }),
+          draftInsertBinding(row),
+        );
+        expect(r.ok).toBe(false);
+        throw new Error("abort-after-r14-cross-wf");
+      }),
+    ).rejects.toThrow("abort-after-r14-cross-wf");
+    expect(await store.getActiveAttempt("wf-2")).toBeNull();
+    expect(await store.getActiveAttempt("wf-1")).toBeNull();
+  });
+
+  it("R14：跨用户 scope 拒绝零写", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const row = (await store.getWorkflow("wf-1"))!;
+    const authority = allowAuthority();
+    const r = await store.tryInsertActiveAttempt(
+      "wf-1",
+      { userId: "u-other", saveId: "s1" },
+      { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+      baseAttempt(),
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.kind).toBe("SCOPE_MISMATCH");
+    await store.runInWorkflowTransaction("wf-1", { userId: "u-other", saveId: "s1" }, authority, async (tx) => {
+      const txr = tx.tryInsertActiveAttempt(
+        { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+        baseAttempt(),
+        draftInsertBinding(row),
+      );
+      expect(txr.ok).toBe(false);
+    });
+    expect(await store.getActiveAttempt("wf-1")).toBeNull();
+  });
+
+  it("R14：跨存档 scope 拒绝零写", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const row = (await store.getWorkflow("wf-1"))!;
+    const authority = allowAuthority();
+    await store.runInWorkflowTransaction("wf-1", { userId: "u1", saveId: "s-other" }, authority, async (tx) => {
+      const r = tx.tryInsertActiveAttempt(
+        { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+        baseAttempt(),
+        draftInsertBinding(row),
+      );
+      expect(r.ok).toBe(false);
+    });
+    expect(await store.getActiveAttempt("wf-1")).toBeNull();
+  });
+
+  it("R14：伪造 baseContentRevision 拒绝", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const row = (await store.getWorkflow("wf-1"))!;
+    await store.runInWorkflowTransaction("wf-1", scope, allowAuthority(), async (tx) => {
+      const r = tx.tryInsertActiveAttempt(
+        { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+        baseAttempt({ baseContentRevision: 99 }),
+        draftInsertBinding(row),
+      );
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(["AUTHORITY_DENIED", "REVISION_MISMATCH"]).toContain(r.kind);
+    });
+    expect(await store.getActiveAttempt("wf-1")).toBeNull();
+  });
+
+  it("R14：伪造 baseOrgRevision 拒绝", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const row = (await store.getWorkflow("wf-1"))!;
+    await store.runInWorkflowTransaction("wf-1", scope, allowAuthority(), async (tx) => {
+      const r = tx.tryInsertActiveAttempt(
+        { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+        baseAttempt({ baseOrgRevision: 99 }),
+        draftInsertBinding(row),
+      );
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.kind).toBe("REVISION_MISMATCH");
+    });
+  });
+
+  it("R14：伪造 baseSourceVersion 拒绝", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const row = (await store.getWorkflow("wf-1"))!;
+    await store.runInWorkflowTransaction("wf-1", scope, allowAuthority(), async (tx) => {
+      const r = tx.tryInsertActiveAttempt(
+        { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+        baseAttempt({ baseSourceVersion: 99 }),
+        draftInsertBinding(row),
+      );
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.kind).toBe("REVISION_MISMATCH");
+    });
+  });
+
+  it("R14：attempt ID 冲突零写", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    await store.insertAttempt(
+      baseAttempt({ attemptId: "att-dup", status: "superseded", workflowId: "wf-1" }),
+    );
+    const row = (await store.getWorkflow("wf-1"))!;
+    await store.runInWorkflowTransaction("wf-1", scope, allowAuthority(), async (tx) => {
+      const r = tx.tryInsertActiveAttempt(
+        { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+        baseAttempt({ attemptId: "att-dup" }),
+        draftInsertBinding(row),
+      );
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.kind).toBe("ATTEMPT_ID_CONFLICT");
+    });
+    expect((await store.getAttempt("att-dup"))?.status).toBe("superseded");
+  });
+
+  it("R14：正常 startModelGeneration 仍成功", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow());
+    const deps = { store, authority: allowAuthority(), newAttemptId: () => "att-r14-ok" };
+    const r = await startModelGeneration(deps, scope, "wf-1", "fp");
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.attemptId).toBe("att-r14-ok");
+      const att = await store.getActiveAttempt("wf-1");
+      expect(att?.workflowId).toBe("wf-1");
+      expect(att?.baseContentRevision).toBe(3);
+    }
+  });
+
+  it("R14：合法插入后抛错回滚且锁释放后可重试", async () => {
+    const store = new InMemoryDrafterStore();
+    store.seed(baseRow({ workflowId: "wf-1" }));
+    store.seed(
+      baseRow({
+        workflowId: "wf-2",
+        drafterCharacterId: "c9",
+        drafterAppointmentId: "ap9",
+      }),
+    );
+    await store.insertAttempt(
+      baseAttempt({
+        attemptId: "att-wf2-prior",
+        workflowId: "wf-2",
+        status: "completed",
+      }),
+    );
+    const row = (await store.getWorkflow("wf-1"))!;
+    const authority = allowAuthority();
+    await expect(
+      store.runInWorkflowTransaction("wf-1", scope, authority, async (tx) => {
+        const ins = tx.tryInsertActiveAttempt(
+          { expectedContentRevision: 3, requiredStatus: "awaiting_drafter" },
+          baseAttempt({ attemptId: "att-tx-roll" }),
+          draftInsertBinding(row),
+        );
+        expect(ins.ok).toBe(true);
+        throw new Error("abort-after-r14-insert");
+      }),
+    ).rejects.toThrow("abort-after-r14-insert");
+    expect(await store.getActiveAttempt("wf-1")).toBeNull();
+    expect(await store.getAttempt("att-tx-roll")).toBeNull();
+    expect((await store.getAttempt("att-wf2-prior"))?.status).toBe("completed");
+
+    const retry = await startModelGeneration(
+      { store, authority, newAttemptId: () => "att-r14-retry" },
+      scope,
+      "wf-1",
+      "fp2",
+    );
+    expect(retry.ok).toBe(true);
+    expect(await store.getActiveAttempt("wf-1")).toMatchObject({ attemptId: "att-r14-retry" });
   });
 });
