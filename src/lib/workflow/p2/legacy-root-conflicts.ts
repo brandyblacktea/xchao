@@ -1,5 +1,5 @@
 /**
- * T07-P2 legacy 同源组冲突（R18–R33）。
+ * T07-P2 legacy 同源组冲突（R18–R34）。
  */
 
 export type LegacyWorkflowRow = {
@@ -187,6 +187,48 @@ function nonTerminalHasValidTerminalChain(rows: LegacyWorkflowRow[], draft: Lega
   return cur.status === "rejected" || cur.status === "withdrawn";
 }
 
+/** 自 unexecuted approved 沿可信 parent Walk 至根，收集链上全部 id（含自身）。 */
+function trustedAncestorIdsFromApproved(
+  rows: LegacyWorkflowRow[],
+  approved: LegacyWorkflowRow,
+): Set<string> | null {
+  if (!isApprovedNotExecuted(approved)) return null;
+  const ids = new Set<string>();
+  let cur: LegacyWorkflowRow = approved;
+  const visited = new Set<string>();
+  while (true) {
+    if (visited.has(cur.id)) return null;
+    visited.add(cur.id);
+    ids.add(cur.id);
+    if (!cur.parentWorkflowId) break;
+    if (!isValidRevisionParent(rows, cur, cur.parentWorkflowId)) return null;
+    const next = rowById(rows, cur.parentWorkflowId);
+    if (!next) return null;
+    cur = next;
+  }
+  if (cur.status !== "rejected" && cur.status !== "withdrawn") return null;
+  return ids;
+}
+
+/**
+ * F2/R34：未执行 approved 与组内 rejected/withdrawn 并存时，
+ * 须整条唯一可信链上经多级终态抵达 approved（非要求 direct parent 同时命中两种终态）。
+ */
+function unexecutedApprovedCoversAllTerminalsOnChain(
+  rows: LegacyWorkflowRow[],
+  approvedNE: LegacyWorkflowRow[],
+  rejected: LegacyWorkflowRow[],
+  withdrawn: LegacyWorkflowRow[],
+): boolean {
+  return approvedNE.some((a) => {
+    const onChain = trustedAncestorIdsFromApproved(rows, a);
+    if (!onChain) return false;
+    return (
+      rejected.every((r) => onChain.has(r.id)) && withdrawn.every((w) => onChain.has(w.id))
+    );
+  });
+}
+
 export function detectLegacyGroupConflict(rows: LegacyWorkflowRow[]): boolean {
   if (!validateParentLinks(rows)) return true;
   if (hasRevisionFork(rows)) return true;
@@ -212,19 +254,10 @@ export function detectLegacyGroupConflict(rows: LegacyWorkflowRow[]): boolean {
 
   if (executed.length > 0 && nonTerminal.length >= 1) return true;
 
-  if (approvedNE.length > 0 && rejected.length > 0) {
-    /** F2：须存在可信 rejected→…→approved 方向（approved 为 rejected/withdrawn 的后继，非反向） */
-    const linked = approvedNE.some((a) =>
-      rejected.some((r) => isValidRevisionParent(rows, a, r.id)),
-    );
-    if (!linked) return true;
-  }
-
-  if (approvedNE.length > 0 && withdrawn.length > 0) {
-    const linked = approvedNE.some((a) =>
-      withdrawn.some((w) => isValidRevisionParent(rows, a, w.id)),
-    );
-    if (!linked) return true;
+  if (approvedNE.length > 0 && (rejected.length > 0 || withdrawn.length > 0)) {
+    if (!unexecutedApprovedCoversAllTerminalsOnChain(rows, approvedNE, rejected, withdrawn)) {
+      return true;
+    }
   }
 
   if (rejected.filter((r) => !r.parentWorkflowId).length >= 2) return true;
