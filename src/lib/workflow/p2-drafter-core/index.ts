@@ -44,3 +44,12 @@ export {
   withdrawDrafterWorkflow,
   type DrafterCoreDeps,
 } from "@/lib/workflow/p2-drafter-core/service";
+export {
+  DIAGNOSTIC_DISCLAIMER,
+  diagnoseDrafterAuthorityReadonly,
+  listPowerSourceDiagnostics,
+  type DrafterAuthorityReadonlyDiagnosticInput,
+  type DrafterAuthorityReadonlyDiagnosticResult,
+  type FlowNodeReadonlyDiagnostic,
+  type MatterContextDiagnostic,
+} from "@/lib/workflow/p2-drafter-core/authority-readonly-diagnostic";
