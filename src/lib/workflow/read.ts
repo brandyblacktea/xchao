@@ -16,6 +16,7 @@ import { getDb } from "@/db";
 import { conversation, governanceWorkflow, message } from "@/db/schema";
 
 import { isUuid } from "./draft";
+import { routeClassificationDto } from "./route-protocol";
 
 export interface WorkflowDraftView {
   id: string;
@@ -29,6 +30,10 @@ export interface WorkflowDraftView {
   /** 召见段；单条成谕为 null */
   summonNo: number | null;
   updatedAt: string;
+  /** 与服务端 legacy/P2 门禁一致的只读分类 */
+  protocolVersion: number;
+  routeMode: string | null;
+  routeClass: string;
 }
 
 export class WorkflowReadError extends Error {
@@ -85,6 +90,8 @@ export async function listWorkflowDrafts(
       sourceMode: governanceWorkflow.sourceMode,
       summonNo: governanceWorkflow.summonNo,
       updatedAt: governanceWorkflow.updatedAt,
+      protocolVersion: governanceWorkflow.protocolVersion,
+      routeMode: governanceWorkflow.routeMode,
     })
     .from(governanceWorkflow)
     .leftJoin(message, eq(message.id, governanceWorkflow.sourceMessageId))
@@ -116,5 +123,9 @@ export async function listWorkflowDrafts(
     sourceMode: row.sourceMode,
     summonNo: row.summonNo,
     updatedAt: row.updatedAt.toISOString(),
+    ...routeClassificationDto({
+      protocolVersion: row.protocolVersion,
+      routeMode: row.routeMode,
+    }),
   }));
 }

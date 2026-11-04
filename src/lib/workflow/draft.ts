@@ -22,7 +22,11 @@ import {
   verifyPayloadConfirmation,
 } from "@/lib/workflow/confirmation";
 import { buildExecutablePayload } from "@/lib/workflow/payload";
+import { assertLegacyWorkflowRoute } from "@/lib/workflow/legacy-route-guard";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
+
+export { WorkflowError } from "@/lib/workflow/errors";
+import { WorkflowError } from "@/lib/workflow/errors";
 
 export const WORKFLOW_LIMITS = {
   TITLE_MAX: 80,
@@ -90,18 +94,6 @@ export function validateActionPayload(payload: unknown): Record<string, unknown>
     throw new WorkflowValidationError(`actionPayload 序列化后不能超过 ${WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES} 字节`);
   }
   return payload;
-}
-
-export class WorkflowError extends Error {
-  constructor(
-    message: string,
-    public code: number,
-    public status: number,
-    public details?: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = "WorkflowError";
-  }
 }
 
 export class WorkflowNotFoundError extends WorkflowError {
@@ -487,6 +479,7 @@ export async function updateWorkflowDraft(
   if (!row) {
     throw new WorkflowNotFoundError();
   }
+  assertLegacyWorkflowRoute(row);
   if (row.status !== "draft" && row.status !== "awaiting_review") {
     throw new InvalidStateError(`当前工作流状态（${row.status}）不允许修改草稿`);
   }
@@ -634,6 +627,7 @@ export async function reviewWorkflowDraft(
   if (!row) {
     throw new WorkflowNotFoundError();
   }
+  assertLegacyWorkflowRoute(row);
   if (row.status !== "awaiting_review") {
     throw new InvalidStateError(`当前工作流状态（${row.status}）不允许御览或驳回`);
   }
@@ -783,6 +777,7 @@ export async function withdrawWorkflowDraft(
   if (!row) {
     throw new WorkflowNotFoundError();
   }
+  assertLegacyWorkflowRoute(row);
   if (row.status !== "draft" && row.status !== "awaiting_review") {
     throw new InvalidStateError(`当前工作流状态（${row.status}）不允许撤回`);
   }
