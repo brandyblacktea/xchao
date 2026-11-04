@@ -1213,3 +1213,511 @@ describe("useMeetingWorkflow · R3 幂等与 stale 成功", () => {
     expect(result.current.pendingWrite).toBeNull();
   });
 });
+
+const unknownResult = (label: string): MeetingWorkflowWriteResult => ({
+  ok: false,
+  status: 503,
+  error: label,
+  network: true,
+});
+const successResult = (): MeetingWorkflowWriteResult => ({
+  ok: true,
+  link: mapMeetingWorkflowLinkToUi(linkDto),
+});
+const definitiveResult = (label: string): MeetingWorkflowWriteResult => ({
+  ok: false,
+  status: 400,
+  error: label,
+});
+
+const resubmitBase = {
+  resolutionId: "res-1",
+  predecessorWorkflowId: "wf-1",
+  expectedRevision: 1,
+  sourceResolutionVersion: 2,
+};
+
+describe("useMeetingWorkflow · 异步回包统一所有权（同会议 / 切换会议）", () => {
+  it("同会议首次未知 → 同键重试在途 → abandon → 旧 503 迟到：pending 不复活、键不复活", async () => {
+    const first = deferred<MeetingWorkflowWriteResult>();
+    const retry = deferred<MeetingWorkflowWriteResult>();
+    const calls: { note: string; key: string }[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input: { note?: string }, key: string): Promise<MeetingWorkflowWriteResult> => {
+        calls.push({ note: input.note ?? "", key });
+        return calls.length === 1 ? first.promise : retry.promise;
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "meeting-A", userId: "user-1", transport }),
+    );
+
+    await act(async () => {
+      const p = result.current.resubmit({ ...resubmitBase, note: "A1" });
+      first.resolve(unknownResult("A1 未知"));
+      await p;
+    });
+    expect(result.current.pendingWrite?.identity).toContain("A1");
+    const originalKey = calls[0]!.key;
+
+    let retryPromise!: Promise<unknown>;
+    act(() => {
+      retryPromise = result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    expect(calls.length).toBe(2);
+    expect(calls[1]!.key).toBe(originalKey);
+    expect(result.current.busy).toBe(true);
+
+    act(() => {
+      result.current.abandonPendingWrite();
+    });
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.busy).toBe(false);
+
+    await act(async () => {
+      retry.resolve(unknownResult("A1 迟到未知"));
+      await retryPromise;
+    });
+
+    // 关键回归：迟到的同 generation 未知回包不得把 pending 又写回来
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+    expect(result.current.busy).toBe(false);
+    expect(result.current.staleSuccess).toBe(false);
+
+    // abandon 已轮换幂等键：同正文重试不得复用旧键
+    await act(async () => {
+      retry.resolve(successResult());
+    });
+    await act(async () => {
+      await result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    expect(calls.length).toBe(3);
+    expect(calls[2]!.key).not.toBe(originalKey);
+  });
+
+  it("同会议首次未知 → 同键重试在途 → 成功 reconcile → 旧 503 迟到：pending 不复活，原键仍保留", async () => {
+    const first = deferred<MeetingWorkflowWriteResult>();
+    const retry = deferred<MeetingWorkflowWriteResult>();
+    const calls: { note: string; key: string }[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input: { note?: string }, key: string): Promise<MeetingWorkflowWriteResult> => {
+        calls.push({ note: input.note ?? "", key });
+        return calls.length === 1 ? first.promise : retry.promise;
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "meeting-A", userId: "user-1", transport }),
+    );
+
+    await act(async () => {
+      const p = result.current.resubmit({ ...resubmitBase, note: "A1" });
+      first.resolve(unknownResult("A1 未知"));
+      await p;
+    });
+    const originalKey = calls[0]!.key;
+
+    let retryPromise!: Promise<unknown>;
+    act(() => {
+      retryPromise = result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    expect(result.current.busy).toBe(true);
+
+    act(() => {
+      result.current.reconcilePendingWrite();
+    });
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+
+    const late = await act(async () => {
+      retry.resolve(unknownResult("A1 迟到未知"));
+      return retryPromise;
+    });
+    expect((late as { stale?: boolean }).stale).toBe(true);
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+    expect(result.current.busy).toBe(false);
+
+    // 对账保留原幂等键：同 identity 重试复用（不换键冒充新操作）
+    await act(async () => {
+      await result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    expect(calls.length).toBe(3);
+    expect(calls[2]!.key).toBe(originalKey);
+  });
+
+  it("新操作在途时旧回包到达：不提前释放 busy，也不清新操作状态", async () => {
+    const first = deferred<MeetingWorkflowWriteResult>();
+    const oldRetry = deferred<MeetingWorkflowWriteResult>();
+    const fresh = deferred<MeetingWorkflowWriteResult>();
+    const calls: { note: string; key: string }[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input: { note?: string }, key: string): Promise<MeetingWorkflowWriteResult> => {
+        calls.push({ note: input.note ?? "", key });
+        if (calls.length === 1) return first.promise;
+        if (calls.length === 2) return oldRetry.promise;
+        return fresh.promise;
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "meeting-A", userId: "user-1", transport }),
+    );
+
+    await act(async () => {
+      const p = result.current.resubmit({ ...resubmitBase, note: "A1" });
+      first.resolve(unknownResult("A1 未知"));
+      await p;
+    });
+
+    let oldPromise!: Promise<unknown>;
+    act(() => {
+      oldPromise = result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    act(() => {
+      result.current.abandonPendingWrite();
+    });
+    expect(result.current.busy).toBe(false);
+
+    let freshPromise!: Promise<unknown>;
+    act(() => {
+      freshPromise = result.current.resubmit({ ...resubmitBase, note: "A3" });
+    });
+    expect(result.current.busy).toBe(true);
+    const freshKey = calls[2]!.key;
+
+    // 旧回包在 A3 在途时到达：不得解锁 A3 的 busy，也不得写入 pending/failure
+    await act(async () => {
+      oldRetry.resolve(unknownResult("A1 迟到未知"));
+      await oldPromise;
+    });
+    expect(result.current.busy).toBe(true);
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+
+    await act(async () => {
+      fresh.resolve(unknownResult("A3 未知"));
+      await freshPromise;
+    });
+    expect(result.current.busy).toBe(false);
+    expect(result.current.pendingWrite?.identity).toContain("A3");
+    expect(result.current.failure?.message).toContain("A3 未知");
+
+    await act(async () => {
+      await result.current.resubmit({ ...resubmitBase, note: "A3" });
+    });
+    expect(calls[3]!.key).toBe(freshKey);
+  });
+
+  it("仍有所有权的回包跨会议切回后仍写回原 scope（不因换 generation 失效）", async () => {
+    const retry = deferred<MeetingWorkflowWriteResult>();
+    const calls: { note: string; key: string }[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input: { note?: string }, key: string): Promise<MeetingWorkflowWriteResult> => {
+        calls.push({ note: input.note ?? "", key });
+        if (calls.length === 1) return Promise.resolve(unknownResult("A1 首次未知"));
+        return retry.promise;
+      }),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    await act(async () => {
+      await result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    const originalKey = calls[0]!.key;
+
+    let retryPromise!: Promise<unknown>;
+    act(() => {
+      retryPromise = result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    expect(calls[1]!.key).toBe(originalKey);
+
+    rerender({ meetingId: "meeting-B" });
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.busy).toBe(false);
+    rerender({ meetingId: "meeting-A" });
+    expect(result.current.busy).toBe(true);
+
+    const outcome = await act(async () => {
+      retry.resolve(unknownResult("A1 重试未知"));
+      return retryPromise;
+    });
+    // 所有权未失效：回包仍写回自己的 scope 存储（stale 仅表示回包跨代次，不表示丢弃）
+    expect((outcome as { outcomeUnknown?: boolean }).outcomeUnknown).toBe(true);
+    expect(result.current.pendingWrite?.identity).toContain("A1");
+    expect(result.current.failure?.message).toContain("A1 重试未知");
+    expect(result.current.busy).toBe(false);
+
+    await act(async () => {
+      await result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    expect(calls[2]!.key).toBe(originalKey);
+  });
+
+  it("在 B 放弃只作废 B 的操作，A 仍有效的在途所有权不受影响", async () => {
+    const a1 = deferred<MeetingWorkflowWriteResult>();
+    const b1 = deferred<MeetingWorkflowWriteResult>();
+    const calls: { note: string; key: string }[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input: { note?: string }, key: string): Promise<MeetingWorkflowWriteResult> => {
+        calls.push({ note: input.note ?? "", key });
+        return input.note === "B1" ? b1.promise : a1.promise;
+      }),
+    };
+
+    const { result, rerender } = renderHook(
+      (props: { meetingId: string }) =>
+        useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+      { initialProps: { meetingId: "meeting-A" } },
+    );
+
+    let a1Promise!: Promise<unknown>;
+    act(() => {
+      a1Promise = result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    const a1Key = calls[0]!.key;
+
+    rerender({ meetingId: "meeting-B" });
+    let b1Promise!: Promise<unknown>;
+    act(() => {
+      b1Promise = result.current.resubmit({ ...resubmitBase, note: "B1" });
+    });
+    expect(result.current.busy).toBe(true);
+    act(() => {
+      result.current.abandonPendingWrite();
+    });
+    expect(result.current.busy).toBe(false);
+
+    await act(async () => {
+      b1.resolve(unknownResult("B1 迟到未知"));
+      await b1Promise;
+    });
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+
+    rerender({ meetingId: "meeting-A" });
+    expect(result.current.busy).toBe(true);
+    await act(async () => {
+      a1.resolve(unknownResult("A1 未知"));
+      await a1Promise;
+    });
+    expect(result.current.pendingWrite?.identity).toContain("A1");
+    expect(result.current.failure?.message).toContain("A1 未知");
+    expect(result.current.busy).toBe(false);
+
+    await act(async () => {
+      await result.current.resubmit({ ...resubmitBase, note: "A1" });
+    });
+    expect(calls.at(-1)!.key).toBe(a1Key);
+  });
+
+  it("仍有所有权时同键重试：未知→未知保留原键，成功→清除并轮换", async () => {
+    const results = [
+      deferred<MeetingWorkflowWriteResult>(),
+      deferred<MeetingWorkflowWriteResult>(),
+      deferred<MeetingWorkflowWriteResult>(),
+      deferred<MeetingWorkflowWriteResult>(),
+    ];
+    const calls: { note: string; key: string }[] = [];
+    const transport = {
+      submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+      resubmit: vi.fn((input: { note?: string }, key: string): Promise<MeetingWorkflowWriteResult> => {
+        calls.push({ note: input.note ?? "", key });
+        return results[calls.length - 1]!.promise;
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useMeetingWorkflow({ saveId: "save-1", meetingId: "meeting-A", userId: "user-1", transport }),
+    );
+
+    await act(async () => {
+      const p = result.current.resubmit({ ...resubmitBase, note: "A1" });
+      results[0]!.resolve(unknownResult("第一次未知"));
+      await p;
+    });
+    const key1 = calls[0]!.key;
+    expect(result.current.pendingWrite?.identity).toContain("A1");
+
+    const second = await act(async () => {
+      const p = result.current.resubmit({ ...resubmitBase, note: "A1" });
+      results[1]!.resolve(unknownResult("第二次仍未知"));
+      return p;
+    });
+    expect(calls[1]!.key).toBe(key1);
+    expect((second as { outcomeUnknown?: boolean }).outcomeUnknown).toBe(true);
+    expect((second as { stale?: boolean }).stale).toBeUndefined();
+    expect(result.current.pendingWrite?.identity).toContain("A1");
+    expect(result.current.failure?.message).toContain("第二次仍未知");
+
+    const third = await act(async () => {
+      const p = result.current.resubmit({ ...resubmitBase, note: "A1" });
+      results[2]!.resolve(successResult());
+      return p;
+    });
+    expect(calls[2]!.key).toBe(key1);
+    expect((third as { ok: boolean }).ok).toBe(true);
+    expect(result.current.pendingWrite).toBeNull();
+    expect(result.current.failure).toBeNull();
+    expect(result.current.staleSuccess).toBe(false);
+    expect(result.current.busy).toBe(false);
+
+    await act(async () => {
+      const p = result.current.resubmit({ ...resubmitBase, note: "A1" });
+      results[3]!.resolve(successResult());
+      await p;
+    });
+    expect(calls[3]!.key).not.toBe(key1);
+  });
+
+  type Invalidation = "abandon" | "reconcile";
+  type NewOp = "none" | "success" | "unknown";
+  type NewIdentity = "same" | "different";
+  type LateResult = "success" | "unknown" | "definitive_failure";
+
+  const ownershipRows = (["abandon", "reconcile"] as const).flatMap((invalidation) =>
+    (["none", "success", "unknown"] as const).flatMap((newOp) =>
+      (newOp === "none" ? (["same"] as const) : (["same", "different"] as const)).flatMap((newIdentity) =>
+        (["success", "unknown", "definitive_failure"] as const).flatMap((lateResult) =>
+          ([false, true] as const).map((resolveInB) => ({ invalidation, newOp, newIdentity, lateResult, resolveInB })),
+        ),
+      ),
+    ),
+  );
+
+  it.each(ownershipRows)(
+    "$invalidation 后旧回包（$lateResult）不复活/不清除：newOp=$newOp identity=$newIdentity inB=$resolveInB",
+    async (row) => {
+      const first = deferred<MeetingWorkflowWriteResult>();
+      const oldInFlight = deferred<MeetingWorkflowWriteResult>();
+      const newInFlight = deferred<MeetingWorkflowWriteResult>();
+      const calls: { note: string; key: string }[] = [];
+      const transport = {
+        submit: vi.fn(async () => ({ ok: false as const, status: 500, error: "n/a" })),
+        resubmit: vi.fn((input: { note?: string }, key: string): Promise<MeetingWorkflowWriteResult> => {
+          calls.push({ note: input.note ?? "", key });
+          if (calls.length === 1) return first.promise;
+          if (calls.length === 2) return oldInFlight.promise;
+          if (calls.length === 3 && row.newOp !== "none") return newInFlight.promise;
+          return Promise.resolve(successResult());
+        }),
+      };
+
+      const { result, rerender } = renderHook(
+        (props: { meetingId: string }) =>
+          useMeetingWorkflow({ saveId: "save-1", meetingId: props.meetingId, userId: "user-1", transport }),
+        { initialProps: { meetingId: "meeting-A" } },
+      );
+
+      // 同会议：首次 503 建立 pending
+      await act(async () => {
+        const p = result.current.resubmit({ ...resubmitBase, note: "A1" });
+        first.resolve(unknownResult("A1 未知"));
+        await p;
+      });
+      expect(result.current.pendingWrite?.identity).toContain("A1");
+      const originalKey = calls[0]!.key;
+
+      // 同 identity 重试在途
+      let oldPromise!: Promise<unknown>;
+      act(() => {
+        oldPromise = result.current.resubmit({ ...resubmitBase, note: "A1" });
+      });
+      expect(calls[1]!.key).toBe(originalKey);
+
+      // 在途期间 abandon / 成功 reconcile
+      act(() => {
+        if (row.invalidation === "abandon") result.current.abandonPendingWrite();
+        else result.current.reconcilePendingWrite();
+      });
+      expect(result.current.pendingWrite).toBeNull();
+      expect(result.current.failure).toBeNull();
+
+      const newNote = row.newIdentity === "same" ? "A1" : "A2";
+      let newKey = "";
+      if (row.newOp !== "none") {
+        let newPromise!: Promise<unknown>;
+        act(() => {
+          newPromise = result.current.resubmit({ ...resubmitBase, note: newNote });
+        });
+        expect(calls.length).toBe(3);
+        newKey = calls[2]!.key;
+        if (row.newOp === "success") {
+          await act(async () => {
+            newInFlight.resolve(successResult());
+            await newPromise;
+          });
+          expect(result.current.pendingWrite).toBeNull();
+        } else {
+          await act(async () => {
+            newInFlight.resolve(unknownResult(`${newNote} 未知`));
+            await newPromise;
+          });
+          expect(result.current.pendingWrite?.identity).toContain(newNote);
+          expect(result.current.failure?.message).toContain(`${newNote} 未知`);
+        }
+      }
+
+      // 旧回包迟到：可在 A 视图或已切到 B 视图时到达
+      if (row.resolveInB) rerender({ meetingId: "meeting-B" });
+      await act(async () => {
+        oldInFlight.resolve(
+          row.lateResult === "success"
+            ? successResult()
+            : row.lateResult === "unknown"
+              ? unknownResult("A1 迟到未知")
+              : definitiveResult("A1 明确失败"),
+        );
+        await oldPromise;
+      });
+      if (row.resolveInB) {
+        expect(result.current.pendingWrite).toBeNull();
+        expect(result.current.failure).toBeNull();
+        expect(result.current.busy).toBe(false);
+        rerender({ meetingId: "meeting-A" });
+      }
+
+      // 旧回包只属于已失效的操作：不复活、不清除、不覆盖后续状态
+      if (row.newOp === "unknown") {
+        expect(result.current.pendingWrite?.identity).toContain(newNote);
+        expect(result.current.failure?.message).toContain(`${newNote} 未知`);
+        expect(result.current.failure?.message).not.toContain("A1 迟到未知");
+      } else {
+        expect(result.current.pendingWrite).toBeNull();
+        expect(result.current.failure).toBeNull();
+      }
+      expect(result.current.staleSuccess).toBe(false);
+      expect(result.current.busy).toBe(false);
+
+      // 幂等键语义：新未决仍复用其键；成功后轮换；abandon 后换新键、reconcile 后保留原键
+      const beforeRetry = calls.length;
+      const retryNote = row.newOp === "unknown" ? newNote : "A1";
+      await act(async () => {
+        await result.current.resubmit({ ...resubmitBase, note: retryNote });
+      });
+      expect(calls.length).toBe(beforeRetry + 1);
+      const retryKey = calls[beforeRetry]!.key;
+      if (row.newOp === "unknown") {
+        expect(retryKey).toBe(newKey);
+      } else if (row.newOp === "success") {
+        expect(retryKey).not.toBe(newKey);
+      } else if (row.invalidation === "abandon") {
+        expect(retryKey).not.toBe(originalKey);
+      } else {
+        expect(retryKey).toBe(originalKey);
+      }
+    },
+  );
+});

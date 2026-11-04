@@ -90,6 +90,12 @@ interface Scope {
  *
  * R3 + 幂等边界：identity 绑定完整 payload/来源版本；结果未知时 pendingWrite，
  * 禁止不同正文复用原键；迟到成功返回 `{ stale: true }`。
+ *
+ * 操作所有权（R5）：每个 scope 同一时刻只有一个操作有权写回状态，序号由新操作、
+ * `abandonPendingWrite`、`reconcilePendingWrite` 三者之一作废。**所有**异步结果路径
+ * （同/跨 generation、成功/未知/明确失败、finally）都先过这层校验，所有权失效即丢弃：
+ * 旧回包不得复活或清除 pending/failure、不得覆盖后续操作状态、不得提前释放新操作 busy。
+ * 所有权只在 scope 内失效，切走再切回不失效，因此仍有效的在途写与同 identity 重试照常。
  */
 export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeetingWorkflow {
   const transport = createMeetingWorkflowTransport(options.transport);
@@ -106,14 +112,16 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     generation: 0,
   });
   const actionSeq = useRef(0);
-  /** 每个 scope 当前仍有权写回的操作序号；新操作/放弃/对账会失效旧序号。 */
+  /**
+   * 每个 scope 当前唯一仍有权写回的操作序号；新操作/放弃/对账会作废旧序号。
+   * 与 scope 代次无关：切走再切回不失效，只有同 scope 的 abandon/reconcile/新操作才失效。
+   */
   const ownedOperationSeq = useRef<Map<string, number>>(new Map());
   const ownershipToken = useRef(0);
-  const keys = useRef<Map<string, string>>(new Map());
+  /** 幂等键按 scope + 原请求身份存放，切会议/切代次都不重建，保证同 identity 重试复用。 */
+  const keysByRequest = useRef<Map<string, string>>(new Map());
   const pendingWriteRef = useRef<MeetingWorkflowPendingWrite | null>(null);
   const pendingByScope = useRef<Map<string, MeetingWorkflowPendingWrite | null>>(new Map());
-  const pendingSeqByScope = useRef<Map<string, number | null>>(new Map());
-  const keysByScope = useRef<Map<string, Map<string, string>>>(new Map());
   const unknownFailureByScope = useRef<Map<string, WorkflowFailureInfo>>(new Map());
   interface InFlightWrite {
     scopeKey: string;
@@ -127,7 +135,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
   /** R4：在途写按 scope 归属，避免一个 scope 的请求覆盖另一个 scope 的在途记录。 */
   const inFlightByScope = useRef<Map<string, InFlightWrite>>(new Map());
 
-  const viewScope = `${options.userId ?? ""}\u0000${options.saveId}\u0000${options.meetingId}`;
+  const viewScope = scopeKeyOf(options);
   const prevScopeKey = useRef(viewScope);
   if (prevScopeKey.current !== viewScope) {
     const leavingScope = prevScopeKey.current;
@@ -137,14 +145,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       (leavingInflight?.scopeKey === leavingScope
         ? { identity: leavingInflight.identity, kind: leavingInflight.kind }
         : null);
-    const leavingPendingSeq = pendingWriteRef.current
-      ? pendingSeqByScope.current.get(leavingScope) ?? null
-      : leavingInflight?.scopeKey === leavingScope
-        ? leavingInflight.seq
-        : null;
     pendingByScope.current.set(leavingScope, leavingPending);
-    pendingSeqByScope.current.set(leavingScope, leavingPendingSeq);
-    keysByScope.current.set(leavingScope, new Map(keys.current));
 
     prevScopeKey.current = viewScope;
     scopeGen.current += 1;
@@ -154,19 +155,9 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       meetingId: options.meetingId,
       generation: scopeGen.current,
     };
-    actionSeq.current += 1;
 
+    // 离开 scope 只换视图：该 scope 仍有效的操作所有权与幂等键都留在原 scope 存储里。
     const restoredPending = pendingByScope.current.get(viewScope) ?? null;
-    const restoredKeysRaw = keysByScope.current.get(viewScope);
-    const migratedKeys = new Map<string, string>();
-    if (restoredKeysRaw) {
-      for (const [scoped, key] of restoredKeysRaw) {
-        const sep = scoped.indexOf(":");
-        const keyId = sep >= 0 ? scoped.slice(sep + 1) : scoped;
-        migratedKeys.set(`${scopeGen.current}:${keyId}`, key);
-      }
-    }
-    keys.current = migratedKeys;
     pendingWriteRef.current = restoredPending;
     const resumedInflight = inFlightByScope.current.has(viewScope);
     setBusy(resumedInflight);
@@ -177,43 +168,29 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     );
   }
 
-  const guard = useCallback((captured: { generation: number; seq: number }): boolean => {
-    return scopeRef.current.generation === captured.generation && actionSeq.current === captured.seq;
-  }, []);
-
-  const keyFor = useCallback((scope: Scope, keyId: string): string => {
-    const scoped = `${scope.generation}:${keyId}`;
-    const existing = keys.current.get(scoped);
+  const keyFor = useCallback((scopeKey: string, keyId: string): string => {
+    const requestKey = requestKeyOf(scopeKey, keyId);
+    const existing = keysByRequest.current.get(requestKey);
     if (existing) return existing;
     const key = newMeetingWorkflowIdempotencyKey();
-    keys.current.set(scoped, key);
+    keysByRequest.current.set(requestKey, key);
     return key;
   }, []);
 
-  const rotateKeyForIdentity = useCallback((scope: Scope, identity: string): void => {
-    keys.current.delete(`${scope.generation}:${meetingWorkflowWriteKeyId(identity)}`);
-  }, []);
-
-  const pendingScopeKey = useCallback((scope: Scope): string => {
-    return `${scope.userId}\u0000${scope.saveId}\u0000${scope.meetingId}`;
+  const rotateKeyForIdentity = useCallback((scopeKey: string, identity: string): void => {
+    keysByRequest.current.delete(requestKeyOf(scopeKey, meetingWorkflowWriteKeyId(identity)));
   }, []);
 
   const setPendingForScope = useCallback((
     scope: Scope,
     pending: MeetingWorkflowPendingWrite | null,
-    seq: number | null = null,
   ): void => {
-    const scopeKey = pendingScopeKey(scope);
+    const scopeKey = scopeKeyOf(scope);
     pendingWriteRef.current = pending;
     pendingByScope.current.set(scopeKey, pending);
-    if (pending === null) {
-      unknownFailureByScope.current.delete(scopeKey);
-      pendingSeqByScope.current.delete(scopeKey);
-    } else {
-      pendingSeqByScope.current.set(scopeKey, seq);
-    }
+    if (pending === null) unknownFailureByScope.current.delete(scopeKey);
     setPendingWrite(pending);
-  }, [pendingScopeKey]);
+  }, []);
 
   const unknownFailureInfo = useCallback((result: Extract<MeetingWorkflowWriteResult, { ok: false }>): WorkflowFailureInfo => {
     const info = meetingWorkflowFailureInfo(result);
@@ -231,6 +208,13 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     ownedOperationSeq.current.set(scopeKey, -ownershipToken.current);
   }, []);
 
+  /**
+   * 异步结果的**唯一**状态写回入口（同/跨 generation、成功/未知/明确失败都走这里）。
+   *
+   * 只有仍持有该 scope 操作所有权（序号未被 abandon / reconcile / 新操作作废）的回包
+   * 才允许改 pending / failure / 幂等键；否则返回 `{ applied: false }`，调用方只丢弃，
+   * 不得复活、清除或覆盖后续操作的状态。
+   */
   const applyWriteResultToScopeStorage = useCallback((
     scope: Scope,
     identity: string,
@@ -239,86 +223,80 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     key: string,
     result: MeetingWorkflowWriteResult,
     seq: number,
-  ): boolean => {
-    const scopeKey = pendingScopeKey(scope);
-    // 每个 scope 只有当前操作所有权；abandon/new/reconcile 后旧序号永久失效。
-    if (ownedOperationSeq.current.get(scopeKey) !== seq) return false;
-    const active = inFlightByScope.current.get(scopeKey);
-    if (active && active.seq !== seq) return false;
+  ): { applied: boolean; unknownInfo?: WorkflowFailureInfo } => {
+    const scopeKey = scopeKeyOf(scope);
+    if (ownedOperationSeq.current.get(scopeKey) !== seq) return { applied: false };
     const currentPending = pendingByScope.current.get(scopeKey) ?? null;
-    if (currentPending && (
-      currentPending.identity !== identity
-      || currentPending.kind !== kind
-      || pendingSeqByScope.current.get(scopeKey) !== seq
-    )) return false;
-    const storeKeys = () => {
-      let scopedKeys = keysByScope.current.get(scopeKey);
-      if (!scopedKeys) {
-        scopedKeys = new Map<string, string>();
-        keysByScope.current.set(scopeKey, scopedKeys);
-      }
-      return scopedKeys;
+    if (
+      currentPending !== null
+      && (currentPending.identity !== identity || currentPending.kind !== kind)
+    ) {
+      return { applied: false };
+    }
+    const requestKey = requestKeyOf(scopeKey, keyId);
+
+    const clearPending = () => {
+      pendingByScope.current.set(scopeKey, null);
+      unknownFailureByScope.current.delete(scopeKey);
     };
 
     if (!result.ok) {
-      if (meetingWorkflowWriteRotatesIdempotencyKey(result)) {
-        storeKeys().delete(`${scope.generation}:${keyId}`);
-        pendingByScope.current.set(scopeKey, null);
-        pendingSeqByScope.current.delete(scopeKey);
-        unknownFailureByScope.current.delete(scopeKey);
-        return true;
-      }
       if (meetingWorkflowWriteOutcomeUnknown(result)) {
-        storeKeys().set(`${scope.generation}:${keyId}`, key);
+        const unknownInfo = unknownFailureInfo(result);
+        keysByRequest.current.set(requestKey, key);
         pendingByScope.current.set(scopeKey, { identity, kind });
-        pendingSeqByScope.current.set(scopeKey, seq);
-        unknownFailureByScope.current.set(scopeKey, unknownFailureInfo(result));
+        unknownFailureByScope.current.set(scopeKey, unknownInfo);
+        return { applied: true, unknownInfo };
       }
-      return true;
+      // 明确失败（4xx，含 409/幂等冲突）：结果已定，必须释放 pending。
+      if (meetingWorkflowWriteRotatesIdempotencyKey(result)) {
+        keysByRequest.current.delete(requestKey);
+      }
+      clearPending();
+      return { applied: true };
     }
 
-    storeKeys().delete(`${scope.generation}:${keyId}`);
-    pendingByScope.current.set(scopeKey, null);
-    pendingSeqByScope.current.delete(scopeKey);
-    unknownFailureByScope.current.delete(scopeKey);
-    return true;
-  }, [pendingScopeKey, unknownFailureInfo]);
+    keysByRequest.current.delete(requestKey);
+    clearPending();
+    return { applied: true };
+  }, [unknownFailureInfo]);
 
-  const syncViewStateFromScopeStorage = useCallback((): void => {
-    const scopeKey = pendingScopeKey(scopeRef.current);
+  const syncViewStateFromScopeStorage = useCallback((scopeKey: string): void => {
     const stored = pendingByScope.current.get(scopeKey) ?? null;
     pendingWriteRef.current = stored;
     setPendingWrite(stored);
-    if (stored !== null) {
-      const storedFailure = unknownFailureByScope.current.get(scopeKey) ?? null;
-      if (storedFailure) {
-        setFailure(storedFailure);
-      }
-    }
-  }, [pendingScopeKey]);
+    setFailure(stored !== null ? unknownFailureByScope.current.get(scopeKey) ?? null : null);
+  }, []);
+
+  /**
+   * 显式结束本 scope 的当前操作：作废其所有权并移出在途表。
+   * 之后该操作的任何迟到回包一律丢弃（不得复活/清除/覆盖后续状态、不得抢先解除新操作 busy）。
+   */
+  const releaseScopeOperation = useCallback((scopeKey: string): void => {
+    invalidateScopeOperation(scopeKey);
+    inFlightByScope.current.delete(scopeKey);
+  }, [invalidateScopeOperation]);
 
   const reconcilePendingWrite = useCallback((): void => {
     const scope = scopeRef.current;
-    invalidateScopeOperation(pendingScopeKey(scope));
+    const scopeKey = scopeKeyOf(scope);
+    // 对账成功只解除「待对账」，同 identity 重试仍复用原键；旧回包所有权一并作废。
+    releaseScopeOperation(scopeKey);
     setPendingForScope(scope, null);
-  }, [invalidateScopeOperation, pendingScopeKey, setPendingForScope]);
+    setFailure(null);
+    setBusy(inFlightByScope.current.has(scopeKey));
+  }, [releaseScopeOperation, setPendingForScope]);
 
   const abandonPendingWrite = useCallback((): void => {
     const pending = pendingWriteRef.current;
     const scope = scopeRef.current;
-    const scopeKey = pendingScopeKey(scope);
-    if (pending) {
-      rotateKeyForIdentity(scope, pending.identity);
-      const active = inFlightByScope.current.get(scopeKey);
-      if (active && active.identity === pending.identity) {
-        inFlightByScope.current.delete(scopeKey);
-      }
-    }
-    invalidateScopeOperation(scopeKey);
+    const scopeKey = scopeKeyOf(scope);
+    if (pending) rotateKeyForIdentity(scopeKey, pending.identity);
+    releaseScopeOperation(scopeKey);
     setPendingForScope(scope, null);
     setFailure(null);
     setBusy(inFlightByScope.current.has(scopeKey));
-  }, [invalidateScopeOperation, pendingScopeKey, rotateKeyForIdentity, setPendingForScope]);
+  }, [releaseScopeOperation, rotateKeyForIdentity, setPendingForScope]);
 
   const runWrite = useCallback(async (
     identity: string,
@@ -339,7 +317,7 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       return { ok: false, needsReconciliation: true, info };
     }
 
-    const currentScopeKey = pendingScopeKey(scopeRef.current);
+    const currentScopeKey = scopeKeyOf(scopeRef.current);
     if (inFlightByScope.current.has(currentScopeKey)) {
       return { ok: false };
     }
@@ -348,14 +326,14 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     const seq = ++actionSeq.current;
     const captured = { generation: scope.generation, seq };
     const capturedScope = { ...scope };
-    const capturedScopeKey = pendingScopeKey(capturedScope);
+    const capturedScopeKey = scopeKeyOf(capturedScope);
     ownedOperationSeq.current.set(capturedScopeKey, seq);
     setBusy(true);
     setFailure(null);
     setStaleSuccess(false);
 
     try {
-      const key = keyFor(scope, keyId);
+      const key = keyFor(capturedScopeKey, keyId);
       inFlightByScope.current.set(capturedScopeKey, {
         scopeKey: capturedScopeKey,
         scope: capturedScope,
@@ -367,84 +345,61 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
       });
       const result = await operation(scope, key);
 
-      const generationStale = scopeRef.current.generation !== captured.generation;
-      const seqStale = !guard(captured);
+      const viewingCapturedScope = scopeKeyOf(scopeRef.current) === capturedScopeKey;
+      const generationChanged = scopeRef.current.generation !== captured.generation;
+      // 所有结果路径（同/跨 generation、成功/未知/明确失败）统一过所有权校验。
+      const { applied, unknownInfo } = applyWriteResultToScopeStorage(
+        capturedScope,
+        identity,
+        kind,
+        keyId,
+        key,
+        result,
+        captured.seq,
+      );
 
-      if (generationStale) {
-        const applied = applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result, captured.seq);
-        const sameViewScope = pendingScopeKey(scopeRef.current) === capturedScopeKey;
-        if (sameViewScope) {
-          syncViewStateFromScopeStorage();
-          if (applied && !result.ok && meetingWorkflowWriteOutcomeUnknown(result)) {
-            const unknownInfo = unknownFailureInfo(result);
-            setFailure(unknownInfo);
-            return { ok: false, stale: true, info: unknownInfo, outcomeUnknown: true };
-          }
-        }
-        return { ok: false, stale: true };
-      }
+      // 所有权已失效（abandon / reconcile / 新操作）：只丢弃，不碰任何 pending/failure/key/busy。
+      if (!applied) return { ok: false, stale: true };
+
+      // 只刷新自己 scope 的视图；其它会议视图的 pending/failure 不受影响。
+      if (viewingCapturedScope) syncViewStateFromScopeStorage(capturedScopeKey);
 
       if (!result.ok) {
-        const info = meetingWorkflowFailureInfo(result);
-        if (meetingWorkflowWriteRotatesIdempotencyKey(result)) {
-          if (seqStale) {
-            applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result, captured.seq);
-            syncViewStateFromScopeStorage();
-            return { ok: false, stale: true, info };
-          }
-          rotateKeyForIdentity(scope, identity);
-          setPendingForScope(scope, null);
-        } else if (meetingWorkflowWriteOutcomeUnknown(result)) {
-          const unknownInfo = unknownFailureInfo(result);
-          if (seqStale) {
-            const applied = applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result, captured.seq);
-            syncViewStateFromScopeStorage();
-            return { ok: false, stale: true, outcomeUnknown: applied };
-          }
-          setPendingForScope(scope, { identity, kind }, captured.seq);
-          unknownFailureByScope.current.set(pendingScopeKey(scope), unknownInfo);
-          setFailure(unknownInfo);
-          return { ok: false, info: unknownInfo, outcomeUnknown: true };
-        }
-        if (seqStale) {
-          return { ok: false, stale: true, info };
-        }
-        setFailure(info);
-        return { ok: false, info };
+        const info = unknownInfo
+          ? viewingCapturedScope
+            ? unknownFailureByScope.current.get(capturedScopeKey) ?? unknownInfo
+            : unknownInfo
+          : meetingWorkflowFailureInfo(result);
+        if (!unknownInfo && !generationChanged && viewingCapturedScope) setFailure(info);
+        return {
+          ok: false,
+          ...(generationChanged ? { stale: true as const } : {}),
+          ...(unknownInfo ? { outcomeUnknown: true } : {}),
+          info,
+        };
       }
 
-      if (seqStale) {
-        const applied = applyWriteResultToScopeStorage(capturedScope, identity, kind, keyId, key, result, captured.seq);
-        syncViewStateFromScopeStorage();
-        if (applied) setStaleSuccess(true);
+      if (generationChanged) {
+        if (viewingCapturedScope) setStaleSuccess(true);
         return { ok: false, stale: true, link: result.link };
       }
-
-      rotateKeyForIdentity(scope, identity);
-      setPendingForScope(scope, null);
       return { ok: true, link: result.link };
     } finally {
       const inflight = inFlightByScope.current.get(capturedScopeKey);
       const completingOperation =
         inflight !== undefined
         && inflight.seq === captured.seq
-        && inflight.scope.generation === captured.generation
         && inflight.identity === identity;
       if (completingOperation) {
         inFlightByScope.current.delete(capturedScopeKey);
       }
-      // 只刷新当前视图 busy；旧 scope 的 finally 不解锁其他 scope 或新操作。
-      setBusy(inFlightByScope.current.has(pendingScopeKey(scopeRef.current)));
+      // busy 只反映当前视图 scope 是否仍有在途写；旧 scope 的 finally 不解锁新操作。
+      setBusy(inFlightByScope.current.has(scopeKeyOf(scopeRef.current)));
     }
   }, [
     applyWriteResultToScopeStorage,
-    guard,
     keyFor,
-    pendingScopeKey,
-    rotateKeyForIdentity,
-    setPendingForScope,
     syncViewStateFromScopeStorage,
-    unknownFailureInfo,
   ]);
 
   const submit = useCallback(async (input: {
@@ -535,6 +490,15 @@ export function useMeetingWorkflow(options: UseMeetingWorkflowOptions): UseMeeti
     submit,
     resubmit,
   };
+}
+
+/** scope 键与 hook 的视图键一致：user/save/meeting 三元组，与 generation 无关。 */
+function scopeKeyOf(scope: { userId?: string | undefined; saveId: string; meetingId: string }): string {
+  return `${scope.userId ?? ""}\u0000${scope.saveId}\u0000${scope.meetingId}`;
+}
+
+function requestKeyOf(scopeKey: string, keyId: string): string {
+  return `${scopeKey}\u0000${keyId}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
