@@ -4,6 +4,7 @@ import { IdempotencyConflict, IdempotencyPending, scopedIdempotencyKey, withIdem
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
 import { isUuid, withdrawWorkflowDraft, WorkflowError } from "@/lib/workflow/draft";
+import { assertLegacyWorkflowRouteOnIdempotencyReplay } from "@/lib/workflow/legacy-route-guard";
 
 /**
  * POST /api/saves/:id/workflow/:workflowId/withdraw
@@ -48,8 +49,8 @@ export async function POST(
   });
 
   try {
-    const { replayed, value } = await getDb().transaction(async (tx) =>
-      withIdempotencyTx(
+    const { replayed, value } = await getDb().transaction(async (tx) => {
+      const outcome = await withIdempotencyTx(
         tx,
         scopedKey,
         auth.user.id,
@@ -62,8 +63,16 @@ export async function POST(
           }),
         fp,
         key,
-      ),
-    );
+      );
+      if (outcome.replayed) {
+        await assertLegacyWorkflowRouteOnIdempotencyReplay(tx, {
+          saveId: id,
+          userId: auth.user.id,
+          workflowId,
+        });
+      }
+      return outcome;
+    });
 
     return ok({ ...value, replayed });
   } catch (err) {

@@ -5,6 +5,7 @@ import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api
 import { failFromError } from "@/lib/api-error";
 import { PAYLOAD_CONFIRMATION_TOKEN_MAX_LENGTH } from "@/lib/workflow/confirmation";
 import { isUuid, reviewWorkflowDraft, WorkflowError } from "@/lib/workflow/draft";
+import { assertLegacyWorkflowRouteOnIdempotencyReplay } from "@/lib/workflow/legacy-route-guard";
 
 /**
  * POST /api/saves/:id/workflow/:workflowId/review
@@ -79,8 +80,8 @@ export async function POST(
   });
 
   try {
-    const { replayed, value } = await getDb().transaction(async (tx) =>
-      withIdempotencyTx(
+    const { replayed, value } = await getDb().transaction(async (tx) => {
+      const outcome = await withIdempotencyTx(
         tx,
         scopedKey,
         auth.user.id,
@@ -92,13 +93,20 @@ export async function POST(
             expectedRevision: body.expectedRevision as number,
             action: body.action as "approve" | "reject",
             approvedBy: auth.user.role === "admin" ? "admin" : "emperor",
-            // 令牌不参与幂等指纹：同键重试由既有幂等回放兜住，令牌本身绑定 revision+载荷。
             confirmationToken,
           }),
         fp,
         key,
-      ),
-    );
+      );
+      if (outcome.replayed) {
+        await assertLegacyWorkflowRouteOnIdempotencyReplay(tx, {
+          saveId: id,
+          userId: auth.user.id,
+          workflowId,
+        });
+      }
+      return outcome;
+    });
 
     return ok({ ...value, replayed });
   } catch (err) {

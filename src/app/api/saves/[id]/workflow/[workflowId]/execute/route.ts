@@ -14,6 +14,7 @@ import {
   ExecutionRevokedError,
   InvalidWorkflowStateError,
 } from "@/lib/workflow/executor";
+import { RouteProtocolError } from "@/lib/workflow/legacy-route-guard";
 import { makeReadOnlyVersionGateResponse, ReadOnlyVersionGateError } from "@/lib/versioning/gate";
 
 export const runtime = "nodejs";
@@ -83,6 +84,9 @@ export async function POST(
     if (err instanceof WorkflowNotFoundError) return fail(1, err.message, 404);
     if (err instanceof RevisionConflictError) return fail(409, err.message, 409);
     if (err instanceof InvalidWorkflowStateError) return fail(2, err.message, 409, { errorCode: err.errorCode });
+    if (err instanceof RouteProtocolError) {
+      return fail(409, err.message, 409, { errorCode: err.routeErrorCode });
+    }
     if (err instanceof ExecutionRevokedError) return fail(3, err.message, 409, { errorCode: err.errorCode });
     if (err instanceof ExecutionNotPersisted) return fail(4, err.message, 409, { errorCode: err.errorCode, engineCode: err.engineCode });
     if (err instanceof PlayerFacingError) return fail(2, err.message, 400);

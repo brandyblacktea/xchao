@@ -104,6 +104,9 @@ describe("口谕草稿读取接口（只读、隔离、UUID 校验）", () => {
       status: "awaiting_review",
       revision: 3,
       sourceMessageId: expect.any(String),
+      protocolVersion: 1,
+      routeMode: null,
+      routeClass: "legacy",
     });
     expect(typeof drafts[0]!.updatedAt).toBe("string");
   });
