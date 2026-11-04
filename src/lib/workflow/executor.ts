@@ -42,6 +42,7 @@ import {
   WorkflowNotFoundError,
   WorkflowValidationError,
 } from "@/lib/workflow/draft";
+import { assertLegacyExecutorRoute, RouteProtocolError } from "@/lib/workflow/legacy-route-guard";
 
 // ── 错误类定义 ────────────────────────────────────────────────────────
 
@@ -271,6 +272,8 @@ export async function executeApprovedWorkflow(
     throw new WorkflowNotFoundError();
   }
 
+  assertLegacyExecutorRoute(wfPre);
+
   if (typeof input.expectedRevision === "number" && wfPre.revision !== input.expectedRevision) {
     throw new RevisionConflictError();
   }
@@ -324,6 +327,8 @@ export async function executeApprovedWorkflow(
           .for("update")
           .limit(1);
         if (!wf) throw new WorkflowNotFoundError("工作流草稿不存在");
+
+        assertLegacyExecutorRoute(wf);
 
         // 校验 1: wf.status === "approved"；且未执行；否则 409 INVALID_STATE
         if (wf.status !== "approved") {
@@ -513,6 +518,8 @@ export async function executeApprovedWorkflow(
         .for("update")
         .limit(1);
       if (!wf) throw new WorkflowNotFoundError("工作流草稿不存在");
+
+      assertLegacyExecutorRoute(wf);
 
       if (wf.status === "voided") {
         throw new ExecutionRevokedError();

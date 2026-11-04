@@ -7,8 +7,9 @@ import {
   payloadConfirmationFingerprint,
   PayloadConfirmationError,
 } from "@/lib/workflow/confirmation";
-import { getWorkflowDraft, isPlainObject, isUuid } from "@/lib/workflow/draft";
+import { getWorkflowDraft, isPlainObject, isUuid, WorkflowError } from "@/lib/workflow/draft";
 import { buildExecutablePayload } from "@/lib/workflow/payload";
+import { assertLegacyWorkflowRoute } from "@/lib/workflow/legacy-route-guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -73,6 +74,8 @@ export async function POST(
     const row = await getWorkflowDraft(getDb(), id, auth.user.id, workflowId);
     if (!row) return fail(1, "工作流草稿不存在", 404);
 
+    assertLegacyWorkflowRoute(row);
+
     if (body.expectedRevision !== undefined && row.revision !== body.expectedRevision) {
       return fail(409, "草稿版本冲突，请刷新后重试", 409, {
         errorCode: "REVISION_CONFLICT",
@@ -136,6 +139,9 @@ export async function POST(
     if (err instanceof PayloadConfirmationError) {
       // 线上缺签名密钥等配置问题：fail closed，不签发令牌。
       return fail(2, err.message, 400, { errorCode: err.errorCode });
+    }
+    if (err instanceof WorkflowError) {
+      return fail(err.code, err.message, err.status, err.details);
     }
     return failFromError(err, {
       code: 1,
