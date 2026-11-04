@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   classifyMatterLineEvidence,
+  matterLineConflictSetId,
   matterLinePairKey,
   type MatterLineSourceSnapshot,
   type ServerDecisionEvent,
+  type ServerVoidedRepeatDecisionEvent,
 } from "@/lib/workflow/p2/matter-line-evidence";
 
 const scope = { userId: "u1", saveId: "s1", meetingId: "m1" };
@@ -33,6 +35,36 @@ function decision(left: MatterLineSourceSnapshot, right: MatterLineSourceSnapsho
     decision: "authorize_independent",
     status: "committed",
     revoked: false,
+  };
+}
+
+function voidedRisk(
+  candidate: MatterLineSourceSnapshot,
+  oldEntity: MatterLineSourceSnapshot,
+  related: readonly MatterLineSourceSnapshot[],
+  overrides: Partial<ServerVoidedRepeatDecisionEvent> = {},
+  eventId = "risk-1",
+): ServerVoidedRepeatDecisionEvent {
+  return {
+    kind: "server_decision",
+    eventId,
+    scope: candidate.scope,
+    pairKey: matterLinePairKey(candidate, oldEntity),
+    decision: "authorize_possible_repeat_of_voided",
+    status: "committed",
+    revoked: false,
+    actorUserId: candidate.scope.userId,
+    actorAuthenticated: true,
+    candidate: { kind: "resolution", id: candidate.id },
+    oldEntity: { kind: oldEntity.kind, id: oldEntity.id },
+    conflictSetId: matterLineConflictSetId({ candidate, related }),
+    policyVersion: "policy-v1",
+    riskNoticeVersion: "risk-v1",
+    candidateSnapshotHash: candidate.snapshotHash,
+    candidateSourceVersion: candidate.sourceVersion,
+    oldSnapshotHash: oldEntity.snapshotHash,
+    oldSourceVersion: oldEntity.sourceVersion,
+    ...overrides,
   };
 }
 
@@ -452,6 +484,281 @@ describe("t07-p2 事项归属完整冲突集（纯核心）", () => {
     const r = classifyMatterLineEvidence({ candidate: a, related: [] });
     expect(r.outcome).toBe("insufficient_evidence");
     expect(r.issues).toContain("CANDIDATE_SOURCE_INCOMPLETE");
+  });
+
+  it("voided 无例外或仅普通确认不得通过", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const old = snapshot({
+      id: "r-voided",
+      sourceMessageIds: ["m2"],
+      lineId: "line-voided",
+      state: "voided",
+    });
+    const noDecision = classifyMatterLineEvidence({ candidate: a, related: [old] });
+    expect(noDecision.outcome).toBe("blocked");
+    expect(noDecision.conflicts[0]?.status).toBe("blocked");
+    expect(noDecision.voidedRepeatRisk).toBe(false);
+
+    const ordinary = classifyMatterLineEvidence({
+      candidate: a,
+      related: [old],
+      decisions: [decision(a, old)],
+    });
+    expect(ordinary.outcome).toBe("blocked");
+    expect(ordinary.conflicts[0]?.status).toBe("blocked");
+    expect(ordinary.conflicts[0]?.decisionEventIds).toEqual([]);
+  });
+
+  it("完整证据下不相交 voided 风险例外可进入服务端事务候选", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const old = snapshot({
+      id: "r-voided",
+      sourceMessageIds: ["m2"],
+      lineId: "line-voided",
+      state: "voided",
+    });
+    const related = [old];
+    const r = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [voidedRisk(a, old, related)],
+    });
+    expect(r.outcome).toBe("ready_for_server_transaction_with_voided_repeat_risk");
+    expect(r.voidedRepeatRisk).toBe(true);
+    expect(r.conflicts[0]?.status).toBe("AUTHORIZED_POSSIBLE_REPEAT_OF_VOIDED");
+    expect(r.conflicts[0]?.status).not.toBe("authorized_independent");
+    expect(r.conflicts[0]?.decisionEventIds).toEqual(["risk-1"]);
+  });
+
+  it("完整证据下部分重叠 voided 风险例外可进入服务端事务候选", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1", "m2"] });
+    const old = snapshot({
+      id: "r-voided",
+      sourceMessageIds: ["m2", "m3"],
+      lineId: "line-voided",
+      state: "voided",
+    });
+    const r = classifyMatterLineEvidence({
+      candidate: a,
+      related: [old],
+      decisions: [voidedRisk(a, old, [old])],
+    });
+    expect(r.outcome).toBe("ready_for_server_transaction_with_voided_repeat_risk");
+    expect(r.conflicts[0]?.status).toBe("AUTHORIZED_POSSIBLE_REPEAT_OF_VOIDED");
+  });
+
+  it("精确同源或可信同线带 voided 风险例外仍阻断", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const exact = snapshot({
+      id: "r-voided-exact",
+      sourceMessageIds: ["m1"],
+      lineId: "line-voided",
+      state: "voided",
+    });
+    const r1 = classifyMatterLineEvidence({
+      candidate: a,
+      related: [exact],
+      decisions: [voidedRisk(a, exact, [exact])],
+    });
+    expect(r1.outcome).toBe("blocked");
+    expect(r1.conflicts[0]?.status).toBe("blocked");
+
+    const sameLine = snapshot({
+      id: "r-voided-same-line",
+      sourceMessageIds: ["m2"],
+      lineId: "line-a",
+      state: "voided",
+    });
+    const candidateOnLine = snapshot({ id: "r-a", sourceMessageIds: ["m1"], lineId: "line-a" });
+    const r2 = classifyMatterLineEvidence({
+      candidate: candidateOnLine,
+      related: [sameLine],
+      decisions: [voidedRisk(candidateOnLine, sameLine, [sameLine])],
+    });
+    expect(r2.outcome).toBe("blocked");
+    expect(r2.conflicts[0]?.status).toBe("blocked");
+  });
+
+  it("frozen/rejected/withdrawn 不扩大 voided 例外", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const frozen = snapshot({
+      id: "r-frozen",
+      sourceMessageIds: ["m2"],
+      lineId: "line-frozen",
+      state: "frozen",
+    });
+    const r1 = classifyMatterLineEvidence({
+      candidate: a,
+      related: [frozen],
+      decisions: [voidedRisk(a, frozen, [frozen])],
+    });
+    expect(r1.outcome).toBe("blocked");
+
+    const rejectedExact = snapshot({
+      id: "r-rejected",
+      sourceMessageIds: ["m1"],
+      lineId: "line-rejected",
+      state: "rejected",
+    });
+    const r2 = classifyMatterLineEvidence({
+      candidate: a,
+      related: [rejectedExact],
+      decisions: [voidedRisk(a, rejectedExact, [rejectedExact])],
+    });
+    expect(r2.outcome).toBe("requires_inherit");
+
+    const withdrawnPartial = snapshot({
+      id: "r-withdrawn",
+      sourceMessageIds: ["m1", "m9"],
+      lineId: "line-withdrawn",
+      state: "withdrawn",
+    });
+    const r3 = classifyMatterLineEvidence({
+      candidate: a,
+      related: [withdrawnPartial],
+      decisions: [voidedRisk(a, withdrawnPartial, [withdrawnPartial])],
+    });
+    expect(r3.outcome).toBe("blocked");
+  });
+
+  it("多个 voided 漏授权一项不得放行；一个例外不替其他冲突背书", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const b = snapshot({ id: "r-vb", sourceMessageIds: ["m2"], lineId: "line-vb", state: "voided" });
+    const c = snapshot({ id: "r-vc", sourceMessageIds: ["m3"], lineId: "line-vc", state: "voided" });
+    const related = [b, c];
+    const onlyB = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [voidedRisk(a, b, related)],
+    });
+    expect(onlyB.outcome).toBe("blocked");
+    expect(onlyB.voidedRepeatRisk).toBe(true); // 仅表示有有效例外，不等于整体放行
+
+    const both = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [voidedRisk(a, b, related, {}, "risk-b"), voidedRisk(a, c, related, {}, "risk-c")],
+    });
+    expect(both.outcome).toBe("ready_for_server_transaction_with_voided_repeat_risk");
+    expect(both.voidedRepeatRisk).toBe(true);
+  });
+
+  it("voided 例外与普通确认混合，只有逐项有效才可候选", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1", "m2"] });
+    const active = snapshot({ id: "r-active", sourceMessageIds: ["m2", "m3"], lineId: "line-active" });
+    const old = snapshot({ id: "r-voided", sourceMessageIds: ["m4"], lineId: "line-voided", state: "voided" });
+    const related = [active, old];
+    const allAuthorized = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [decision(a, active), voidedRisk(a, old, related)],
+    });
+    expect(allAuthorized.outcome).toBe("ready_for_server_transaction_with_voided_repeat_risk");
+    expect(allAuthorized.voidedRepeatRisk).toBe(true);
+
+    const noNormal = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [voidedRisk(a, old, related)],
+    });
+    expect(noNormal.outcome).toBe("requires_emperor_confirmation");
+
+    const both = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [decision(a, active), voidedRisk(a, old, related)],
+    });
+    expect(both.outcome).toBe("ready_for_server_transaction_with_voided_repeat_risk");
+    expect(both.voidedRepeatRisk).toBe(true);
+  });
+
+  it("voided 例外绑定 actor/候选/旧实体/scope/快照/版本/集合/策略/风险提示；变化即拒绝", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const old = snapshot({ id: "r-voided", sourceMessageIds: ["m2"], lineId: "line-v", state: "voided" });
+    const related = [old];
+    const base = voidedRisk(a, old, related);
+    const cases: Array<Partial<ServerVoidedRepeatDecisionEvent>> = [
+      { actorAuthenticated: false },
+      { actorUserId: "u-other" },
+      { candidate: { kind: "resolution", id: "r-other" } },
+      { oldEntity: { kind: "resolution", id: "r-other" } },
+      { scope: { userId: "u1", saveId: "s2", meetingId: "m1" } },
+      { candidateSnapshotHash: "changed" },
+      { candidateSourceVersion: "2" },
+      { oldSnapshotHash: "changed" },
+      { oldSourceVersion: "2" },
+      { conflictSetId: "changed" },
+      { policyVersion: "" },
+      { riskNoticeVersion: "" },
+      { revoked: true },
+    ];
+    for (const override of cases) {
+      const r = classifyMatterLineEvidence({
+        candidate: a,
+        related,
+        decisions: [{ ...base, ...override }],
+      });
+      expect(r.outcome).toBe("blocked");
+      expect(r.voidedRepeatRisk).toBe(false);
+    }
+  });
+
+  it("候选/快照/集合变化使 voided 例外失效，必须重新确认", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const old = snapshot({ id: "r-voided", sourceMessageIds: ["m2"], lineId: "line-v", state: "voided" });
+    const related = [old];
+    const risk = voidedRisk(a, old, related);
+    const changedCandidate = snapshot({ id: "r-a", sourceMessageIds: ["m1"], sourceVersion: "2" });
+    const r = classifyMatterLineEvidence({ candidate: changedCandidate, related, decisions: [risk] });
+    expect(r.outcome).toBe("blocked");
+    expect(r.voidedRepeatRisk).toBe(false);
+  });
+
+  it("撤销/重复 risk decision：撤销不放行，重复有效事件仍按同一项处理", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const old = snapshot({ id: "r-voided", sourceMessageIds: ["m2"], lineId: "line-v", state: "voided" });
+    const related = [old];
+    const base = voidedRisk(a, old, related);
+    const revoked = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [{ ...base, revoked: true }],
+    });
+    expect(revoked.outcome).toBe("blocked");
+    expect(revoked.voidedRepeatRisk).toBe(false);
+
+    const repeated = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [base, { ...base, eventId: "risk-2" }],
+    });
+    expect(repeated.outcome).toBe("ready_for_server_transaction_with_voided_repeat_risk");
+    expect(repeated.conflicts[0]?.decisionEventIds).toEqual(["risk-1", "risk-2"]);
+  });
+
+  it("voided 例外不能与 frozen 混合放行，旧对历史不阻塞新候选", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const old = snapshot({ id: "r-voided", sourceMessageIds: ["m2"], lineId: "line-v", state: "voided" });
+    const frozen = snapshot({ id: "r-frozen", sourceMessageIds: ["m3"], lineId: "line-f", state: "frozen" });
+    const related = [old, frozen];
+    const r = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [voidedRisk(a, old, related)],
+    });
+    expect(r.outcome).toBe("blocked");
+    expect(r.voidedRepeatRisk).toBe(true);
+  });
+
+  it("两个旧 voided 对象之间的历史关系不阻塞候选，但仍出现在完整冲突集", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const b = snapshot({ id: "r-b", sourceMessageIds: ["m2"], lineId: "line-b", state: "voided" });
+    const c = snapshot({ id: "r-c", sourceMessageIds: ["m3"], lineId: "line-c", state: "voided" });
+    const r = classifyMatterLineEvidence({ candidate: a, related: [b, c] });
+    expect(r.outcome).toBe("blocked");
+    expect(r.conflicts.length).toBe(3);
+    expect(r.conflicts.find((p) => p.pairKey === matterLinePairKey(b, c))?.status)
+      .toBe("historical_old_relation");
   });
 
   it("已撤销/重复 decision 不能授权；顺序无关", () => {
