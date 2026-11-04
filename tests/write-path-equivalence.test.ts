@@ -16,7 +16,7 @@ import {
 } from "@/engine-client/dir";
 import { mergeBackups, runInSaveTx, trimForTransport } from "@/engine-client/run";
 import { dispatchInSaveTx } from "@/engine-client/dispatch";
-import { executeUndo } from "@/app/api/saves/[id]/undo/route";
+import { executeUndo } from "@/lib/undo/service";
 
 const state = vi.hoisted(() => ({
   db: null as any,

@@ -20,7 +20,7 @@ import { and, eq, gte, isNotNull, ne, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { governanceWorkflow, save as saveTable, type GovernanceWorkflowRow } from "@/db/schema";
 import { submitEdict } from "@/ai/edict";
-import { applyOrganizationTx } from "@/app/api/saves/[id]/organization/apply/route";
+import { applyOrganizationTx } from "@/lib/org/changes/apply-service";
 import {
   IdempotencyConflict,
   IdempotencyPending,
