@@ -1007,6 +1007,48 @@ export const taskRoute = pgTable("task_route", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+// ── T07-P2 来源根占位（迁移 0015 · 方案 §2）────────────────────────────────
+export const workflowSourceRoot = pgTable(
+  "workflow_source_root",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "cascade" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "cascade" }),
+    sourceKind: text("source_kind").notNull(),
+    sourceKey: text("source_key").notNull(),
+    sourceVersion: bigint("source_version", { mode: "number" }).notNull().default(1),
+    sourceFingerprint: text("source_fingerprint").notNull(),
+    sourceSnapshot: jsonb("source_snapshot").notNull().default(sql`'{}'::jsonb`),
+    state: text("state").notNull().default("open"),
+    currentWorkflowId: uuid("current_workflow_id"),
+    latestWorkflowId: uuid("latest_workflow_id"),
+    revisionCount: integer("revision_count").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check(
+      "workflow_source_root_kind_check",
+      sql`${t.sourceKind} in ('single_message','summon','meeting_resolution')`,
+    ),
+    check(
+      "workflow_source_root_state_check",
+      sql`${t.state} in ('open','rejected','withdrawn','voided','approved','executed','source_deleted','conflict_frozen')`,
+    ),
+    uniqueIndex("workflow_source_root_identity_unique").on(
+      t.userId,
+      t.saveId,
+      t.sourceKind,
+      t.sourceKey,
+    ),
+    index("workflow_source_root_save_idx").on(t.saveId),
+  ],
+);
+
 // ── 治理工作流（T07 切片一 · 契约 §1.1）─────────────────────────────────
 export const governanceWorkflow = pgTable(
   "governance_workflow",
@@ -1045,6 +1087,26 @@ export const governanceWorkflow = pgTable(
     /** 预留列：第二切片执行提交时写 */
     executedVersion: bigint("executed_version", { mode: "number" }),
     executedLedgerKey: text("executed_ledger_key"),
+    /** P2：来源根永久占位（0015）；legacy 回填后非 null */
+    sourceRootId: uuid("source_root_id").references(() => workflowSourceRoot.id, {
+      onDelete: "restrict",
+    }),
+    /** 同源组内审计序号（created_at,id 序）；非 parent 证据 */
+    revisionNo: integer("revision_no").notNull().default(1),
+    parentWorkflowId: uuid("parent_workflow_id").references((): AnyPgColumn => governanceWorkflow.id, {
+      onDelete: "restrict",
+    }),
+    rootWorkflowId: uuid("root_workflow_id").references((): AnyPgColumn => governanceWorkflow.id, {
+      onDelete: "restrict",
+    }),
+    /** 1=legacy 切片；2=P2 新流转 */
+    protocolVersion: integer("protocol_version").notNull().default(1),
+    routeMode: text("route_mode"),
+    /**
+     * 修订边 inherit 证据：仅服务端事务内写入；客户端字面不可信。
+     * 旧数据无 parent 链时保持 null。
+     */
+    parentInheritTrust: text("parent_inherit_trust"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -1062,13 +1124,32 @@ export const governanceWorkflow = pgTable(
       "gov_workflow_summon_context_check",
       sql`${t.sourceMode} = 'single_message' or (${t.summonNo} is not null and ${t.contextFingerprint} is not null)`,
     ),
+    /** legacy 入口去重（R1：0015 保留至 P2 协议全量切换，见 0016 runbook） */
     uniqueIndex("gov_workflow_oral_decree_unique")
       .on(t.saveId, t.sourceMessageId, t.intentType)
       .where(sql`${t.sourceMessageId} is not null and ${t.status} <> 'withdrawn'`),
-    // 整段召见按 (存档, 会话, 召见段, 意图) 去重；withdrawn 后可重建，rejected 继续占位。
     uniqueIndex("gov_workflow_summon_unique")
       .on(t.saveId, t.conversationId, t.summonNo, t.intentType)
       .where(sql`${t.sourceMode} = 'summon' and ${t.status} <> 'withdrawn'`),
+    check(
+      "gov_workflow_route_mode_check",
+      sql`${t.routeMode} is null or ${t.routeMode} in ('fast','drafter')`,
+    ),
+    check(
+      "gov_workflow_parent_inherit_trust_check",
+      sql`${t.parentInheritTrust} is null or ${t.parentInheritTrust} = 'explicit_revision'`,
+    ),
+    uniqueIndex("gov_workflow_source_root_revision_unique")
+      .on(t.sourceRootId, t.revisionNo)
+      .where(sql`${t.sourceRootId} is not null`),
+    uniqueIndex("gov_workflow_parent_unique")
+      .on(t.parentWorkflowId)
+      .where(sql`${t.parentWorkflowId} is not null`),
+    uniqueIndex("gov_workflow_p2_active_unique")
+      .on(t.sourceRootId)
+      .where(
+        sql`${t.sourceRootId} is not null and ${t.protocolVersion} = 2 and ${t.status} not in ('rejected','withdrawn','voided')`,
+      ),
     index("gov_workflow_conversation_idx").on(t.conversationId, t.summonNo),
     index("gov_workflow_save_status_idx").on(t.saveId, t.status),
     index("gov_workflow_user_save_idx").on(t.userId, t.saveId),
