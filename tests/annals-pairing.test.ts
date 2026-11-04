@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { inferKind, pairByText } from "@/app/api/saves/[id]/annals/route";
+import { inferKind, pairByText } from "@/lib/annals/pairing";
 
 /**
  * 起居注与索引的关联。

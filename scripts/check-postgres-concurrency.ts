@@ -30,7 +30,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { getDb } from "../src/db";
 import { eventLog, governanceWorkflow, npcCard, save, tickRun } from "../src/db/schema";
 import { appendEventLog, submitEdict } from "../src/ai/edict";
-import { executeOrgApply } from "../src/app/api/saves/[id]/organization/apply/route";
+import { executeOrgApply } from "../src/lib/org/changes/apply-service";
 import { dispatchInSaveTx } from "../src/engine-client/dispatch";
 import {
   acquireTickRun,
@@ -38,7 +38,7 @@ import {
   recordTickRunError,
   SlotConflictError,
 } from "../src/engine-client/tick-run";
-import { executeUndo } from "../src/app/api/saves/[id]/undo/route";
+import { executeUndo } from "../src/lib/undo/service";
 import { seedOrgExt } from "../src/lib/org/seed";
 import type { OrgExt } from "../src/lib/org/schema";
 import { writeDir } from "../src/engine-client/dir";

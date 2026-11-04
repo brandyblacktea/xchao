@@ -291,6 +291,15 @@ jobs:
           ! grep -qE "^FAIL " /tmp/pgconc.txt
           grep -qE "^[0-9]+/[0-9]+ 通过$" /tmp/pgconc.txt
 
+      - name: 路由导出审计（route.ts 只许导出 HTTP 方法与路由段配置）
+        # `npm run build` 走 Turbopack，它**不生成**按路由的类型守卫，所以
+        # 「route.ts 多导出一个服务函数」这种错在 CI 的构建步骤里看不见
+        # （webpack 构建会由 next/types 的守卫报错并整包失败）。这道静态闸补上。
+        run: |
+          set -eo pipefail
+          npm run check:routes | tee /tmp/routes.txt
+          grep -q "违规 0 个" /tmp/routes.txt
+
       - name: 构建
         env:
           # 只给构建期占位值；真实值只配在 Vercel 环境变量里

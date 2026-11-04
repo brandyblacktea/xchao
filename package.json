@@ -12,6 +12,7 @@
     "vercel-build": "npm run db:migrate && next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
+    "check:routes": "tsx scripts/check-route-exports.ts",
     "test": "vitest run",
     "db:local": "tsx scripts/db-local.ts",
     "db:generate": "drizzle-kit generate",
