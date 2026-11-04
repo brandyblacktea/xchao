@@ -14,7 +14,7 @@ import {
 } from "@/engine-client/dir";
 import { runInSaveTx } from "@/engine-client/run";
 import { dispatchInSaveTx } from "@/engine-client/dispatch";
-import { executeUndo } from "@/app/api/saves/[id]/undo/route";
+import { executeUndo } from "@/lib/undo/service";
 import { ReadOnlyVersionGateError } from "@/lib/versioning/gate";
 
 const state = vi.hoisted(() => ({

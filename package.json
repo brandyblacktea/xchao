@@ -12,10 +12,13 @@
     "vercel-build": "npm run db:migrate && next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
+    "check:routes": "tsx scripts/check-route-exports.ts",
     "test": "vitest run",
     "db:local": "tsx scripts/db-local.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/db-migrate.ts",
+    "check:0015": "tsx scripts/check-t07-p2-0015-migration.ts",
+    "check:0015:reconcile": "tsx scripts/check-t07-p2-0015-reconcile-pg.ts",
     "gen:api": "openapi-typescript spec/api.yaml -o src/types/api.ts"
   },
   "dependencies": {

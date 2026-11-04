@@ -248,7 +248,7 @@ function eqName(name: string) {
  */
 async function reviewFixes(saveId: string): Promise<void> {
   const { loadCourt } = await import("../src/app/court/[saveId]/data");
-  const { pairByText } = await import("../src/app/api/saves/[id]/annals/route");
+  const { pairByText } = await import("../src/lib/annals/pairing");
 
   // 1. 国势 / 撤销走对应路由，不进下旨
   const st = await previewEdict(DEFAULT_USER_ID, saveId, "国势如何");
