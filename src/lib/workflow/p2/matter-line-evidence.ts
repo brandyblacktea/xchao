@@ -6,6 +6,10 @@
  * - 输入来源可信（快照/可见性/版本由调用者保证）；
  * - 用户/皇帝权限、decision 真实性、事务锁安全。
  *
+ * 合成 `ServerDecisionEvent` **只按 pairKey/scope 匹配**；本模块不校验它是否绑定双方
+ * 快照、版本或完整冲突集合。真实接线前必须由服务端验证这些绑定（或扩展 envelope 并在
+ * 核心校验）；不能把本模块的匹配结果当作真实授权/版本绑定证明。
+ *
  * 输出只是“候选分类/需继续校验”，不是开线成功、不是授权证明。
  */
 
@@ -31,7 +35,8 @@ export type MatterLineEvidenceOrigin = "server_transaction" | "legacy_history" |
 
 /**
  * 调用者提供的同一 scope 来源快照。
- * `sourceMessageIds` 必须是完整、去重、非空的来源 ID 集合；短 ID/子串不算。
+ * `sourceMessageIds` 必须是完整、去重、非空、无空白的规范 ID 集合；短 ID/子串不算。
+ * 任何前后/内部空白、重复或空值都按证据不足处理，不做 trim 后的隐式等价。
  */
 export type MatterLineSourceSnapshot = {
   kind: MatterLineEntityKind;
@@ -52,6 +57,9 @@ export type MatterLineSourceSnapshot = {
 /**
  * 合成的服务端 decision 事件（测试/后续接线抽象）。
  * 不是客户端 bool；纯函数无法验证其真实性、签名或数据库落库。
+ *
+ * 本核心只按 `scope + pairKey` 匹配；**不证明**该事件绑定了双方快照、版本或完整
+ * conflict set。真实接线前必须由服务端新增绑定校验/envelope，不能把匹配当授权证明。
  */
 export type ServerDecisionEvent = {
   kind: "server_decision";
@@ -138,10 +146,11 @@ function canonicalIds(ids: readonly string[]): { ok: true; ids: string[] } | { o
   const seen = new Set<string>();
   for (const raw of ids) {
     if (typeof raw !== "string") return { ok: false };
-    const id = raw.trim();
-    if (!id || seen.has(id)) return { ok: false };
-    seen.add(id);
-    out.push(id);
+    // 规范 ID 不允许任何空白；["m1 "] 与 ["m1"] 不得被视为不同来源或被静默等价。
+    if (!raw || raw !== raw.trim() || /\s/.test(raw)) return { ok: false };
+    if (seen.has(raw)) return { ok: false };
+    seen.add(raw);
+    out.push(raw);
   }
   if (out.length === 0) return { ok: false };
   return { ok: true, ids: out.sort() };
@@ -236,10 +245,19 @@ function normalizeEntities(
   const issues: string[] = [];
   const byKey = new Map<string, MatterLineSourceSnapshot>();
   const signatures = new Map<string, string>();
+  const candidateKey = entityKey(candidate);
+  const candidateSignature = snapshotSignature(candidate);
   for (const item of related) {
     const key = entityKey(item);
-    if (key === entityKey(candidate)) continue;
     const sig = snapshotSignature(item);
+    if (key === candidateKey) {
+      // 只有 kind/id/scope/来源/状态/版本/可见性完全一致才可排除为“自身”；
+      // 同 ID 但任何证据矛盾都必须 fail-closed，不能吞掉 frozen/跨档/误报首线。
+      if (sig !== candidateSignature) {
+        issues.push(`SELF_ENTITY_CONFLICT:${key}`);
+      }
+      continue;
+    }
     const previous = byKey.get(key);
     if (previous) {
       if (signatures.get(key) !== sig) {
@@ -275,6 +293,9 @@ function checkScopeAndKind(
     }
     if (!hasCompleteSource(entity)) {
       issues.push(`SOURCE_EVIDENCE_INCOMPLETE:${entityKey(entity)}`);
+    }
+    if (entity.origin !== "server_transaction") {
+      issues.push(`RELATED_ORIGIN_UNVERIFIED:${entity.origin}:${entityKey(entity)}`);
     }
   }
   return issues;
@@ -376,6 +397,8 @@ function outcomeOf(
     || issue.startsWith("DUPLICATE_ENTITY_CONFLICT:")
     || issue.startsWith("CROSS_SCOPE_EVIDENCE:")
     || issue.startsWith("SOURCE_EVIDENCE_INCOMPLETE:")
+    || issue.startsWith("SELF_ENTITY_CONFLICT:")
+    || issue.startsWith("RELATED_ORIGIN_UNVERIFIED:")
     || issue.startsWith("CANDIDATE_ORIGIN_UNVERIFIED:"))) {
     return "insufficient_evidence";
   }
@@ -404,7 +427,8 @@ function outcomeOf(
  *
  * 重要限制：
  * - `related` 必须由调用者按同 user/save/meeting 从服务端记录取全；本函数不能证明集合完整。
- * - `decisions` 只是合成/调用者提供的服务端事件抽象；本函数不能验证真实权限或落库。
+ * - `decisions` 只是合成/调用者提供的服务端事件抽象；本函数只按 pairKey/scope 匹配，
+ *   不验证真实权限、快照/版本/完整集合绑定或落库；真实接线前必须由服务端补验。
  * - 返回 `ready_for_server_transaction` 也只是“分类上可交给后续服务端事务”，不是开线/写库成功。
  */
 export function classifyMatterLineEvidence(input: MatterLineEvidenceInput): MatterLineEvidenceResult {
@@ -417,7 +441,9 @@ export function classifyMatterLineEvidence(input: MatterLineEvidenceInput): Matt
     issue === "CANDIDATE_NOT_RESOLUTION"
     || issue === "CANDIDATE_SOURCE_INCOMPLETE"
     || issue.startsWith("CROSS_SCOPE_EVIDENCE:")
-    || issue.startsWith("SOURCE_EVIDENCE_INCOMPLETE:") )) {
+    || issue.startsWith("SOURCE_EVIDENCE_INCOMPLETE:")
+    || issue.startsWith("SELF_ENTITY_CONFLICT:")
+    || issue.startsWith("RELATED_ORIGIN_UNVERIFIED:") )) {
     const entities = [input.candidate, ...normalized.entities];
     for (let i = 0; i < entities.length; i += 1) {
       for (let j = i + 1; j < entities.length; j += 1) {

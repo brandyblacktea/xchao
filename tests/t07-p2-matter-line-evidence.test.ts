@@ -214,6 +214,113 @@ describe("t07-p2 事项归属完整冲突集（纯核心）", () => {
     expect(r.conflicts[0]?.decisionEventIds).toEqual([]);
   });
 
+  it("非规范空白来源 ID 直接拒绝，不把 m1 与 m1空格 当不同来源授权", () => {
+    const padded = snapshot({ id: "r-padded", sourceMessageIds: ["m1 "] });
+    const r1 = classifyMatterLineEvidence({ candidate: padded, related: [] });
+    expect(r1.outcome).toBe("insufficient_evidence");
+    expect(r1.issues).toContain("CANDIDATE_SOURCE_INCOMPLETE");
+
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const badRelated = snapshot({ id: "r-bad", sourceMessageIds: ["m1 "], lineId: "line-b" });
+    const r2 = classifyMatterLineEvidence({
+      candidate: a,
+      related: [badRelated],
+      decisions: [decision(a, badRelated)],
+    });
+    expect(r2.outcome).toBe("insufficient_evidence");
+    expect(r2.issues).toContain("SOURCE_EVIDENCE_INCOMPLETE:resolution:r-bad");
+  });
+
+  it("来源 ID 子串不绑定：m1 与 m10 是不同来源，不是精确同源", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const b = snapshot({ id: "r-b", sourceMessageIds: ["m10"], lineId: "line-b" });
+    const r = classifyMatterLineEvidence({ candidate: a, related: [b] });
+    expect(r.outcome).toBe("requires_emperor_confirmation");
+    expect(r.conflicts[0]?.relation).toBe("disjoint");
+    expect(r.conflicts[0]?.overlapMessageIds).toEqual([]);
+  });
+
+  it("候选自身同 ID 跨 scope 不得被排除，UNKNOWN 且不误报首线", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const sameIdOtherScope = snapshot({
+      id: "r-a",
+      sourceMessageIds: ["m1"],
+      lineId: "line-other-scope",
+      scope: { userId: "u1", saveId: "s2", meetingId: "m1" },
+    });
+    const r = classifyMatterLineEvidence({ candidate: a, related: [sameIdOtherScope] });
+    expect(r.outcome).toBe("insufficient_evidence");
+    expect(r.issues).toContain("SELF_ENTITY_CONFLICT:resolution:r-a");
+    expect(r.firstLineCandidate).toBe(false);
+    expect(r.conflicts).toEqual([]);
+  });
+
+  it("候选自身同 ID 状态/来源矛盾不得被吞掉，不能返回首线/ready", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const frozenSelf = snapshot({
+      id: "r-a",
+      sourceMessageIds: ["m1"],
+      lineId: "line-existing",
+      state: "frozen",
+    });
+    const r = classifyMatterLineEvidence({ candidate: a, related: [frozenSelf] });
+    expect(r.outcome).toBe("insufficient_evidence");
+    expect(r.issues).toContain("SELF_ENTITY_CONFLICT:resolution:r-a");
+    expect(r.firstLineCandidate).toBe(false);
+  });
+
+  it("候选自身完全一致时排除，不产生自比较", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const r = classifyMatterLineEvidence({ candidate: a, related: [a] });
+    expect(r.outcome).toBe("first_line_requires_server_creation_entitlement");
+    expect(r.conflicts).toEqual([]);
+  });
+
+  it("related 的 legacy/unknown 来源 fail-closed，不能因同 line 或 decision 返回 ready", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const legacy = snapshot({
+      id: "r-legacy",
+      sourceMessageIds: ["m1"],
+      lineId: "line-1",
+      origin: "legacy_history",
+    });
+    const r1 = classifyMatterLineEvidence({
+      candidate: a,
+      related: [legacy],
+      decisions: [decision(a, legacy)],
+    });
+    expect(r1.outcome).toBe("insufficient_evidence");
+    expect(r1.issues.some((issue) => issue.startsWith("RELATED_ORIGIN_UNVERIFIED:"))).toBe(true);
+    expect(r1.conflicts).toEqual([]);
+
+    const unknown = snapshot({
+      id: "r-unknown",
+      sourceMessageIds: ["m2"],
+      lineId: "line-2",
+      origin: "unknown",
+    });
+    const r2 = classifyMatterLineEvidence({
+      candidate: a,
+      related: [unknown],
+      decisions: [decision(a, unknown)],
+    });
+    expect(r2.outcome).toBe("insufficient_evidence");
+    expect(r2.issues.some((issue) => issue.startsWith("RELATED_ORIGIN_UNVERIFIED:unknown:"))).toBe(true);
+  });
+
+  it("合成 decision 只按 pairKey 匹配；错 pair/错 scope 不能授权", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const b = snapshot({ id: "r-b", sourceMessageIds: ["m2"], lineId: "line-b" });
+    const c = snapshot({ id: "r-c", sourceMessageIds: ["m3"], lineId: "line-c" });
+    const wrongPair: ServerDecisionEvent = {
+      ...decision(a, b),
+      pairKey: matterLinePairKey(a, c),
+    };
+    const r = classifyMatterLineEvidence({ candidate: a, related: [b], decisions: [wrongPair] });
+    expect(r.outcome).toBe("requires_emperor_confirmation");
+    expect(r.conflicts[0]?.decisionEventIds).toEqual([]);
+  });
+
   it("跨 user/save/meeting 是 scope 错误，不能拿外部证据授权", () => {
     const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
     const otherScope = snapshot({
