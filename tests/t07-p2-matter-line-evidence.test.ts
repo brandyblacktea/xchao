@@ -240,6 +240,43 @@ describe("t07-p2 事项归属完整冲突集（纯核心）", () => {
     expect(r.conflicts[0]?.overlapMessageIds).toEqual([]);
   });
 
+  it("候选自身副本 scope 对象属性顺序不同仍识别为一致", () => {
+    const a = snapshot({
+      id: "r-a",
+      sourceMessageIds: ["m1"],
+      scope: { userId: "u1", saveId: "s1", meetingId: "m1" },
+    });
+    const sameValuesDifferentOrder = snapshot({
+      id: "r-a",
+      sourceMessageIds: ["m1"],
+      scope: { meetingId: "m1", saveId: "s1", userId: "u1" },
+    });
+    const r = classifyMatterLineEvidence({ candidate: a, related: [sameValuesDifferentOrder] });
+    expect(r.outcome).toBe("first_line_requires_server_creation_entitlement");
+    expect(r.issues).not.toContain("SELF_ENTITY_CONFLICT:resolution:r-a");
+    expect(r.firstLineCandidate).toBe(true);
+  });
+
+  it("重复 related scope 对象属性顺序不同仍正确去重", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const b1 = snapshot({
+      id: "r-b",
+      sourceMessageIds: ["m2"],
+      lineId: "line-b",
+      scope: { userId: "u1", saveId: "s1", meetingId: "m1" },
+    });
+    const b2 = snapshot({
+      id: "r-b",
+      sourceMessageIds: ["m2"],
+      lineId: "line-b",
+      scope: { meetingId: "m1", saveId: "s1", userId: "u1" },
+    });
+    const r = classifyMatterLineEvidence({ candidate: a, related: [b1, b2] });
+    expect(r.issues).not.toContain("DUPLICATE_ENTITY_CONFLICT:resolution:r-b");
+    expect(r.conflicts.length).toBe(1);
+    expect(r.outcome).toBe("requires_emperor_confirmation");
+  });
+
   it("候选自身同 ID 跨 scope 不得被排除，UNKNOWN 且不误报首线", () => {
     const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
     const sameIdOtherScope = snapshot({

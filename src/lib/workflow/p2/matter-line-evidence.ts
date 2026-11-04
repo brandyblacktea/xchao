@@ -162,7 +162,8 @@ function snapshotSignature(snapshot: MatterLineSourceSnapshot): string {
     kind: snapshot.kind,
     id: snapshot.id,
     lineId: snapshot.lineId,
-    scope: snapshot.scope,
+    // scope 只按固定字段序参与签名；对象属性顺序不是证据差异。
+    scope: scopeKey(snapshot.scope),
     sourceMessageIds: ids.ok ? ids.ids : [...snapshot.sourceMessageIds],
     sourceVersion: snapshot.sourceVersion,
     sourceFingerprint: snapshot.sourceFingerprint,
