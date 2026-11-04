@@ -519,6 +519,8 @@ export async function executeApprovedWorkflow(
         .limit(1);
       if (!wf) throw new WorkflowNotFoundError("工作流草稿不存在");
 
+      assertLegacyExecutorRoute(wf);
+
       if (wf.status === "voided") {
         throw new ExecutionRevokedError();
       }

@@ -10,7 +10,7 @@
  * 6. 区分未配置模型与调用/输出失败：未配置指向设置页，调用/输出失败提示重试。
  */
 
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 
 import { routeAvailability, runTask as realRunTask, type RouteAvailability, type TaskOutput } from "@/ai/runTask";
 import { appUser, conversation, governanceWorkflow, message, type GovernanceWorkflowRow } from "@/db/schema";
@@ -448,6 +448,11 @@ function stripExecutableFields(actionPayload: unknown): Record<string, unknown> 
   return stripped;
 }
 
+/** UPDATE CAS：仅当行仍为 legacy protocol 时才允许旧入口写入。 */
+function legacyRouteCasWhere() {
+  return and(eq(governanceWorkflow.protocolVersion, 1), isNull(governanceWorkflow.routeMode));
+}
+
 /**
  * 修改草稿并首次/重新送审（契约 §2.3 + R9 原文绑定）。
  * 状态由 draft 或 awaiting_review 流转为 awaiting_review，revision + 1。
@@ -560,6 +565,7 @@ export async function updateWorkflowDraft(
         eq(governanceWorkflow.userId, input.userId),
         eq(governanceWorkflow.revision, input.expectedRevision),
         sql`${governanceWorkflow.status} in ('draft', 'awaiting_review')`,
+        legacyRouteCasWhere(),
       ),
     )
     .returning();
@@ -721,6 +727,7 @@ export async function reviewWorkflowDraft(
         eq(governanceWorkflow.userId, input.userId),
         eq(governanceWorkflow.revision, input.expectedRevision),
         eq(governanceWorkflow.status, "awaiting_review"),
+        legacyRouteCasWhere(),
       ),
     )
     .returning();
@@ -799,6 +806,7 @@ export async function withdrawWorkflowDraft(
         eq(governanceWorkflow.userId, input.userId),
         eq(governanceWorkflow.revision, input.expectedRevision),
         sql`${governanceWorkflow.status} in ('draft', 'awaiting_review')`,
+        legacyRouteCasWhere(),
       ),
     )
     .returning();

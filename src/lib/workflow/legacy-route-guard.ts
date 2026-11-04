@@ -1,3 +1,7 @@
+import { and, eq } from "drizzle-orm";
+
+import { governanceWorkflow } from "@/db/schema";
+import type { Tx } from "@/engine-client/dir";
 import { WorkflowError } from "@/lib/workflow/errors";
 import {
   classifyWorkflowRoute,
@@ -67,4 +71,37 @@ export function assertLegacyExecutorRoute(row: WorkflowRouteStatusRow): void {
     "工作流协议或路由无法识别，已拒绝执行",
     ROUTE_PROTOCOL_ERROR.ROUTE_PROTOCOL_UNKNOWN,
   );
+}
+
+export interface WorkflowRouteScope {
+  saveId: string;
+  userId: string;
+  workflowId: string;
+}
+
+/**
+ * 幂等回放路径：callback 未执行，必须在返回缓存响应前读取当前行并复核 LEGACY。
+ */
+export async function assertLegacyWorkflowRouteOnIdempotencyReplay(
+  tx: Tx,
+  scope: WorkflowRouteScope,
+): Promise<void> {
+  const [row] = await tx
+    .select({
+      protocolVersion: governanceWorkflow.protocolVersion,
+      routeMode: governanceWorkflow.routeMode,
+    })
+    .from(governanceWorkflow)
+    .where(
+      and(
+        eq(governanceWorkflow.id, scope.workflowId),
+        eq(governanceWorkflow.saveId, scope.saveId),
+        eq(governanceWorkflow.userId, scope.userId),
+      ),
+    )
+    .limit(1);
+  if (!row) {
+    throw new WorkflowError("工作流不存在", 1, 404);
+  }
+  assertLegacyWorkflowRoute(row);
 }
