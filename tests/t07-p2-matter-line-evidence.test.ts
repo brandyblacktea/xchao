@@ -1,15 +1,21 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  classifyMatterLineEvidence,
+  classifyMatterLineEvidence as classifyCore,
   matterLineConflictSetId,
   matterLinePairKey,
+  type MatterLineEvidenceInput,
   type MatterLineSourceSnapshot,
   type ServerDecisionEvent,
   type ServerVoidedRepeatDecisionEvent,
 } from "@/lib/workflow/p2/matter-line-evidence";
 
 const scope = { userId: "u1", saveId: "s1", meetingId: "m1" };
+const currentContext = { policyVersion: "policy-v1", riskNoticeVersion: "risk-v1" };
+
+function classifyMatterLineEvidence(input: MatterLineEvidenceInput) {
+  return classifyCore({ ...input, currentContext });
+}
 
 function snapshot(partial: Partial<MatterLineSourceSnapshot> & Pick<MatterLineSourceSnapshot, "id" | "sourceMessageIds">): MatterLineSourceSnapshot {
   return {
@@ -759,6 +765,89 @@ describe("t07-p2 事项归属完整冲突集（纯核心）", () => {
     expect(r.conflicts.length).toBe(3);
     expect(r.conflicts.find((p) => p.pairKey === matterLinePairKey(b, c))?.status)
       .toBe("historical_old_relation");
+  });
+
+  it("voided 风险例外必须在当前上下文同时精确匹配 policy/risk 版本", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const old = snapshot({ id: "r-voided", sourceMessageIds: ["m2"], lineId: "line-v", state: "voided" });
+    const related = [old];
+    const base = voidedRisk(a, old, related);
+    const ok = classifyMatterLineEvidence({ candidate: a, related, decisions: [base] });
+    expect(ok.outcome).toBe("ready_for_server_transaction_with_voided_repeat_risk");
+    expect(ok.voidedRepeatRisk).toBe(true);
+
+    for (const context of [
+      { policyVersion: "policy-v0", riskNoticeVersion: "risk-v1" },
+      { policyVersion: "policy-v1", riskNoticeVersion: "risk-v0" },
+      { policyVersion: "policy-v0", riskNoticeVersion: "risk-v0" },
+    ]) {
+      const stale = classifyCore({ candidate: a, related, decisions: [base], currentContext: context });
+      expect(stale.outcome).toBe("blocked");
+      expect(stale.voidedRepeatRisk).toBe(false);
+    }
+  });
+
+  it("voided 风险例外：上下文缺失/空值或事件旧版本非空都 fail-closed", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const old = snapshot({ id: "r-voided", sourceMessageIds: ["m2"], lineId: "line-v", state: "voided" });
+    const related = [old];
+    const base = voidedRisk(a, old, related);
+    const noContext = classifyCore({ candidate: a, related, decisions: [base] });
+    expect(noContext.outcome).toBe("blocked");
+    expect(noContext.voidedRepeatRisk).toBe(false);
+
+    for (const context of [
+      { policyVersion: "", riskNoticeVersion: "risk-v1" },
+      { policyVersion: "policy-v1", riskNoticeVersion: "" },
+      { policyVersion: "", riskNoticeVersion: "" },
+    ]) {
+      const empty = classifyCore({ candidate: a, related, decisions: [base], currentContext: context });
+      expect(empty.outcome).toBe("blocked");
+      expect(empty.voidedRepeatRisk).toBe(false);
+    }
+
+    const staleEvent = { ...base, policyVersion: "policy-v0" };
+    const stale = classifyMatterLineEvidence({ candidate: a, related, decisions: [staleEvent] });
+    expect(stale.outcome).toBe("blocked");
+    expect(stale.voidedRepeatRisk).toBe(false);
+  });
+
+  it("多个 voided 冲突逐项匹配当前版本；一项旧版本即整体 blocked", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const b = snapshot({ id: "r-vb", sourceMessageIds: ["m2"], lineId: "line-vb", state: "voided" });
+    const c = snapshot({ id: "r-vc", sourceMessageIds: ["m3"], lineId: "line-vc", state: "voided" });
+    const related = [b, c];
+    const ok = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [voidedRisk(a, b, related, {}, "risk-b"), voidedRisk(a, c, related, {}, "risk-c")],
+    });
+    expect(ok.outcome).toBe("ready_for_server_transaction_with_voided_repeat_risk");
+
+    const stale = classifyMatterLineEvidence({
+      candidate: a,
+      related,
+      decisions: [
+        voidedRisk(a, b, related, {}, "risk-b"),
+        voidedRisk(a, c, related, { riskNoticeVersion: "risk-v0" }, "risk-c"),
+      ],
+    });
+    expect(stale.outcome).toBe("blocked");
+    expect(stale.voidedRepeatRisk).toBe(true); // 有效项仍存在，但整体因另一项旧版本 blocked
+  });
+
+  it("普通归属 decision 不要求 currentContext；首线语义不变", () => {
+    const a = snapshot({ id: "r-a", sourceMessageIds: ["m1"] });
+    const b = snapshot({ id: "r-b", sourceMessageIds: ["m2"], lineId: "line-b" });
+    const ordinary = classifyCore({
+      candidate: a,
+      related: [b],
+      decisions: [decision(a, b)],
+    });
+    expect(ordinary.outcome).toBe("ready_for_server_transaction");
+
+    const first = classifyCore({ candidate: a, related: [] });
+    expect(first.outcome).toBe("first_line_requires_server_creation_entitlement");
   });
 
   it("已撤销/重复 decision 不能授权；顺序无关", () => {
