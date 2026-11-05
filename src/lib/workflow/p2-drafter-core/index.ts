@@ -48,8 +48,12 @@ export {
   DIAGNOSTIC_DISCLAIMER,
   diagnoseDrafterAuthorityReadonly,
   listPowerSourceDiagnostics,
+  snapshotActionAuthority,
+  snapshotCharacterAuthority,
   type DrafterAuthorityReadonlyDiagnosticInput,
   type DrafterAuthorityReadonlyDiagnosticResult,
   type FlowNodeReadonlyDiagnostic,
   type MatterContextDiagnostic,
+  type NodeDiagnosticResolution,
+  type NodeLayerDiagnostic,
 } from "@/lib/workflow/p2-drafter-core/authority-readonly-diagnostic";

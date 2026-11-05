@@ -89,7 +89,31 @@ describe("A2 拟旨权限只读诊断 L2", () => {
     expect(JSON.stringify(r)).not.toMatch(/"grant"|"authorized"|issuanceId/);
   });
 
-  it("无 flowRoles 时报告 configGaps", () => {
+  it("无 flowRoles 时节点 missing-config，不与 matter host ready 混淆", () => {
+    const ext = makeExt({
+      flowRoles: [],
+      requirements: [{ action: "赈灾", roles: { host: { needPowerIds: ["pw_local"] } } }],
+    });
+    const r = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["submit_review"],
+      matter: {
+        action: "赈灾",
+        unitId: "u_court",
+        object: "江南",
+        ledger: "太仓",
+        amount: 1,
+        amountUnit: "万两",
+      },
+    });
+    expect(r.matter!.actionAuthority.roles[0]!.readiness).toBe("ready");
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("scheme-s-deferred");
+    expect(r.nodes[0]!.nodeLayer.resolution).not.toBe("ready");
+  });
+
+  it("无 flowRoles 时 draft 节点报告 configGaps", () => {
     const ext = makeExt({ flowRoles: [] });
     const r = diagnoseDrafterAuthorityReadonly({
       ext,
@@ -98,7 +122,19 @@ describe("A2 拟旨权限只读诊断 L2", () => {
       nodes: ["draft_edict"],
     });
     expect(r.nodes[0]!.flowRole.flowRolesPresent).toBe(false);
-    expect(r.nodes[0]!.flowRole.configGaps.some((g) => g.includes("flowRoles"))).toBe(true);
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("missing-config");
+  });
+
+  it("证据俱全的 draft 节点为 unresolved，不是 need-grant", () => {
+    const ext = makeExt();
+    const r = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict"],
+    });
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("unresolved");
+    expect(r.nodes[0]!.nodeLayer.reasons.some((x) => x.includes("G/S"))).toBe(true);
   });
 
   it("离任人物：有效任职为空且 T04 conflicts", () => {
@@ -181,7 +217,7 @@ describe("A2 拟旨权限只读诊断 L2", () => {
     expect(locals[0]!.globalShapeEvidence).toBe(false);
   });
 
-  it("submit_review 无 matter 时 indicativeReadiness 为 need-context", () => {
+  it("submit_review 无 matter 时节点 scheme-s-deferred（非 T04 need-context）", () => {
     const ext = makeExt();
     const r = diagnoseDrafterAuthorityReadonly({
       ext,
@@ -189,11 +225,11 @@ describe("A2 拟旨权限只读诊断 L2", () => {
       turn: 0,
       nodes: ["submit_review"],
     });
-    expect(r.nodes[0]!.indicative.indicativeReadiness).toBe("need-context");
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("scheme-s-deferred");
     expect(r.matter).toBeUndefined();
   });
 
-  it("事项缺 ledger/amount 时沿用 T04 need-context（非一律必填）", () => {
+  it("事项缺 ledger 时 matter 为 need-context，节点仍为 scheme-s-deferred", () => {
     const ext = makeExt({
       requirements: [
         {
@@ -210,10 +246,10 @@ describe("A2 拟旨权限只读诊断 L2", () => {
       matter: { action: "赈灾", unitId: "u_court" },
     });
     expect(r.matter!.actionAuthority.roles[0]!.readiness).toBe("need-context");
-    expect(r.nodes[0]!.indicative.indicativeReadiness).toBe("need-context");
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("scheme-s-deferred");
   });
 
-  it("事项 context 齐全时透传 T04 host readiness（仍非授权）", () => {
+  it("事项 context 齐全时 matter host ready，节点 scheme-s-deferred", () => {
     const ext = makeExt();
     const r = diagnoseDrafterAuthorityReadonly({
       ext,
@@ -231,11 +267,11 @@ describe("A2 拟旨权限只读诊断 L2", () => {
       },
     });
     expect(r.matter!.actionAuthority.roles[0]!.readiness).toBe("ready");
-    expect(r.nodes[0]!.indicative.indicativeReadiness).toBe("ready");
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("scheme-s-deferred");
     expect(r.disclaimer).toContain("不是授权");
   });
 
-  it("reassign/withdraw 映射 pending", () => {
+  it("reassign/withdraw 映射 pending-mapping", () => {
     const ext = makeExt();
     const r = diagnoseDrafterAuthorityReadonly({
       ext,
@@ -244,7 +280,61 @@ describe("A2 拟旨权限只读诊断 L2", () => {
       nodes: ["reassign", "withdraw"],
     });
     expect(r.nodes.every((n) => n.mapping.status === "pending")).toBe(true);
-    expect(r.nodes[0]!.indicative.indicativeReadiness).toBe("missing-config");
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("pending-mapping");
+  });
+
+  it("重复 flowRoles 同 node 展示全部行", () => {
+    const ext = makeExt({
+      flowRoles: [
+        { node: "draft", positionIds: ["p_draft"], needPowerIds: ["pw_draft_global"] },
+        { node: "draft", positionIds: ["p_draft"], needPowerIds: ["pw_draft_global"] },
+      ],
+    });
+    const r = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict"],
+    });
+    expect(r.nodes[0]!.flowRole.matchingRows).toHaveLength(2);
+    expect(r.nodes[0]!.flowRole.duplicateNode).toBe(true);
+    expect(r.nodes[0]!.flowRole.conflictingDefinitions).toBe(false);
+  });
+
+  it("冲突 flowRoles 定义标记 duplicate-flow-role", () => {
+    const ext = makeExt({
+      flowRoles: [
+        { node: "draft", positionIds: ["p_draft"], needPowerIds: ["pw_draft_global"] },
+        { node: "draft", positionIds: ["p_other"], needPowerIds: [] },
+      ],
+    });
+    const r = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict"],
+    });
+    expect(r.nodes[0]!.flowRole.conflictingDefinitions).toBe(true);
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("duplicate-flow-role");
+  });
+
+  it("交换重复行顺序仍报告两行", () => {
+    const a = { node: "draft" as const, positionIds: ["p_draft"], needPowerIds: ["pw_draft_global"] };
+    const b = { node: "draft" as const, positionIds: ["p_other"], needPowerIds: [] as string[] };
+    const r1 = diagnoseDrafterAuthorityReadonly({
+      ext: makeExt({ flowRoles: [a, b] }),
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict"],
+    });
+    const r2 = diagnoseDrafterAuthorityReadonly({
+      ext: makeExt({ flowRoles: [b, a] }),
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict"],
+    });
+    expect(r1.nodes[0]!.flowRole.matchingRows.map((x) => x.index)).toEqual([0, 1]);
+    expect(r2.nodes[0]!.flowRole.matchingRows.map((x) => x.index)).toEqual([0, 1]);
   });
 
   it("不修改输入 ext", () => {
@@ -258,5 +348,55 @@ describe("A2 拟旨权限只读诊断 L2", () => {
       matter: { action: "赈灾", unitId: "u_court", ledger: "太仓", amount: 1, amountUnit: "万两" },
     });
     expect(JSON.stringify(ext)).toBe(snap);
+  });
+
+  it("返回结果可变引用隔离：改 mapping/任职不影响 ext 与后续调用", () => {
+    const ext = makeExt();
+    const r1 = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict", "handwrite"],
+    });
+    r1.nodes[0]!.mapping.status = "pending";
+    r1.nodes[0]!.characterAuthority.appointments[0]!.positionId = "mutated";
+    r1.nodes[1]!.mapping.candidateFlowNode = "review";
+
+    const snap = JSON.stringify(ext);
+    const r2 = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict", "handwrite"],
+    });
+    expect(JSON.stringify(ext)).toBe(snap);
+    expect(r2.nodes[0]!.mapping.status).toBe("candidate");
+    expect(r2.nodes[0]!.characterAuthority.appointments[0]!.positionId).toBe("p_draft");
+    expect(r2.nodes[1]!.mapping.candidateFlowNode).toBe("draft");
+  });
+
+  it("matter actionAuthority 深拷贝：修改返回不影响 T04 语义字段来源", () => {
+    const ext = makeExt({
+      requirements: [{ action: "赈灾", roles: { host: { needPowerIds: ["pw_local"] } } }],
+    });
+    const r = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["submit_review"],
+      matter: { action: "赈灾", unitId: "u_court", ledger: "太仓", amount: 1, amountUnit: "万两" },
+    });
+    const before = r.matter!.actionAuthority.roles[0]!.readiness;
+    r.matter!.actionAuthority.roles[0]!.readiness = "ready";
+    r.matter!.actionAuthority.roles[0]!.reasons.push("tampered");
+    const r2 = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["submit_review"],
+      matter: { action: "赈灾", unitId: "u_court", ledger: "太仓", amount: 1, amountUnit: "万两" },
+    });
+    expect(r2.matter!.actionAuthority.roles[0]!.readiness).toBe(before);
+    expect(r2.matter!.actionAuthority.roles[0]!.reasons).not.toContain("tampered");
   });
 });
