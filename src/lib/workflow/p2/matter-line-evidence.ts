@@ -6,9 +6,13 @@
  * - 输入来源可信（快照/可见性/版本由调用者保证）；
  * - 用户/皇帝权限、decision 真实性、事务锁安全。
  *
- * 合成 `ServerDecisionEvent` **只按 pairKey/scope 匹配**；本模块不校验它是否绑定双方
- * 快照、版本或完整冲突集合。真实接线前必须由服务端验证这些绑定（或扩展 envelope 并在
- * 核心校验）；不能把本模块的匹配结果当作真实授权/版本绑定证明。
+ * 普通 `ServerOrdinaryDecisionEvent` 只按 pairKey/scope 匹配，不绑定快照/版本/完整集合；
+ * voided `ServerVoidedRepeatDecisionEvent` 额外校验候选/旧实体/快照/版本/集合及当前
+ * 策略/风险提示版本。两者都只是合成事实，不能当作真实授权或数据库当前状态证明。
+ *
+ * voided 风险例外（`AUTHORIZED_POSSIBLE_REPEAT_OF_VOIDED`）只是合成事实的分类：
+ * 它不伪造 parent/继承，也不声称语义独立；真实 actor、风险提示送达、快照/版本/集合
+ * 绑定和事务安全必须由服务端另行验证。
  *
  * 输出只是“候选分类/需继续校验”，不是开线成功、不是授权证明。
  */
@@ -55,13 +59,11 @@ export type MatterLineSourceSnapshot = {
 };
 
 /**
- * 合成的服务端 decision 事件（测试/后续接线抽象）。
- * 不是客户端 bool；纯函数无法验证其真实性、签名或数据库落库。
- *
- * 本核心只按 `scope + pairKey` 匹配；**不证明**该事件绑定了双方快照、版本或完整
- * conflict set。真实接线前必须由服务端新增绑定校验/envelope，不能把匹配当授权证明。
+ * 普通归属歧义的合成服务端 decision。
+ * 纯函数只按 `scope + pairKey` 匹配；**不证明**它绑定了双方快照、版本或完整 conflict
+ * set。真实接线前必须由服务端新增绑定校验/envelope，不能把匹配当授权证明。
  */
-export type ServerDecisionEvent = {
+export type ServerOrdinaryDecisionEvent = {
   kind: "server_decision";
   eventId: string;
   scope: MatterLineScope;
@@ -70,6 +72,35 @@ export type ServerDecisionEvent = {
   status: "committed";
   revoked: boolean;
 };
+
+/**
+ * 可能重复 voided 旧事项的明确风险例外；不是“独立/可信继承”证明。
+ * 除 synthetic actor/candidate/oldEntity/snapshot/conflictSetId 外，还须与调用者提供的
+ * `currentContext` 的 policyVersion/riskNoticeVersion 精确一致；纯函数仍不能证明 DB 当前值、
+ * 风险提示真实送达或 actor 真有权。
+ */
+export type ServerVoidedRepeatDecisionEvent = {
+  kind: "server_decision";
+  eventId: string;
+  scope: MatterLineScope;
+  pairKey: string;
+  decision: "authorize_possible_repeat_of_voided";
+  status: "committed";
+  revoked: boolean;
+  actorUserId: string;
+  actorAuthenticated: boolean;
+  candidate: { kind: "resolution"; id: string };
+  oldEntity: { kind: MatterLineEntityKind; id: string };
+  conflictSetId: string;
+  policyVersion: string;
+  riskNoticeVersion: string;
+  candidateSnapshotHash: string;
+  candidateSourceVersion: string;
+  oldSnapshotHash: string;
+  oldSourceVersion: string;
+};
+
+export type ServerDecisionEvent = ServerOrdinaryDecisionEvent | ServerVoidedRepeatDecisionEvent;
 
 export type MatterLineConflictRelation =
   | "exact_same_source"
@@ -83,7 +114,9 @@ export type MatterLineConflictStatus =
   | "requires_inherit"
   | "requires_emperor_confirmation"
   | "authorized_independent"
+  | "AUTHORIZED_POSSIBLE_REPEAT_OF_VOIDED"
   | "already_inherited"
+  | "historical_old_relation"
   | "blocked"
   | "insufficient_evidence";
 
@@ -107,7 +140,8 @@ export type MatterLineEvidenceOutcome =
   | "insufficient_evidence"
   | "blocked"
   | "first_line_requires_server_creation_entitlement"
-  | "ready_for_server_transaction";
+  | "ready_for_server_transaction"
+  | "ready_for_server_transaction_with_voided_repeat_risk";
 
 export type MatterLineEvidenceResult = {
   outcome: MatterLineEvidenceOutcome;
@@ -117,6 +151,14 @@ export type MatterLineEvidenceResult = {
   issues: string[];
   /** 首线候选结果：仍需要服务端提供新建资格证据，不能据此建线。 */
   firstLineCandidate: boolean;
+  /** 是否存在有效的 voided 风险例外；不等于独立证明或开线成功。 */
+  voidedRepeatRisk: boolean;
+};
+
+/** 调用者提供的合成“当前上下文”；仅 voided 风险例外需要，非真实数据库/送达证明。 */
+export type MatterLineCurrentContext = {
+  policyVersion: string;
+  riskNoticeVersion: string;
 };
 
 export type MatterLineEvidenceInput = {
@@ -125,6 +167,8 @@ export type MatterLineEvidenceInput = {
   related: readonly MatterLineSourceSnapshot[];
   /** 合成 server decision；纯函数只做匹配，不验证真实性。 */
   decisions?: readonly ServerDecisionEvent[];
+  /** voided 风险例外必须精确匹配的当前策略/风险提示版本；缺失/空值 fail-closed。 */
+  currentContext?: MatterLineCurrentContext;
 };
 
 function scopeKey(scope: MatterLineScope): string {
@@ -212,11 +256,61 @@ function decisionMatches(
   pairKey: string,
 ): boolean {
   return decision.kind === "server_decision"
+    && decision.decision === "authorize_independent"
     && decision.status === "committed"
     && decision.revoked === false
-    && decision.decision === "authorize_independent"
     && decision.pairKey === pairKey
     && scopeKey(decision.scope) === scopeKey(scope);
+}
+
+function conflictSetIdentity(
+  candidate: MatterLineSourceSnapshot,
+  entities: readonly MatterLineSourceSnapshot[],
+): string {
+  // 完整集合身份：所有实体按稳定 key 排序后的规范快照；只供合成事件绑定，不是 DB 证明。
+  return JSON.stringify(
+    [candidate, ...entities]
+      .map((entity) => ({ key: entityKey(entity), signature: snapshotSignature(entity) }))
+      .sort((a, b) => a.key.localeCompare(b.key)),
+  );
+}
+
+/** 供测试/接线构造 `ServerVoidedRepeatDecisionEvent` 的完整集合身份；不是授权。 */
+export function matterLineConflictSetId(input: Pick<MatterLineEvidenceInput, "candidate" | "related">): string {
+  const normalized = normalizeEntities(input.candidate, input.related);
+  return conflictSetIdentity(input.candidate, normalized.entities);
+}
+
+function voidedDecisionMatches(
+  decision: ServerDecisionEvent,
+  candidate: MatterLineSourceSnapshot,
+  oldEntity: MatterLineSourceSnapshot,
+  pairKey: string,
+  conflictSetId: string,
+  currentContext: MatterLineCurrentContext | undefined,
+): boolean {
+  if (decision.kind !== "server_decision" || decision.decision !== "authorize_possible_repeat_of_voided") {
+    return false;
+  }
+  if (!currentContext) return false;
+  if (!currentContext.policyVersion.trim() || !currentContext.riskNoticeVersion.trim()) return false;
+  return decision.status === "committed"
+    && decision.revoked === false
+    && decision.actorAuthenticated === true
+    && decision.actorUserId === candidate.scope.userId
+    && decision.pairKey === pairKey
+    && scopeKey(decision.scope) === scopeKey(candidate.scope)
+    && decision.candidate.kind === "resolution"
+    && decision.candidate.id === candidate.id
+    && decision.oldEntity.kind === oldEntity.kind
+    && decision.oldEntity.id === oldEntity.id
+    && decision.conflictSetId === conflictSetId
+    && decision.policyVersion === currentContext.policyVersion
+    && decision.riskNoticeVersion === currentContext.riskNoticeVersion
+    && decision.candidateSnapshotHash === candidate.snapshotHash
+    && decision.candidateSourceVersion === candidate.sourceVersion
+    && decision.oldSnapshotHash === oldEntity.snapshotHash
+    && decision.oldSourceVersion === oldEntity.sourceVersion;
 }
 
 function result(
@@ -224,12 +318,14 @@ function result(
   conflicts: MatterLineConflictPair[],
   issues: string[],
   firstLineCandidate = false,
+  voidedRepeatRisk = false,
 ): MatterLineEvidenceResult {
   return {
     outcome,
     conflicts: [...conflicts].sort((a, b) => a.pairKey.localeCompare(b.pairKey)),
     issues,
     firstLineCandidate,
+    voidedRepeatRisk,
   };
 }
 
@@ -305,7 +401,10 @@ function checkScopeAndKind(
 function classifyPair(
   left: MatterLineSourceSnapshot,
   right: MatterLineSourceSnapshot,
+  candidate: MatterLineSourceSnapshot,
   decisions: readonly ServerDecisionEvent[],
+  conflictSetId: string,
+  currentContext: MatterLineCurrentContext | undefined,
 ): MatterLineConflictPair {
   const pairKey = pairKeyFor(left, right);
   const leftIds = setsOfIds(left.sourceMessageIds);
@@ -327,12 +426,30 @@ function classifyPair(
     state === "voided" || state === "frozen";
   const revisionState = (state: MatterLineEntityState): boolean =>
     state === "rejected" || state === "withdrawn";
+  const candidateKey = entityKey(candidate);
+  const candidateIsLeft = entityKey(left) === candidateKey;
+  const candidateIsRight = entityKey(right) === candidateKey;
+  const candidateSide = candidateIsLeft ? left : candidateIsRight ? right : null;
+  const otherSide = candidateIsLeft ? right : candidateIsRight ? left : null;
+  const exactOrSameLine =
+    relation === "exact_same_source"
+    || (left.lineId !== null && left.lineId === right.lineId);
 
-  if (blockedState(left.state) || blockedState(right.state)) {
+  // 两个旧对象之间涉及 voided 的关系不是本次新候选的授权对象；完整集合仍展示，
+  // 但不阻塞本次新线。非 voided 旧对保持 #94 原有完整集合语义（避免改变既有回归）。
+  if (!candidateSide && (left.state === "voided" || right.state === "voided")) {
+    return {
+      ...base,
+      status: "historical_old_relation",
+      reasons: ["VOIDED_OLD_PAIR_NOT_INVOLVING_CANDIDATE"],
+    };
+  }
+
+  if (left.state === "frozen" || right.state === "frozen") {
     return {
       ...base,
       status: "blocked",
-      reasons: ["VOIDED_OR_FROZEN_PLACEHOLDER"],
+      reasons: ["FROZEN_PLACEHOLDER"],
     };
   }
 
@@ -343,6 +460,47 @@ function classifyPair(
       reasons: relation === "exact_same_source"
         ? ["REJECTED_OR_WITHDRAWN_EXACT_SOURCE_REQUIRES_INHERIT"]
         : ["REJECTED_OR_WITHDRAWN_LINEAGE"],
+    };
+  }
+
+  // voided 例外只允许“候选 vs 单个旧 voided 实体”；精确同源/可信同线仍阻断。
+  if (left.state === "voided" || right.state === "voided") {
+    if (!candidateSide || !otherSide || otherSide.state !== "voided" || candidateSide.state === "voided") {
+      return {
+        ...base,
+        status: "blocked",
+        reasons: ["VOIDED_OLD_PAIR_OR_CANDIDATE_NOT_ELIGIBLE"],
+      };
+    }
+    if (exactOrSameLine) {
+      return {
+        ...base,
+        status: "blocked",
+        reasons: ["VOIDED_EXACT_SOURCE_OR_SAME_LINE_BLOCKED"],
+      };
+    }
+    const matching = decisions
+      .filter((decision) => voidedDecisionMatches(
+        decision,
+        candidateSide,
+        otherSide,
+        pairKey,
+        conflictSetId,
+        currentContext,
+      ))
+      .map((decision) => decision.eventId);
+    if (matching.length > 0) {
+      return {
+        ...base,
+        status: "AUTHORIZED_POSSIBLE_REPEAT_OF_VOIDED",
+        decisionEventIds: [...new Set(matching)].sort(),
+        reasons: ["EXPLICIT_VOIDED_REPEAT_RISK_EXCEPTION"],
+      };
+    }
+    return {
+      ...base,
+      status: "blocked",
+      reasons: ["VOIDED_REPEAT_REQUIRES_EXPLICIT_RISK_EXCEPTION"],
     };
   }
 
@@ -420,6 +578,9 @@ function outcomeOf(
   if (conflicts.some((pair) => pair.status === "requires_emperor_confirmation")) {
     return "requires_emperor_confirmation";
   }
+  if (conflicts.some((pair) => pair.status === "AUTHORIZED_POSSIBLE_REPEAT_OF_VOIDED")) {
+    return "ready_for_server_transaction_with_voided_repeat_risk";
+  }
   return "ready_for_server_transaction";
 }
 
@@ -428,8 +589,9 @@ function outcomeOf(
  *
  * 重要限制：
  * - `related` 必须由调用者按同 user/save/meeting 从服务端记录取全；本函数不能证明集合完整。
- * - `decisions` 只是合成/调用者提供的服务端事件抽象；本函数只按 pairKey/scope 匹配，
- *   不验证真实权限、快照/版本/完整集合绑定或落库；真实接线前必须由服务端补验。
+ * - `decisions` 是合成事件：普通 decision 只按 pairKey/scope 匹配；voided 风险 decision
+ *   额外校验候选/旧实体/快照/版本/完整集合/actor/当前 policy 与 riskNotice 版本。
+ *   本函数不能验证真实权限、数据库当前状态或风险提示实际送达；真实接线前必须服务端补验。
  * - 返回 `ready_for_server_transaction` 也只是“分类上可交给后续服务端事务”，不是开线/写库成功。
  */
 export function classifyMatterLineEvidence(input: MatterLineEvidenceInput): MatterLineEvidenceResult {
@@ -438,6 +600,7 @@ export function classifyMatterLineEvidence(input: MatterLineEvidenceInput): Matt
   const issues = [...normalized.issues, ...scopeIssues];
 
   const conflicts: MatterLineConflictPair[] = [];
+  const conflictSetId = conflictSetIdentity(input.candidate, normalized.entities);
   if (!issues.some((issue) =>
     issue === "CANDIDATE_NOT_RESOLUTION"
     || issue === "CANDIDATE_SOURCE_INCOMPLETE"
@@ -448,17 +611,26 @@ export function classifyMatterLineEvidence(input: MatterLineEvidenceInput): Matt
     const entities = [input.candidate, ...normalized.entities];
     for (let i = 0; i < entities.length; i += 1) {
       for (let j = i + 1; j < entities.length; j += 1) {
-        conflicts.push(classifyPair(entities[i]!, entities[j]!, input.decisions ?? []));
+        conflicts.push(classifyPair(
+          entities[i]!,
+          entities[j]!,
+          input.candidate,
+          input.decisions ?? [],
+          conflictSetId,
+          input.currentContext,
+        ));
       }
     }
   }
 
   const outcome = outcomeOf(conflicts, normalized.entities.length, input.candidate, issues);
+  const voidedRepeatRisk = conflicts.some((pair) => pair.status === "AUTHORIZED_POSSIBLE_REPEAT_OF_VOIDED");
   return result(
     outcome,
     conflicts,
     issues,
     outcome === "first_line_requires_server_creation_entitlement",
+    voidedRepeatRisk,
   );
 }
 
