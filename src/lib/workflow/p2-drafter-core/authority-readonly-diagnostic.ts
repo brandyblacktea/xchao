@@ -239,10 +239,18 @@ function powerSourcesFrom(charAuth: CharacterAuthority): PowerSourceDiagnostic[]
   }));
 }
 
+/** 结构化 canonical 签名（组内排序无关；不用逗号/竖线拼接，避免 ID 含分隔符时误判）。 */
+export function canonicalFlowRoleRowSignature(
+  row: Pick<FlowRoleRow, "positionIds" | "needPowerIds">,
+): string {
+  return JSON.stringify({
+    positionIds: [...row.positionIds].sort(),
+    needPowerIds: [...(row.needPowerIds ?? [])].sort(),
+  });
+}
+
 function rowSignature(row: Pick<FlowRoleRow, "positionIds" | "needPowerIds">): string {
-  const p = [...row.positionIds].sort().join(",");
-  const n = [...(row.needPowerIds ?? [])].sort().join(",");
-  return `${p}|${n}`;
+  return canonicalFlowRoleRowSignature(row);
 }
 
 function diagnoseFlowRole(ext: OrgExt, hint: DrafterNodeMappingHint): FlowRoleConfigDiagnostic {
@@ -409,7 +417,7 @@ function buildNodeLayerDiagnostic(
 
   if (schemeSNode(node)) {
     reasons.push(
-      "submit/approve 节点权限须方案 S + 服务端 context；节点层不承接 matter.actionAuthority 的 host readiness",
+      "submit/approve 节点权限候选方案 S 与 G/S 组合待主理裁决；节点层不承接 matter.actionAuthority 的 T04 readiness",
     );
     return { resolution: "scheme-s-deferred", reasons, evidence };
   }
