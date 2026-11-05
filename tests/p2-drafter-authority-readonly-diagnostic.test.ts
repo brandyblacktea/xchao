@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { ORG_SCHEMA_VERSION, emptyOrgExt, type OrgExt } from "@/lib/org/schema";
 import {
   DIAGNOSTIC_DISCLAIMER,
+  canonicalFlowRoleRowSignature,
   diagnoseDrafterAuthorityReadonly,
   listPowerSourceDiagnostics,
 } from "@/lib/workflow/p2-drafter-core/authority-readonly-diagnostic";
@@ -226,6 +227,7 @@ describe("A2 拟旨权限只读诊断 L2", () => {
       nodes: ["submit_review"],
     });
     expect(r.nodes[0]!.nodeLayer.resolution).toBe("scheme-s-deferred");
+    expect(r.nodes[0]!.nodeLayer.reasons.some((x) => x.includes("候选方案 S") && x.includes("G/S"))).toBe(true);
     expect(r.matter).toBeUndefined();
   });
 
@@ -398,5 +400,61 @@ describe("A2 拟旨权限只读诊断 L2", () => {
     });
     expect(r2.matter!.actionAuthority.roles[0]!.readiness).toBe(before);
     expect(r2.matter!.actionAuthority.roles[0]!.reasons).not.toContain("tampered");
+  });
+});
+
+describe("canonicalFlowRoleRowSignature", () => {
+  it("逗号在 ID 内：单元素 a,b 与 a+b 两元素签名不同", () => {
+    const one = canonicalFlowRoleRowSignature({ positionIds: ["a,b"], needPowerIds: [] });
+    const two = canonicalFlowRoleRowSignature({ positionIds: ["a", "b"], needPowerIds: [] });
+    expect(one).not.toBe(two);
+  });
+
+  it("竖线在 ID 内不与拼接分隔符混淆", () => {
+    const withPipe = canonicalFlowRoleRowSignature({ positionIds: ["p|x"], needPowerIds: ["pw|1"] });
+    const split = canonicalFlowRoleRowSignature({ positionIds: ["p", "x"], needPowerIds: ["pw", "1"] });
+    expect(withPipe).not.toBe(split);
+  });
+
+  it("组内排序无关：相同配置不同顺序签名相同", () => {
+    const a = canonicalFlowRoleRowSignature({
+      positionIds: ["p_b", "p_a"],
+      needPowerIds: ["pw2", "pw1"],
+    });
+    const b = canonicalFlowRoleRowSignature({
+      positionIds: ["p_a", "p_b"],
+      needPowerIds: ["pw1", "pw2"],
+    });
+    expect(a).toBe(b);
+  });
+
+  it("诊断：a,b 与 a+b 两行标记 conflictingDefinitions", () => {
+    const ext = makeExt({
+      flowRoles: [
+        { node: "draft", positionIds: ["a,b"], needPowerIds: [] },
+        { node: "draft", positionIds: ["a", "b"], needPowerIds: [] },
+      ],
+    });
+    const r = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict"],
+    });
+    expect(r.nodes[0]!.flowRole.conflictingDefinitions).toBe(true);
+    expect(r.nodes[0]!.nodeLayer.resolution).toBe("duplicate-flow-role");
+  });
+
+  it("诊断：相同重复行仍 duplicate 但不冲突", () => {
+    const row = { node: "draft" as const, positionIds: ["p_draft"], needPowerIds: ["pw_draft_global"] };
+    const ext = makeExt({ flowRoles: [row, row] });
+    const r = diagnoseDrafterAuthorityReadonly({
+      ext,
+      characterId: "c_a",
+      turn: 0,
+      nodes: ["draft_edict"],
+    });
+    expect(r.nodes[0]!.flowRole.duplicateNode).toBe(true);
+    expect(r.nodes[0]!.flowRole.conflictingDefinitions).toBe(false);
   });
 });

@@ -50,6 +50,7 @@ export {
   listPowerSourceDiagnostics,
   snapshotActionAuthority,
   snapshotCharacterAuthority,
+  canonicalFlowRoleRowSignature,
   type DrafterAuthorityReadonlyDiagnosticInput,
   type DrafterAuthorityReadonlyDiagnosticResult,
   type FlowNodeReadonlyDiagnostic,
