@@ -1080,13 +1080,13 @@ describe("t07-p2 decree route", () => {
     expect(res.status).toBe(400);
   });
 
-  it("503 when authed with key", async () => {
+  it("404 when resolution draft does not exist", async () => {
     vi.resetModules();
     vi.doMock("@/lib/api", async () => {
       const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
       return {
         ...actual,
-        apiUser: async () => ({ user: { id: "u" } }),
+        apiUser: async () => ({ user: { id: "00000000-0000-0000-0000-000000000001" } }),
       };
     });
     const { POST } = await import(
@@ -1099,8 +1099,8 @@ describe("t07-p2 decree route", () => {
       }),
       { params: Promise.resolve({ id: "s", meetingId: "m", resolutionId: "r" }) },
     );
-    expect(res.status).toBe(503);
+    expect(res.status).toBe(404);
     const body = (await res.json()) as { error?: string };
-    expect(body.error).toContain("MEETING_DECREE_DISABLED");
+    expect(body.error).toContain("决议草稿不存在");
   });
 });

@@ -1087,6 +1087,9 @@ export const governanceWorkflow = pgTable(
     /** 预留列：第二切片执行提交时写 */
     executedVersion: bigint("executed_version", { mode: "number" }),
     executedLedgerKey: text("executed_ledger_key"),
+    resolutionDraftId: uuid("resolution_draft_id").references(() => resolutionDraft.id, {
+      onDelete: "set null",
+    }),
     /** P2：来源根永久占位（0015）；legacy 回填后非 null */
     sourceRootId: uuid("source_root_id").references(() => workflowSourceRoot.id, {
       onDelete: "restrict",
@@ -1118,11 +1121,11 @@ export const governanceWorkflow = pgTable(
     ),
     check(
       "gov_workflow_source_mode_check",
-      sql`${t.sourceMode} in ('single_message', 'summon')`,
+      sql`${t.sourceMode} in ('single_message', 'summon', 'meeting_resolution')`,
     ),
     check(
       "gov_workflow_summon_context_check",
-      sql`${t.sourceMode} = 'single_message' or (${t.summonNo} is not null and ${t.contextFingerprint} is not null)`,
+      sql`${t.sourceMode} in ('single_message', 'meeting_resolution') or (${t.summonNo} is not null and ${t.contextFingerprint} is not null)`,
     ),
     /** legacy 入口去重（R1：0015 保留至 P2 协议全量切换，见 0016 runbook） */
     uniqueIndex("gov_workflow_oral_decree_unique")
@@ -1131,6 +1134,11 @@ export const governanceWorkflow = pgTable(
     uniqueIndex("gov_workflow_summon_unique")
       .on(t.saveId, t.conversationId, t.summonNo, t.intentType)
       .where(sql`${t.sourceMode} = 'summon' and ${t.status} <> 'withdrawn'`),
+    uniqueIndex("gov_workflow_meeting_resolution_unique")
+      .on(t.saveId, t.resolutionDraftId, t.intentType)
+      .where(
+        sql`${t.sourceMode} = 'meeting_resolution' and ${t.status} not in ('withdrawn','voided')`,
+      ),
     check(
       "gov_workflow_route_mode_check",
       sql`${t.routeMode} is null or ${t.routeMode} in ('fast','drafter')`,
@@ -1162,3 +1170,4 @@ export type WorldStateRow = typeof worldState.$inferSelect;
 export type EventLogRow = typeof eventLog.$inferSelect;
 export type GovernanceWorkflowRow = typeof governanceWorkflow.$inferSelect;
 export type NewGovernanceWorkflow = typeof governanceWorkflow.$inferInsert;
+export type ResolutionDraftRow = typeof resolutionDraft.$inferSelect;
