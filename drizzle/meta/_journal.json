@@ -120,6 +120,13 @@
       "when": 1793700000000,
       "tag": "0016_drop_p2_triggers",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1793800000000,
+      "tag": "0017_meeting_resolution_decree",
+      "breakpoints": true
     }
   ]
 }

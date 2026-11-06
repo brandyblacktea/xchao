@@ -326,9 +326,13 @@ describe("R17-7 旧 0008 错标副本：重算入口与正常 migrator 都能恢
     const when0014 = journal.entries.find((entry) => entry.tag.startsWith("0014_"))?.when;
     const when0015 = journal.entries.find((entry) => entry.tag.startsWith("0015_"))?.when;
     const when0016 = journal.entries.find((entry) => entry.tag.startsWith("0016_"))?.when;
+    const when0017 = journal.entries.find((entry) => entry.tag.startsWith("0017_"))?.when;
     // 回退 0009（conduct）、0010（scale 两列 + user_chat_setting）、0011（governance_workflow）、
-    // 0012（voided）、0013（导演提示表/设置列）、0014（召见成谕列）、0015（P2 来源根）与 0016（删除触发器），
+    // 0012（voided）、0013（导演提示表/设置列）、0014（召见成谕列）、0015（P2 来源根）、0016（删除触发器）与 0017（会议成旨），
     // 否则 migrator 会因更新的迁移记录跳过修订版 0008。
+    if (when0017) {
+      await db.execute(`delete from drizzle.__drizzle_migrations where created_at = ${when0017}`);
+    }
     if (when0016) {
       await db.execute(`delete from drizzle.__drizzle_migrations where created_at = ${when0016}`);
     }
