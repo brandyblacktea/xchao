@@ -1,3 +1,5 @@
+import { and, eq, or } from "drizzle-orm";
+import { idempotency } from "@/db/schema";
 import { getSave } from "@/engine-client/saves";
 import { getDb } from "@/db";
 import { IdempotencyConflict, IdempotencyPending, scopedIdempotencyKey, withIdempotencyTx } from "@/engine-client/run";
@@ -82,26 +84,41 @@ export async function POST(
     action: body.action,
   });
 
-  // 门禁：open 开放旨意在批准前必须保证 checkPlan 成功（在事务和行锁之外调用）
+  // 门禁：open 开放旨意在批准前必须保证 checkPlan 成功（在事务和行锁之外调用）。
+  // 同键重放时跳过校验，保证重放直接返回第一次的结果（不因世界变化导致校验失败而阻断回放）。
   if (body.action === "approve") {
-    const draft = await getWorkflowDraft(getDb(), id, auth.user.id, workflowId);
-    if (draft) {
-      const built = buildExecutablePayload(draft.actionPayload);
-      if (built.ok && Array.isArray(built.actionPayload.argv) && built.actionPayload.argv[0] === "open") {
-        const files = await loadFiles(getDb(), id, ["world.json"]);
-        const world = files["world.json"] ? JSON.parse(files["world.json"].toString("utf8")) : {};
-        const planRaw =
-          (built.actionPayload.proposal as any)?.plan ??
-          (built.actionPayload.argv[2] ? JSON.parse(built.actionPayload.argv[2]) : null);
-        const edictText = draft.oracleText || (typeof built.actionPayload.note === "string" ? built.actionPayload.note : "");
-        try {
-          await checkPlan(edictText, planRaw, world);
-        } catch (err: any) {
-          const reason = err instanceof OpenError ? err.message : (err instanceof Error ? err.message : String(err));
-          return fail(2, `开放旨意校验未通过：${reason}`, 400, {
-            errorCode: "PAYLOAD_INVALID",
-            reason,
-          });
+    const [existingIdem] = await getDb()
+      .select({ response: idempotency.response })
+      .from(idempotency)
+      .where(
+        and(
+          or(eq(idempotency.key, scopedKey), eq(idempotency.key, key)),
+          eq(idempotency.userId, auth.user.id),
+        ),
+      )
+      .limit(1);
+
+    const isReplay = existingIdem && !(existingIdem.response as any)?.pending;
+    if (!isReplay) {
+      const draft = await getWorkflowDraft(getDb(), id, auth.user.id, workflowId);
+      if (draft) {
+        const built = buildExecutablePayload(draft.actionPayload);
+        if (built.ok && Array.isArray(built.actionPayload.argv) && built.actionPayload.argv[0] === "open") {
+          const files = await loadFiles(getDb(), id, ["world.json"]);
+          const world = files["world.json"] ? JSON.parse(files["world.json"].toString("utf8")) : {};
+          const planRaw =
+            (built.actionPayload.proposal as any)?.plan ??
+            (built.actionPayload.argv[2] ? JSON.parse(built.actionPayload.argv[2]) : null);
+          const edictText = draft.oracleText || (typeof built.actionPayload.note === "string" ? built.actionPayload.note : "");
+          try {
+            await checkPlan(edictText, planRaw, world);
+          } catch (err: any) {
+            const reason = err instanceof OpenError ? err.message : (err instanceof Error ? err.message : String(err));
+            return fail(2, `开放旨意校验未通过：${reason}`, 400, {
+              errorCode: "PAYLOAD_INVALID",
+              reason,
+            });
+          }
         }
       }
     }

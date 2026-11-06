@@ -56,6 +56,9 @@ export const OPEN_VALID_OPS = new Set([
   "story",
 ]);
 
+/** 开放旨意 spend 原语允许的支出出处（太仓、内帑、太仓粮）。 */
+export const SPEND_VALID_SRCS: ReadonlySet<string> = new Set(["太仓", "内帑", "太仓粮"]);
+
 /** 开放旨意方案中严禁出现的数值字段键名。 */
 const NUMERIC_FIELD_KEYS = new Set([
   "amt",
@@ -447,6 +450,12 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
       if (!OPEN_VALID_OPS.has(String(opItem.op))) {
         return invalid(`原语 "${opItem.op}" 不在支持的开放原语内（spend/adj/project/decree/favor/story）。`);
       }
+      if (opItem.op === "spend") {
+        const rawSrc = opItem.src;
+        if (typeof rawSrc !== "string" || !rawSrc.trim() || !SPEND_VALID_SRCS.has(rawSrc.trim())) {
+          return invalid("此旨不可办理：spend.src 仅支持 太仓/内帑/太仓粮。");
+        }
+      }
     }
     if (containsNumericField(plan)) {
       return invalid("此旨不可办理：方案包含数值字段（amt、数量、价格等），开放旨意仅允许原语与档位。");
@@ -537,6 +546,12 @@ function buildFromOpenProposal(
     }
     if (!OPEN_VALID_OPS.has(opName)) {
       return invalid(`原语 "${opName}" 不在支持的开放原语内（spend/adj/project/decree/favor/story）。`);
+    }
+    if (opName === "spend") {
+      const rawSrc = opItem.src;
+      if (typeof rawSrc !== "string" || !rawSrc.trim() || !SPEND_VALID_SRCS.has(rawSrc.trim())) {
+        return invalid("此旨不可办理：spend.src 仅支持 太仓/内帑/太仓粮。");
+      }
     }
   }
 

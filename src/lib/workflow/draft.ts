@@ -24,7 +24,8 @@ import {
 import { buildExecutablePayload } from "@/lib/workflow/payload";
 import { assertLegacyWorkflowRoute } from "@/lib/workflow/legacy-route-guard";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
-import { mapPayloadFromModel } from "@/lib/workflow/model-payload";
+import { mapPayloadFromModel, ModelInterpretOutputError } from "@/lib/workflow/model-payload";
+export { ModelInterpretOutputError };
 
 export { WorkflowError } from "@/lib/workflow/errors";
 import { WorkflowError } from "@/lib/workflow/errors";
@@ -149,16 +150,6 @@ export class ModelInterpretError extends WorkflowError {
   }
 }
 
-/** 模型输出无效或超限（重试提示）。 */
-export class ModelInterpretOutputError extends WorkflowError {
-  readonly reason = "invalid_output";
-  constructor(
-    message = "钦天监未能解析口谕，模型返回内容不合法，未创建草稿，请重试。",
-  ) {
-    super(message, 4, 503, { reason: "invalid_output" });
-    this.name = "ModelInterpretOutputError";
-  }
-}
 
 export interface CreateOralDecreeInput {
   saveId: string;

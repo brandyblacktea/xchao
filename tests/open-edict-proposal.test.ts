@@ -434,6 +434,58 @@ describe("T07-P2 A⑬ 开放旨意进入口谕草稿链路", () => {
         parseOpenArgvStrict(["open", "--plan", "{}", "--note", "A", "--note", "B"]),
       ).toThrow("旗标 \"--note\" 重复出现");
     });
+
+    it("spend.src 白名单：仅允许 太仓/内帑/太仓粮，兵、总会、空串、缺失都判 PAYLOAD_INVALID", () => {
+      const basePlan = {
+        title: "开支方案",
+        actor: "顾惜珠",
+      };
+
+      // 1. 负例：兵、总会、空串、缺失
+      const badSrcs = ["兵", "总会", "", undefined];
+      for (const badSrc of badSrcs) {
+        const proposal = {
+          kind: "edict_open",
+          plan: {
+            ...basePlan,
+            ops: [
+              badSrc !== undefined
+                ? { op: "spend", src: badSrc, tier: "中" }
+                : { op: "spend", tier: "中" },
+            ],
+          },
+        };
+        const res = buildExecutablePayload(basePayload, proposal);
+        expect(res.ok).toBe(false);
+        if (!res.ok) {
+          expect(res.errorCode).toBe("PAYLOAD_INVALID");
+          expect(res.message).toContain("spend.src 仅支持 太仓/内帑/太仓粮");
+        }
+
+        // 既有 argv 路径同样被拦截
+        const planJson = JSON.stringify(proposal.plan);
+        const resArgv = buildExecutablePayload({ argv: ["open", "--plan", planJson] });
+        expect(resArgv.ok).toBe(false);
+        if (!resArgv.ok) {
+          expect(resArgv.errorCode).toBe("PAYLOAD_INVALID");
+          expect(resArgv.message).toContain("spend.src 仅支持 太仓/内帑/太仓粮");
+        }
+      }
+
+      // 2. 正例：太仓、内帑、太仓粮放行
+      const goodSrcs = ["太仓", "内帑", "太仓粮"];
+      for (const goodSrc of goodSrcs) {
+        const proposal = {
+          kind: "edict_open",
+          plan: {
+            ...basePlan,
+            ops: [{ op: "spend", src: goodSrc, tier: "中" }],
+          },
+        };
+        const res = buildExecutablePayload(basePayload, proposal);
+        expect(res.ok).toBe(true);
+      }
+    });
   });
 
   // ────────────────────────────────────────────────────────────────
@@ -832,6 +884,104 @@ describe("T07-P2 A⑬ 开放旨意进入口谕草稿链路", () => {
       expect(updated!.status).toBe("awaiting_review");
       expect(updated!.approvedPayloadFp).toBeNull();
       expect(updated!.approvedBy).toBeNull();
+    });
+
+    it("同键重放批准：首次批准成功后，即便 checkPlan 失效，重放仍返回首次结果且不调引擎", async () => {
+      // 1. 创建合法 open 草稿
+      const plan = {
+        title: "开海市舶司",
+        actor: "顾惜珠",
+        ops: [{ op: "project", name: "市舶司", kind: "工程", tier: "中" }],
+      };
+      const built = buildExecutablePayload({}, { kind: "edict_open", plan });
+      expect(built.ok).toBe(true);
+      if (!built.ok) return;
+
+      const [wf] = await db
+        .insert(governanceWorkflow)
+        .values({
+          saveId: fix.saveA,
+          userId: fix.userA,
+          sourceType: "chat",
+          title: "开海通商",
+          oracleText: "准开海通商",
+          actionPayload: built.actionPayload,
+          status: "awaiting_review",
+          revision: 1,
+        })
+        .returning();
+
+      // 2. 预览获取 previewPayloadFp
+      const rPreview = await postPayload(
+        plainPostRequest(
+          `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/payload`,
+          { expectedRevision: 1 },
+        ),
+        workflowParams(fix.saveA, wf!.id),
+      );
+      expect(rPreview.status).toBe(200);
+      const bPreview = (await rPreview.json()) as any;
+      const previewPayloadFp = bPreview.data.previewPayloadFp;
+
+      // 3. 确认载荷获取 confirmationToken
+      const rConfirm = await postConfirm(
+        jsonRequest(
+          `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/payload/confirm`,
+          { expectedRevision: 1, previewPayloadFp },
+          "confirm-r4-key",
+        ),
+        workflowParams(fix.saveA, wf!.id),
+      );
+      expect(rConfirm.status).toBe(200);
+      const bConfirm = (await rConfirm.json()) as any;
+      const confirmationToken = bConfirm.data.confirmationToken;
+
+      // 4. 首次批准：使用固定幂等键
+      const approveKey = "review-approve-key-r4";
+      const rApprove1 = await postReview(
+        jsonRequest(
+          `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/review`,
+          { expectedRevision: 1, action: "approve", confirmationToken },
+          approveKey,
+        ),
+        workflowParams(fix.saveA, wf!.id),
+      );
+      expect(rApprove1.status).toBe(200);
+      const bApprove1 = (await rApprove1.json()) as any;
+      expect(bApprove1.data.status).toBe("approved");
+      expect(bApprove1.data.replayed).toBe(false);
+
+      // 5. 改变世界状态使世界资源耗尽（若重新校验 checkPlan 必然失败）
+      await db.transaction(async (tx) => {
+        await writeDir(
+          tx,
+          fix.saveA,
+          mockFiles({
+            "world.json": {
+              turn: 1,
+              date: "1522-01-01",
+              tc: 0.0,
+              nt: 0.0,
+            },
+          }),
+        );
+      });
+
+      // 6. 用相同幂等键重放批准：重放直接返回第一次结果，不因世界变动校验失败而报 400
+      const rApprove2 = await postReview(
+        jsonRequest(
+          `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/review`,
+          { expectedRevision: 1, action: "approve", confirmationToken },
+          approveKey,
+        ),
+        workflowParams(fix.saveA, wf!.id),
+      );
+      expect(rApprove2.status).toBe(200);
+      const bApprove2 = (await rApprove2.json()) as any;
+      expect(bApprove2.data.status).toBe("approved");
+      expect(bApprove2.data.replayed).toBe(true);
+      expect(bApprove2.data.id).toBe(bApprove1.data.id);
+      expect(bApprove2.data.approvedPayloadFp).toBe(bApprove1.data.approvedPayloadFp);
     });
   });
 
