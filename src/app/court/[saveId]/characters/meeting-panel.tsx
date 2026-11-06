@@ -1,10 +1,20 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useShowInnerVoice } from "@/lib/chat/use-show-inner-voice";
+import {
+  createMeetingDecree,
+  newWorkflowIdempotencyKey,
+  type DuplicateRiskItem,
+  type MeetingDecreeSuccessData,
+  type WorkflowApiResult,
+} from "@/lib/workflow/client";
+import { workflowStatusLabel } from "@/lib/workflow/ui";
+import { useOralDecrees } from "@/lib/workflow/use-oral-decrees";
 
+import { OralDecreePanel } from "./oral-decree-panel";
 import { StageTextBody } from "./stage-text";
 import type {
   MeetingData,
@@ -35,6 +45,42 @@ const STATUS_CN: Record<string, string> = {
   failed: "有失败",
 };
 
+interface DuplicateRiskModalState {
+  resolutionId: string;
+  risks: DuplicateRiskItem[];
+  riskFingerprint: string;
+}
+
+interface DecreeErrorInfo {
+  message: string;
+  settingsLink?: boolean;
+}
+
+interface ResolutionWorkflowItem {
+  id: string;
+  status: string;
+}
+
+function getDuplicateRiskDetails(result: WorkflowApiResult<MeetingDecreeSuccessData>): {
+  risks: DuplicateRiskItem[];
+  riskFingerprint: string;
+} | null {
+  if (result.ok || result.status !== 409) return null;
+  const data = result.data as Record<string, unknown> | undefined;
+  const errorCode = result.errorCode ?? (data?.errorCode as string | undefined);
+  if (
+    errorCode === "DUPLICATE_RISK" &&
+    Array.isArray(data?.risks) &&
+    typeof data?.riskFingerprint === "string"
+  ) {
+    return {
+      risks: data.risks as DuplicateRiskItem[],
+      riskFingerprint: data.riskFingerprint,
+    };
+  }
+  return null;
+}
+
 export function MeetingPanel({
   saveId,
   meetingId,
@@ -52,6 +98,237 @@ export function MeetingPanel({
   const [namedId, setNamedId] = useState("");
   /** 「显示心声」与单聊共用同一份偏好；关掉只隐藏心理活动，动作照常显示。 */
   const showInnerVoice = useShowInnerVoice();
+
+  const oral = useOralDecrees(saveId, meetingId);
+  const [oralOpen, setOralOpen] = useState(false);
+  const [decreeBusyResolutionId, setDecreeBusyResolutionId] = useState<string | null>(null);
+  const [decreeError, setDecreeError] = useState<DecreeErrorInfo | null>(null);
+  const [decreeNotice, setDecreeNotice] = useState<string | null>(null);
+  const [duplicateRiskModal, setDuplicateRiskModal] = useState<DuplicateRiskModalState | null>(null);
+
+  const storageKey = `xchao_meeting_decree_map:${saveId}:${meetingId}`;
+  const [resolutionWorkflows, setResolutionWorkflows] = useState<Record<string, ResolutionWorkflowItem>>(() => {
+    if (typeof window === "undefined") return {};
+    try {
+      const raw = sessionStorage.getItem(storageKey);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(storageKey, JSON.stringify(resolutionWorkflows));
+    } catch {
+      // ignore
+    }
+  }, [storageKey, resolutionWorkflows]);
+
+  useEffect(() => {
+    if (oral.drafts.length === 0) return;
+    setResolutionWorkflows((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [resId, item] of Object.entries(prev)) {
+        const match = oral.drafts.find((d) => d.id === item.id);
+        if (match && match.status !== item.status) {
+          next[resId] = { id: match.id, status: match.status };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [oral.drafts]);
+
+  const decreeSeqRef = useRef(0);
+  const meetingIdRef = useRef(meetingId);
+  const decreeInFlight = useRef(false);
+
+  useEffect(() => {
+    meetingIdRef.current = meetingId;
+    setDecreeError(null);
+    setDecreeNotice(null);
+    setDuplicateRiskModal(null);
+    setDecreeBusyResolutionId(null);
+    decreeInFlight.current = false;
+  }, [meetingId]);
+
+  function findActiveDraftForResolution(resolutionId: string): { id: string; status: string } | null {
+    const fromDrafts = oral.drafts.find(
+      (d) => d.resolutionDraftId === resolutionId && d.status !== "withdrawn" && d.status !== "voided",
+    );
+    if (fromDrafts) return { id: fromDrafts.id, status: fromDrafts.status };
+
+    const mapped = resolutionWorkflows[resolutionId];
+    if (mapped) {
+      const live = oral.drafts.find((d) => d.id === mapped.id);
+      if (live) {
+        if (live.status === "withdrawn" || live.status === "voided") return null;
+        return { id: live.id, status: live.status };
+      }
+      if (mapped.status !== "withdrawn" && mapped.status !== "voided") {
+        return mapped;
+      }
+      return null;
+    }
+
+    return null;
+  }
+
+  function mapAndSetDecreeError(result: WorkflowApiResult<MeetingDecreeSuccessData>): void {
+    if (result.ok) return;
+
+    if (result.network || result.status === 0) {
+      setDecreeError({ message: result.error || "网络异常，请重试。" });
+      return;
+    }
+
+    if (result.status === 404) {
+      setDecreeError({ message: result.error || "决议不存在" });
+      return;
+    }
+
+    if (result.status === 400) {
+      setDecreeError({ message: result.error || "参数不合法" });
+      return;
+    }
+
+    if (result.status === 409) {
+      if (result.code === 3) {
+        setDecreeError({ message: "同键在途，请稍候重试" });
+        return;
+      }
+      setDecreeError({ message: result.error || "办理冲突，请稍候重试" });
+      return;
+    }
+
+    if (result.status === 503) {
+      const data = result.data as Record<string, unknown> | undefined;
+      const reason = typeof data?.reason === "string" ? data.reason : null;
+      if (reason === "not_configured") {
+        setDecreeError({
+          message: "未配置口谕起草模型，请前往",
+          settingsLink: true,
+        });
+        return;
+      }
+      if (reason === "model_failed") {
+        setDecreeError({
+          message: result.error || "钦天监未能解析决议，模型调用失败，请重试。",
+        });
+        return;
+      }
+      if (reason === "invalid_output") {
+        setDecreeError({
+          message: result.error || "模型返回内容不合法，未创建草稿，请重试。",
+        });
+        return;
+      }
+      if (reason === "config_unavailable") {
+        setDecreeError({
+          message: result.error || "模型配置暂不可用，请前往「设置 → 模型」检查配置或稍后重试。",
+        });
+        return;
+      }
+      setDecreeError({
+        message: result.error || "服务暂时不可用，请重试。",
+      });
+      return;
+    }
+
+    setDecreeError({ message: result.error || "成旨失败，请重试" });
+  }
+
+  async function executeCreateDecree(
+    resolutionId: string,
+    options?: {
+      acknowledgeRisk?: boolean;
+      riskFingerprint?: string;
+    },
+  ): Promise<void> {
+    if (decreeInFlight.current) return;
+    decreeInFlight.current = true;
+    setDecreeBusyResolutionId(resolutionId);
+    setDecreeError(null);
+    setDecreeNotice(null);
+
+    const seq = ++decreeSeqRef.current;
+    const targetMeetingId = meetingId;
+    const key = newWorkflowIdempotencyKey();
+
+    try {
+      const result = await createMeetingDecree(saveId, targetMeetingId, resolutionId, key, {
+        acknowledgeRisk: options?.acknowledgeRisk,
+        riskFingerprint: options?.riskFingerprint,
+      });
+
+      if (seq !== decreeSeqRef.current || targetMeetingId !== meetingIdRef.current) {
+        return;
+      }
+
+      if (!result.ok) {
+        const dup = getDuplicateRiskDetails(result);
+        if (dup) {
+          setDuplicateRiskModal({
+            resolutionId,
+            risks: dup.risks,
+            riskFingerprint: dup.riskFingerprint,
+          });
+          return;
+        }
+
+        mapAndSetDecreeError(result);
+        setDuplicateRiskModal(null);
+        return;
+      }
+
+      setDuplicateRiskModal(null);
+      const draft = result.data;
+
+      if (draft.deduplicated && draft.status === "rejected") {
+        setDecreeNotice("该决议已有被驳回的草稿，请在草稿栏修订重提");
+      } else {
+        setDecreeNotice(`已就决议「${draft.title}」生成成旨草稿。`);
+      }
+
+      setResolutionWorkflows((prev) => ({
+        ...prev,
+        [resolutionId]: { id: draft.id, status: draft.status },
+      }));
+
+      void oral.reload();
+    } catch (err) {
+      if (seq !== decreeSeqRef.current || targetMeetingId !== meetingIdRef.current) return;
+      setDecreeError({
+        message: err instanceof Error ? err.message : "成旨请求异常，请重试",
+      });
+    } finally {
+      if (seq === decreeSeqRef.current && targetMeetingId === meetingIdRef.current) {
+        decreeInFlight.current = false;
+        setDecreeBusyResolutionId(null);
+      }
+    }
+  }
+
+  async function handleCreateDecree(resolutionId: string): Promise<void> {
+    await executeCreateDecree(resolutionId);
+  }
+
+  async function handleConfirmDuplicateRisk(): Promise<void> {
+    if (!duplicateRiskModal) return;
+    const { resolutionId, riskFingerprint } = duplicateRiskModal;
+    await executeCreateDecree(resolutionId, {
+      acknowledgeRisk: true,
+      riskFingerprint,
+    });
+  }
+
+  function handleCancelDuplicateRisk(): void {
+    setDuplicateRiskModal(null);
+    setDecreeBusyResolutionId(null);
+    decreeInFlight.current = false;
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -404,22 +681,157 @@ export function MeetingPanel({
         )}
         {data.resolutions.length > 0 && (
           <div className="mt-5">
-            <h4 className="text-sm font-medium">决议草稿</h4>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h4 className="text-sm font-medium">决议草稿</h4>
+              <button
+                type="button"
+                onClick={() => setOralOpen(true)}
+                className="text-xs text-[var(--color-gold)] underline hover:opacity-80"
+                data-testid="open-oral-panel"
+              >
+                口谕草稿{oral.drafts.length > 0 ? `（${oral.drafts.length}）` : ""}
+              </button>
+            </div>
+            {decreeNotice && (
+              <p
+                role="status"
+                className="mt-2 border-l-2 border-[var(--color-gold)] pl-2 text-sm text-[var(--color-ink-soft)]"
+                data-testid="decree-notice"
+              >
+                {decreeNotice}
+              </p>
+            )}
+            {decreeError && (
+              <p
+                role="alert"
+                className="mt-2 border-l-2 border-[var(--color-cinnabar)] pl-2 text-sm text-[var(--color-cinnabar)]"
+                data-testid="decree-error"
+              >
+                {decreeError.message}
+                {decreeError.settingsLink && (
+                  <Link href="/settings/llm" className="ml-1 underline" data-testid="decree-settings-link">
+                    设置→模型
+                  </Link>
+                )}
+              </p>
+            )}
             <ul className="mt-2 space-y-2">
-              {data.resolutions.map((draft) => (
-                <li key={draft.id} className="border border-[var(--color-gold)]/30 p-2 text-sm">
-                  <p className="font-medium">{draft.title}</p>
-                  <p className="mt-1 whitespace-pre-wrap text-[var(--color-ink-soft)]">{draft.body}</p>
-                  <p className="mt-1 text-xs text-[var(--color-cinnabar)]">{draft.notice}（状态 {draft.status}）</p>
-                  <p className="text-xs text-[var(--color-ink-soft)]">
-                    来源发言：{draft.sourceMessageIds.join("、")} · 版本 {draft.version}
-                  </p>
-                </li>
-              ))}
+              {data.resolutions.map((draft) => {
+                const activeDraft = findActiveDraftForResolution(draft.id);
+                const isBusy = decreeBusyResolutionId === draft.id;
+                return (
+                  <li key={draft.id} className="border border-[var(--color-gold)]/30 p-2 text-sm">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="font-medium">{draft.title}</p>
+                        <p className="mt-1 whitespace-pre-wrap text-[var(--color-ink-soft)]">{draft.body}</p>
+                        <p className="mt-1 text-xs text-[var(--color-cinnabar)]">{draft.notice}（状态 {draft.status}）</p>
+                        <p className="text-xs text-[var(--color-ink-soft)]">
+                          来源发言：{draft.sourceMessageIds.join("、")} · 版本 {draft.version}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2 self-start">
+                        {activeDraft ? (
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="text-[var(--color-gold)]" data-testid={`decree-status-${draft.id}`}>
+                              已成旨（{workflowStatusLabel(activeDraft.status)}）
+                            </span>
+                            <button
+                              type="button"
+                              data-testid={`open-decree-${draft.id}`}
+                              onClick={() => setOralOpen(true)}
+                              className="border border-[var(--color-gold)]/60 px-2 py-1 text-xs hover:bg-[var(--color-gold)]/10"
+                            >
+                              打开草稿
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`create-decree-${draft.id}`}
+                            disabled={decreeInFlight.current || decreeBusyResolutionId !== null}
+                            onClick={() => void handleCreateDecree(draft.id)}
+                            className="border border-[var(--color-gold)] px-2.5 py-1 text-xs hover:bg-[var(--color-gold)]/10 disabled:opacity-40"
+                          >
+                            {isBusy ? "进行中" : "成旨"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}
       </section>
+
+      <OralDecreePanel
+        open={oralOpen}
+        saveId={saveId}
+        conversationId={meetingId}
+        drafts={oral.drafts}
+        loading={oral.loading}
+        busy={oral.busy}
+        failure={oral.failure}
+        loadError={oral.loadError}
+        allowApprove={false}
+        onReload={() => void oral.reload()}
+        onClose={() => setOralOpen(false)}
+        onUpdate={async (draft, title, oracleText) => (await oral.update(draft, title, oracleText)).ok}
+        onWithdraw={async (draft) => (await oral.withdraw(draft)).ok}
+        onReject={async (draft) => (await oral.reject(draft)).ok}
+      />
+
+      {duplicateRiskModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="重复草稿办理确认"
+          data-testid="duplicate-risk-dialog"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+        >
+          <div className="w-full max-w-lg border border-[var(--color-gold)] bg-[var(--color-paper)] p-5 shadow-xl">
+            <h3 className="text-base font-semibold text-[var(--color-cinnabar)]">
+              存在重复草稿风险
+            </h3>
+            <p className="mt-2 text-sm text-[var(--color-ink-soft)]">
+              检测到已有以下可能重复的活跃草稿，请确认是否仍要就此决议成旨：
+            </p>
+            <ul className="mt-3 max-h-60 space-y-2 overflow-y-auto" data-testid="duplicate-risk-list">
+              {duplicateRiskModal.risks.map((item) => (
+                <li key={item.id} className="border border-[var(--color-gold)]/40 p-2 text-xs">
+                  <p className="font-medium text-[var(--color-ink)]">{item.title}</p>
+                  <p className="mt-1 text-[var(--color-ink-soft)]">
+                    状态：{workflowStatusLabel(item.status)}
+                    <span className="mx-2">·</span>
+                    创建时间：{item.createdAt ? new Date(item.createdAt).toLocaleString("zh-CN") : "未知"}
+                  </p>
+                </li>
+              ))}
+            </ul>
+            <div className="mt-5 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={handleCancelDuplicateRisk}
+                className="border border-[var(--color-ink-soft)]/40 px-3 py-1.5 text-sm hover:bg-[var(--color-paper)]/80"
+                data-testid="duplicate-risk-cancel"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={decreeInFlight.current || decreeBusyResolutionId !== null}
+                onClick={() => void handleConfirmDuplicateRisk()}
+                className="border border-[var(--color-cinnabar)] bg-[var(--color-cinnabar)] px-3 py-1.5 text-sm text-white hover:opacity-90 disabled:opacity-40"
+                data-testid="duplicate-risk-confirm"
+              >
+                {decreeBusyResolutionId !== null ? "进行中" : "仍要办理"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
