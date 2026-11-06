@@ -224,4 +224,47 @@ describe("schema：A 可直接解析", () => {
     expect(parsed.detectedIntentType).toBe("reward");
     expect(parsed.title).toBe("赏沈清漪银");
   });
+
+  it("单条与召见输出均可解析包含 edict_open 提案的合法载荷", () => {
+    const openFixture = {
+      title: "设立浙江长期政令",
+      detectedIntentType: "oral_edict",
+      actionPayload: {
+        summary: "免除机户杂税",
+        target: "浙江",
+        details: "巡抚都御史与布政司共同推行",
+        proposal: {
+          kind: "edict_open",
+          plan: {
+            title: "设立浙江长期政令",
+            actor: null,
+            ops: [
+              {
+                op: "decree",
+                name: "浙江机户抚恤政令",
+                tier: "中",
+                per: [{ op: "adj", key: "民心:浙江", dir: "+", tier: "小" }],
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    const singleParsed = parseStoryInterpretSingleOutput(JSON.stringify(openFixture));
+    expect(singleParsed.title).toBe("设立浙江长期政令");
+    expect(singleParsed.actionPayload["proposal"]).toMatchObject({ kind: "edict_open" });
+
+    const summonFixture = {
+      sufficient: true,
+      title: "设立浙江长期政令",
+      oracleText: "设立浙江长期政令，免除机户杂税",
+      intentType: "policy",
+      actionPayload: openFixture.actionPayload,
+    };
+    const summonParsed = parseStoryInterpretSummonOutput(JSON.stringify(summonFixture));
+    expect(summonParsed.sufficient).toBe(true);
+    expect(summonParsed.actionPayload?.["proposal"]).toMatchObject({ kind: "edict_open" });
+  });
 });
+

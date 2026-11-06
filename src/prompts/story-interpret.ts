@@ -13,6 +13,311 @@ export interface StoryInterpretInput {
   oracleTextOverride?: string | null;
 }
 
+/** SPEC §2.12 开放旨意四级档位 */
+export type OpenEdictTier = "小" | "中" | "大" | "极";
+export const OPEN_EDICT_TIERS: readonly OpenEdictTier[] = ["小", "中", "大", "极"] as const;
+
+/** SPEC §2.12 开放旨意允许的模型原语集合（6 种，不含直接拒绝的 reject） */
+export const OPEN_EDICT_OPS = [
+  "spend",
+  "adj",
+  "project",
+  "decree",
+  "favor",
+  "story",
+] as const;
+export type OpenEdictOpType = (typeof OPEN_EDICT_OPS)[number];
+
+export interface OpenEdictOpSpend {
+  op: "spend";
+  src: string;
+  amt?: number | string | null;
+}
+
+export interface OpenEdictOpAdj {
+  op: "adj";
+  key: string;
+  dir: "+" | "-";
+  tier: OpenEdictTier;
+}
+
+export interface OpenEdictOpProject {
+  op: "project";
+  name: string;
+  kind?: string;
+  tier: OpenEdictTier;
+  done?: OpenEdictOpAdj[];
+  per?: OpenEdictOpAdj[];
+}
+
+export interface OpenEdictOpDecree {
+  op: "decree";
+  name: string;
+  tier: OpenEdictTier;
+  per: OpenEdictOpAdj[];
+}
+
+export interface OpenEdictOpFavor {
+  op: "favor";
+  who: string;
+  dir: "+" | "-";
+  tier: OpenEdictTier;
+}
+
+export interface OpenEdictOpStory {
+  op: "story";
+}
+
+export type OpenEdictOp =
+  | OpenEdictOpSpend
+  | OpenEdictOpAdj
+  | OpenEdictOpProject
+  | OpenEdictOpDecree
+  | OpenEdictOpFavor
+  | OpenEdictOpStory;
+
+export interface OpenEdictPlan {
+  title: string;
+  actor?: string | null;
+  ops: OpenEdictOp[];
+}
+
+export interface EdictOpenProposal {
+  kind: "edict_open";
+  plan: OpenEdictPlan;
+}
+
+export interface EdictActProposal {
+  kind: "edict_act";
+  type: "拨款" | "赏赐" | "查案";
+  target: string | null;
+  amount: number | string | null;
+  amount_unit: "两" | "万两" | null;
+  actor: string | null;
+  note?: string | null;
+}
+
+export type StoryInterpretProposal = EdictActProposal | EdictOpenProposal | null;
+
+/** 校验 edict_open 的 plan 是否严格遵守 SPEC §2.12 且无数值字段 */
+export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+    return { valid: false, errors: ["plan 必须是非空对象"] };
+  }
+  const p = plan as Record<string, unknown>;
+  if (typeof p.title !== "string" || !p.title.trim()) {
+    errors.push("plan.title 必须为非空字符串");
+  }
+  if (p.actor !== undefined && p.actor !== null && (typeof p.actor !== "string" || !p.actor.trim())) {
+    errors.push("plan.actor 若存在必须为非空字符串或 null");
+  }
+  if (!Array.isArray(p.ops) || p.ops.length === 0) {
+    errors.push("plan.ops 必须为非空原语数组");
+    return { valid: false, errors };
+  }
+  if (p.ops.length > 4) {
+    errors.push(`plan.ops 原语条数超出上限（至多4项，收到 ${p.ops.length} 项）`);
+  }
+
+  const FORBIDDEN_NUMERIC_KEYS = new Set([
+    "cost",
+    "price",
+    "amount",
+    "need",
+    "due",
+    "dc",
+    "upkeep",
+    "val",
+    "turns",
+    "points",
+    "silver",
+    "gold",
+    "money",
+    "delta",
+    "value",
+    "rate",
+  ]);
+
+  function checkForbiddenNumericKeys(obj: Record<string, unknown>, path: string) {
+    for (const [k, v] of Object.entries(obj)) {
+      if (FORBIDDEN_NUMERIC_KEYS.has(k.toLowerCase())) {
+        errors.push(`${path} 发现禁止的数值/计算字段 '${k}'`);
+      }
+      if (typeof v === "number") {
+        errors.push(`${path}.${k} 为数字 (${v})，违背 edict_open 纯原语与档位硬约束`);
+      }
+    }
+  }
+
+  for (const [k, v] of Object.entries(p)) {
+    if (k !== "ops" && k !== "title" && k !== "actor") {
+      if (FORBIDDEN_NUMERIC_KEYS.has(k.toLowerCase()) || typeof v === "number") {
+        errors.push(`plan 发现禁止的数值/计算字段 '${k}'`);
+      }
+    }
+  }
+
+  p.ops.forEach((item, idx) => {
+    const itemPath = `plan.ops[${idx}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      errors.push(`${itemPath} 必须为原语对象`);
+      return;
+    }
+    const opObj = item as Record<string, unknown>;
+    const op = opObj.op;
+    if (typeof op !== "string" || !OPEN_EDICT_OPS.includes(op as OpenEdictOpType)) {
+      if (op === "reject") {
+        errors.push(`${itemPath} reject 不属于可执行原语集合，不可作为 plan.ops，违背不硬凑 plan 原则`);
+      } else {
+        errors.push(`${itemPath} op '${String(op)}' 不在白名单 (${OPEN_EDICT_OPS.join("/")})`);
+      }
+      return;
+    }
+
+    switch (op) {
+      case "spend": {
+        if (typeof opObj.src !== "string" || !opObj.src.trim()) {
+          errors.push(`${itemPath}.src 必须为非空字符串`);
+        }
+        for (const [k, v] of Object.entries(opObj)) {
+          if (k !== "op" && k !== "src" && k !== "amt") {
+            if (FORBIDDEN_NUMERIC_KEYS.has(k.toLowerCase()) || typeof v === "number") {
+              errors.push(`${itemPath} 发现非法的数值字段 '${k}'`);
+            }
+          }
+        }
+        break;
+      }
+      case "adj": {
+        validateAdjOp(opObj, itemPath);
+        break;
+      }
+      case "favor": {
+        checkForbiddenNumericKeys(opObj, itemPath);
+        if (typeof opObj.who !== "string" || !opObj.who.trim()) {
+          errors.push(`${itemPath}.who 必须为非空大臣名或派系名`);
+        }
+        if (opObj.dir !== "+" && opObj.dir !== "-" && opObj.dir !== "−") {
+          errors.push(`${itemPath}.dir 必须为 '+' 或 '-'`);
+        }
+        if (typeof opObj.tier !== "string" || !OPEN_EDICT_TIERS.includes(opObj.tier as OpenEdictTier)) {
+          errors.push(`${itemPath}.tier 必须为 小/中/大/极 之一（收到 ${String(opObj.tier)}）`);
+        }
+        break;
+      }
+      case "project": {
+        checkForbiddenNumericKeys(opObj, itemPath);
+        if (typeof opObj.name !== "string" || !opObj.name.trim()) {
+          errors.push(`${itemPath}.name 必须为非空事项名称`);
+        }
+        if (typeof opObj.tier !== "string" || !OPEN_EDICT_TIERS.includes(opObj.tier as OpenEdictTier)) {
+          errors.push(`${itemPath}.tier 必须为 小/中/大/极 之一（收到 ${String(opObj.tier)}）`);
+        }
+        if (opObj.done !== undefined) {
+          if (!Array.isArray(opObj.done)) {
+            errors.push(`${itemPath}.done 必须为 adj 数组`);
+          } else {
+            opObj.done.forEach((adjItem, adjIdx) => {
+              validateAdjOp(adjItem as Record<string, unknown>, `${itemPath}.done[${adjIdx}]`);
+            });
+          }
+        }
+        if (opObj.per !== undefined) {
+          if (!Array.isArray(opObj.per)) {
+            errors.push(`${itemPath}.per 必须为 adj 数组`);
+          } else {
+            opObj.per.forEach((adjItem, adjIdx) => {
+              validateAdjOp(adjItem as Record<string, unknown>, `${itemPath}.per[${adjIdx}]`);
+            });
+          }
+        }
+        break;
+      }
+      case "decree": {
+        checkForbiddenNumericKeys(opObj, itemPath);
+        if (typeof opObj.name !== "string" || !opObj.name.trim()) {
+          errors.push(`${itemPath}.name 必须为非空政令名称`);
+        }
+        if (typeof opObj.tier !== "string" || !OPEN_EDICT_TIERS.includes(opObj.tier as OpenEdictTier)) {
+          errors.push(`${itemPath}.tier 必须为 小/中/大/极 之一（收到 ${String(opObj.tier)}）`);
+        }
+        if (!Array.isArray(opObj.per) || opObj.per.length === 0) {
+          errors.push(`${itemPath}.per 必须为非空每旬效果 adj 数组`);
+        } else {
+          opObj.per.forEach((adjItem, adjIdx) => {
+            validateAdjOp(adjItem as Record<string, unknown>, `${itemPath}.per[${adjIdx}]`);
+          });
+        }
+        break;
+      }
+      case "story": {
+        checkForbiddenNumericKeys(opObj, itemPath);
+        break;
+      }
+    }
+  });
+
+  function validateAdjOp(adjObj: Record<string, unknown>, path: string) {
+    checkForbiddenNumericKeys(adjObj, path);
+    if (!adjObj || typeof adjObj !== "object" || Array.isArray(adjObj)) {
+      errors.push(`${path} 必须为 adj 对象`);
+      return;
+    }
+    if (adjObj.op !== "adj") {
+      errors.push(`${path}.op 必须为 'adj'`);
+    }
+    if (typeof adjObj.key !== "string" || !adjObj.key.trim()) {
+      errors.push(`${path}.key 必须为非空字符串`);
+    }
+    if (adjObj.dir !== "+" && adjObj.dir !== "-" && adjObj.dir !== "−") {
+      errors.push(`${path}.dir 必须为 '+' 或 '-'`);
+    }
+    if (typeof adjObj.tier !== "string" || !OPEN_EDICT_TIERS.includes(adjObj.tier as OpenEdictTier)) {
+      errors.push(`${path}.tier 必须为 小/中/大/极 之一（收到 ${String(adjObj.tier)}）`);
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+/** 校验 proposal 是否符合 edict_act、edict_open 或 null 契约 */
+export function validateStoryInterpretProposal(proposal: unknown): {
+  valid: boolean;
+  kind: "edict_act" | "edict_open" | "null" | "invalid";
+  errors: string[];
+} {
+  if (proposal === null || proposal === undefined) {
+    return { valid: true, kind: "null", errors: [] };
+  }
+  if (typeof proposal !== "object" || Array.isArray(proposal)) {
+    return { valid: false, kind: "invalid", errors: ["proposal 必须是对象或 null"] };
+  }
+  const prop = proposal as Record<string, unknown>;
+  const kind = prop.kind;
+  if (kind === "edict_act") {
+    const errors: string[] = [];
+    const ALLOWED_ACT_TYPES = ["拨款", "赏赐", "查案"];
+    if (typeof prop.type !== "string" || !ALLOWED_ACT_TYPES.includes(prop.type)) {
+      errors.push(`edict_act type 必须是 拨款/赏赐/查案 之一（收到 ${String(prop.type)}）`);
+    }
+    return { valid: errors.length === 0, kind: "edict_act", errors };
+  }
+  if (kind === "edict_open") {
+    const planRes = validateOpenEdictPlan(prop.plan);
+    return {
+      valid: planRes.valid,
+      kind: planRes.valid ? "edict_open" : "invalid",
+      errors: planRes.errors,
+    };
+  }
+  return {
+    valid: false,
+    kind: "invalid",
+    errors: [`未知的 proposal.kind: '${String(kind)}'`],
+  };
+}
+
 export const STORY_INTERPRET_SYS =
   "你是X朝翰林院拟旨官（内阁中书舍人）。负责根据皇帝对臣工的口谕或对话台词，提炼治理事项的拟办意图、草案标题与候选指令载荷。必须严格输出且只输出一个合法的 JSON 对象，不输出任何多余字符、解释或 Markdown 代码块标记。";
 
@@ -27,20 +332,34 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
     "【输出格式】严格 JSON 格式：",
     JSON.stringify(
       {
-        title: "草案标题（15字以内简明概括，如：查勘河工银两谕、整饬京营兵备奏办等）",
+        title: "草案标题（15字以内简明概括，如：查勘河工银两谕、整饬京营兵备奏办、设立浙江长期政令等）",
         detectedIntentType: "oral_edict 或其他业务意图类别（如：appointment, censure, tax, border 等）",
         actionPayload: {
           summary: "治理事项具体内容摘要或执行要点",
           target: "涉及的角色、部门或地区（若无则填 null）",
           details: "拟办具体建议或条款",
           proposal: {
-            kind: "edict_act（仅当台词明确要求拨款/赏赐/查案时填 'edict_act'；否则整个 proposal 填 null）",
+            kind: "edict_act（台词/决议明确要求拨款/赏赐/查案时）或 edict_open（非拨款/赏赐/查案的政策如政令/工程/好恶/剧情时）或 null（决议含糊/违铁律/白得之利/世外之事时）",
             type: "拨款/赏赐/查案（只能是这三类之一；无法确定则填 null）",
             target: "执行对象：人名或机构（必须台词中明确出现；否则填 null，不得推断）",
             amount: "银两数额：JSON 数字或纯数字字符串（必须台词中明确出现；否则填 null，不得推断）",
             amount_unit: "金额单位：只能是 '两' 或 '万两'（必须与 amount 同时给出；台词未说明单位或单位有歧义时填 null，不得推断）",
             actor: "主办大臣姓名（仅当台词明确点名经办人时填；否则填 null，不得推断）",
             note: "备注（没有则填 null）",
+            plan: {
+              title: "开放旨意题名（16字以内简明概括，如：设立浙江长期政令、开海通商谕等）",
+              actor: "主办大臣姓名（仅当台词明确点名经办人时填；未点名则省略或填 null，不得推断自造）",
+              ops: [
+                "原语列表（至多4项；原语集仅限 SPEC §2.12：spend/adj/project/decree/favor/story；档位仅限：小/中/大/极）",
+                "硬约束：只给原语与档位，不写任何数值、价格、金额字段！",
+                "spend: { op: 'spend', src: '太仓/内帑/太仓粮/兵', amt?（只有原旨明说金额才抄，否则不给，别自造） }",
+                "adj: { op: 'adj', key: '民心:省/税:省/人口:省/存粮:省/势:派/忠:人/好:人/北虏/倭寇/党争', dir: '+/-', tier: '小/中/大/极' }",
+                "project: { op: 'project', name: '工程/事项名', kind?: '工程/礼仪/新政/外交/廷议', tier: '小/中/大/极', done?: [adj], per?: [adj] }",
+                "decree: { op: 'decree', name: '政令名', tier: '小/中/大/极', per: [adj] }",
+                "favor: { op: 'favor', who: '大臣姓名或派系', dir: '+/-', tier: '小/中/大/极' }",
+                "story: { op: 'story' }",
+              ],
+            },
           },
         },
       },
@@ -49,13 +368,33 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
     ),
     "【要求】",
     "1. 必须输出合法 JSON 对象，包含 title（字符串）、detectedIntentType（字符串）和 actionPayload（对象）。",
-    "2. 标题（title）务必精炼通达，概括圣意要点。",
+    "2. 标题（title）务必精炼通达，概括圣意或决议要点。",
     "3. 意图类型（detectedIntentType）若无明确其它特定归属，请使用 'oral_edict'。",
     "4. 绝不凭空捏造未提及的银两、粮草或虚构人物；不确定的参数留空或在 summary 中简要说明。",
-    "5. actionPayload.proposal 是供服务端确定性构建可执行命令的结构化提案：kind 首期只能是 'edict_act' 或 null；type 只能是 拨款/赏赐/查案 之一或 null；target、amount、amount_unit、actor 只填台词中已明确出现的信息。",
-    "6. **台词没有出现的金额、人物、机构一律填 null，绝不推断、绝不猜测、绝不补默认值**（例如不得默认内帑/太仓，不得凭常识补人物或金额）；若无法确定动作类型与参数，整个 proposal 填 null。",
-    "7. 金额必须同时给出 amount 与 amount_unit：amount_unit 只能是 '两' 或 '万两'。台词只说「赏银」「拨款」而没带单位、或单位有歧义（如只说「万」）时，amount_unit 填 null，**不得把「赏银」自行推断为万两**；服务端会要求玩家补单位，不猜。",
-    "8. actor 只在台词明确点名经办大臣时填姓名；主语是皇帝本人或未点名经办人时一律填 null，不得推断。拨款、查案的 actor 由服务端要求必填；赏赐可以缺省（缺省时由引擎按出处默认，不得自行补人名）。",
+    "5. actionPayload.proposal 是供服务端确定性构建可执行命令的结构化提案，按台词/决议类型严格分流：",
+    "   - 【拨款/赏赐/查案】：拨款/赏赐/查案仍走原 edict_act。kind 必须为 'edict_act'；type 只能是 拨款/赏赐/查案 之一或 null；target、amount、amount_unit、actor 只填台词中已明确出现的信息。",
+    "   - 【非拨款/赏赐/查案的政策】：在决议不属于 拨款/赏赐/查案 时可以给开放旨意：actionPayload.proposal = { kind: 'edict_open', plan: { title, actor?, ops: [...] } }。",
+    "   - 【决议含糊、违铁律、白得之利、世外之事】：决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
+    "6. **edict_open 严格无数字与原语硬约束**：",
+    "   - 原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story（档位用 小/中/大/极）。单道旨意原语上限至多 4 项（ops 长度 ≤ 4）。",
+    "   - 硬约束：只给原语与档位，不写任何数值、价格、金额字段！严禁输出 cost, price, need, due, dc, upkeep, val, turns, points 等数值字段，所有具体数值全由程序按价目表计算决定。",
+    "   - 原语规则：",
+    "     * spend：出钱粮兵人力，{ op: 'spend', src: '太仓/内帑/太仓粮/兵', amt? }。spend 的 amt 只有原旨明说才可照抄，否则不给（不填该字段或为 null），别自造！",
+    "     * adj：一次性调某项，{ op: 'adj', key, dir: '+/-', tier: '小/中/大/极' }。key 白名单为 民心:省/税:省/人口:省/存粮:省/势:派系/忠:人/好:人/北虏/倭寇/党争。严禁写任何数值！",
+    "     * project：多旬事项，{ op: 'project', name, kind?, tier: '小/中/大/极', done?: adj[], per?: adj[] }。kind 缺省为工程（可选 礼仪/新政/外交/廷议）。done 为告成效果 adj 列表，per 为在建期每旬代价 adj 列表。严禁写需银 need 或工期 due 等数值！",
+    "     * decree：长期政令，{ op: 'decree', name, tier: '小/中/大/极', per: adj[] }。per 为每旬效果 adj 列表。严禁写维持费 upkeep 或期限 turns 等数值！",
+    "     * favor：人事派系好恶，{ op: 'favor', who, dir: '+/-', tier: '小/中/大/极' }。who 为大臣名或派系名。严禁写任何数值！",
+    "     * story：纯礼仪/剧情事项，{ op: 'story' }，纯剧情无实利。",
+    "   - plan.actor 为主办大臣姓名，仅当台词/决议明确点名经办人时填；未点名经办人时省略或填 null，不得推断自造。",
+    "7. **含糊、违铁律、白得之利、世外之事硬禁令**：",
+    "   - 决议含糊（语义不清、泛泛交待、如「卿看着办」「便宜行事」「各司其职」）：不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
+    "   - 违铁律（如太仓入总会、总会印钞、总会即刻分红、户部查总会账等违反总会账本铁律之事）：不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
+    "   - 白得之利（声称不费分文、无需代价凭空获利、凭空变出巨额金银粮草）：不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
+    "   - 世外之事（长生、修仙、成仙、炼丹、呼风唤雨、起死回生、通神等世外荒诞之事）：不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
+    "8. **edict_act 严格不猜规则（保留）**：",
+    "   - **台词没有出现的金额、人物、机构一律填 null，绝不推断、绝不猜测、绝不补默认值**（例如不得默认内帑/太仓，不得凭常识补人物或金额）；若无法确定动作类型与参数，整个 proposal 填 null。",
+    "   - 金额必须同时给出 amount 与 amount_unit：amount_unit 只能是 '两' 或 '万两'。台词只说「赏银」「拨款」而没带单位、或单位有歧义（如只说「万」）时，amount_unit 填 null，**不得把「赏银」自行推断为万两**；服务端会要求玩家补单位，不猜。",
+    "   - actor 只在台词明确点名经办大臣时填姓名；主语是皇帝本人或未点名经办人时一律填 null，不得推断。拨款、查案的 actor 由服务端要求必填；赏赐可以缺省（缺省时由引擎按出处默认，不得自行补人名）。",
   );
   return lines.join("\n");
 }
@@ -133,15 +472,21 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
         actionPayload: {
           summary: "交办事项摘要",
           target: "涉及角色、部门或地区；未明确写 null",
-          details: "拟办具体建议或条款",
           proposal: {
-            kind: "edict_act 或 null（仅台词明确要求拨款/赏赐/查案时填 edict_act）",
-            type: "拨款/赏赐/查案 之一或 null",
+            kind: "edict_act（台词明确要求拨款/赏赐/查案时）或 edict_open（非拨款/赏赐/查案的政策时）或 null（含糊/违铁律/白得之利/世外之事时）",
+            type: "拨款/赏赐/查案 之一或 null（仅 edict_act）",
             target: "台词明确出现的人名/机构；否则 null",
             amount: "台词明确出现的金额（JSON 数字或纯数字字符串）；否则 null",
             amount_unit: "只能是 '两' 或 '万两'；否则 null",
             actor: "台词明确点名的经办人；否则 null",
             note: "备注；没有则 null",
+            plan: {
+              title: "开放旨意题名（仅 edict_open）",
+              actor: "台词明确点名的经办人；否则省略或 null",
+              ops: [
+                "原语列表（仅限 SPEC §2.12：spend/adj/project/decree/favor/story，档位仅限 小/中/大/极；严禁写任何数值、价格、金额字段）",
+              ],
+            },
           },
         },
       },
@@ -152,8 +497,9 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
     "1. `sufficient` 必须是布尔值；`sufficient=true` 时 `title` 非空且不超过 80 字、`oracleText` 非空且不超过 1000 字、`actionPayload` 必须是对象。",
     "2. `sufficient=false` 时 `actionPayload` 必须是 null；此时服务端不会建草稿，这是正确的 fail closed。",
     "3. 不得补造未出现的金额、人物、机构、日期、职责或事件；台词没写清的单位/参数只填 null，不猜默认值。",
-    "4. 建议只是意见，不替皇上决定、不声称已执行、不改任何数值或回合；正式动作仍由服务端校验与审批。",
-    "5. 严格输出 JSON 对象；不要输出 Markdown 代码块、解释、注释或额外键。",
+    "4. 提案 proposal 分流与硬约束：拨款/赏赐/查案仍走原 edict_act；非拨款/赏赐/查案的政策举措走 edict_open（原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story，档位用 小/中/大/极；硬约束：只给原语与档位，不写任何数值、价格、金额字段；spend 的 amt 只有原旨明说才可照抄，否则不给，别自造）；决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
+    "5. 建议只是意见，不替皇上决定、不声称已执行、不改任何数值或回合；正式动作仍由服务端校验与审批。",
+    "6. 严格输出 JSON 对象；不要输出 Markdown 代码块、解释、注释或额外键。",
   ];
   return lines.join("\n");
 }
