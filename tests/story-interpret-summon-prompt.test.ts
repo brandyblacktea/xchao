@@ -94,8 +94,14 @@ describe("整段召见提示词", () => {
     expect(user).toContain("sufficient: false");
     expect(user).toContain("不创建草稿");
     expect(user).toContain("严格 JSON");
+    expect(user).toContain('"details": "拟办具体建议或条款"');
     expect(user).toContain("只使用上面这一整段召见");
     expect(user).toContain("导演旁白");
+  });
+
+  it("召见成谕输出示例保留 actionPayload.details 字段（R2 契约断言）", () => {
+    const { user } = buildSummonStoryInterpretPrompt({ mode: "summon", turns: shortReplies });
+    expect(user).toContain('"details": "拟办具体建议或条款"');
   });
 
   it("不接入普通聊天、会议材料或导演提示作为输入", () => {
@@ -224,4 +230,47 @@ describe("schema：A 可直接解析", () => {
     expect(parsed.detectedIntentType).toBe("reward");
     expect(parsed.title).toBe("赏沈清漪银");
   });
+
+  it("单条与召见输出均可解析包含 edict_open 提案的合法载荷", () => {
+    const openFixture = {
+      title: "设立浙江长期政令",
+      detectedIntentType: "oral_edict",
+      actionPayload: {
+        summary: "免除机户杂税",
+        target: "浙江",
+        details: "巡抚都御史与布政司共同推行",
+        proposal: {
+          kind: "edict_open",
+          plan: {
+            title: "设立浙江长期政令",
+            actor: null,
+            ops: [
+              {
+                op: "decree",
+                name: "浙江机户抚恤政令",
+                tier: "中",
+                per: [{ op: "adj", key: "民心:浙江", dir: "+", tier: "小" }],
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    const singleParsed = parseStoryInterpretSingleOutput(JSON.stringify(openFixture));
+    expect(singleParsed.title).toBe("设立浙江长期政令");
+    expect(singleParsed.actionPayload["proposal"]).toMatchObject({ kind: "edict_open" });
+
+    const summonFixture = {
+      sufficient: true,
+      title: "设立浙江长期政令",
+      oracleText: "设立浙江长期政令，免除机户杂税",
+      intentType: "policy",
+      actionPayload: openFixture.actionPayload,
+    };
+    const summonParsed = parseStoryInterpretSummonOutput(JSON.stringify(summonFixture));
+    expect(summonParsed.sufficient).toBe(true);
+    expect(summonParsed.actionPayload?.["proposal"]).toMatchObject({ kind: "edict_open" });
+  });
 });
+
