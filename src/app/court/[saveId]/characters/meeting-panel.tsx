@@ -775,7 +775,6 @@ export function MeetingPanel({
         busy={oral.busy}
         failure={oral.failure}
         loadError={oral.loadError}
-        allowApprove={false}
         onReload={() => void oral.reload()}
         onClose={() => setOralOpen(false)}
         onUpdate={async (draft, title, oracleText) => (await oral.update(draft, title, oracleText)).ok}

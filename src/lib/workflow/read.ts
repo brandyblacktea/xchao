@@ -25,10 +25,12 @@ export interface WorkflowDraftView {
   status: string;
   revision: number;
   sourceMessageId: string | null;
-  /** single_message=本条成谕；summon=整段召见成谕 */
+  /** single_message=本条成谕；summon=整段召见成谕；meeting_resolution=会议决议成旨 */
   sourceMode: string;
   /** 召见段；单条成谕为 null */
   summonNo: number | null;
+  /** 会议成旨关联的决议草稿 ID；非会议来源为 null */
+  resolutionDraftId: string | null;
   updatedAt: string;
   /** 与服务端 legacy/P2 门禁一致的只读分类 */
   protocolVersion: number;
@@ -89,6 +91,7 @@ export async function listWorkflowDrafts(
       sourceMessageId: governanceWorkflow.sourceMessageId,
       sourceMode: governanceWorkflow.sourceMode,
       summonNo: governanceWorkflow.summonNo,
+      resolutionDraftId: governanceWorkflow.resolutionDraftId,
       updatedAt: governanceWorkflow.updatedAt,
       protocolVersion: governanceWorkflow.protocolVersion,
       routeMode: governanceWorkflow.routeMode,
@@ -122,6 +125,7 @@ export async function listWorkflowDrafts(
     sourceMessageId: row.sourceMessageId,
     sourceMode: row.sourceMode,
     summonNo: row.summonNo,
+    resolutionDraftId: row.resolutionDraftId ?? null,
     updatedAt: row.updatedAt.toISOString(),
     ...routeClassificationDto({
       protocolVersion: row.protocolVersion,

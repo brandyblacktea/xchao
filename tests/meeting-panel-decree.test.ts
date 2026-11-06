@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MeetingPanel } from "@/app/court/[saveId]/characters/meeting-panel";
 import type { MeetingData, ResolutionDraftData } from "@/app/court/[saveId]/characters/meeting-types";
 import type { WorkflowDraft } from "@/lib/workflow/client";
+import type { WorkflowDraftView } from "@/lib/workflow/read";
 
 const SAVE_ID = "11111111-1111-4111-8111-111111111111";
 const MEETING_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -70,6 +71,25 @@ function makeMeetingData(
       meetingSummary: true,
       settingsPath: "/settings/llm",
     },
+  };
+}
+
+function makeServerDraftView(overrides: Partial<WorkflowDraftView> = {}): WorkflowDraftView {
+  return {
+    id: "wf-awaiting-review",
+    title: "待御览草稿",
+    oracleText: "请圣裁。",
+    status: "awaiting_review",
+    revision: 1,
+    sourceMessageId: null,
+    sourceMode: "meeting_resolution",
+    summonNo: null,
+    resolutionDraftId: RESOLUTION_ID,
+    updatedAt: "2026-11-01T09:00:00.000Z",
+    protocolVersion: 1,
+    routeMode: null,
+    routeClass: "legacy",
+    ...overrides,
   };
 }
 
@@ -735,19 +755,114 @@ describe("会议成旨：切换会议后迟到回包被丢弃", () => {
   });
 });
 
-describe("会议成旨：没有批准入口", () => {
-  it("会议决议列表及口谕草稿面板任何位置均不得出现通过或批准入口", async () => {
-    const existingDraft: WorkflowDraft = {
+describe("会议成旨：御览与批准入口", () => {
+  it("会议来源草稿在待御览状态下与单聊口谕草稿一样出现预览与批准入口，提示文案为原文", async () => {
+    const existingDraft = makeServerDraftView({
       id: "wf-awaiting-review",
       title: "待御览草稿",
       oracleText: "请圣裁。",
       status: "awaiting_review",
-      revision: 1,
-      sourceMessageId: null,
-      sourceMode: "meeting_resolution",
       resolutionDraftId: RESOLUTION_ID,
-      updatedAt: "2026-11-01T09:00:00.000Z",
+    });
+
+    fetchHandler = async (url, init) => {
+      if (url.endsWith(`/meetings/${MEETING_ID}`)) {
+        return okEnvelope(makeMeetingData(MEETING_ID));
+      }
+      if (url.includes(`/workflow?conversationId=`)) {
+        return okEnvelope({ drafts: [existingDraft] });
+      }
+      if (url.includes(`/workflow/${existingDraft.id}/payload/confirm`) && init?.method === "POST") {
+        return okEnvelope({
+          workflowId: existingDraft.id,
+          revision: existingDraft.revision,
+          kind: "edict",
+          preview: {
+            kind: "edict",
+            text: "修筑江南长堤五万两",
+            actor: "工部尚书",
+            actorSource: "engine_default",
+          },
+          actionPayload: {},
+          previewPayloadFp: "fp-preview-123",
+          confirmationToken: "conf-token-123",
+          expiresAt: Date.now() + 60000,
+        });
+      }
+      if (url.includes(`/workflow/${existingDraft.id}/payload`) && init?.method === "POST") {
+        return okEnvelope({
+          workflowId: existingDraft.id,
+          revision: existingDraft.revision,
+          kind: "edict",
+          preview: {
+            kind: "edict",
+            text: "修筑江南长堤五万两",
+            actor: "工部尚书",
+            actorSource: "engine_default",
+          },
+          actionPayload: {},
+          previewPayloadFp: "fp-preview-123",
+        });
+      }
+      if (url.includes(`/workflow/${existingDraft.id}/review`) && init?.method === "POST") {
+        return okEnvelope({
+          ...existingDraft,
+          status: "approved",
+        });
+      }
+      return failEnvelope(404, 1, "not found");
     };
+
+    render(createElement(MeetingPanel, { saveId: SAVE_ID, meetingId: MEETING_ID }));
+    await waitFor(() => expect(screen.getByText("文华殿议政")).toBeDefined());
+
+    // 打开口谕草稿面板
+    await waitFor(() => {
+      expect(screen.getByTestId("open-oral-panel")).toBeDefined();
+    });
+    fireEvent.click(screen.getByTestId("open-oral-panel"));
+
+    // 提示文案为原文
+    await waitFor(() => {
+      expect(screen.getByText("待御览草稿")).toBeDefined();
+      expect(screen.getByText("待御览（先预览并确认拟执行内容，再批准）。")).toBeDefined();
+    });
+
+    // 预览入口存在
+    const previewBtn = screen.getByTestId(`oral-preview-${existingDraft.id}`);
+    expect(previewBtn.textContent).toContain("预览拟执行");
+
+    // 点击预览拟执行
+    fireEvent.click(previewBtn);
+
+    // 出现确认拟执行内容按钮
+    await waitFor(() => {
+      expect(screen.getByTestId(`oral-confirm-payload-${existingDraft.id}`)).toBeDefined();
+    });
+
+    // 点击确认拟执行
+    fireEvent.click(screen.getByTestId(`oral-confirm-payload-${existingDraft.id}`));
+
+    // 出现批准入口
+    await waitFor(() => {
+      expect(screen.getByTestId(`oral-approve-${existingDraft.id}`)).toBeDefined();
+    });
+    const approveBtn = screen.getByTestId(`oral-approve-${existingDraft.id}`);
+    expect(approveBtn.textContent).toContain("确认无误，批准");
+  });
+
+  it("sessionStorage 为空时仍按服务端读取接口返回的数据显示「已成旨（状态）」与「打开草稿」", async () => {
+    sessionStorage.clear();
+    const storageKey = `xchao_meeting_decree_map:${SAVE_ID}:${MEETING_ID}`;
+    expect(sessionStorage.getItem(storageKey)).toBeNull();
+
+    const existingDraft = makeServerDraftView({
+      id: "wf-saved-on-server",
+      title: "治水安民案（已成旨）",
+      oracleText: "疏浚河道，拨帑银五万两。",
+      status: "awaiting_review",
+      resolutionDraftId: RESOLUTION_ID,
+    });
 
     fetchHandler = async (url) => {
       if (url.endsWith(`/meetings/${MEETING_ID}`)) {
@@ -762,25 +877,20 @@ describe("会议成旨：没有批准入口", () => {
     render(createElement(MeetingPanel, { saveId: SAVE_ID, meetingId: MEETING_ID }));
     await waitFor(() => expect(screen.getByText("文华殿议政")).toBeDefined());
 
-    // 打开口谕草稿面板
+    // 决议旁按服务端数据正确显示「已成旨（待御览）」
     await waitFor(() => {
-      expect(screen.getByTestId("open-oral-panel")).toBeDefined();
+      expect(screen.getByTestId(`decree-status-${RESOLUTION_ID}`)).toBeDefined();
     });
-    fireEvent.click(screen.getByTestId("open-oral-panel"));
+    expect(screen.getByTestId(`decree-status-${RESOLUTION_ID}`).textContent).toBe("已成旨（待御览）");
 
+    // 且存在「打开草稿」按钮
+    const openBtn = screen.getByTestId(`open-decree-${RESOLUTION_ID}`);
+    expect(openBtn.textContent).toBe("打开草稿");
+
+    // 点击「打开草稿」打开口谕草稿面板，草稿内容可见
+    fireEvent.click(openBtn);
     await waitFor(() => {
-      expect(screen.getByText("待御览草稿")).toBeDefined();
-      expect(screen.getByText(/执行走既有流程/)).toBeDefined();
+      expect(screen.getByText("治水安民案（已成旨）")).toBeDefined();
     });
-
-    // 检查整个 DOM 树中没有任何按钮包含「批准」或「通过」
-    const allButtons = screen.getAllByRole("button");
-    for (const btn of allButtons) {
-      expect(btn.textContent).not.toMatch(/批准|通过/);
-    }
-
-    // 页面内任何文字不得包含批准入口
-    expect(screen.queryByText(/确认无误，批准/)).toBeNull();
-    expect(screen.queryByText(/御览通过/)).toBeNull();
   });
 });

@@ -58,8 +58,7 @@ function isDirty(buffer: EditBuffer): boolean {
 }
 
 /** 来源标注：A 线返回 sourceMode 优先；旧接口按 sourceMessageId 推断。 */
-function draftSourceLabel(draft: WorkflowDraft): string {
-  if (draft.sourceMode === "meeting_resolution") return "会议决议";
+function draftSourceLabel(draft: WorkflowDraft): "本场成谕" | "本条成谕" {
   if (draft.sourceMode === "summon") return "本场成谕";
   if (draft.sourceMode === "single_message") return "本条成谕";
   return draft.sourceMessageId ? "本条成谕" : "本场成谕";
@@ -70,7 +69,6 @@ function draftSourceLabel(draft: WorkflowDraft): string {
  *
  * 只起草、不执行；R10：待御览草稿必须先预览拟执行内容并显式确认，
  * 批准请求必须带确认 token；未确认不出现批准入口。
- * 会议场景（B⑬）通过 allowApprove={false} 隐藏“通过/批准”入口。
  *
  * 未保存输入纪律（PR65 返修）：
  * - 每条草稿各有一份编辑缓冲：点另一条「修改」不会替换当前输入，切回来还在；
@@ -88,7 +86,6 @@ export function OralDecreePanel({
   busy,
   failure,
   loadError,
-  allowApprove = true,
   onReload,
   onClose,
   onUpdate,
@@ -105,8 +102,6 @@ export function OralDecreePanel({
   busy: string | null;
   failure: WorkflowFailureInfo | null;
   loadError: WorkflowFailureInfo | null;
-  /** 是否允许出现批准入口；会议决议场景不得出现批准入口，传 false。 */
-  allowApprove?: boolean;
   onReload: () => void;
   onClose: () => void;
   onUpdate: (draft: WorkflowDraft, title: string, oracleText: string) => Promise<boolean>;
@@ -756,11 +751,7 @@ export function OralDecreePanel({
                   </p>
                   {draft.status === "awaiting_review" && (
                     <div className="mt-1 text-xs text-[var(--color-ink-soft)]">
-                      <p>
-                        {allowApprove
-                          ? "待御览（先预览并确认拟执行内容，再批准）。"
-                          : "待御览（可预览拟执行内容，执行走既有流程）。"}
-                      </p>
+                      <p>待御览（先预览并确认拟执行内容，再批准）。</p>
                       {buffer ? (
                         <p data-testid={`oral-payload-blocked-${draft.id}`}>
                           有未保存修改：请先保存或放弃，再预览拟执行内容。
@@ -795,7 +786,7 @@ export function OralDecreePanel({
                             </div>
                           )}
 
-                          {allowApprove && payloadFlow?.confirmationToken && payloadFlow.preview.kind === "edict" && (
+                          {payloadFlow?.confirmationToken && payloadFlow.preview.kind === "edict" && (
                             <button type="button" data-testid={`oral-approve-${draft.id}`}
                               disabled={payloadBusy !== null || busy !== null}
                               onClick={() => void approvePayload(draft)}
@@ -804,7 +795,7 @@ export function OralDecreePanel({
                             </button>
                           )}
 
-                          {allowApprove && payloadFlow?.confirmationToken && payloadFlow.preview.kind !== "edict" && (
+                          {payloadFlow?.confirmationToken && payloadFlow.preview.kind !== "edict" && (
                             <p>该草稿的拟执行类型不是旨意类，暂不在此界面批准。</p>
                           )}
 

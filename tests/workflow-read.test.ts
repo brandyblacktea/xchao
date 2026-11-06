@@ -14,7 +14,7 @@ vi.mock("@/lib/api", async (original) => ({
 
 import { GET as getWorkflowDrafts } from "@/app/api/saves/[id]/workflow/route";
 import * as schema from "@/db/schema";
-import { appUser, conversation, governanceWorkflow, message, save } from "@/db/schema";
+import { appUser, conversation, governanceWorkflow, meetingSummary, message, resolutionDraft, save } from "@/db/schema";
 import { listWorkflowDrafts, WorkflowReadError } from "@/lib/workflow/read";
 
 const clients: PGlite[] = [];
@@ -104,6 +104,7 @@ describe("口谕草稿读取接口（只读、隔离、UUID 校验）", () => {
       status: "awaiting_review",
       revision: 3,
       sourceMessageId: expect.any(String),
+      resolutionDraftId: null,
       protocolVersion: 1,
       routeMode: null,
       routeClass: "legacy",
@@ -157,5 +158,54 @@ describe("口谕草稿读取接口（只读、隔离、UUID 校验）", () => {
     const after = await db.select().from(governanceWorkflow).orderBy(asc(governanceWorkflow.id));
     expect(after.length).toBe(before.length);
     expect(after.map((r) => [r.id, r.revision, r.status])).toEqual(before.map((r) => [r.id, r.revision, r.status]));
+  });
+
+  it("会议来源成旨草稿返回 resolutionDraftId 字段且与决议草稿关联一致", async () => {
+    const [meetingConv] = await db.insert(conversation).values({
+      userId: fix.userA,
+      saveId: fix.saveA,
+      kind: "meeting",
+      title: "文华殿议政",
+      status: "active",
+      orgRevision: 1,
+    }).returning();
+    const [sum] = await db.insert(meetingSummary).values({
+      saveId: fix.saveA,
+      userId: fix.userA,
+      meetingId: meetingConv!.id,
+    }).returning();
+    const [res] = await db.insert(resolutionDraft).values({
+      saveId: fix.saveA,
+      userId: fix.userA,
+      meetingId: meetingConv!.id,
+      summaryId: sum!.id,
+      candidateId: "cand-read-1",
+      title: "修堤案",
+      body: "修长堤五万两",
+      sourceMessageIds: [],
+      version: 1,
+    }).returning();
+    const [wf] = await db.insert(governanceWorkflow).values({
+      saveId: fix.saveA,
+      userId: fix.userA,
+      conversationId: meetingConv!.id,
+      resolutionDraftId: res!.id,
+      sourceMode: "meeting_resolution",
+      sourceType: "chat",
+      title: "修堤成旨草稿",
+      oracleText: "拨帑银五万两",
+      status: "awaiting_review",
+      revision: 1,
+    }).returning();
+
+    const drafts = await listWorkflowDrafts(fix.saveA, fix.userA, meetingConv!.id);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]).toMatchObject({
+      id: wf!.id,
+      title: "修堤成旨草稿",
+      status: "awaiting_review",
+      sourceMode: "meeting_resolution",
+      resolutionDraftId: res!.id,
+    });
   });
 });
