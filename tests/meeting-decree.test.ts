@@ -3,6 +3,7 @@ import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { and, eq, sql } from "drizzle-orm";
 import { drizzle, type PgliteDatabase } from "drizzle-orm/pglite";
+import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import postgres from "postgres";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -134,9 +135,11 @@ describe("T07-P2 A⑫ 会议成旨（0017）", () => {
       expect(schemaSrc).toContain("status} not in ('withdrawn','voided')");
     });
 
-    it("路由实现契约：使用 withIdempotencyTx(域 workflow)、限域读取、指纹比对", () => {
+    it("路由实现契约：使用 withIdempotency(域 workflow，非事务)、限域读取、指纹比对且不用 getDb().transaction 包裹起草", () => {
       const routeSrc = readFileSync(routePath, "utf8");
-      expect(routeSrc).toContain("withIdempotencyTx");
+      expect(routeSrc).toContain("withIdempotency(");
+      expect(routeSrc).not.toContain("withIdempotencyTx");
+      expect(routeSrc).not.toContain("getDb().transaction");
       expect(routeSrc).toContain("scopedIdempotencyKey(\"workflow\"");
       expect(routeSrc).toContain("eq(resolutionDraft.userId, auth.user.id)");
       expect(routeSrc).toContain("eq(resolutionDraft.saveId, id)");
@@ -302,6 +305,8 @@ describe("T07-P2 A⑫ 会议成旨（0017）", () => {
     });
 
     it("同一决议重复点击只产生一条工作流（同键回放，不同键返回已有且 deduplicated: true）", async () => {
+      state.runTask.mockClear();
+
       // 第一次点击
       const res1 = await postDecree(
         new Request("http://local/x", {
@@ -314,8 +319,9 @@ describe("T07-P2 A⑫ 会议成旨（0017）", () => {
       const json1 = (await res1.json()) as any;
       expect(json1.data.deduplicated).toBe(false);
       expect(json1.data.replayed).toBe(false);
+      expect(state.runTask).toHaveBeenCalledTimes(1);
 
-      // 同键重发：幂等回放
+      // 同键重发：幂等回放（不再调模型）
       const res2 = await postDecree(
         new Request("http://local/x", {
           method: "POST",
@@ -327,8 +333,9 @@ describe("T07-P2 A⑫ 会议成旨（0017）", () => {
       const json2 = (await res2.json()) as any;
       expect(json2.data.id).toBe(json1.data.id);
       expect(json2.data.replayed).toBe(true);
+      expect(state.runTask).toHaveBeenCalledTimes(1);
 
-      // 换新键再次点击：去重返回已有工作流，deduplicated: true
+      // 换新键再次点击：存活预查去重返回已有工作流，deduplicated: true（不再调模型）
       const res3 = await postDecree(
         new Request("http://local/x", {
           method: "POST",
@@ -341,6 +348,7 @@ describe("T07-P2 A⑫ 会议成旨（0017）", () => {
       expect(json3.data.id).toBe(json1.data.id);
       expect(json3.data.deduplicated).toBe(true);
       expect(json3.data.replayed).toBe(false);
+      expect(state.runTask).toHaveBeenCalledTimes(1);
 
       // 数据库中只落了一条记录
       const count = await db.select().from(governanceWorkflow);
@@ -804,6 +812,137 @@ describe("T07-P2 A⑫ 会议成旨（0017）", () => {
           await sqlClient`DELETE FROM conversation WHERE id = ${realMeetingId}`;
           await sqlClient`DELETE FROM save WHERE id = ${realSaveId}`;
           await sqlClient.end({ timeout: 5 });
+        }
+      },
+      60_000,
+    );
+
+    it.skipIf(!pgAvailable)(
+      "模型调用在事务外：慢速模型调用期间无 idle in transaction，且同键第二个请求不处于等锁",
+      async () => {
+        const sqlClient = postgres(pgUrl, { max: 15 });
+        const monitorSql = postgres(pgUrl, { max: 2 });
+        const realUserId = "00000000-0000-0000-0000-000000000001";
+        const realSaveId = "b0000000-0000-0000-0000-000000000001";
+        const realMeetingId = "b0000000-0000-0000-0000-000000000002";
+        const realSummaryId = "b0000000-0000-0000-0000-000000000003";
+        const realResolutionId = "b0000000-0000-0000-0000-000000000004";
+        const realMsg1 = "b0000000-0000-0000-0000-000000000005";
+
+        const originalDb = state.db;
+        const originalUserId = state.userId;
+
+        try {
+          // 清理并建基础数据
+          await sqlClient`DELETE FROM idempotency WHERE user_id = ${realUserId}`;
+          await sqlClient`DELETE FROM governance_workflow WHERE save_id = ${realSaveId}`;
+          await sqlClient`DELETE FROM resolution_draft WHERE id = ${realResolutionId}`;
+          await sqlClient`DELETE FROM meeting_summary WHERE id = ${realSummaryId}`;
+          await sqlClient`DELETE FROM message WHERE conversation_id = ${realMeetingId}`;
+          await sqlClient`DELETE FROM conversation WHERE id = ${realMeetingId}`;
+          await sqlClient`DELETE FROM save WHERE id = ${realSaveId}`;
+
+          await sqlClient`INSERT INTO app_user (id, email) VALUES (${realUserId}, 'slowmodel@test.local') ON CONFLICT DO NOTHING`;
+          await sqlClient`INSERT INTO save (id, user_id, name, rules_version) VALUES (${realSaveId}, ${realUserId}, 'PG Slow Model Save', 'test')`;
+          await sqlClient`INSERT INTO conversation (id, save_id, user_id, kind, title, status) VALUES (${realMeetingId}, ${realSaveId}, ${realUserId}, 'meeting', '慢模型会议', 'ended')`;
+          await sqlClient`INSERT INTO message (id, conversation_id, save_id, user_id, seq, summon_no, round_no, idempotency_key, role, body, status) VALUES (${realMsg1}, ${realMeetingId}, ${realSaveId}, ${realUserId}, 1, 1, 1, 'k-slow-msg-1', 'player', '慢速模型筹饷', 'done')`;
+          await sqlClient`INSERT INTO meeting_summary (id, meeting_id, save_id, user_id, source_message_ids) VALUES (${realSummaryId}, ${realMeetingId}, ${realSaveId}, ${realUserId}, ${JSON.stringify([realMsg1])}::jsonb)`;
+          await sqlClient`INSERT INTO resolution_draft (id, meeting_id, summary_id, save_id, user_id, candidate_id, title, body, source_message_ids, version, status)
+            VALUES (${realResolutionId}, ${realMeetingId}, ${realSummaryId}, ${realSaveId}, ${realUserId}, 'c1', '慢速决议', '慢速决议正文', ${JSON.stringify([realMsg1])}::jsonb, 1, 'pending')`;
+
+          state.db = drizzlePostgres(sqlClient, { schema });
+          state.userId = realUserId;
+
+          let modelStarted = false;
+          let resolveModel: () => void = () => {};
+          const modelWaitPromise = new Promise<void>((r) => {
+            resolveModel = r;
+          });
+
+          state.runTask.mockImplementationOnce(async () => {
+            modelStarted = true;
+            await modelWaitPromise;
+            return {
+              text: JSON.stringify({
+                title: "慢速模型草稿",
+                detectedIntentType: "oral_edict",
+                oracleText: "慢速模型口谕正文",
+                actionPayload: { summary: "慢速测试" },
+              }),
+            };
+          });
+
+          // 1. 发起请求 1（进入慢速 runTask）
+          const req1Promise = postDecree(
+            new Request("http://local/x", {
+              method: "POST",
+              headers: { "Idempotency-Key": "key-slow-model-1" },
+            }),
+            { params: Promise.resolve({ id: realSaveId, meetingId: realMeetingId, resolutionId: realResolutionId }) },
+          );
+
+          // 等待请求 1 确认已进入模型调用
+          while (!modelStarted) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+
+          // 2. 在模型调用进行中，用另一连接检查 pg_stat_activity
+          const activitiesDuringModel = await monitorSql`
+            SELECT pid, state, wait_event_type, wait_event, query
+            FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND pid <> pg_backend_pid()
+          `;
+
+          const idleInTxDuringModel = activitiesDuringModel.filter(
+            (a) => a.state === "idle in transaction",
+          );
+          expect(idleInTxDuringModel.length).toBe(0);
+
+          // 3. 同时发起同键的第二个请求：必须由 withIdempotency 识别出 pending 立即返回 409，不发生锁等待
+          const req2Start = Date.now();
+          const req2Res = await postDecree(
+            new Request("http://local/x", {
+              method: "POST",
+              headers: { "Idempotency-Key": "key-slow-model-1" },
+            }),
+            { params: Promise.resolve({ id: realSaveId, meetingId: realMeetingId, resolutionId: realResolutionId }) },
+          );
+          const req2Duration = Date.now() - req2Start;
+
+          expect(req2Res.status).toBe(409);
+          // 请求 2 无需等待慢模型完成，直接返回
+          expect(req2Duration).toBeLessThan(1000);
+
+          // 再次查 pg_stat_activity：确认没有连接处于等锁状态（wait_event_type = 'Lock'）
+          const waitingLocks = await monitorSql`
+            SELECT pid, state, wait_event_type, wait_event
+            FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND pid <> pg_backend_pid()
+              AND wait_event_type = 'Lock'
+          `;
+          expect(waitingLocks.length).toBe(0);
+
+          // 4. 释放模型调用，让请求 1 成功完成
+          resolveModel();
+          const req1Res = await req1Promise;
+          expect(req1Res.status).toBe(200);
+          const req1Json = (await req1Res.json()) as any;
+          expect(req1Json.data.title).toBe("慢速模型草稿");
+          expect(req1Json.data.replayed).toBe(false);
+        } finally {
+          state.db = originalDb;
+          state.userId = originalUserId;
+          await sqlClient`DELETE FROM idempotency WHERE user_id = ${realUserId}`.catch(() => {});
+          await sqlClient`DELETE FROM governance_workflow WHERE save_id = ${realSaveId}`.catch(() => {});
+          await sqlClient`DELETE FROM resolution_draft WHERE id = ${realResolutionId}`.catch(() => {});
+          await sqlClient`DELETE FROM meeting_summary WHERE id = ${realSummaryId}`.catch(() => {});
+          await sqlClient`DELETE FROM message WHERE conversation_id = ${realMeetingId}`.catch(() => {});
+          await sqlClient`DELETE FROM conversation WHERE id = ${realMeetingId}`.catch(() => {});
+          await sqlClient`DELETE FROM save WHERE id = ${realSaveId}`.catch(() => {});
+          await sqlClient.end({ timeout: 5 }).catch(() => {});
+          await monitorSql.end({ timeout: 5 }).catch(() => {});
         }
       },
       60_000,

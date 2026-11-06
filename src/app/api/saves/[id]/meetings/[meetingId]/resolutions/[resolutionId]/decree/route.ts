@@ -6,7 +6,7 @@ import {
   IdempotencyConflict,
   IdempotencyPending,
   scopedIdempotencyKey,
-  withIdempotencyTx,
+  withIdempotency,
 } from "@/engine-client/run";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
@@ -27,8 +27,8 @@ import {
  * 2. 按 user_id、save_id、meeting_id 限域读出 resolution_draft（读不到按404）；
  * 3. 查「可能重复」工作流，有命中回 409 DUPLICATE_RISK（附清单与 sha256 指纹）；
  *    客户端带 acknowledgeRisk: true 且指纹匹配后方可放行；
- * 4. withIdempotencyTx 占幂等键（域 workflow）；
- * 5. 模型调用（runTask）在任何行锁之外；
+ * 4. withIdempotency 占幂等键（域 workflow，非事务）；
+ * 5. 模型调用（runTask）在任何行锁与数据库事务之外；
  * 6. 经工作流起草服务插入草稿，冲突交给唯一索引处理并返回已有那条。
  *
  * 起草不写世界、不锁存档行、不动 save.version。
@@ -108,7 +108,7 @@ export async function POST(
     }
   }
 
-  // 6. withIdempotencyTx 占幂等键（域 workflow）
+  // 6. withIdempotency 占幂等键（域 workflow，非事务）
   const scopedKey = scopedIdempotencyKey("workflow", auth.user.id, id, key);
   const fp = payloadFingerprint({
     saveId: id,
@@ -120,29 +120,26 @@ export async function POST(
   });
 
   try {
-    const outcome = await getDb().transaction(async (tx) => {
-      return withIdempotencyTx(
-        tx,
-        scopedKey,
-        auth.user.id,
-        async () => {
-          return createMeetingResolutionDecreeDraft(tx, {
-            saveId: id,
-            userId: auth.user.id,
-            meetingId,
-            resolutionId,
-            resolution,
-            intentType: typeof body.intentType === "string" ? body.intentType : undefined,
-            acknowledgeRisk,
-            riskFingerprint: providedFingerprint || undefined,
-          });
-        },
-        fp,
-        key,
-      );
-    });
+    const { replayed, value } = await withIdempotency(
+      scopedKey,
+      auth.user.id,
+      async () => {
+        return createMeetingResolutionDecreeDraft(getDb(), {
+          saveId: id,
+          userId: auth.user.id,
+          meetingId,
+          resolutionId,
+          resolution,
+          intentType: typeof body.intentType === "string" ? body.intentType : undefined,
+          acknowledgeRisk,
+          riskFingerprint: providedFingerprint || undefined,
+        });
+      },
+      getDb(),
+      fp,
+    );
 
-    return ok({ ...outcome.value, replayed: outcome.replayed });
+    return ok({ ...value, replayed });
   } catch (err) {
     if (err instanceof DuplicateRiskError) {
       return fail(err.code, err.message, err.status, err.details);
