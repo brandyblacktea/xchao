@@ -24,6 +24,8 @@ import {
 import { buildExecutablePayload } from "@/lib/workflow/payload";
 import { assertLegacyWorkflowRoute } from "@/lib/workflow/legacy-route-guard";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
+import { mapPayloadFromModel, ModelInterpretOutputError } from "@/lib/workflow/model-payload";
+export { ModelInterpretOutputError };
 
 export { WorkflowError } from "@/lib/workflow/errors";
 import { WorkflowError } from "@/lib/workflow/errors";
@@ -148,16 +150,6 @@ export class ModelInterpretError extends WorkflowError {
   }
 }
 
-/** 模型输出无效或超限（重试提示）。 */
-export class ModelInterpretOutputError extends WorkflowError {
-  readonly reason = "invalid_output";
-  constructor(
-    message = "钦天监未能解析口谕，模型返回内容不合法，未创建草稿，请重试。",
-  ) {
-    super(message, 4, 503, { reason: "invalid_output" });
-    this.name = "ModelInterpretOutputError";
-  }
-}
 
 export interface CreateOralDecreeInput {
   saveId: string;
@@ -169,6 +161,7 @@ export interface CreateOralDecreeInput {
   oracleTextOverride?: string;
   runTask?: typeof realRunTask;
   routeAvailability?: () => Promise<RouteAvailability>;
+  checkPlan?: (edict: string, plan: unknown, world: Record<string, unknown>) => Promise<any>;
 }
 
 export interface OralDecreeResult extends GovernanceWorkflowRow {
@@ -358,18 +351,15 @@ export async function createOralDecreeDraft(
   if (!isPlainObject(parsed.actionPayload)) {
     throw new ModelInterpretOutputError("钦天监未能解析口谕，模型返回拟办载荷不是纯对象，未创建草稿，请重试。");
   }
-  let payloadStr: string;
-  try {
-    payloadStr = JSON.stringify(parsed.actionPayload);
-  } catch {
-    throw new ModelInterpretOutputError("钦天监未能解析口谕，模型返回拟办载荷无法序列化，未创建草稿，请重试。");
-  }
-  if (payloadStr.length > WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES) {
-    throw new ModelInterpretOutputError(`钦天监未能解析口谕，模型返回拟办载荷超出 ${WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES} 字节上限，未创建草稿，请重试。`);
-  }
 
-  const actionPayload = { ...parsed.actionPayload };
-  actionPayload.detected_intent_type = detectedIntentType;
+  const mappedPayload = await mapPayloadFromModel(parsed.actionPayload, {
+    saveId: input.saveId,
+    oracleText,
+    db,
+    checkPlanFn: input.checkPlan,
+  });
+
+  const actionPayload = { ...mappedPayload, detected_intent_type: detectedIntentType };
   if (JSON.stringify(actionPayload).length > WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES) {
     throw new ModelInterpretOutputError(`钦天监未能解析口谕，模型返回拟办载荷超出 ${WORKFLOW_LIMITS.ACTION_PAYLOAD_MAX_BYTES} 字节上限，未创建草稿，请重试。`);
   }

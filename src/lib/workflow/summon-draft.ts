@@ -59,6 +59,8 @@ export class InsufficientSummonContextError extends WorkflowError {
   }
 }
 
+import { mapPayloadFromModel } from "@/lib/workflow/model-payload";
+
 export interface CreateSummonOralDecreeInput {
   saveId: string;
   userId: string;
@@ -70,6 +72,7 @@ export interface CreateSummonOralDecreeInput {
   expectedSummonNo?: number;
   runTask?: typeof realRunTask;
   routeAvailability?: () => Promise<RouteAvailability>;
+  checkPlan?: (edict: string, plan: unknown, world: Record<string, unknown>) => Promise<any>;
 }
 
 export interface SummonOralDecreeResult extends GovernanceWorkflowRow {
@@ -122,20 +125,6 @@ function mapTitleFromModel(raw: unknown): string {
   }
 }
 
-function mapPayloadFromModel(raw: Record<string, unknown>): Record<string, unknown> {
-  // sufficient 是模型自报的元字段，不进入要落库/执行的拟办载荷。
-  const { sufficient: _sufficient, ...payload } = raw;
-  try {
-    return validateActionPayload(payload);
-  } catch (err) {
-    if (err instanceof WorkflowValidationError) {
-      throw new ModelInterpretOutputError(
-        `钦天监未能解析口谕，模型返回拟办载荷不合法（${err.message}），未创建草稿，请重试。`,
-      );
-    }
-    throw err;
-  }
-}
 
 interface SummonMessage {
   id: string;
@@ -340,7 +329,11 @@ export async function createSummonOralDecreeDraft(
       "钦天监未能解析口谕，模型返回拟办载荷不是纯对象，未创建草稿，请重试。",
     );
   }
-  const actionPayload = mapPayloadFromModel(payloadCandidate);
+  const actionPayload = await mapPayloadFromModel(payloadCandidate, {
+    saveId: input.saveId,
+    oracleText,
+    checkPlanFn: input.checkPlan,
+  });
 
   const detectedIntentType =
     typeof parsed.detectedIntentType === "string" && parsed.detectedIntentType.trim()

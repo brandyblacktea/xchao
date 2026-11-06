@@ -30,7 +30,11 @@ import {
   type UndoPreflightContext,
 } from "@/engine-client/run";
 import { loadFiles, type Tx } from "@/engine-client/dir";
-import { parseActArgvStrict, validateEdictArgv } from "@/engine-client/argv-whitelist";
+import {
+  parseActArgvStrict,
+  parseOpenArgvStrict,
+  validateEdictArgv,
+} from "@/engine-client/argv-whitelist";
 import { payloadFingerprint } from "@/lib/api";
 import { PlayerFacingError } from "@/lib/api-error";
 import { ledgerKey } from "@/lib/org/changes/undo-ledger";
@@ -165,7 +169,10 @@ function extractAndValidateEdictArgv(actionPayload: unknown): string[] {
   if (argv[0] === "act") {
     return parseActArgvStrict(argv).argv;
   }
-  // 非 act 子命令（open/roster/policy）保持既有白名单校验。
+  if (argv[0] === "open") {
+    return parseOpenArgvStrict(argv).argv;
+  }
+  // 非 act/open 子命令（roster/policy）保持既有白名单校验。
   validateEdictArgv(argv);
   return argv;
 }
@@ -467,6 +474,28 @@ export async function executeApprovedWorkflow(
             execOut.code,
             (execOut.report as string) || (execOut.stderr as string) || "执行未持久化写回",
           );
+        }
+
+        // 待廷议 / 待票拟说明（在响应与起居注中体现，不加迁移）
+        let pendingNotice: string | undefined;
+        const resObj = (execOut.res ?? {}) as Record<string, any>;
+        const openMode = resObj["开放"]?.["方式"];
+        const pendingDecisions = Array.isArray(resObj["待圣裁"]) ? resObj["待圣裁"] : [];
+        if (
+          openMode === "廷议" ||
+          pendingDecisions.some((s: unknown) => typeof s === "string" && s.includes("廷议"))
+        ) {
+          pendingNotice = "待廷议";
+        } else if (
+          openMode === "票拟" ||
+          execOut.code === 5 ||
+          resObj["状态"] === "待票拟" ||
+          pendingDecisions.some((s: unknown) => typeof s === "string" && s.includes("票拟"))
+        ) {
+          pendingNotice = "待票拟";
+        }
+        if (pendingNotice) {
+          (execOut as any).pendingNotice = pendingNotice;
         }
 
         // ⑤ 同事务写 executed_version / executed_ledger_key，提交

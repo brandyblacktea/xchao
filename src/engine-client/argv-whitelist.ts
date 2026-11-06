@@ -224,6 +224,140 @@ export function parseActArgvStrict(argv: string[]): ParsedActArgv {
 }
 
 /**
+ * open 的单值旗标集合：`--text` 是 store_true 开关，不算单值旗标。
+ */
+const SINGLE_VALUE_OPEN_FLAGS: ReadonlySet<string> = new Set([
+  "--plan",
+  "--note",
+]);
+
+/**
+ * open 严格解析结果。
+ *
+ * - `argv`：归一化后的 canonical argv，以 `["open", "--plan", plan, ...]` 组织；
+ * - `values`：单值旗标 → 值；
+ * - `text`：是否出现 `--text`。
+ */
+export interface ParsedOpenArgv {
+  argv: string[];
+  values: Map<string, string>;
+  text: boolean;
+}
+
+/**
+ * 严格的 open argv 解析（T07-P2 A⑬ 开放旨意）。
+ * 与 parseActArgvStrict 同级，严格校验结构，拒绝重复旗标、空值、未知旗标与位置参数。
+ */
+export function parseOpenArgvStrict(argv: string[]): ParsedOpenArgv {
+  validateEdictArgv(argv);
+
+  const cmd = argv[0];
+  if (cmd !== "open") {
+    throw new PlayerFacingError(`严格解析仅支持 open 子命令（收到 "${cmd ?? ""}"）`);
+  }
+
+  const values = new Map<string, string>();
+  let text = false;
+
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === undefined) continue;
+
+    if (token === "--") {
+      throw new PlayerFacingError(
+        'open 命令不接受 "--" 分隔符：open 只允许 "--旗标 值" 序列',
+      );
+    }
+
+    if (!token.startsWith("--")) {
+      if (token === "" || token.trim().length === 0) {
+        throw new PlayerFacingError("open 命令不接受空参数：open 只允许 \"--旗标 值\" 序列");
+      }
+      if (token.startsWith("-")) {
+        throw new PlayerFacingError(
+          `短选项 "${token}" 不允许：open 只接受长选项（--plan/--note）`,
+        );
+      }
+      throw new PlayerFacingError(
+        `open 命令不接受位置参数 "${token}"：open 只允许 "--旗标 值" 序列`,
+      );
+    }
+
+    const eq = token.indexOf("=");
+    const flag = eq < 0 ? token : token.slice(0, eq);
+
+    if (flag === "--text") {
+      if (eq >= 0) {
+        throw new PlayerFacingError(
+          "--text 是开关（store_true），不接受值；请单独写 --text",
+        );
+      }
+      if (text) {
+        throw new PlayerFacingError(
+          '旗标 "--text" 重复出现：open 严格拒绝重复旗标，避免预览/确认与实际执行不一致',
+        );
+      }
+      text = true;
+      continue;
+    }
+
+    if (!SINGLE_VALUE_OPEN_FLAGS.has(flag)) {
+      throw new PlayerFacingError(`旗标 "${flag}" 不在 open 允许的参数白名单中`);
+    }
+    if (values.has(flag)) {
+      throw new PlayerFacingError(
+        `旗标 "${flag}" 重复出现：open 严格拒绝重复旗标，避免预览/确认与实际执行不一致`,
+      );
+    }
+
+    let rawValue: string;
+    if (eq >= 0) {
+      rawValue = token.slice(eq + 1);
+    } else {
+      const next = argv[i + 1];
+      if (next === undefined) {
+        throw new PlayerFacingError(`旗标 "${flag}" 缺少值：open 只允许 "--旗标 值" 序列`);
+      }
+      if (next.startsWith("-")) {
+        throw new PlayerFacingError(
+          `旗标 "${flag}" 缺少值：下一个 token "${next}" 以 "-" 开头，会被引擎当作选项`,
+        );
+      }
+      rawValue = next;
+      i++;
+    }
+
+    const value = rawValue.trim();
+    if (value.length === 0) {
+      throw new PlayerFacingError(`旗标 "${flag}" 的值为空：open 不接受空值`);
+    }
+    if (value.startsWith("-")) {
+      throw new PlayerFacingError(
+        `旗标 "${flag}" 的值 "${value}" 不得以 "-" 开头（会被引擎当作选项）`,
+      );
+    }
+
+    values.set(flag, value);
+  }
+
+  const planValue = values.get("--plan");
+  if (!planValue) {
+    throw new PlayerFacingError("open 子命令缺少必需的 --plan 参数");
+  }
+
+  const canonical: string[] = ["open", "--plan", planValue];
+  const noteValue = values.get("--note");
+  if (noteValue !== undefined) {
+    canonical.push("--note", noteValue);
+  }
+  if (text) {
+    canonical.push("--text");
+  }
+
+  return { argv: canonical, values, text };
+}
+
+/**
  * 下旨命令白名单与受保护旗标拦截（T04 切片一 · 修 D-04）。
  *
  * 在入锁前校验 argv：

@@ -442,9 +442,10 @@ describe("R8 · 既有 argv 路径同样校验必要参数（引擎万两，不�
   });
 
   it("非 act 既有 argv（open 等）与 ops 路径保持原行为", () => {
-    const open = ok(buildExecutablePayload({ argv: ["open", "--plan", "{}"] }));
+    const plan = JSON.stringify({ title: "测试", ops: [{ op: "story" }] });
+    const open = ok(buildExecutablePayload({ argv: ["open", "--plan", plan] }));
     expect(open.kind).toBe("edict");
-    expect(open.preview.text).toBe("旨意：open --plan {}");
+    expect(open.preview.text).toBe("开放旨意：测试");
 
     const ops = ok(buildExecutablePayload({ summary: "组织", ops: [{ op: "enable-org-ext" }] }));
     expect(ops.kind).toBe("apply");
