@@ -28,10 +28,14 @@ export const OPEN_EDICT_OPS = [
 ] as const;
 export type OpenEdictOpType = (typeof OPEN_EDICT_OPS)[number];
 
+/** SPEC §2.12 开放旨意出资来源（仅限太仓/内帑/太仓粮，FORBID 含兵，总会本期不放） */
+export const OPEN_EDICT_SPEND_SOURCES = ["太仓", "内帑", "太仓粮"] as const;
+export type OpenEdictSpendSource = (typeof OPEN_EDICT_SPEND_SOURCES)[number];
+
 export interface OpenEdictOpSpend {
   op: "spend";
-  src: string;
-  amt?: number | string | null;
+  src: OpenEdictSpendSource | string;
+  amt?: null;
 }
 
 export interface OpenEdictOpAdj {
@@ -139,24 +143,29 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
     "rate",
   ]);
 
-  function checkForbiddenNumericKeys(obj: Record<string, unknown>, path: string) {
-    for (const [k, v] of Object.entries(obj)) {
-      if (FORBIDDEN_NUMERIC_KEYS.has(k.toLowerCase())) {
-        errors.push(`${path} 发现禁止的数值/计算字段 '${k}'`);
-      }
-      if (typeof v === "number") {
-        errors.push(`${path}.${k} 为数字 (${v})，违背 edict_open 纯原语与档位硬约束`);
+  function checkNoNumericValuesOrForbiddenKeys(val: unknown, path: string) {
+    if (val === null || val === undefined) return;
+    if (typeof val === "number" || typeof val === "bigint") {
+      errors.push(`${path} 为数字 (${val})，违背 edict_open 纯原语与档位硬约束（严禁任何数值字段）`);
+      return;
+    }
+    if (Array.isArray(val)) {
+      val.forEach((item, idx) => checkNoNumericValuesOrForbiddenKeys(item, `${path}[${idx}]`));
+      return;
+    }
+    if (typeof val === "object") {
+      for (const [k, child] of Object.entries(val as Record<string, unknown>)) {
+        const curPath = `${path}.${k}`;
+        if (FORBIDDEN_NUMERIC_KEYS.has(k.toLowerCase())) {
+          errors.push(`${curPath} 发现禁止的数值/计算字段 '${k}'`);
+        }
+        checkNoNumericValuesOrForbiddenKeys(child, curPath);
       }
     }
   }
 
-  for (const [k, v] of Object.entries(p)) {
-    if (k !== "ops" && k !== "title" && k !== "actor") {
-      if (FORBIDDEN_NUMERIC_KEYS.has(k.toLowerCase()) || typeof v === "number") {
-        errors.push(`plan 发现禁止的数值/计算字段 '${k}'`);
-      }
-    }
-  }
+  // 递归扫描整个 plan，严禁出现任何 JSON number 或计算键
+  checkNoNumericValuesOrForbiddenKeys(p, "plan");
 
   p.ops.forEach((item, idx) => {
     const itemPath = `plan.ops[${idx}]`;
@@ -177,14 +186,15 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
 
     switch (op) {
       case "spend": {
-        if (typeof opObj.src !== "string" || !opObj.src.trim()) {
-          errors.push(`${itemPath}.src 必须为非空字符串`);
+        if (typeof opObj.src !== "string" || !OPEN_EDICT_SPEND_SOURCES.includes(opObj.src as OpenEdictSpendSource)) {
+          errors.push(`${itemPath}.src 必须为 太仓/内帑/太仓粮 之一（收到 ${JSON.stringify(opObj.src)}）`);
         }
-        for (const [k, v] of Object.entries(opObj)) {
+        if (opObj.amt !== undefined && opObj.amt !== null) {
+          errors.push(`${itemPath}.amt 必须省略或为 null，开放旨意严禁写任何金额数值字段（不要写 amt，数额走拨款）`);
+        }
+        for (const k of Object.keys(opObj)) {
           if (k !== "op" && k !== "src" && k !== "amt") {
-            if (FORBIDDEN_NUMERIC_KEYS.has(k.toLowerCase()) || typeof v === "number") {
-              errors.push(`${itemPath} 发现非法的数值字段 '${k}'`);
-            }
+            errors.push(`${itemPath} 发现多余字段 '${k}'`);
           }
         }
         break;
@@ -194,7 +204,11 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
         break;
       }
       case "favor": {
-        checkForbiddenNumericKeys(opObj, itemPath);
+        for (const k of Object.keys(opObj)) {
+          if (k !== "op" && k !== "who" && k !== "dir" && k !== "tier") {
+            errors.push(`${itemPath} 发现多余字段 '${k}'`);
+          }
+        }
         if (typeof opObj.who !== "string" || !opObj.who.trim()) {
           errors.push(`${itemPath}.who 必须为非空大臣名或派系名`);
         }
@@ -207,7 +221,11 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
         break;
       }
       case "project": {
-        checkForbiddenNumericKeys(opObj, itemPath);
+        for (const k of Object.keys(opObj)) {
+          if (k !== "op" && k !== "name" && k !== "kind" && k !== "tier" && k !== "done" && k !== "per") {
+            errors.push(`${itemPath} 发现多余字段 '${k}'`);
+          }
+        }
         if (typeof opObj.name !== "string" || !opObj.name.trim()) {
           errors.push(`${itemPath}.name 必须为非空事项名称`);
         }
@@ -235,7 +253,11 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
         break;
       }
       case "decree": {
-        checkForbiddenNumericKeys(opObj, itemPath);
+        for (const k of Object.keys(opObj)) {
+          if (k !== "op" && k !== "name" && k !== "tier" && k !== "per") {
+            errors.push(`${itemPath} 发现多余字段 '${k}'`);
+          }
+        }
         if (typeof opObj.name !== "string" || !opObj.name.trim()) {
           errors.push(`${itemPath}.name 必须为非空政令名称`);
         }
@@ -252,17 +274,25 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
         break;
       }
       case "story": {
-        checkForbiddenNumericKeys(opObj, itemPath);
+        for (const k of Object.keys(opObj)) {
+          if (k !== "op") {
+            errors.push(`${itemPath} 发现多余字段 '${k}'`);
+          }
+        }
         break;
       }
     }
   });
 
   function validateAdjOp(adjObj: Record<string, unknown>, path: string) {
-    checkForbiddenNumericKeys(adjObj, path);
     if (!adjObj || typeof adjObj !== "object" || Array.isArray(adjObj)) {
       errors.push(`${path} 必须为 adj 对象`);
       return;
+    }
+    for (const k of Object.keys(adjObj)) {
+      if (k !== "op" && k !== "key" && k !== "dir" && k !== "tier") {
+        errors.push(`${path} 发现多余字段 '${k}'`);
+      }
     }
     if (adjObj.op !== "adj") {
       errors.push(`${path}.op 必须为 'adj'`);
@@ -352,7 +382,7 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
               ops: [
                 "原语列表（至多4项；原语集仅限 SPEC §2.12：spend/adj/project/decree/favor/story；档位仅限：小/中/大/极）",
                 "硬约束：只给原语与档位，不写任何数值、价格、金额字段！",
-                "spend: { op: 'spend', src: '太仓/内帑/太仓粮/兵', amt?（只有原旨明说金额才抄，否则不给，别自造） }",
+                "spend: { op: 'spend', src: '太仓/内帑/太仓粮' }（不要写 amt，数额走拨款）",
                 "adj: { op: 'adj', key: '民心:省/税:省/人口:省/存粮:省/势:派/忠:人/好:人/北虏/倭寇/党争', dir: '+/-', tier: '小/中/大/极' }",
                 "project: { op: 'project', name: '工程/事项名', kind?: '工程/礼仪/新政/外交/廷议', tier: '小/中/大/极', done?: [adj], per?: [adj] }",
                 "decree: { op: 'decree', name: '政令名', tier: '小/中/大/极', per: [adj] }",
@@ -379,7 +409,7 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
     "   - 原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story（档位用 小/中/大/极）。单道旨意原语上限至多 4 项（ops 长度 ≤ 4）。",
     "   - 硬约束：只给原语与档位，不写任何数值、价格、金额字段！严禁输出 cost, price, need, due, dc, upkeep, val, turns, points 等数值字段，所有具体数值全由程序按价目表计算决定。",
     "   - 原语规则：",
-    "     * spend：出钱粮兵人力，{ op: 'spend', src: '太仓/内帑/太仓粮/兵', amt? }。spend 的 amt 只有原旨明说才可照抄，否则不给（不填该字段或为 null），别自造！",
+    "     * spend：出钱粮，{ op: 'spend', src: '太仓/内帑/太仓粮' }。src 只能是 太仓/内帑/太仓粮 之一；不要写 amt，数额走拨款！严禁自造或填写任何金额数值！",
     "     * adj：一次性调某项，{ op: 'adj', key, dir: '+/-', tier: '小/中/大/极' }。key 白名单为 民心:省/税:省/人口:省/存粮:省/势:派系/忠:人/好:人/北虏/倭寇/党争。严禁写任何数值！",
     "     * project：多旬事项，{ op: 'project', name, kind?, tier: '小/中/大/极', done?: adj[], per?: adj[] }。kind 缺省为工程（可选 礼仪/新政/外交/廷议）。done 为告成效果 adj 列表，per 为在建期每旬代价 adj 列表。严禁写需银 need 或工期 due 等数值！",
     "     * decree：长期政令，{ op: 'decree', name, tier: '小/中/大/极', per: adj[] }。per 为每旬效果 adj 列表。严禁写维持费 upkeep 或期限 turns 等数值！",
@@ -472,6 +502,7 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
         actionPayload: {
           summary: "交办事项摘要",
           target: "涉及角色、部门或地区；未明确写 null",
+          details: "拟办具体建议或条款",
           proposal: {
             kind: "edict_act（台词明确要求拨款/赏赐/查案时）或 edict_open（非拨款/赏赐/查案的政策时）或 null（含糊/违铁律/白得之利/世外之事时）",
             type: "拨款/赏赐/查案 之一或 null（仅 edict_act）",
@@ -497,7 +528,7 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
     "1. `sufficient` 必须是布尔值；`sufficient=true` 时 `title` 非空且不超过 80 字、`oracleText` 非空且不超过 1000 字、`actionPayload` 必须是对象。",
     "2. `sufficient=false` 时 `actionPayload` 必须是 null；此时服务端不会建草稿，这是正确的 fail closed。",
     "3. 不得补造未出现的金额、人物、机构、日期、职责或事件；台词没写清的单位/参数只填 null，不猜默认值。",
-    "4. 提案 proposal 分流与硬约束：拨款/赏赐/查案仍走原 edict_act；非拨款/赏赐/查案的政策举措走 edict_open（原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story，档位用 小/中/大/极；硬约束：只给原语与档位，不写任何数值、价格、金额字段；spend 的 amt 只有原旨明说才可照抄，否则不给，别自造）；决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
+    "4. 提案 proposal 分流与硬约束：拨款/赏赐/查案仍走原 edict_act；非拨款/赏赐/查案的政策举措走 edict_open（原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story，档位用 小/中/大/极；硬约束：只给原语与档位，不写任何数值、价格、金额字段；spend 的 src 仅限 太仓/内帑/太仓粮，且不要写 amt，数额走拨款）；决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
     "5. 建议只是意见，不替皇上决定、不声称已执行、不改任何数值或回合；正式动作仍由服务端校验与审批。",
     "6. 严格输出 JSON 对象；不要输出 Markdown 代码块、解释、注释或额外键。",
   ];

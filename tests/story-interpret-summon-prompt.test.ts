@@ -94,8 +94,14 @@ describe("整段召见提示词", () => {
     expect(user).toContain("sufficient: false");
     expect(user).toContain("不创建草稿");
     expect(user).toContain("严格 JSON");
+    expect(user).toContain('"details": "拟办具体建议或条款"');
     expect(user).toContain("只使用上面这一整段召见");
     expect(user).toContain("导演旁白");
+  });
+
+  it("召见成谕输出示例保留 actionPayload.details 字段（R2 契约断言）", () => {
+    const { user } = buildSummonStoryInterpretPrompt({ mode: "summon", turns: shortReplies });
+    expect(user).toContain('"details": "拟办具体建议或条款"');
   });
 
   it("不接入普通聊天、会议材料或导演提示作为输入", () => {

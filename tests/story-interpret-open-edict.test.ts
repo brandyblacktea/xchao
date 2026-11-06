@@ -31,13 +31,14 @@ describe("会议成旨与口谕 story-interpret 提示词契约", () => {
     expect(user).toContain("小/中/大/极");
   });
 
-  it("提示词写入硬约束：无数值字段、spend 的 amt 仅明说可抄、含糊/违铁律/白得之利/世外之事不带 proposal", () => {
+  it("提示词写入硬约束：无数值字段、spend 的 amt 严禁写（走拨款）、含糊/违铁律/白得之利/世外之事不带 proposal", () => {
     const { user } = buildStoryInterpretPrompt({
       speechText: "设长期政令抚恤机户",
     });
     expect(user).toContain("只给原语与档位，不写任何数值、价格、金额字段");
-    expect(user).toContain("spend 的 amt 只有原旨明说才可照抄，否则不给");
-    expect(user).toContain("别自造");
+    expect(user).toContain("不要写 amt，数额走拨款");
+    expect(user).toContain("太仓/内帑/太仓粮");
+    expect(user).not.toContain("太仓/内帑/太仓粮/兵");
     expect(user).toContain("决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan");
     expect(user).toContain("输出文字草稿并不带 proposal");
     expect(user).toContain("拨款/赏赐/查案仍走原 edict_act");
@@ -51,6 +52,7 @@ describe("会议成旨与口谕 story-interpret 提示词契约", () => {
     expect(user).toContain("edict_open");
     expect(user).toContain("spend/adj/project/decree/favor/story");
     expect(user).toContain("只给原语与档位，不写任何数值、价格、金额字段");
+    expect(user).toContain("spend 的 src 仅限 太仓/内帑/太仓粮，且不要写 amt，数额走拨款");
     expect(user).toContain("决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal");
   });
 });
@@ -228,26 +230,12 @@ describe("合成测试：不能归类的政策（如“设立浙江长期政令�
     assertNoNumericFields(fixture.actionPayload.proposal);
   });
 
-  it("spend 原语：原旨明说金额时照抄，未明说时省略/为 null，绝不自造数值", () => {
-    // 明说金额用例
-    const explicitSpend = {
+  it("spend 原语：只写 { op: 'spend', src }，src 仅限 太仓/内帑/太仓粮，不要写 amt（或为 null）", () => {
+    // 纯原语用例（无 amt）
+    const pureSpend = {
       kind: "edict_open",
       plan: {
         title: "选秀谕",
-        actor: null,
-        ops: [
-          { op: "spend", src: "内帑", amt: 150000 },
-          { op: "story" },
-        ],
-      },
-    };
-    expect(validateStoryInterpretProposal(explicitSpend).valid).toBe(true);
-
-    // 未明说金额用例（amt 省略，纯原语）
-    const omittedSpend = {
-      kind: "edict_open",
-      plan: {
-        title: "内帑选秀谕",
         actor: null,
         ops: [
           { op: "spend", src: "内帑" },
@@ -255,8 +243,23 @@ describe("合成测试：不能归类的政策（如“设立浙江长期政令�
         ],
       },
     };
-    expect(validateStoryInterpretProposal(omittedSpend).valid).toBe(true);
-    assertNoNumericFields(omittedSpend);
+    expect(validateStoryInterpretProposal(pureSpend).valid).toBe(true);
+    assertNoNumericFields(pureSpend);
+
+    // amt 为 null 亦可兼容接受
+    const nullSpend = {
+      kind: "edict_open",
+      plan: {
+        title: "内帑选秀谕",
+        actor: null,
+        ops: [
+          { op: "spend", src: "太仓", amt: null },
+          { op: "story" },
+        ],
+      },
+    };
+    expect(validateStoryInterpretProposal(nullSpend).valid).toBe(true);
+    assertNoNumericFields(nullSpend);
   });
 });
 
@@ -487,9 +490,99 @@ describe("合成测试：输出样例里出现数值字段的反例断言为不�
     expect(valRes.valid).toBe(false);
     expect(valRes.errors.some((e) => e.includes("上限"))).toBe(true);
   });
+  it("R1 反例：spend.src 不能是“兵”、“总会”或空字符串（仅限 太仓/内帑/太仓粮）", () => {
+    // 兵：openedict.py:31 FORBID 含“兵”
+    const badSrcBing = {
+      kind: "edict_open",
+      plan: {
+        title: "发兵征讨",
+        ops: [{ op: "spend", src: "兵" }],
+      },
+    };
+    const resBing = validateStoryInterpretProposal(badSrcBing);
+    expect(resBing.valid).toBe(false);
+    expect(resBing.errors.some((e) => e.includes("太仓/内帑/太仓粮"))).toBe(true);
+
+    // 总会：本期未开启总会
+    const badSrcZonghui = {
+      kind: "edict_open",
+      plan: {
+        title: "总会出资",
+        ops: [{ op: "spend", src: "总会" }],
+      },
+    };
+    const resZonghui = validateStoryInterpretProposal(badSrcZonghui);
+    expect(resZonghui.valid).toBe(false);
+    expect(resZonghui.errors.some((e) => e.includes("太仓/内帑/太仓粮"))).toBe(true);
+
+    // 空字符串
+    const badSrcEmpty = {
+      kind: "edict_open",
+      plan: {
+        title: "空出处",
+        ops: [{ op: "spend", src: "" }],
+      },
+    };
+    const resEmpty = validateStoryInterpretProposal(badSrcEmpty);
+    expect(resEmpty.valid).toBe(false);
+    expect(resEmpty.errors.some((e) => e.includes("太仓/内帑/太仓粮"))).toBe(true);
+  });
+
+  it("R3 反例：spend.amt 任何非 null 值（含数字、字符串）及 plan 中任何 JSON number 均判不合格", () => {
+    // spend.amt 为数字
+    const badAmtNumber = {
+      kind: "edict_open",
+      plan: {
+        title: "开支",
+        ops: [{ op: "spend", src: "太仓", amt: 100000 }],
+      },
+    };
+    const resNumber = validateStoryInterpretProposal(badAmtNumber);
+    expect(resNumber.valid).toBe(false);
+    expect(resNumber.errors.some((e) => e.includes("不要写 amt") || e.includes("数字"))).toBe(true);
+
+    // spend.amt 为字符串
+    const badAmtString = {
+      kind: "edict_open",
+      plan: {
+        title: "开支",
+        ops: [{ op: "spend", src: "太仓", amt: "10万两" }],
+      },
+    };
+    const resString = validateStoryInterpretProposal(badAmtString);
+    expect(resString.valid).toBe(false);
+    expect(resString.errors.some((e) => e.includes("不要写 amt"))).toBe(true);
+
+    // 嵌套 adj 中的 JSON number (例如 delta: 5, tier: 2)
+    const badNestedAdjNumber = {
+      kind: "edict_open",
+      plan: {
+        title: "嵌套工程",
+        ops: [
+          {
+            op: "project",
+            name: "修路",
+            tier: "中",
+            done: [
+              {
+                op: "adj",
+                key: "民心:浙江",
+                dir: "+",
+                tier: "小",
+                delta: 5,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const resNested = validateStoryInterpretProposal(badNestedAdjNumber);
+    expect(resNested.valid).toBe(false);
+    expect(resNested.errors.some((e) => e.includes("数字") || e.includes("delta"))).toBe(true);
+  });
 });
 
-/** 递归断言对象中不存在任何数值、价格、费用字段（spend 的合法 amt 除外） */
+/** 递归断言对象中不存在任何数值、价格、费用字段及任何数字类型值 */
 function assertNoNumericFields(obj: unknown, path = "proposal"): void {
   if (!obj || typeof obj !== "object") return;
   const FORBIDDEN_KEYS = [
@@ -515,8 +608,8 @@ function assertNoNumericFields(obj: unknown, path = "proposal"): void {
       `${curPath} 不得包含禁止的数值/计算键名 '${k}'`,
     ).toBe(false);
 
-    // 除了合法 spend.amt，不能包含任何 number 类型字段
-    if (k !== "amt" && typeof v === "number") {
+    // 开放旨意方案中严禁任何 number / bigint 类型字段
+    if (typeof v === "number" || typeof v === "bigint") {
       throw new Error(`${curPath} 含有非法数字值 (${v})，违背无数值字段约束`);
     }
     if (typeof v === "object" && v !== null) {
