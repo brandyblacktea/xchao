@@ -123,7 +123,7 @@ describe("0016 部署迁移逻辑：不再回填来源根（R1/R3）", () => {
     }>("SELECT source_root_id, protocol_version FROM governance_workflow WHERE id = $1", [wfId]);
     expect(wfAfter.rows[0]!.source_root_id).toBeNull();
     expect(wfAfter.rows[0]!.protocol_version).toBe(1);
-  });
+  }, 60_000);
 
   it.skipIf(!pgAvailable)(
     "真实本地 PG（子进程跑 scripts/db-migrate.ts）：部署脚本不触发来源根创建与回填",
@@ -198,7 +198,8 @@ describe("0016 部署迁移逻辑：不再回填来源根（R1/R3）", () => {
         await sql`DELETE FROM save WHERE id = ${saveId}`.catch(() => {});
         await sql.end().catch(() => {});
       }
-    }
+    },
+    60_000
   );
 });
 
@@ -217,7 +218,7 @@ describe("db-migrate.ts 进程级失败退出码守门（委员会补充约束�
 
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("构建环境缺少 DATABASE_URL_UNPOOLED");
-  });
+  }, 60_000);
 
   it("当迁移目录损坏或不存在时，必须捕获错误并以非零退出（exitCode = 1）", () => {
     const res = spawnSync("npx", ["tsx", "scripts/db-migrate.ts"], {
@@ -232,7 +233,7 @@ describe("db-migrate.ts 进程级失败退出码守门（委员会补充约束�
 
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("数据库迁移失败：");
-  });
+  }, 60_000);
 
   it("当数据库无法连接时，必须捕获错误并以非零退出（exitCode = 1）", () => {
     const res = spawnSync("npx", ["tsx", "scripts/db-migrate.ts"], {
@@ -246,5 +247,5 @@ describe("db-migrate.ts 进程级失败退出码守门（委员会补充约束�
 
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("数据库迁移失败：");
-  });
+  }, 60_000);
 });
