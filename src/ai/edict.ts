@@ -33,6 +33,7 @@ import {
   type OpenEstimate,
   type OpenPlan,
 } from "@/ai/open-parse";
+import { canonicalJson } from "@/text/canonical-json";
 
 import { fetchEngineMeta } from "./meta";
 
@@ -255,7 +256,7 @@ export function fieldsToArgv(fields: Record<string, string>, route = "act"): str
     // 开放旨意：原语明细不能从摊平的字段重建，必须用 `_plan` 原文
     const plan = fieldsToPlan(fields);
     if (!plan) return ["open"];
-    const argv = ["open", "--plan", JSON.stringify(plan)];
+    const argv = ["open", "--plan", canonicalJson(plan)];
     if (fields["note"]) argv.push("--note", fields["note"]);
     return argv;
   }

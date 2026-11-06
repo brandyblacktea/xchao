@@ -37,11 +37,56 @@ import { z } from "zod";
 import {
   ALLOWED_ACT_TYPES,
   parseActArgvStrict,
+  parseOpenArgvStrict,
   validateEdictArgv,
   type ParsedActArgv,
+  type ParsedOpenArgv,
 } from "@/engine-client/argv-whitelist";
 import { PlayerFacingError } from "@/lib/api-error";
 import { changeOpSchema, ChangeValidationError, parseOrThrow } from "@/lib/org/changes/validate";
+import { canonicalJson } from "@/text/canonical-json";
+
+/** 开放旨意支持的原语名集合（SPEC §2.12）。 */
+export const OPEN_VALID_OPS = new Set([
+  "spend",
+  "adj",
+  "project",
+  "decree",
+  "favor",
+  "story",
+]);
+
+/** 开放旨意方案中严禁出现的数值字段键名。 */
+const NUMERIC_FIELD_KEYS = new Set([
+  "amt",
+  "amount",
+  "cost",
+  "price",
+  "val",
+  "value",
+  "num",
+  "count",
+  "数量",
+  "价格",
+  "金额",
+  "数额",
+  "花费",
+]);
+
+/** 深度检查对象内是否包含数值或数值字段。 */
+export function containsNumericField(obj: unknown): boolean {
+  if (typeof obj === "number") return true;
+  if (obj === null || typeof obj !== "object") return false;
+  if (Array.isArray(obj)) {
+    return obj.some(containsNumericField);
+  }
+  for (const [key, val] of Object.entries(obj as Record<string, unknown>)) {
+    if (NUMERIC_FIELD_KEYS.has(key.toLowerCase())) return true;
+    if (typeof val === "number") return true;
+    if (containsNumericField(val)) return true;
+  }
+  return false;
+}
 
 /** 首期支持的白名单旨意动作（与契约 §2 一致）。 */
 export const SUPPORTED_ACT_TYPES = ["拨款", "赏赐", "查案"] as const;
@@ -372,6 +417,65 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
     };
   }
 
+  if (argv[0] === "open") {
+    let parsed: ParsedOpenArgv;
+    try {
+      parsed = parseOpenArgvStrict(argv);
+    } catch (err) {
+      const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
+      return invalid(`可执行命令校验未通过：${reason}`);
+    }
+    const planRaw = parsed.values.get("--plan");
+    let plan: any;
+    try {
+      plan = JSON.parse(planRaw!);
+    } catch {
+      return invalid("开放旨意 --plan 不是合法 JSON");
+    }
+    if (!isPlainObject(plan) || !Array.isArray(plan.ops) || plan.ops.length === 0) {
+      return invalid("此旨不可办理");
+    }
+    if (plan.ops.length > 4) {
+      return invalid("此旨不可办理：开放旨意原语至多 4 项，请皇上分旨下达。");
+    }
+    for (const opItem of plan.ops) {
+      if (!isPlainObject(opItem)) return invalid("此旨不可办理");
+      if (opItem.op === "reject") {
+        const why = typeof opItem.why === "string" && opItem.why.trim() ? opItem.why.trim() : "";
+        return invalid(why ? `此旨不可办理（原因：${why}）` : "此旨不可办理");
+      }
+      if (!OPEN_VALID_OPS.has(String(opItem.op))) {
+        return invalid(`原语 "${opItem.op}" 不在支持的开放原语内（spend/adj/project/decree/favor/story）。`);
+      }
+    }
+    if (containsNumericField(plan)) {
+      return invalid("此旨不可办理：方案包含数值字段（amt、数量、价格等），开放旨意仅允许原语与档位。");
+    }
+    const note = parsed.values.get("--note") ?? null;
+    if (note && note.length > 500) {
+      return invalid("旨意备注过长（上限 500 字）。");
+    }
+    const canonicalPlan = {
+      title: typeof plan.title === "string" && plan.title.trim() ? plan.title.trim() : "开放旨意",
+      ...(typeof plan.actor === "string" && plan.actor.trim() ? { actor: plan.actor.trim() } : {}),
+      ops: plan.ops,
+    };
+    const canonicalArgv = parsed.argv;
+    return {
+      ok: true,
+      kind: "edict",
+      actionPayload: { ...base, argv: canonicalArgv, note },
+      preview: {
+        kind: "edict",
+        argv: canonicalArgv,
+        text: `开放旨意：${canonicalPlan.title}${canonicalPlan.actor ? `；主办 ${canonicalPlan.actor}` : ""}`,
+        actor: canonicalPlan.actor ?? null,
+        actorSource: canonicalPlan.actor ? "argv" : "none",
+        notes: ["估价仅供参考，实际由引擎结算时的世界决定"],
+      },
+    };
+  }
+
   try {
     validateEdictArgv(argv);
   } catch (err) {
@@ -383,6 +487,118 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
     kind: "edict",
     actionPayload: { ...base, argv },
     preview: { kind: "edict", argv, text: `旨意：${argv.join(" ")}` },
+  };
+}
+
+/** 开放旨意提案构建器：纯函数，仅做形状校验、拒绝数值字段与 reject 原语，产出 canonical open argv。 */
+function buildFromOpenProposal(
+  base: Record<string, unknown>,
+  proposal: Record<string, unknown>,
+): BuildExecutablePayloadResult {
+  const rawPlan = proposal.plan;
+  if (!isPlainObject(rawPlan)) {
+    return invalid("开放旨意方案 plan 必须为对象。");
+  }
+  const rawTitle = rawPlan.title;
+  if (typeof rawTitle !== "string" || !rawTitle.trim()) {
+    return invalid("开放旨意方案必须包含非空标题 title。");
+  }
+  const title = rawTitle.trim();
+
+  const rawActor = rawPlan.actor;
+  let actor: string | null = null;
+  if (rawActor !== undefined && rawActor !== null) {
+    const parsedActor = parseActor(rawActor);
+    if (!parsedActor.ok) {
+      return invalid(parsedActor.reason === "invalid" && parsedActor.message ? parsedActor.message : "主办人不合法。");
+    }
+    actor = parsedActor.value;
+  }
+
+  const rawOps = rawPlan.ops;
+  if (!Array.isArray(rawOps) || rawOps.length === 0) {
+    return invalid("此旨不可办理");
+  }
+  if (rawOps.length > 4) {
+    return invalid("此旨不可办理：开放旨意原语至多 4 项，请皇上分旨下达。");
+  }
+
+  for (const opItem of rawOps) {
+    if (!isPlainObject(opItem)) {
+      return invalid("此旨不可办理");
+    }
+    const opName = opItem.op;
+    if (typeof opName !== "string") {
+      return invalid("此旨不可办理");
+    }
+    if (opName === "reject") {
+      const why = typeof opItem.why === "string" && opItem.why.trim() ? opItem.why.trim() : "";
+      return invalid(why ? `此旨不可办理（原因：${why}）` : "此旨不可办理");
+    }
+    if (!OPEN_VALID_OPS.has(opName)) {
+      return invalid(`原语 "${opName}" 不在支持的开放原语内（spend/adj/project/decree/favor/story）。`);
+    }
+  }
+
+  if (containsNumericField(rawPlan)) {
+    return invalid("此旨不可办理：方案包含数值字段（amt、数量、价格等），开放旨意仅允许原语与档位。");
+  }
+
+  const proposalNote =
+    typeof proposal.note === "string" && proposal.note.trim() ? proposal.note.trim() : null;
+  const existingNote = typeof base.note === "string" && base.note.trim() ? base.note.trim() : null;
+  const note = proposalNote ?? existingNote;
+  if (note && note.length > 500) {
+    return invalid("旨意备注过长（上限 500 字）。");
+  }
+
+  const canonicalPlan = {
+    title,
+    ...(actor ? { actor } : {}),
+    ops: rawOps,
+  };
+
+  const planJson = canonicalJson(canonicalPlan);
+  const argv = ["open", "--plan", planJson];
+  if (note) argv.push("--note", note);
+
+  let canonicalArgv: string[];
+  try {
+    canonicalArgv = parseOpenArgvStrict(argv).argv;
+  } catch (err) {
+    const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
+    return invalid(`可执行命令校验未通过：${reason}`);
+  }
+
+  const merged: Record<string, unknown> = { ...base };
+  delete merged.ops;
+  delete merged.argv;
+  merged.argv = canonicalArgv;
+  merged.note = note;
+  merged.proposal = {
+    kind: "edict_open",
+    plan: canonicalPlan,
+    note: proposalNote,
+  };
+  if (merged.summary === undefined || merged.summary === null) {
+    merged.summary = title;
+  }
+  if (merged.target === undefined || merged.target === null) {
+    merged.target = actor ?? "朝廷";
+  }
+
+  return {
+    ok: true,
+    kind: "edict",
+    actionPayload: merged,
+    preview: {
+      kind: "edict",
+      argv: canonicalArgv,
+      text: `开放旨意：${title}${actor ? `；主办 ${actor}` : ""}`,
+      actor: actor ?? null,
+      actorSource: actor ? "payload" : "none",
+      notes: ["估价仅供参考，实际由引擎结算时的世界决定"],
+    },
   };
 }
 
@@ -399,6 +615,9 @@ function buildFromProposal(
     return invalid("提案类型 kind 必须为字符串。");
   }
   const kind = rawKind.trim();
+  if (kind === "edict_open") {
+    return buildFromOpenProposal(base, proposal);
+  }
   if (kind !== "edict_act") {
     return unsupported(kind);
   }

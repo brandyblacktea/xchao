@@ -72,6 +72,8 @@ export function computeRiskFingerprint(items: DuplicateRiskItem[]): string {
   return createHash("sha256").update(raw).digest("hex");
 }
 
+import { mapPayloadFromModel } from "@/lib/workflow/model-payload";
+
 export interface CreateMeetingResolutionDecreeInput {
   saveId: string;
   userId: string;
@@ -83,6 +85,7 @@ export interface CreateMeetingResolutionDecreeInput {
   riskFingerprint?: string;
   runTask?: typeof realRunTask;
   routeAvailability?: () => Promise<RouteAvailability>;
+  checkPlan?: (edict: string, plan: unknown, world: Record<string, unknown>) => Promise<any>;
 }
 
 export interface MeetingResolutionDecreeResult extends GovernanceWorkflowRow {
@@ -199,19 +202,6 @@ function mapTitleFromModel(raw: unknown, fallback: string): string {
   }
 }
 
-function mapPayloadFromModel(raw: Record<string, unknown>): Record<string, unknown> {
-  const { sufficient: _sufficient, ...payload } = raw;
-  try {
-    return validateActionPayload(payload);
-  } catch (err) {
-    if (err instanceof WorkflowValidationError) {
-      throw new ModelInterpretOutputError(
-        `钦天监未能解析决议，模型返回拟办载荷不合法（${err.message}），未创建草稿，请重试。`,
-      );
-    }
-    throw err;
-  }
-}
 
 export async function createMeetingResolutionDecreeDraft(
   db: { select: Tx["select"]; insert: Tx["insert"] } | Tx,
@@ -367,7 +357,12 @@ export async function createMeetingResolutionDecreeDraft(
       "钦天监未能解析决议，模型返回拟办载荷不是纯对象，未创建草稿，请重试。",
     );
   }
-  const actionPayload = mapPayloadFromModel(payloadCandidate);
+  const actionPayload = await mapPayloadFromModel(payloadCandidate, {
+    saveId: input.saveId,
+    oracleText,
+    db,
+    checkPlanFn: input.checkPlan,
+  });
 
   const detectedIntentType =
     typeof parsed.detectedIntentType === "string" && parsed.detectedIntentType.trim()

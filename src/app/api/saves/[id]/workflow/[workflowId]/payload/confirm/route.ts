@@ -10,6 +10,8 @@ import {
 import { getWorkflowDraft, isPlainObject, isUuid, WorkflowError } from "@/lib/workflow/draft";
 import { buildExecutablePayload } from "@/lib/workflow/payload";
 import { assertLegacyWorkflowRoute } from "@/lib/workflow/legacy-route-guard";
+import { checkPlan, OpenError, WORLDLY } from "@/ai/open-parse";
+import { loadFiles } from "@/engine-client/dir";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -116,6 +118,44 @@ export async function POST(
       });
     }
 
+    let estimate: any = undefined;
+    let estimateVersion: number | undefined = undefined;
+
+    if (Array.isArray(built.actionPayload.argv) && built.actionPayload.argv[0] === "open") {
+      const files = await loadFiles(getDb(), id, ["world.json"]);
+      const world = files["world.json"] ? JSON.parse(files["world.json"].toString("utf8")) : {};
+      estimateVersion = saveRow.version;
+
+      const planRaw =
+        (built.actionPayload.proposal as any)?.plan ??
+        (built.actionPayload.argv[2] ? JSON.parse(built.actionPayload.argv[2]) : null);
+      const edictText = row.oracleText || (typeof built.actionPayload.note === "string" ? built.actionPayload.note : "");
+
+      try {
+        const rawEstimate = await checkPlan(edictText, planRaw, world);
+        const isExtreme = Array.isArray(planRaw?.ops) && planRaw.ops.some((o: any) => o?.tier === "极");
+        const isShiwai = WORLDLY.some((x) => edictText.includes(x) || (planRaw?.title || "").includes(x));
+        estimate = {
+          ...rawEstimate,
+          cost: rawEstimate.cost,
+          dc: rawEstimate.dc,
+          cards: planRaw?.ops?.length ?? 0,
+          cardCount: planRaw?.ops?.length ?? 0,
+          isExtreme,
+          isShiwai,
+          是否极档: isExtreme,
+          是否世外之事: isShiwai,
+          note: "估价仅供参考，实际由引擎结算时的世界决定",
+        };
+      } catch (err: any) {
+        const reason = err instanceof OpenError ? err.message : (err instanceof Error ? err.message : String(err));
+        return fail(2, `开放旨意校验未通过：${reason}`, 400, {
+          errorCode: "PAYLOAD_INVALID",
+          reason,
+        });
+      }
+    }
+
     const issued = issuePayloadConfirmation({
       userId: auth.user.id,
       saveId: id,
@@ -125,15 +165,25 @@ export async function POST(
       actionPayload: built.actionPayload,
     });
 
+    const preview = {
+      ...built.preview,
+      ...(estimate ? { estimate, estimateVersion } : {}),
+      notes: [
+        ...(built.preview.notes ?? []),
+        ...(estimate ? ["估价仅供参考，实际由引擎结算时的世界决定"] : []),
+      ],
+    };
+
     return ok({
       workflowId,
       revision: row.revision,
       kind: built.kind,
-      preview: built.preview,
+      preview,
       actionPayload: built.actionPayload,
       previewPayloadFp,
       confirmationToken: issued.token,
       expiresAt: issued.expiresAt,
+      ...(estimate ? { estimate, estimateVersion } : {}),
     });
   } catch (err) {
     if (err instanceof PayloadConfirmationError) {
