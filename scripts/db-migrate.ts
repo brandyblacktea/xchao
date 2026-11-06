@@ -15,7 +15,6 @@ import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 
 import { seedDefaultUser } from "../src/db/bootstrap";
-import { runT07P20015OralBackfill } from "../src/db/t07-p2-0015-backfill";
 
 const url = process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL;
 
@@ -29,32 +28,23 @@ if (!url) {
 }
 
 const client = postgres(url, { max: 1 });
+let failed = false;
 try {
   const db = drizzle(client);
-  await migrate(db, { migrationsFolder: "drizzle" });
-
-  const has0015 = await client`
-    select 1 from information_schema.tables
-    where table_schema = 'public' and table_name = 'workflow_source_root'
-    limit 1
-  `;
-  if (has0015.length > 0) {
-    const backfill = await runT07P20015OralBackfill(client);
-    if (!backfill.ok) {
-      console.error(`0015 oral 回填失败：${backfill.reason}`);
-      process.exit(1);
-    }
-    if (!backfill.skipped) {
-      console.log(
-        `0015 oral 回填完成：groups=${backfill.counts.groupsProcessed} linked=${backfill.counts.workflowsLinked}`,
-      );
-    }
-  }
+  const migrationsFolder = process.env.DRIZZLE_MIGRATIONS_FOLDER ?? "drizzle";
+  await migrate(db, { migrationsFolder });
 
   // 建表之后必须补这一行，否则「开一朝」会以 23503 外键违反失败。
   // 这里和 scripts/db-local.ts 走同一个函数，别再各写一份（见 src/db/bootstrap.ts）。
   await seedDefaultUser(db);
   console.log("迁移完成，默认用户已就位。");
+} catch (err) {
+  failed = true;
+  console.error("数据库迁移失败：", err);
 } finally {
   await client.end();
+}
+
+if (failed) {
+  process.exit(1);
 }
