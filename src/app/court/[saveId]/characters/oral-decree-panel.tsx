@@ -10,6 +10,7 @@ import {
   previewWorkflowPayload,
   type WorkflowApiFailure,
   type WorkflowDraft,
+  type WorkflowDraftProposal,
   type WorkflowPayloadPreview,
 } from "@/lib/workflow/client";
 import {
@@ -19,7 +20,10 @@ import {
   type StoredEditBuffer,
 } from "@/lib/workflow/edit-buffers";
 import {
+  describeExecutionResult,
   draftActions,
+  executionSuccessNotice,
+  formatOpenOpHuman,
   oracleValidationError,
   titleValidationError,
   WORKFLOW_ORACLE_TEXT_MAX,
@@ -35,6 +39,7 @@ interface PayloadFlow {
   revision: number;
   oracleText: string;
   preview: WorkflowPayloadPreview;
+  actionPayload?: Record<string, unknown>;
   previewPayloadFp: string;
   /** confirm 成功后才有；批准必须带它。 */
   confirmationToken?: string;
@@ -45,6 +50,12 @@ function payloadFailureMessage(result: WorkflowApiFailure): string {
   if (result.errorCode === "CONFIRMATION_REQUIRED") return "批准前必须先预览并确认拟执行内容。";
   if (result.errorCode === "CONFIRMATION_INVALID" || result.errorCode === "CONFIRMATION_EXPIRED") {
     return "确认已失效，请重新预览并确认拟执行内容。";
+  }
+  if (result.errorCode === "PAYLOAD_INVALID") {
+    const dataObj = result.data && typeof result.data === "object" ? (result.data as Record<string, unknown>) : null;
+    const dataReason = typeof dataObj?.reason === "string" && dataObj.reason.trim() ? dataObj.reason.trim() : null;
+    const reason = result.reason ?? dataReason;
+    return reason || result.error || "开放旨意校验未通过";
   }
   if (result.errorCode?.startsWith("PAYLOAD_")) {
     const missing = result.missing?.length ? `（缺少：${result.missing.join("、")}）` : "";
@@ -375,12 +386,20 @@ export function OralDecreePanel({
         setPayloadErrors((prev) => ({ ...prev, [draft.id]: "该草稿的拟执行载荷类型暂不支持预览。" }));
         return;
       }
+      const previewData = result.data.preview;
+      const estimate = previewData.estimate ?? result.data.estimate;
+      const estimateVersion = previewData.estimateVersion ?? result.data.estimateVersion;
       setPayloadFlows((prev) => ({
         ...prev,
         [draft.id]: {
           revision: draft.revision,
           oracleText: draft.oracleText,
-          preview: result.data.preview,
+          preview: {
+            ...previewData,
+            ...(estimate ? { estimate } : {}),
+            ...(estimateVersion !== undefined ? { estimateVersion } : {}),
+          },
+          actionPayload: result.data.actionPayload,
           previewPayloadFp: result.data.previewPayloadFp,
         },
       }));
@@ -424,11 +443,19 @@ export function OralDecreePanel({
       setPayloadFlows((prev) => {
         const current = prev[draft.id];
         if (!current) return prev;
+        const previewData = result.data.preview;
+        const estimate = previewData.estimate ?? result.data.estimate ?? current.preview.estimate;
+        const estimateVersion = previewData.estimateVersion ?? result.data.estimateVersion ?? current.preview.estimateVersion;
         return {
           ...prev,
           [draft.id]: {
             ...current,
-            preview: result.data.preview,
+            preview: {
+              ...previewData,
+              ...(estimate ? { estimate } : {}),
+              ...(estimateVersion !== undefined ? { estimateVersion } : {}),
+            },
+            actionPayload: result.data.actionPayload ?? current.actionPayload,
             previewPayloadFp: result.data.previewPayloadFp,
             confirmationToken: result.data.confirmationToken,
           },
@@ -498,13 +525,40 @@ export function OralDecreePanel({
 
   function renderPayloadPreview(draft: WorkflowDraft, flow: PayloadFlow) {
     const preview = flow.preview;
+    const estimate = preview.estimate;
+    const estimateVersion = preview.estimateVersion;
+    const isOpenEdict = Boolean(estimate || (preview.argv && preview.argv[0] === "open"));
     const actorText = preview.actor
       ? `${preview.actor}${preview.actorSource === "engine_default" ? "（由引擎默认）" : ""}`
       : preview.actorSource === "engine_default"
         ? "由引擎默认（台词未指定）"
         : "未指定";
+
+    let openOps: Array<Record<string, unknown>> = [];
+    if (isOpenEdict) {
+      if (Array.isArray(preview.ops) && preview.ops.length > 0 && typeof preview.ops[0] === "object") {
+        openOps = preview.ops as Array<Record<string, unknown>>;
+      } else {
+        const flowProposal = (flow.actionPayload as any)?.proposal ?? (draft.actionPayload as any)?.proposal ?? (draft as any).proposal;
+        if (Array.isArray(flowProposal?.plan?.ops)) {
+          openOps = flowProposal.plan.ops;
+        } else if (preview.argv && preview.argv[0] === "open") {
+          const planIdx = preview.argv.indexOf("--plan");
+          const planArg = planIdx !== -1 ? preview.argv[planIdx + 1] : undefined;
+          if (planArg) {
+            try {
+              const parsedPlan = JSON.parse(planArg);
+              if (Array.isArray(parsedPlan?.ops)) {
+                openOps = parsedPlan.ops;
+              }
+            } catch {}
+          }
+        }
+      }
+    }
+
     return (
-      <div data-testid="oral-payload-preview" className="mt-2 space-y-1 border border-[var(--color-gold)]/30 p-2 text-xs">
+      <div data-testid="oral-payload-preview" className="mt-2 space-y-1.5 border border-[var(--color-gold)]/30 p-2 text-xs">
         <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{preview.text}</p>
         {preview.input && preview.engine && (
           <p data-testid="oral-payload-amount">
@@ -512,15 +566,63 @@ export function OralDecreePanel({
           </p>
         )}
         <p data-testid="oral-payload-actor">主办人：{actorText}</p>
-        {preview.argv && preview.argv.length > 0 && (
+        {!isOpenEdict && preview.argv && preview.argv.length > 0 && (
           <p data-testid="oral-payload-argv" className="whitespace-pre-wrap [overflow-wrap:anywhere]">
             argv 摘要：{preview.argv.join(" ")}
           </p>
         )}
-        {preview.ops && preview.ops.length > 0 && (
+        {!isOpenEdict && preview.ops && preview.ops.length > 0 && (
           <p data-testid="oral-payload-ops">ops 摘要：{preview.ops.length} 项（以确认载荷为准）</p>
         )}
-        {preview.notes?.map((note) => (
+        {isOpenEdict && openOps.length > 0 && (
+          <div data-testid="oral-open-ops" className="mt-1 space-y-0.5">
+            <p className="text-[10px] text-[var(--color-ink-soft)]">原语：</p>
+            <ul className="space-y-0.5 text-xs text-[var(--color-ink-soft)]">
+              {openOps.map((op, i) => (
+                <li key={i} data-testid={`oral-open-op-${i}`}>
+                  {formatOpenOpHuman(op)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {estimate && (
+          <div data-testid="oral-estimate-box" className="mt-2 space-y-1 border border-[var(--color-gold)]/30 bg-[var(--color-gold)]/5 p-2 text-xs">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span>预估 DC{estimate.dc}</span>
+              <span>代价 {estimate.cost}</span>
+              <span>收益 {estimate.benefit}</span>
+              <span>
+                折减 {estimate.factor !== 1 ? `折 ${estimate.factor}${estimate.verdict === "折" ? "（收益过大，按守恒折减）" : ""}` : "无折减"}
+              </span>
+            </div>
+            <p className={estimate.hurt && estimate.hurt.length > 0 ? "text-[var(--color-cinnabar)]" : "text-[var(--color-ink-soft)]"}>
+              伤派系：{estimate.hurt && estimate.hurt.length > 0 ? estimate.hurt.join("、") : "无"}
+            </p>
+            <p className="text-[var(--color-ink-soft)]">
+              递减提示：{estimate.repeat > 0 ? `同类六旬内已重复 ${estimate.repeat} 次（收益递减）` : "窗口内无重复"}
+            </p>
+            {estimate.isExtreme && (
+              <p data-testid="oral-estimate-extreme" className="font-medium text-[var(--color-cinnabar)]">
+                此旨为国本大计，批准后先开廷议，不会立即动工
+              </p>
+            )}
+            {estimate.isShiwai && (
+              <p data-testid="oral-estimate-shiwai" className="font-medium text-[var(--color-cinnabar)]">
+                此旨涉世外，程序不判准驳，批准后挂待内阁票拟、司礼监批红，呈皇上裁定
+              </p>
+            )}
+            <p className="text-[10px] text-[var(--color-ink-soft)]">
+              估价仅供参考，实际由引擎结算时的世界决定
+            </p>
+            {estimateVersion !== undefined && (
+              <p className="text-[10px] text-[var(--color-ink-soft)]">
+                估价依据存档版本 {estimateVersion}
+              </p>
+            )}
+          </div>
+        )}
+        {preview.notes?.filter((n) => !estimate || n !== "估价仅供参考，实际由引擎结算时的世界决定").map((note) => (
           <p key={note} className="text-[var(--color-ink-soft)]">{note}</p>
         ))}
         {flow.confirmationToken && (
@@ -546,7 +648,7 @@ export function OralDecreePanel({
             readOnly={terminal}
             onChange={(event) => { if (!terminal) updateBuffer({ title: event.target.value }); }}
             data-testid="oral-edit-title"
-            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
+            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-[16px] sm:text-xs"
           />
           <span className="text-[10px] text-[var(--color-ink-soft)]">{buffer.title.length}/{WORKFLOW_TITLE_MAX}</span>
         </label>
@@ -560,7 +662,7 @@ export function OralDecreePanel({
             readOnly={terminal}
             onChange={(event) => { if (!terminal) updateBuffer({ oracleText: event.target.value }); }}
             data-testid="oral-edit-text"
-            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1"
+            className="mt-1 w-full border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1 text-[16px] sm:text-xs"
           />
           <span className="text-[10px] text-[var(--color-ink-soft)]">{buffer.oracleText.length}/{WORKFLOW_ORACLE_TEXT_MAX}</span>
         </label>
@@ -733,6 +835,14 @@ export function OralDecreePanel({
               const buffer = buffers[draft.id];
               const payloadFlow = payloadFlows[draft.id];
               const payloadError = payloadErrors[draft.id];
+              const actionPayload = draft.actionPayload;
+              const proposal = draft.proposal ?? (actionPayload?.proposal as WorkflowDraftProposal | undefined);
+              const isUnverified = Boolean(proposal?.unverified || actionPayload?.unverified || (draft as any).unverified);
+              const rawRejectReason = draft.rejectReason ?? actionPayload?.rejectReason ?? (actionPayload as any)?.reject_reason;
+              const rejectReason = typeof rawRejectReason === "string" && rawRejectReason.trim() ? rawRejectReason.trim() : null;
+              const hasProposal = Boolean(proposal && typeof proposal === "object" && (proposal.kind || proposal.plan || proposal.type));
+              const hasRejectReason = !hasProposal && Boolean(rejectReason);
+
               return (
                 <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
                   className="border border-[var(--color-gold)]/30 p-3 text-sm">
@@ -743,6 +853,14 @@ export function OralDecreePanel({
                         className="border border-[var(--color-gold)]/30 px-1.5 py-0.5 text-[10px] text-[var(--color-ink-soft)]">
                         {draftSourceLabel(draft)}
                       </span>
+                      {isUnverified && (
+                        <span
+                          data-testid={`oral-unverified-${draft.id}`}
+                          className="border border-[var(--color-cinnabar)]/40 px-1.5 py-0.5 text-[10px] text-[var(--color-cinnabar)]"
+                        >
+                          未校验
+                        </span>
+                      )}
                       <span className="text-xs text-[var(--color-gold)]">{workflowStatusLabel(draft.status)}</span>
                     </div>
                   </div>
@@ -758,55 +876,82 @@ export function OralDecreePanel({
                         </p>
                       ) : !editing ? (
                         <div data-testid={`oral-payload-${draft.id}`} className="mt-2 space-y-2">
-                          {!payloadFlow && (
-                            <button type="button" data-testid={`oral-preview-${draft.id}`}
-                              disabled={payloadBusy !== null || busy !== null}
-                              onClick={() => void previewPayload(draft)}
-                              className="border border-[var(--color-gold)]/60 px-3 py-1 text-xs disabled:opacity-40">
-                              {payloadBusy === `preview:${draft.id}` ? "构建拟执行内容…" : "预览拟执行"}
-                            </button>
-                          )}
-
-                          {payloadFlow && renderPayloadPreview(draft, payloadFlow)}
-
-                          {payloadFlow && !payloadFlow.confirmationToken && (
-                            <div className="flex flex-wrap gap-2">
-                              <button type="button" data-testid={`oral-confirm-payload-${draft.id}`}
-                                disabled={payloadBusy !== null || busy !== null}
-                                onClick={() => void confirmPayload(draft)}
-                                className="border border-[var(--color-gold)]/60 bg-[var(--color-gold)]/10 px-3 py-1 text-xs disabled:opacity-40">
-                                {payloadBusy === `confirm:${draft.id}` ? "确认中…" : "确认以上拟执行内容"}
-                              </button>
-                              <button type="button" data-testid={`oral-repreview-${draft.id}`}
-                                disabled={payloadBusy !== null || busy !== null}
-                                onClick={() => void previewPayload(draft)}
-                                className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs disabled:opacity-40">
-                                重新预览
-                              </button>
-                            </div>
-                          )}
-
-                          {payloadFlow?.confirmationToken && payloadFlow.preview.kind === "edict" && (
-                            <button type="button" data-testid={`oral-approve-${draft.id}`}
-                              disabled={payloadBusy !== null || busy !== null}
-                              onClick={() => void approvePayload(draft)}
-                              className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/10 px-3 py-1 text-xs text-[var(--color-cinnabar)] disabled:opacity-40">
-                              {payloadBusy === `approve:${draft.id}` ? "批准中…" : "确认无误，批准"}
-                            </button>
-                          )}
-
-                          {payloadFlow?.confirmationToken && payloadFlow.preview.kind !== "edict" && (
-                            <p>该草稿的拟执行类型不是旨意类，暂不在此界面批准。</p>
-                          )}
-
-                          {payloadError && (
-                            <p role="alert" data-testid={`oral-payload-error-${draft.id}`}
-                              className="text-[var(--color-cinnabar)]">
-                              {payloadError}
+                          {hasRejectReason ? (
+                            <p
+                              role="alert"
+                              data-testid={`oral-payload-rejected-${draft.id}`}
+                              className="text-xs text-[var(--color-cinnabar)]"
+                            >
+                              此决议暂不能由系统执行：{rejectReason}。可自行在回合里下旨办理。
                             </p>
+                          ) : (
+                            <>
+                              {!payloadFlow && (
+                                <button type="button" data-testid={`oral-preview-${draft.id}`}
+                                  disabled={payloadBusy !== null || busy !== null}
+                                  onClick={() => void previewPayload(draft)}
+                                  className="border border-[var(--color-gold)]/60 px-3 py-1 text-xs disabled:opacity-40">
+                                  {payloadBusy === `preview:${draft.id}` ? "构建拟执行内容…" : "预览拟执行"}
+                                </button>
+                              )}
+
+                              {payloadFlow && renderPayloadPreview(draft, payloadFlow)}
+
+                              {payloadFlow && !payloadFlow.confirmationToken && (
+                                <div className="flex flex-wrap gap-2">
+                                  <button type="button" data-testid={`oral-confirm-payload-${draft.id}`}
+                                    disabled={payloadBusy !== null || busy !== null}
+                                    onClick={() => void confirmPayload(draft)}
+                                    className="border border-[var(--color-gold)]/60 bg-[var(--color-gold)]/10 px-3 py-1 text-xs disabled:opacity-40">
+                                    {payloadBusy === `confirm:${draft.id}` ? "确认中…" : "确认以上拟执行内容"}
+                                  </button>
+                                  <button type="button" data-testid={`oral-repreview-${draft.id}`}
+                                    disabled={payloadBusy !== null || busy !== null}
+                                    onClick={() => void previewPayload(draft)}
+                                    className="border border-[var(--color-ink-soft)]/40 px-3 py-1 text-xs disabled:opacity-40">
+                                    重新预览
+                                  </button>
+                                </div>
+                              )}
+
+                              {payloadFlow?.confirmationToken && payloadFlow.preview.kind === "edict" && (
+                                <button type="button" data-testid={`oral-approve-${draft.id}`}
+                                  disabled={payloadBusy !== null || busy !== null}
+                                  onClick={() => void approvePayload(draft)}
+                                  className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/10 px-3 py-1 text-xs text-[var(--color-cinnabar)] disabled:opacity-40">
+                                  {payloadBusy === `approve:${draft.id}` ? "批准中…" : "确认无误，批准"}
+                                </button>
+                              )}
+
+                              {payloadFlow?.confirmationToken && payloadFlow.preview.kind !== "edict" && (
+                                <p>该草稿的拟执行类型不是旨意类，暂不在此界面批准。</p>
+                              )}
+
+                              {payloadError && (
+                                <p role="alert" data-testid={`oral-payload-error-${draft.id}`}
+                                  className="text-[var(--color-cinnabar)]">
+                                  {payloadError}
+                                </p>
+                              )}
+                            </>
                           )}
                         </div>
                       ) : null}
+                    </div>
+                  )}
+
+                  {draft.status === "approved" && (
+                    <div
+                      className="mt-1 text-xs text-[var(--color-ink-soft)]"
+                      data-testid={`oral-approved-${draft.id}`}
+                    >
+                      <p>
+                        {executionSuccessNotice(
+                          draft.pendingNotice ??
+                            (draft.actionPayload as any)?.pendingNotice ??
+                            (draft as any).execution?.pendingNotice,
+                        )}
+                      </p>
                     </div>
                   )}
 
