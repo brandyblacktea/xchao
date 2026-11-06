@@ -19,6 +19,7 @@ export const WORKFLOW_STATUS_LABEL: Record<string, string> = {
   approved: "已御览",
   rejected: "已驳回",
   withdrawn: "已撤回",
+  voided: "已作废",
 };
 
 export function workflowStatusLabel(status: string): string {

@@ -18,7 +18,8 @@ export interface WorkflowDraft {
   sourceMessageId: string | null;
   updatedAt: string;
   /** A 线成谕 API 返回来源；旧库/旧接口没有时按 sourceMessageId 推断。 */
-  sourceMode?: OralDecreeSourceMode | null;
+  sourceMode?: OralDecreeSourceMode | "meeting_resolution" | string | null;
+  resolutionDraftId?: string | null;
 }
 
 export interface WorkflowApiFailure {
@@ -126,6 +127,39 @@ export async function createOralDecree(
     method: "POST",
     key,
     body: JSON.stringify(input),
+  });
+}
+
+export interface CreateMeetingDecreeInput {
+  intentType?: string;
+  acknowledgeRisk?: boolean;
+  riskFingerprint?: string;
+}
+
+export interface DuplicateRiskItem {
+  id: string;
+  title: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface MeetingDecreeSuccessData extends WorkflowDraft {
+  resolutionDraftId?: string;
+  deduplicated?: boolean;
+  replayed?: boolean;
+}
+
+export async function createMeetingDecree(
+  saveId: string,
+  meetingId: string,
+  resolutionId: string,
+  key: string,
+  input?: CreateMeetingDecreeInput,
+): Promise<WorkflowApiResult<MeetingDecreeSuccessData>> {
+  return request(`/api/saves/${saveId}/meetings/${meetingId}/resolutions/${resolutionId}/decree`, {
+    method: "POST",
+    key,
+    body: JSON.stringify(input ?? {}),
   });
 }
 
