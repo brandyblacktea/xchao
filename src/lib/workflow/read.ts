@@ -36,6 +36,16 @@ export interface WorkflowDraftView {
   protocolVersion: number;
   routeMode: string | null;
   routeClass: string;
+  /** 开放旨意等提案类型（如 "edict_open"）；无 proposal 时为 null */
+  proposalKind: string | null;
+  /** 引擎未校验标记（如起草期引擎不可达/超时） */
+  unverified: boolean;
+  /** 起草被拒或不能执行的原因；正常起草为 null */
+  rejectReason: string | null;
+  /** 是否已执行 */
+  executed: boolean;
+  /** 执行时的存档版本；未执行为 null */
+  executedVersion: number | null;
 }
 
 export class WorkflowReadError extends Error {
@@ -95,6 +105,8 @@ export async function listWorkflowDrafts(
       updatedAt: governanceWorkflow.updatedAt,
       protocolVersion: governanceWorkflow.protocolVersion,
       routeMode: governanceWorkflow.routeMode,
+      actionPayload: governanceWorkflow.actionPayload,
+      executedVersion: governanceWorkflow.executedVersion,
     })
     .from(governanceWorkflow)
     .leftJoin(message, eq(message.id, governanceWorkflow.sourceMessageId))
@@ -116,20 +128,51 @@ export async function listWorkflowDrafts(
     )
     .orderBy(desc(governanceWorkflow.updatedAt));
 
-  return rows.map((row) => ({
-    id: row.id,
-    title: row.title,
-    oracleText: row.oracleText,
-    status: row.status,
-    revision: row.revision,
-    sourceMessageId: row.sourceMessageId,
-    sourceMode: row.sourceMode,
-    summonNo: row.summonNo,
-    resolutionDraftId: row.resolutionDraftId ?? null,
-    updatedAt: row.updatedAt.toISOString(),
-    ...routeClassificationDto({
-      protocolVersion: row.protocolVersion,
-      routeMode: row.routeMode,
-    }),
-  }));
+  return rows.map((row) => {
+    const payload =
+      row.actionPayload && typeof row.actionPayload === "object" && !Array.isArray(row.actionPayload)
+        ? (row.actionPayload as Record<string, unknown>)
+        : null;
+
+    const proposal =
+      payload?.proposal && typeof payload.proposal === "object" && !Array.isArray(payload.proposal)
+        ? (payload.proposal as Record<string, unknown>)
+        : null;
+
+    const proposalKind = typeof proposal?.kind === "string" ? proposal.kind : null;
+
+    const unverified = Boolean(proposal?.unverified === true || payload?.unverified === true);
+
+    let rejectReason: string | null = null;
+    if (typeof payload?.rejectReason === "string" && payload.rejectReason.trim().length > 0) {
+      rejectReason = payload.rejectReason.trim();
+    } else if (typeof payload?.reject_reason === "string" && payload.reject_reason.trim().length > 0) {
+      rejectReason = payload.reject_reason.trim();
+    }
+
+    const executed = row.executedVersion != null;
+    const executedVersion = row.executedVersion != null ? Number(row.executedVersion) : null;
+
+    return {
+      id: row.id,
+      title: row.title,
+      oracleText: row.oracleText,
+      status: row.status,
+      revision: row.revision,
+      sourceMessageId: row.sourceMessageId,
+      sourceMode: row.sourceMode,
+      summonNo: row.summonNo,
+      resolutionDraftId: row.resolutionDraftId ?? null,
+      updatedAt: row.updatedAt.toISOString(),
+      ...routeClassificationDto({
+        protocolVersion: row.protocolVersion,
+        routeMode: row.routeMode,
+      }),
+      proposalKind,
+      unverified,
+      rejectReason,
+      executed,
+      executedVersion,
+    };
+  });
 }
