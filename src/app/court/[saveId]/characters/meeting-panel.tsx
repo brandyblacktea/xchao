@@ -20,6 +20,7 @@ import type {
   MeetingData,
   MeetingMessageData,
   MeetingParticipantData,
+  MeetingPlayerMessageResultData,
   MeetingRoundData,
 } from "./meeting-types";
 import { MeetingParticipantStrip } from "./portrait-view";
@@ -100,6 +101,15 @@ export function MeetingPanel({
   const [namedId, setNamedId] = useState("");
   /** 「显示心声」与单聊共用同一份偏好；关掉只隐藏心理活动，动作照常显示。 */
   const showInnerVoice = useShowInnerVoice();
+
+  /** 皇上发言与点名回应状态 */
+  const [playerText, setPlayerText] = useState("");
+  const [selectedRespondents, setSelectedRespondents] = useState<string[]>([]);
+  const [playerSpeechInFlight, setPlayerSpeechInFlight] = useState(false);
+  const [playerSpeechError, setPlayerSpeechError] = useState<string | null>(null);
+  const [playerSpeechIdempotencyKey, setPlayerSpeechIdempotencyKey] = useState<string | null>(null);
+  const [optimisticPlayerMessage, setOptimisticPlayerMessage] = useState<MeetingMessageData | null>(null);
+  const composing = useRef(false);
 
   const oral = useOralDecrees(saveId, meetingId);
   const [oralOpen, setOralOpen] = useState(false);
@@ -416,12 +426,12 @@ export function MeetingPanel({
     await startRound([namedId]);
   }
 
-  async function nextSpeeches(auto: boolean): Promise<void> {
-    if (!data?.currentRound) return;
+  async function nextSpeeches(auto: boolean, initialData?: MeetingData): Promise<void> {
+    let current: MeetingData | null = initialData ?? data;
+    if (!current?.currentRound) return;
     setBusy(auto ? "auto" : "next");
     setError(null);
     try {
-      let current: MeetingData | null = data;
       // 自动一轮按服务端游标逐位生成；失败/暂停/结束立即停，不盲目重试。
       for (let guard = 0; guard < 50; guard += 1) {
         const round = current?.currentRound;
@@ -443,6 +453,95 @@ export function MeetingPanel({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function sendPlayerSpeech(isRetry = false): Promise<void> {
+    if (!data || data.meeting.status !== "active") return;
+    const trimmed = isRetry && optimisticPlayerMessage ? optimisticPlayerMessage.body : playerText.trim();
+    if (!trimmed || playerSpeechInFlight) return;
+
+    const key = isRetry && playerSpeechIdempotencyKey ? playerSpeechIdempotencyKey : newWorkflowIdempotencyKey();
+    setPlayerSpeechIdempotencyKey(key);
+    setPlayerSpeechInFlight(true);
+    setPlayerSpeechError(null);
+
+    const currentMaxSeq = data.messages.reduce((max, m) => Math.max(max, m.seq), 0);
+    const currentMaxRoundNo = data.rounds.reduce((max, r) => Math.max(max, r.roundNo), 0);
+    const optimisticMsg: MeetingMessageData = {
+      id: `temp-${Date.now()}`,
+      role: "player",
+      characterId: null,
+      characterName: "皇上",
+      body: trimmed,
+      seq: currentMaxSeq + 1,
+      roundNo: currentMaxRoundNo > 0 ? currentMaxRoundNo : 1,
+      status: "done",
+      error: null,
+      createdAt: new Date().toISOString(),
+    };
+    setOptimisticPlayerMessage(optimisticMsg);
+
+    try {
+      const payload: { text: string; respondentIds?: string[]; expectedVersion?: number } = {
+        text: trimmed,
+        expectedVersion: data.meeting.version,
+      };
+      if (selectedRespondents.length > 0) {
+        payload.respondentIds = selectedRespondents;
+      }
+
+      const response = await fetch(`/api/saves/${saveId}/meetings/${meetingId}/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": key,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const body = (await response.json()) as {
+        ok: boolean;
+        data?: MeetingPlayerMessageResultData;
+        error?: string;
+        code?: number;
+      };
+
+      if (!response.ok || !body.ok || !body.data) {
+        const errorMsg = body.error || "发送发言失败";
+        if (response.status === 409) {
+          setOptimisticPlayerMessage(null);
+          setPlayerSpeechError(errorMsg);
+          void load();
+          return;
+        }
+        if (response.status === 400) {
+          setOptimisticPlayerMessage(null);
+          setPlayerSpeechError(errorMsg);
+          return;
+        }
+        setOptimisticPlayerMessage((prev) => (prev ? { ...prev, status: "failed", error: errorMsg } : null));
+        setPlayerSpeechError(errorMsg);
+        return;
+      }
+
+      setOptimisticPlayerMessage(null);
+      setPlayerText("");
+      setSelectedRespondents([]);
+      setPlayerSpeechIdempotencyKey(null);
+      setPlayerSpeechError(null);
+      setData(body.data);
+      onChanged?.();
+
+      if (body.data.startedRound) {
+        void nextSpeeches(true, body.data);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setOptimisticPlayerMessage((prev) => (prev ? { ...prev, status: "failed", error: msg } : null));
+      setPlayerSpeechError(msg);
+    } finally {
+      setPlayerSpeechInFlight(false);
     }
   }
 
@@ -537,6 +636,13 @@ export function MeetingPanel({
   const active = data.meeting.status === "active";
   // 生成中仍允许暂停/结束，服务端会把晚到回复丢弃。
   const canInterrupt = busy === null || busy === "next" || busy === "auto";
+
+  const hasUnfinishedRound =
+    data.rounds.some((r) => ["running", "generating", "paused"].includes(r.status)) ||
+    (current !== null && ["running", "generating", "paused"].includes(current.status));
+
+  const roundNos = new Set(data.rounds.map((r) => r.roundNo));
+  const unassignedMessages = data.messages.filter((m) => !roundNos.has(m.roundNo));
 
   return (
     <section aria-label={`会议：${data.meeting.title}`} className="space-y-5">
@@ -652,14 +758,78 @@ export function MeetingPanel({
 
       <section aria-label="会议发言" className="border border-[var(--color-gold)]/25 p-3">
         <h3 className="text-sm font-medium tracking-widest">发言（按轮次）</h3>
-        {data.rounds.length === 0 && <p className="mt-2 text-sm text-[var(--color-ink-soft)]">尚未开始发言。</p>}
+        {data.rounds.length === 0 && unassignedMessages.length === 0 && !optimisticPlayerMessage && (
+          <p className="mt-2 text-sm text-[var(--color-ink-soft)]">尚未开始发言。</p>
+        )}
         <div data-testid="meeting-messages" className="mt-2 min-w-0 space-y-4 overflow-x-hidden">
+          {unassignedMessages.length > 0 && (
+            <div className="space-y-2 border-b border-[var(--color-gold)]/20 pb-3">
+              <p className="text-xs text-[var(--color-ink-soft)]">会中直谕／未开轮发言</p>
+              <ul className="space-y-2">
+                {unassignedMessages.map((message) => {
+                  const isPlayer = message.role === "player";
+                  const speakerName = isPlayer ? "皇上" : (message.characterName ?? message.characterId ?? "未知");
+                  if (isPlayer) {
+                    return (
+                      <li key={message.id} className="flex flex-col items-end gap-1 text-sm" data-testid={`meeting-player-message-${message.id}`}>
+                        <p className="text-xs text-[var(--color-ink-soft)]">
+                          皇上 · 序号 {message.seq} · 第 {message.roundNo} 轮
+                        </p>
+                        <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/15 px-3 py-2 text-sm leading-6 [overflow-wrap:anywhere]">
+                          <StageTextBody body={message.body} showInnerVoice={showInnerVoice} />
+                        </div>
+                      </li>
+                    );
+                  }
+                  return (
+                    <li key={message.id} className="text-sm">
+                      <p className="text-xs text-[var(--color-ink-soft)]">
+                        {speakerName} · 序号 {message.seq} · 第 {message.roundNo} 轮
+                      </p>
+                      <div className="mt-1 min-w-0 border-l-2 border-[var(--color-gold)]/35 pl-2 leading-6 [overflow-wrap:anywhere]">
+                        <StageTextBody body={message.body} showInnerVoice={showInnerVoice} />
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
           {data.rounds.map((round) => (
             <RoundBlock key={round.id} round={round}
               messages={data.messages.filter((m) => m.roundNo === round.roundNo)}
               onRetry={(id) => void retrySpeech(id)} busy={busy}
               showInnerVoice={showInnerVoice} />
           ))}
+          {optimisticPlayerMessage && (
+            <div className="flex flex-col items-end gap-1 text-sm" data-testid="player-speech-bubble-optimistic">
+              <p className="text-xs text-[var(--color-ink-soft)]">
+                皇上（{optimisticPlayerMessage.status === "failed" ? "发送失败" : "发送中…"}）
+              </p>
+              <div
+                className={`max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm border px-3 py-2 text-sm leading-6 [overflow-wrap:anywhere] ${
+                  optimisticPlayerMessage.status === "failed"
+                    ? "border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/10 text-[var(--color-cinnabar)]"
+                    : "border-[var(--color-gold)]/40 bg-[var(--color-gold)]/15"
+                }`}
+              >
+                <StageTextBody body={optimisticPlayerMessage.body} showInnerVoice={showInnerVoice} />
+              </div>
+              {optimisticPlayerMessage.status === "failed" && (
+                <div className="flex items-center gap-2">
+                  <span role="alert" className="text-xs text-[var(--color-cinnabar)]">发送失败</span>
+                  <button
+                    type="button"
+                    data-testid="player-speech-retry"
+                    onClick={() => void sendPlayerSpeech(true)}
+                    className="border border-[var(--color-cinnabar)] px-2 py-0.5 text-xs text-[var(--color-cinnabar)]"
+                  >
+                    重发
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
@@ -729,7 +899,12 @@ export function MeetingPanel({
                         <p className="mt-1 whitespace-pre-wrap text-[var(--color-ink-soft)]">{draft.body}</p>
                         <p className="mt-1 text-xs text-[var(--color-cinnabar)]">{draft.notice}（状态 {draft.status}）</p>
                         <p className="text-xs text-[var(--color-ink-soft)]">
-                          来源发言：{draft.sourceMessageIds.join("、")} · 版本 {draft.version}
+                          来源发言：{draft.sourceMessageIds.map((id) => {
+                            const msg = data.messages.find((m) => m.id === id);
+                            if (msg?.role === "player") return `皇上（${id}）`;
+                            if (msg?.characterName) return `${msg.characterName}（${id}）`;
+                            return id;
+                          }).join("、")} · 版本 {draft.version}
                         </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-2 self-start">
@@ -766,6 +941,89 @@ export function MeetingPanel({
             </ul>
           </div>
         )}
+      </section>
+
+      <section aria-label="皇上发言" data-testid="meeting-player-composer" className="border border-[var(--color-gold)]/25 p-3 space-y-3">
+        <h3 className="text-sm font-medium tracking-widest">皇上发言（圣裁降谕）</h3>
+        {!active && (
+          <p data-testid="player-speech-inactive-notice" className="text-xs text-[var(--color-cinnabar)]">
+            会议当前不是进行中，不能发言。
+          </p>
+        )}
+        <div className="space-y-1">
+          <span className="text-xs font-medium text-[var(--color-ink)]">点名回应（可选，留空则仅记录圣意）：</span>
+          {hasUnfinishedRound && (
+            <p role="alert" data-testid="player-speech-respondent-warning" className="text-xs text-[var(--color-cinnabar)]">
+              已有一轮未结束，不能点名；可只发言，之后发言的大臣都能看到
+            </p>
+          )}
+          <div data-testid="player-speech-respondents" className="flex flex-wrap gap-3 text-xs">
+            {joined.map((p) => {
+              const isChecked = selectedRespondents.includes(p.characterId);
+              return (
+                <label
+                  key={p.characterId}
+                  className={`inline-flex items-center gap-1.5 ${
+                    hasUnfinishedRound || !active || playerSpeechInFlight ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    data-testid={`player-speech-respondent-${p.characterId}`}
+                    disabled={hasUnfinishedRound || !active || playerSpeechInFlight}
+                    checked={isChecked}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setSelectedRespondents((prev) =>
+                        checked ? [...prev, p.characterId] : prev.filter((id) => id !== p.characterId),
+                      );
+                    }}
+                  />
+                  <span>{p.characterName}</span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+            <textarea
+              data-testid="player-speech-input"
+              rows={2}
+              value={playerText}
+              disabled={!active || playerSpeechInFlight}
+              onChange={(e) => setPlayerText(e.target.value)}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" || e.shiftKey) return;
+                if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                e.preventDefault();
+                void sendPlayerSpeech();
+              }}
+              placeholder={active ? "皇上发言（动作写（）、心声写〔〕）…" : "会议当前不是进行中，不能发言"}
+              className="min-h-[3.25rem] w-full flex-1 resize-none border border-[var(--color-ink-soft)]/30 bg-[var(--color-paper)] px-2 py-1.5 text-base leading-6 outline-none focus:border-[var(--color-gold)] disabled:opacity-40 sm:text-xs"
+            />
+            <button
+              type="button"
+              data-testid="player-speech-send"
+              disabled={!playerText.trim() || !active || playerSpeechInFlight}
+              onClick={() => void sendPlayerSpeech()}
+              className="shrink-0 border border-[var(--color-gold)] px-4 py-2 text-sm disabled:opacity-40"
+            >
+              {playerSpeechInFlight ? "发送中…" : "发送发言"}
+            </button>
+          </div>
+          <p data-testid="player-speech-hint" className="text-xs text-[var(--color-ink-soft)]">
+            动作写全角圆括号（）、心理活动写〔〕，各最多一处约 30 字；上限 4000 字。回车发送，Shift+回车换行。
+          </p>
+          {playerSpeechError && (
+            <p role="alert" data-testid="player-speech-error" className="text-xs text-[var(--color-cinnabar)]">
+              {playerSpeechError}
+            </p>
+          )}
+        </div>
       </section>
 
       <OralDecreePanel
@@ -875,35 +1133,47 @@ function RoundBlock({
       </p>
       {messages.length === 0 && <p className="mt-1 text-sm text-[var(--color-ink-soft)]">本轮尚无发言。</p>}
       <ul className="mt-1 space-y-2">
-        {messages.map((message) => (
-          <li key={message.id} className="text-sm">
-            <p className="text-xs text-[var(--color-ink-soft)]">
-              {message.characterName ?? message.characterId ?? "未知"} · 序号 {message.seq} · 第 {message.roundNo} 轮
-            </p>
-            {message.status === "pending" ? (
-              <p className="text-[var(--color-ink-soft)]">（正在生成…）</p>
-            ) : message.status === "failed" ? (
-              <div>
-                <p className="border-l-2 border-[var(--color-cinnabar)] pl-2 text-[var(--color-cinnabar)]">
-                  发言失败：{message.error ?? "模型不可用"}
+        {messages.map((message) => {
+          const isPlayer = message.role === "player";
+          const speakerName = isPlayer ? "皇上" : (message.characterName ?? message.characterId ?? "未知");
+          if (isPlayer) {
+            return (
+              <li key={message.id} className="flex flex-col items-end gap-1 text-sm" data-testid={`meeting-player-message-${message.id}`}>
+                <p className="text-xs text-[var(--color-ink-soft)]">
+                  皇上 · 序号 {message.seq} · 第 {message.roundNo} 轮
                 </p>
-                <button type="button" disabled={busy !== null}
-                  onClick={() => onRetry(message.id)}
-                  className="mt-1 border border-[var(--color-gold)]/50 px-2 py-0.5 text-xs disabled:opacity-40">
-                  只重试这条发言
-                </button>
-              </div>
-            ) : (
-              <div className="mt-1 min-w-0 border-l-2 border-[var(--color-gold)]/35 pl-2 leading-6 [overflow-wrap:anywhere]">
-                {message.role === "character" ? (
+                <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/15 px-3 py-2 text-sm leading-6 [overflow-wrap:anywhere]">
                   <StageTextBody body={message.body} showInnerVoice={showInnerVoice} />
-                ) : (
-                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{message.body}</p>
-                )}
-              </div>
-            )}
-          </li>
-        ))}
+                </div>
+              </li>
+            );
+          }
+          return (
+            <li key={message.id} className="text-sm">
+              <p className="text-xs text-[var(--color-ink-soft)]">
+                {speakerName} · 序号 {message.seq} · 第 {message.roundNo} 轮
+              </p>
+              {message.status === "pending" ? (
+                <p className="text-[var(--color-ink-soft)]">（正在生成…）</p>
+              ) : message.status === "failed" ? (
+                <div>
+                  <p className="border-l-2 border-[var(--color-cinnabar)] pl-2 text-[var(--color-cinnabar)]">
+                    发言失败：{message.error ?? "模型不可用"}
+                  </p>
+                  <button type="button" disabled={busy !== null}
+                    onClick={() => onRetry(message.id)}
+                    className="mt-1 border border-[var(--color-gold)]/50 px-2 py-0.5 text-xs disabled:opacity-40">
+                    只重试这条发言
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-1 min-w-0 border-l-2 border-[var(--color-gold)]/35 pl-2 leading-6 [overflow-wrap:anywhere]">
+                  <StageTextBody body={message.body} showInnerVoice={showInnerVoice} />
+                </div>
+              )}
+            </li>
+          );
+        })}
       </ul>
     </div>
   );
@@ -922,12 +1192,17 @@ function SummaryBlock({
   return (
     <div className="mt-3 space-y-4 text-sm">
       <p className="text-xs text-[var(--color-ink-soft)]">
-        来源发言：{summary.sourceMessageIds.join("、")}
+        来源发言：{summary.sourceMessageIds.map((id) => {
+          const msg = data.messages.find((m) => m.id === id);
+          if (msg?.role === "player") return `皇上（${id}）`;
+          if (msg?.characterName) return `${msg.characterName}（${id}）`;
+          return id;
+        }).join("、")}
         {summary.stale && <span className="ml-2 text-[var(--color-cinnabar)]">之后又有发言，纪要可能已落后。</span>}
       </p>
-      <SummaryList title="意见" items={summary.opinions} />
-      <SummaryList title="分歧" items={summary.disagreements} />
-      <SummaryList title="待办" items={summary.todos} />
+      <SummaryList title="意见" items={summary.opinions} messages={data.messages} />
+      <SummaryList title="分歧" items={summary.disagreements} messages={data.messages} />
+      <SummaryList title="待办" items={summary.todos} messages={data.messages} />
       <div>
         <h4 className="text-sm font-medium">决议候选（不是已执行命令）</h4>
         {summary.candidates.length === 0 ? (
@@ -940,7 +1215,14 @@ function SummaryBlock({
                 <li key={candidate.id} className="border border-[var(--color-gold)]/30 p-2">
                   <p className="font-medium">{candidate.title}</p>
                   <p className="mt-1 whitespace-pre-wrap text-[var(--color-ink-soft)]">{candidate.body}</p>
-                  <p className="mt-1 text-xs text-[var(--color-ink-soft)]">来源：{candidate.sourceMessageIds.join("、")}</p>
+                  <p className="mt-1 text-xs text-[var(--color-ink-soft)]">
+                    来源：{candidate.sourceMessageIds.map((id) => {
+                      const msg = data.messages.find((m) => m.id === id);
+                      if (msg?.role === "player") return `皇上（${id}）`;
+                      if (msg?.characterName) return `${msg.characterName}（${id}）`;
+                      return id;
+                    }).join("、")}
+                  </p>
                   {existing ? (
                     <p className="mt-2 text-xs text-[var(--color-cinnabar)]">已存为决议草稿：待办理，尚未执行。</p>
                   ) : (
@@ -960,7 +1242,15 @@ function SummaryBlock({
   );
 }
 
-function SummaryList({ title, items }: { title: string; items: { text: string; sourceMessageIds: string[] }[] }) {
+function SummaryList({
+  title,
+  items,
+  messages,
+}: {
+  title: string;
+  items: { text: string; sourceMessageIds: string[]; speaker?: string }[];
+  messages: MeetingMessageData[];
+}) {
   return (
     <div>
       <h4 className="text-sm font-medium">{title}</h4>
@@ -968,14 +1258,32 @@ function SummaryList({ title, items }: { title: string; items: { text: string; s
         <p className="mt-1 text-[var(--color-ink-soft)]">无</p>
       ) : (
         <ul className="mt-1 list-disc space-y-1 pl-5">
-          {items.map((item, index) => (
-            <li key={`${title}-${index}`}>
-              {item.text}
-              {item.sourceMessageIds.length > 0 && (
-                <span className="ml-2 text-xs text-[var(--color-ink-soft)]">[来源 {item.sourceMessageIds.join("、")}]</span>
-              )}
-            </li>
-          ))}
+          {items.map((item, index) => {
+            let speaker = item.speaker;
+            if (!speaker && item.sourceMessageIds.length > 0) {
+              const matched = messages.find((m) => item.sourceMessageIds.includes(m.id));
+              if (matched) {
+                speaker = matched.role === "player" ? "皇上" : (matched.characterName ?? matched.characterId ?? "");
+              }
+            }
+            if (speaker === "null" || speaker === "undefined") speaker = "";
+            return (
+              <li key={`${title}-${index}`}>
+                {speaker && <span className="font-medium">{speaker}：</span>}
+                {item.text}
+                {item.sourceMessageIds.length > 0 && (
+                  <span className="ml-2 text-xs text-[var(--color-ink-soft)]">
+                    [来源 {item.sourceMessageIds.map((id) => {
+                      const msg = messages.find((m) => m.id === id);
+                      if (msg?.role === "player") return `皇上（${id}）`;
+                      if (msg?.characterName) return `${msg.characterName}（${id}）`;
+                      return id;
+                    }).join("、")}]
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

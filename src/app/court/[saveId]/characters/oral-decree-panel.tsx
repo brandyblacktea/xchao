@@ -153,6 +153,8 @@ export function OralDecreePanel({
   const [actorBusy, setActorBusy] = useState<string | null>(null);
   const [actorErrors, setActorErrors] = useState<Record<string, string>>({});
   const [actorRequired, setActorRequired] = useState<Record<string, boolean>>({});
+  const [changingActor, setChangingActor] = useState<Record<string, boolean>>({});
+  const [actorInvalidReasons, setActorInvalidReasons] = useState<Record<string, string>>({});
   const actorInFlight = useRef<Set<string>>(new Set());
 
   const rosterList = useMemo<OralDecreeRosterItem[]>(() => {
@@ -275,6 +277,30 @@ export function OralDecreePanel({
       for (const id of Object.keys(prev)) {
         const current = drafts.find((draft) => draft.id === id);
         if (!current || current.needsActor === false) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setChangingActor((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = { ...prev };
+      for (const id of Object.keys(prev)) {
+        const current = drafts.find((draft) => draft.id === id);
+        if (!current || (current.status !== "draft" && current.status !== "awaiting_review")) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setActorInvalidReasons((prev) => {
+      let changed = false;
+      const next: Record<string, string> = { ...prev };
+      for (const id of Object.keys(prev)) {
+        const current = drafts.find((draft) => draft.id === id);
+        if (!current || (current.status !== "draft" && current.status !== "awaiting_review")) {
           delete next[id];
           changed = true;
         }
@@ -429,6 +455,13 @@ export function OralDecreePanel({
           setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
           return;
         }
+        const dataObj = result.data && typeof result.data === "object" ? (result.data as Record<string, unknown>) : null;
+        const dataReason = typeof dataObj?.reason === "string" && dataObj.reason.trim() ? dataObj.reason.trim() : null;
+        const reason = result.reason ?? dataReason ?? (result.error && result.error.includes("主办须为在朝大臣") ? result.error : undefined);
+        const errorCode = result.errorCode ?? (typeof dataObj?.errorCode === "string" ? dataObj.errorCode : undefined);
+        if ((errorCode === "PAYLOAD_INVALID" || result.status === 400) && reason && reason.includes("主办须为在朝大臣")) {
+          setActorInvalidReasons((prev) => ({ ...prev, [draft.id]: "主办人已被引擎拒绝，请重新选择" }));
+        }
         if (result.status === 409) {
           setPayloadFlows((prev) => {
             const next = { ...prev };
@@ -496,6 +529,13 @@ export function OralDecreePanel({
           setActorErrors((prev) => ({ ...prev, [draft.id]: result.error || "请先选择主办人。" }));
           setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
           return;
+        }
+        const dataObj = result.data && typeof result.data === "object" ? (result.data as Record<string, unknown>) : null;
+        const dataReason = typeof dataObj?.reason === "string" && dataObj.reason.trim() ? dataObj.reason.trim() : null;
+        const reason = result.reason ?? dataReason ?? (result.error && result.error.includes("主办须为在朝大臣") ? result.error : undefined);
+        const errorCode = result.errorCode ?? (typeof dataObj?.errorCode === "string" ? dataObj.errorCode : undefined);
+        if ((errorCode === "PAYLOAD_INVALID" || result.status === 400) && reason && reason.includes("主办须为在朝大臣")) {
+          setActorInvalidReasons((prev) => ({ ...prev, [draft.id]: "主办人已被引擎拒绝，请重新选择" }));
         }
         if (result.errorCode === "PREVIEW_STALE" || result.status === 409) {
           setPayloadFlows((prev) => {
@@ -573,6 +613,13 @@ export function OralDecreePanel({
           setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
           return;
         }
+        const dataObj = result.data && typeof result.data === "object" ? (result.data as Record<string, unknown>) : null;
+        const dataReason = typeof dataObj?.reason === "string" && dataObj.reason.trim() ? dataObj.reason.trim() : null;
+        const reason = result.reason ?? dataReason ?? (result.error && result.error.includes("主办须为在朝大臣") ? result.error : undefined);
+        const errorCode = result.errorCode ?? (typeof dataObj?.errorCode === "string" ? dataObj.errorCode : undefined);
+        if ((errorCode === "PAYLOAD_INVALID" || result.status === 400) && reason && reason.includes("主办须为在朝大臣")) {
+          setActorInvalidReasons((prev) => ({ ...prev, [draft.id]: "主办人已被引擎拒绝，请重新选择" }));
+        }
         if (
           result.errorCode === "CONFIRMATION_REQUIRED"
           || result.errorCode === "CONFIRMATION_INVALID"
@@ -627,6 +674,16 @@ export function OralDecreePanel({
         return next;
       });
       setActorRequired((prev) => {
+        const next = { ...prev };
+        delete next[draft.id];
+        return next;
+      });
+      setChangingActor((prev) => {
+        const next = { ...prev };
+        delete next[draft.id];
+        return next;
+      });
+      setActorInvalidReasons((prev) => {
         const next = { ...prev };
         delete next[draft.id];
         return next;
@@ -983,6 +1040,14 @@ export function OralDecreePanel({
               const isUnverified = Boolean(draft.unverified);
               const hasRejectReason = draft.proposalKind === null && Boolean(draft.rejectReason && draft.rejectReason.trim());
               const isActorRequired = Boolean(draft.needsActor || actorRequired[draft.id]);
+              const isChangingActor = Boolean(changingActor[draft.id]);
+              const showActorSelect = isActorRequired || isChangingActor;
+              const canChangeActor =
+                draft.proposalKind === "edict_open" &&
+                (draft.status === "draft" || draft.status === "awaiting_review") &&
+                !draft.needsActor &&
+                !isActorRequired &&
+                !isChangingActor;
 
               return (
                 <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
@@ -1029,17 +1094,29 @@ export function OralDecreePanel({
                             >
                               此决议暂不能由系统执行：{draft.rejectReason}。可自行在回合里下旨办理。
                             </p>
-                          ) : isActorRequired ? (
+                          ) : showActorSelect ? (
                             <div
                               data-testid={`oral-actor-select-box-${draft.id}`}
                               className="space-y-1.5 border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/5 p-2 text-xs"
                             >
-                              <p
-                                data-testid={`oral-actor-prompt-${draft.id}`}
-                                className="font-medium text-[var(--color-gold)]"
-                              >
-                                请先选择主办人
-                              </p>
+                              <div className="flex items-center justify-between">
+                                <p
+                                  data-testid={`oral-actor-prompt-${draft.id}`}
+                                  className="font-medium text-[var(--color-gold)]"
+                                >
+                                  {isChangingActor ? "更换主办人" : "请先选择主办人"}
+                                </p>
+                                {isChangingActor && !isActorRequired && (
+                                  <button
+                                    type="button"
+                                    data-testid={`oral-change-actor-cancel-${draft.id}`}
+                                    onClick={() => setChangingActor((prev) => ({ ...prev, [draft.id]: false }))}
+                                    className="text-xs text-[var(--color-ink-soft)] underline hover:opacity-80"
+                                  >
+                                    取消
+                                  </button>
+                                )}
+                              </div>
                               <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                                 <select
                                   data-testid={`oral-actor-select-${draft.id}`}
@@ -1085,6 +1162,35 @@ export function OralDecreePanel({
                             </div>
                           ) : (
                             <>
+                              {canChangeActor && (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    data-testid={`oral-change-actor-${draft.id}`}
+                                    disabled={actorBusy === draft.id || busy !== null || payloadBusy !== null}
+                                    onClick={() => {
+                                      setChangingActor((prev) => ({ ...prev, [draft.id]: true }));
+                                    }}
+                                    className={`text-xs underline disabled:opacity-40 ${
+                                      actorInvalidReasons[draft.id]
+                                        ? "font-medium text-[var(--color-cinnabar)] ring-1 ring-[var(--color-cinnabar)] px-2 py-0.5"
+                                        : "text-[var(--color-gold)] hover:opacity-80"
+                                    }`}
+                                  >
+                                    更换主办人
+                                  </button>
+                                  {actorInvalidReasons[draft.id] && (
+                                    <span
+                                      data-testid={`oral-change-actor-hint-${draft.id}`}
+                                      role="alert"
+                                      className="text-xs text-[var(--color-cinnabar)]"
+                                    >
+                                      {actorInvalidReasons[draft.id]}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
                               {!payloadFlow && (
                                 <button type="button" data-testid={`oral-preview-${draft.id}`}
                                   disabled={payloadBusy !== null || busy !== null}
