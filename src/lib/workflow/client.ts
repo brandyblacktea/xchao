@@ -209,17 +209,17 @@ export async function createMeetingDecree(
   });
 }
 
+export interface UpdateWorkflowDraftInput {
+  expectedRevision: number;
+  title?: string;
+  oracleText?: string;
+  openActor?: string;
+}
+
 export async function updateWorkflowDraft(
   saveId: string,
   workflowId: string,
-  input: {
-    expectedRevision: number;
-    title?: string;
-    oracleText?: string;
-    openActor?: string;
-    proposal?: unknown;
-    actionPayload?: unknown;
-  },
+  input: UpdateWorkflowDraftInput,
   key: string,
 ): Promise<WorkflowApiResult<WorkflowDraft>> {
   return request(`/api/saves/${saveId}/workflow/${workflowId}/draft`, {

@@ -18,6 +18,7 @@ import {
 import { ChatDialog } from "./chat-panel";
 import { MeetingCreatePanel } from "./meeting-create";
 import { MeetingPanel } from "./meeting-panel";
+import type { OralDecreeRosterItem } from "./oral-decree-panel";
 import type { MeetingData, MeetingOption } from "./meeting-types";
 import { ROLE_GROUPS, isRoleGroup, roleGroup, type RoleGroup } from "@/lib/org/groups";
 import { ClickablePortrait, usePortraitLibrary } from "./portrait-view";
@@ -49,6 +50,20 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
   const [dragged, setDragged] = useState<OrgUnit | null>(null);
   const departments = useMemo(() => applyDepartmentOrder(departmentUnits(view), orders), [view, orders]);
   const meetingOptions = useMemo(() => buildMeetingOptions(view), [view]);
+  const roster = useMemo<OralDecreeRosterItem[]>(() => {
+    const list: OralDecreeRosterItem[] = [];
+    const seen = new Set<string>();
+    for (const [name, rows] of view.members) {
+      for (const row of rows) {
+        if (row.gone) continue;
+        if (!seen.has(name)) {
+          seen.add(name);
+          list.push({ name, post: row.post });
+        }
+      }
+    }
+    return list.sort((a, b) => (a.post || "").localeCompare(b.post || "", "zh") || a.name.localeCompare(b.name, "zh"));
+  }, [view]);
 
   const refreshMeetings = useCallback(async () => {
     try {
@@ -294,7 +309,7 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
             onCancel={() => setCreatingMeeting(false)} />
         ) : meetingId ? (
           <MeetingPanel key={meetingId} saveId={saveId} meetingId={meetingId}
-            onChanged={() => void refreshMeetings()} />
+            onChanged={() => void refreshMeetings()} roster={roster} />
         ) : member ? <>
           <MemberCard key={member.characterId ?? member.name} saveId={saveId} member={member} allPosts={allPosts} portraitVersion={portraitVersion}
             onPortraitChanged={() => setPortraitVersion((v) => v + 1)}
@@ -314,6 +329,7 @@ export function CharactersView({ view, initialGroup = "", saveId }: { view: OrgV
         name={chatTarget.name}
         post={chatTarget.post}
         onClose={() => setChatTarget(null)}
+        roster={roster}
       />
     )}
     </div>

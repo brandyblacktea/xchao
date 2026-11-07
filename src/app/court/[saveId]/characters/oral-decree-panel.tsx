@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   approveWorkflowDraft,
@@ -9,10 +9,14 @@ import {
   executeWorkflowDraft,
   newWorkflowIdempotencyKey,
   previewWorkflowPayload,
+  updateWorkflowDraft,
   type WorkflowApiFailure,
   type WorkflowDraft,
   type WorkflowPayloadPreview,
 } from "@/lib/workflow/client";
+
+export type OralDecreeRosterItem = { name: string; post: string };
+export type OralDecreeRoster = Record<string, string> | OralDecreeRosterItem[];
 import {
   loadOralEditBuffers,
   safeSessionStorage,
@@ -103,6 +107,7 @@ export function OralDecreePanel({
   onUpdate,
   onWithdraw,
   onReject,
+  roster,
 }: {
   /** 面板是否可见；隐藏时保持挂载以保留未保存输入。 */
   open?: boolean;
@@ -119,6 +124,8 @@ export function OralDecreePanel({
   onUpdate: (draft: WorkflowDraft, title: string, oracleText: string) => Promise<boolean>;
   onWithdraw: (draft: WorkflowDraft) => Promise<boolean>;
   onReject: (draft: WorkflowDraft) => Promise<boolean>;
+  /** 在朝大臣名册（姓名+职务），用于开放旨意选择主办人 */
+  roster?: OralDecreeRoster;
 }) {
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const [buffers, setBuffers] = useState<Record<string, EditBuffer>>({});
@@ -140,6 +147,28 @@ export function OralDecreePanel({
   const [executionNotices, setExecutionNotices] = useState<Record<string, string>>({});
   const [executionErrors, setExecutionErrors] = useState<Record<string, string>>({});
   const executeInFlight = useRef<Set<string>>(new Set());
+
+  /** C13：主办人选择与设置状态 */
+  const [selectedActors, setSelectedActors] = useState<Record<string, string>>({});
+  const [actorBusy, setActorBusy] = useState<string | null>(null);
+  const [actorErrors, setActorErrors] = useState<Record<string, string>>({});
+  const [actorRequired, setActorRequired] = useState<Record<string, boolean>>({});
+  const actorInFlight = useRef<Set<string>>(new Set());
+
+  const rosterList = useMemo<OralDecreeRosterItem[]>(() => {
+    if (!roster) return [];
+    const entries: OralDecreeRosterItem[] = Array.isArray(roster)
+      ? roster
+      : Object.entries(roster).map(([name, post]) => ({ name, post }));
+    const seen = new Set<string>();
+    const list: OralDecreeRosterItem[] = [];
+    for (const item of entries) {
+      if (!item.name || seen.has(item.name)) continue;
+      seen.add(item.name);
+      list.push(item);
+    }
+    return list.sort((a, b) => (a.post || "").localeCompare(b.post || "", "zh") || a.name.localeCompare(b.name, "zh"));
+  }, [roster]);
 
   useEffect(() => {
     if (open) closeRef.current?.focus();
@@ -234,6 +263,18 @@ export function OralDecreePanel({
       for (const id of Object.keys(prev)) {
         const current = drafts.find((draft) => draft.id === id);
         if (!current || current.status !== "awaiting_review") {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setActorRequired((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = { ...prev };
+      for (const id of Object.keys(prev)) {
+        const current = drafts.find((draft) => draft.id === id);
+        if (!current || current.needsActor === false) {
           delete next[id];
           changed = true;
         }
@@ -378,6 +419,16 @@ export function OralDecreePanel({
     try {
       const result = await previewWorkflowPayload(saveId, draft.id, draft.revision);
       if (!result.ok) {
+        if (
+          result.errorCode === "PAYLOAD_INCOMPLETE" &&
+          Array.isArray(result.missing) &&
+          result.missing.includes("actor")
+        ) {
+          setActorRequired((prev) => ({ ...prev, [draft.id]: true }));
+          setActorErrors((prev) => ({ ...prev, [draft.id]: result.error || "请先选择主办人。" }));
+          setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
+          return;
+        }
         if (result.status === 409) {
           setPayloadFlows((prev) => {
             const next = { ...prev };
@@ -436,6 +487,16 @@ export function OralDecreePanel({
     try {
       const result = await confirmWorkflowPayload(saveId, draft.id, draft.revision, flow.previewPayloadFp);
       if (!result.ok) {
+        if (
+          result.errorCode === "PAYLOAD_INCOMPLETE" &&
+          Array.isArray(result.missing) &&
+          result.missing.includes("actor")
+        ) {
+          setActorRequired((prev) => ({ ...prev, [draft.id]: true }));
+          setActorErrors((prev) => ({ ...prev, [draft.id]: result.error || "请先选择主办人。" }));
+          setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
+          return;
+        }
         if (result.errorCode === "PREVIEW_STALE" || result.status === 409) {
           setPayloadFlows((prev) => {
             const next = { ...prev };
@@ -503,6 +564,16 @@ export function OralDecreePanel({
       );
       if (!result.ok) {
         if (
+          result.errorCode === "PAYLOAD_INCOMPLETE" &&
+          Array.isArray(result.missing) &&
+          result.missing.includes("actor")
+        ) {
+          setActorRequired((prev) => ({ ...prev, [draft.id]: true }));
+          setActorErrors((prev) => ({ ...prev, [draft.id]: result.error || "请先选择主办人。" }));
+          setPayloadErrors((prev) => ({ ...prev, [draft.id]: "" }));
+          return;
+        }
+        if (
           result.errorCode === "CONFIRMATION_REQUIRED"
           || result.errorCode === "CONFIRMATION_INVALID"
           || result.errorCode === "CONFIRMATION_EXPIRED"
@@ -527,6 +598,43 @@ export function OralDecreePanel({
     } finally {
       payloadInFlight.current.delete(operation);
       setPayloadBusy(null);
+    }
+  }
+
+  async function submitActor(draft: WorkflowDraft): Promise<void> {
+    const actor = selectedActors[draft.id];
+    if (!actor || !saveId) return;
+    const operation = `actor:${draft.id}`;
+    if (actorInFlight.current.has(operation)) return;
+    actorInFlight.current.add(operation);
+    setActorBusy(draft.id);
+    setActorErrors((prev) => ({ ...prev, [draft.id]: "" }));
+    try {
+      const key = newWorkflowIdempotencyKey();
+      const result = await updateWorkflowDraft(
+        saveId,
+        draft.id,
+        { expectedRevision: draft.revision, openActor: actor },
+        key,
+      );
+      if (!result.ok) {
+        setActorErrors((prev) => ({ ...prev, [draft.id]: result.error || "设置主办人失败" }));
+        return;
+      }
+      setPayloadFlows((prev) => {
+        const next = { ...prev };
+        delete next[draft.id];
+        return next;
+      });
+      setActorRequired((prev) => {
+        const next = { ...prev };
+        delete next[draft.id];
+        return next;
+      });
+      onReload();
+    } finally {
+      actorInFlight.current.delete(operation);
+      setActorBusy(null);
     }
   }
 
@@ -874,6 +982,7 @@ export function OralDecreePanel({
               const payloadError = payloadErrors[draft.id];
               const isUnverified = Boolean(draft.unverified);
               const hasRejectReason = draft.proposalKind === null && Boolean(draft.rejectReason && draft.rejectReason.trim());
+              const isActorRequired = Boolean(draft.needsActor || actorRequired[draft.id]);
 
               return (
                 <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
@@ -899,9 +1008,13 @@ export function OralDecreePanel({
                   <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--color-ink-soft)]">
                     {draft.oracleText}
                   </p>
-                  {draft.status === "awaiting_review" && (
+                  {(draft.status === "awaiting_review" || draft.status === "draft") && (
                     <div className="mt-1 text-xs text-[var(--color-ink-soft)]">
-                      <p>待御览（先预览并确认拟执行内容，再批准）。</p>
+                      <p>
+                        {draft.status === "awaiting_review"
+                          ? "待御览（先预览并确认拟执行内容，再批准）。"
+                          : "草稿（可修改送审）。"}
+                      </p>
                       {buffer ? (
                         <p data-testid={`oral-payload-blocked-${draft.id}`}>
                           有未保存修改：请先保存或放弃，再预览拟执行内容。
@@ -916,6 +1029,60 @@ export function OralDecreePanel({
                             >
                               此决议暂不能由系统执行：{draft.rejectReason}。可自行在回合里下旨办理。
                             </p>
+                          ) : isActorRequired ? (
+                            <div
+                              data-testid={`oral-actor-select-box-${draft.id}`}
+                              className="space-y-1.5 border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/5 p-2 text-xs"
+                            >
+                              <p
+                                data-testid={`oral-actor-prompt-${draft.id}`}
+                                className="font-medium text-[var(--color-gold)]"
+                              >
+                                请先选择主办人
+                              </p>
+                              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                                <select
+                                  data-testid={`oral-actor-select-${draft.id}`}
+                                  value={selectedActors[draft.id] ?? ""}
+                                  disabled={actorBusy === draft.id || busy !== null || payloadBusy !== null}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setSelectedActors((prev) => ({ ...prev, [draft.id]: val }));
+                                  }}
+                                  className="w-full border border-[var(--color-ink-soft)]/40 bg-[var(--color-paper)] px-2 py-1.5 text-base text-[var(--color-ink-soft)] outline-none focus:border-[var(--color-gold)] disabled:opacity-40 sm:w-auto sm:text-xs"
+                                >
+                                  <option value="">请选择主办人</option>
+                                  {rosterList.map((m) => (
+                                    <option key={m.name} value={m.name}>
+                                      {m.name}{m.post ? `（${m.post}）` : ""}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  data-testid={`oral-actor-submit-${draft.id}`}
+                                  disabled={
+                                    !selectedActors[draft.id] ||
+                                    actorBusy === draft.id ||
+                                    busy !== null ||
+                                    payloadBusy !== null
+                                  }
+                                  onClick={() => void submitActor(draft)}
+                                  className="border border-[var(--color-gold)]/60 bg-[var(--color-gold)]/10 px-3 py-1.5 text-base disabled:opacity-40 sm:text-xs"
+                                >
+                                  {actorBusy === draft.id ? "设置中…" : "确定"}
+                                </button>
+                              </div>
+                              {actorErrors[draft.id] && (
+                                <p
+                                  role="alert"
+                                  data-testid={`oral-actor-error-${draft.id}`}
+                                  className="text-xs text-[var(--color-cinnabar)]"
+                                >
+                                  {actorErrors[draft.id]}
+                                </p>
+                              )}
+                            </div>
                           ) : (
                             <>
                               {!payloadFlow && (
@@ -946,7 +1113,7 @@ export function OralDecreePanel({
                                 </div>
                               )}
 
-                              {payloadFlow?.confirmationToken && payloadFlow.preview.kind === "edict" && (
+                              {draft.status === "awaiting_review" && payloadFlow?.confirmationToken && payloadFlow.preview.kind === "edict" && (
                                 <button type="button" data-testid={`oral-approve-${draft.id}`}
                                   disabled={payloadBusy !== null || busy !== null}
                                   onClick={() => void approvePayload(draft)}

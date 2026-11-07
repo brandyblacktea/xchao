@@ -14,7 +14,7 @@ import {
 import { workflowStatusLabel } from "@/lib/workflow/ui";
 import { useOralDecrees } from "@/lib/workflow/use-oral-decrees";
 
-import { OralDecreePanel } from "./oral-decree-panel";
+import { OralDecreePanel, type OralDecreeRoster } from "./oral-decree-panel";
 import { StageTextBody } from "./stage-text";
 import type {
   MeetingData,
@@ -85,10 +85,12 @@ export function MeetingPanel({
   saveId,
   meetingId,
   onChanged,
+  roster,
 }: {
   saveId: string;
   meetingId: string;
   onChanged?: () => void;
+  roster?: OralDecreeRoster;
 }) {
   const [data, setData] = useState<MeetingData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -780,6 +782,7 @@ export function MeetingPanel({
         onUpdate={async (draft, title, oracleText) => (await oral.update(draft, title, oracleText)).ok}
         onWithdraw={async (draft) => (await oral.withdraw(draft)).ok}
         onReject={async (draft) => (await oral.reject(draft)).ok}
+        roster={roster}
       />
 
       {duplicateRiskModal && (
