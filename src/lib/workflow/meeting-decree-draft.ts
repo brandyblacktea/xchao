@@ -23,6 +23,7 @@ import {
 } from "@/ai/runTask";
 import {
   governanceWorkflow,
+  message,
   resolutionDraft,
   type GovernanceWorkflowRow,
   type ResolutionDraftRow,
@@ -112,8 +113,6 @@ export async function findDuplicateRisks(
       ),
     );
 
-  const targetMessageSet = new Set(input.sourceMessageIds);
-
   const relatedResolutionDraftIds = allWorkflows
     .map((w) => w.resolutionDraftId)
     .filter((id): id is string => typeof id === "string" && id !== input.resolutionDraftId);
@@ -136,6 +135,51 @@ export async function findDuplicateRisks(
     }
   }
 
+  // 收集所有候选 message ID，以判定哪些是皇上发言 (role = 'player')
+  const candidateMsgIds = new Set<string>(input.sourceMessageIds);
+  for (const wf of allWorkflows) {
+    if (wf.sourceMessageId) candidateMsgIds.add(wf.sourceMessageId);
+    if (isPlainObject(wf.actionPayload)) {
+      const payloadMsgIds = (wf.actionPayload as Record<string, unknown>).source_message_ids;
+      if (Array.isArray(payloadMsgIds)) {
+        for (const id of payloadMsgIds) {
+          if (typeof id === "string") candidateMsgIds.add(id);
+        }
+      }
+    }
+  }
+  for (const ids of otherResolutionsMap.values()) {
+    for (const id of ids) candidateMsgIds.add(id);
+  }
+
+  const playerMsgIdSet = new Set<string>();
+  const validUuidMsgIds = Array.from(candidateMsgIds).filter((id) => isUuid(id));
+  if (validUuidMsgIds.length > 0) {
+    const playerRows = await db
+      .select({ id: message.id })
+      .from(message)
+      .where(
+        and(
+          eq(message.saveId, input.saveId),
+          eq(message.userId, input.userId),
+          inArray(message.id, validUuidMsgIds),
+          eq(message.role, "player"),
+        ),
+      );
+    for (const row of playerRows) {
+      playerMsgIdSet.add(row.id);
+    }
+  }
+
+  // 交集判定先排除 role='player' 消息，排除后为空时才用皇上发言做交集
+  const getEffectiveMessageIds = (ids: string[]): string[] => {
+    const nonPlayer = ids.filter((id) => !playerMsgIdSet.has(id));
+    return nonPlayer.length > 0 ? nonPlayer : ids;
+  };
+
+  const effectiveTargetList = getEffectiveMessageIds(input.sourceMessageIds);
+  const targetMessageSet = new Set(effectiveTargetList);
+
   const matched = new Map<string, DuplicateRiskItem>();
 
   for (const wf of allWorkflows) {
@@ -157,26 +201,33 @@ export async function findDuplicateRisks(
     // 类别 2：来源消息与本决议 sourceMessageIds 有交集的工作流（voided 也算，withdrawn 排除）
     let isCategory2 = false;
     if (targetMessageSet.size > 0 && wf.status !== "withdrawn") {
-      if (wf.sourceMessageId && targetMessageSet.has(wf.sourceMessageId)) {
-        isCategory2 = true;
+      if (wf.sourceMessageId) {
+        const effectiveSourceMsgIds = getEffectiveMessageIds([wf.sourceMessageId]);
+        if (effectiveSourceMsgIds.some((id) => targetMessageSet.has(id))) {
+          isCategory2 = true;
+        }
       }
       if (!isCategory2 && wf.resolutionDraftId) {
         if (wf.resolutionDraftId === input.resolutionDraftId) {
           isCategory2 = true;
         } else {
           const otherMsgIds = otherResolutionsMap.get(wf.resolutionDraftId);
-          if (otherMsgIds && otherMsgIds.some((id) => targetMessageSet.has(id))) {
-            isCategory2 = true;
+          if (otherMsgIds) {
+            const effectiveOtherMsgIds = getEffectiveMessageIds(otherMsgIds);
+            if (effectiveOtherMsgIds.some((id) => targetMessageSet.has(id))) {
+              isCategory2 = true;
+            }
           }
         }
       }
       if (!isCategory2 && isPlainObject(wf.actionPayload)) {
         const payloadMsgIds = (wf.actionPayload as Record<string, unknown>).source_message_ids;
-        if (
-          Array.isArray(payloadMsgIds) &&
-          payloadMsgIds.some((id) => typeof id === "string" && targetMessageSet.has(id))
-        ) {
-          isCategory2 = true;
+        if (Array.isArray(payloadMsgIds)) {
+          const stringPayloadIds = payloadMsgIds.filter((id): id is string => typeof id === "string");
+          const effectivePayloadMsgIds = getEffectiveMessageIds(stringPayloadIds);
+          if (effectivePayloadMsgIds.some((id) => targetMessageSet.has(id))) {
+            isCategory2 = true;
+          }
         }
       }
     }
