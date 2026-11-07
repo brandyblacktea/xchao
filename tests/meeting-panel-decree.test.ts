@@ -89,7 +89,7 @@ function makeServerDraftView(overrides: Partial<WorkflowDraftView> = {}): Workfl
     protocolVersion: 1,
     routeMode: null,
     routeClass: "legacy",
-    proposalKind: null,
+    proposalKind: "edict",
     unverified: false,
     rejectReason: null,
     executed: false,

@@ -174,3 +174,27 @@ export function approvedDraftNotice(draft: { executed?: boolean; executedVersion
   }
   return "已御览，尚未执行";
 }
+
+/**
+ * 谕旨无方案说明文案（C⑮）：
+ * 当草稿为待御览/草稿，且 proposalKind===null、无 rejectReason、needsActor 为 false、executed 为 false 时展示。
+ */
+export const NO_PROPOSAL_HINT =
+  "这条谕旨暂时没有形成系统可执行的方案（多半是内容较笼统，或不属于系统目前能办理的事项）。可以点“撤回”，把决议写得具体些后重新成旨；也可以直接在回合里下旨办理。";
+
+export function isNoProposalDraft(draft: {
+  status: string;
+  proposalKind?: string | null;
+  rejectReason?: string | null;
+  needsActor?: boolean;
+  executed?: boolean;
+}): boolean {
+  return (
+    (draft.status === "draft" || draft.status === "awaiting_review") &&
+    draft.proposalKind === null &&
+    (!draft.rejectReason || !draft.rejectReason.trim()) &&
+    draft.needsActor === false &&
+    draft.executed === false
+  );
+}
+

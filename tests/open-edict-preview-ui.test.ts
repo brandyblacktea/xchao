@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OralDecreePanel } from "@/app/court/[saveId]/characters/oral-decree-panel";
 import type { WorkflowDraft, WorkflowPayloadPreview } from "@/lib/workflow/client";
 import { clearOralEditBufferMemory } from "@/lib/workflow/edit-buffers";
-import { approvedDraftNotice, executionSuccessNotice, formatOpenOpHuman } from "@/lib/workflow/ui";
+import { approvedDraftNotice, executionSuccessNotice, formatOpenOpHuman, NO_PROPOSAL_HINT } from "@/lib/workflow/ui";
 
 const SAVE_ID = "00000000-0000-4000-8000-000000000001";
 
@@ -31,6 +31,7 @@ function makeDraft(overrides: Partial<WorkflowDraft> = {}): WorkflowDraft {
     rejectReason: null,
     executed: false,
     executedVersion: null,
+    needsActor: false,
     ...overrides,
   };
 }
@@ -235,7 +236,7 @@ describe("开放旨意口谕草稿界面展示与执行流", () => {
     );
   });
 
-  it("R3三个展示：unverified标、proposalKind为null有rejectReason替换红字并隐藏按钮、proposalKind为null无原因保持原提示", async () => {
+  it("R3三个展示：unverified标、proposalKind为null有rejectReason替换红字并隐藏按钮、proposalKind为null无原因显示平实说明并隐藏预览按钮", async () => {
     // 1. unverified 标展示
     const unverifiedDraft = makeDraft({
       id: "draft-unverified-1",
@@ -274,47 +275,23 @@ describe("开放旨意口谕草稿界面展示与执行流", () => {
     expect(viewRejected.container.textContent).not.toContain("缺少：proposal");
     cleanup();
 
-    // 3. proposalKind === null 且无 rejectReason：保持原提示与预览按钮
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/payload")) {
-        return json(
-          {
-            ok: false,
-            code: 2,
-            error: "缺少可执行提案",
-            data: {
-              errorCode: "PAYLOAD_INCOMPLETE",
-              missing: ["proposal"],
-            },
-          },
-          400,
-        );
-      }
-      return json({ ok: false, code: 1, error: "not found" }, 404);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
+    // 3. proposalKind === null 且无 rejectReason：显示平实说明，隐藏预览按钮与缺少proposal报错
     const draftWithoutProposal = makeDraft({
       id: "draft-no-prop-1",
       title: "普通无提案草稿",
       oracleText: "随口一说并无提案",
       proposalKind: null,
       rejectReason: null,
+      needsActor: false,
+      executed: false,
     });
 
     const viewNoProp = renderPanel([draftWithoutProposal]);
-    const previewBtn = viewNoProp.getByTestId("oral-preview-draft-no-prop-1");
-    expect(previewBtn).toBeTruthy();
+    expect(viewNoProp.queryByTestId("oral-preview-draft-no-prop-1")).toBeNull();
+    const hint = viewNoProp.getByTestId("oral-payload-no-proposal-draft-no-prop-1");
+    expect(hint.textContent).toBe(NO_PROPOSAL_HINT);
     expect(viewNoProp.container.textContent).toContain("待御览（先预览并确认拟执行内容，再批准）。");
-
-    fireEvent.click(previewBtn);
-    await waitFor(() =>
-      expect(viewNoProp.getByTestId("oral-payload-error-draft-no-prop-1")).toBeTruthy(),
-    );
-    expect(viewNoProp.getByTestId("oral-payload-error-draft-no-prop-1").textContent).toContain(
-      "缺少：proposal",
-    );
+    expect(viewNoProp.container.textContent).not.toContain("缺少：proposal");
   });
 
   it("PAYLOAD_INVALID 展示原因且输入保留", async () => {
