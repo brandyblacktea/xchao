@@ -95,7 +95,10 @@ export async function mapPayloadFromModel(
         }
       }
 
-      if (opts) {
+      const actor = typeof plan.actor === "string" ? plan.actor.trim() : "";
+      if (!actor) {
+        proposal.needsActor = true;
+      } else if (opts) {
         const checker = opts.checkPlanFn ?? checkPlan;
         try {
           let world = opts.world;
