@@ -35,6 +35,7 @@ export async function PATCH(
     oracleText?: unknown;
     actionPayload?: unknown;
     proposal?: unknown;
+    openActor?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
@@ -97,9 +98,33 @@ export async function PATCH(
       return fail(2, "proposal 必须为纯对象或 null", 400);
     }
     proposal = body.proposal;
-    if (actionPayload !== undefined) {
-      return fail(2, "actionPayload 与 proposal 不能同时提供，请二选一", 400);
+  }
+
+  // A16：openActor 校验（trim 非空、≤40字、不以 "-" 开头）
+  let openActor: string | undefined;
+  if (body.openActor !== undefined) {
+    if (typeof body.openActor !== "string" || !body.openActor.trim()) {
+      return fail(2, "openActor 不能为空", 400);
     }
+    const trimmedActor = body.openActor.trim();
+    if (trimmedActor.length > 40) {
+      return fail(2, "openActor 长度不能超过 40 字", 400);
+    }
+    if (trimmedActor.startsWith("-")) {
+      return fail(2, 'openActor 不得以 "-" 开头', 400);
+    }
+    openActor = trimmedActor;
+  }
+
+  // 互斥检查：actionPayload / proposal / openActor 三者至多提供一个
+  if (actionPayload !== undefined && proposal !== undefined) {
+    return fail(2, "actionPayload 与 proposal 不能同时提供，请二选一", 400);
+  }
+  if (openActor !== undefined && proposal !== undefined) {
+    return fail(2, "openActor 与 proposal 不能同时提供，请二选一", 400);
+  }
+  if (openActor !== undefined && actionPayload !== undefined) {
+    return fail(2, "openActor 与 actionPayload 不能同时提供，请二选一", 400);
   }
 
   const scopedKey = scopedIdempotencyKey("workflow", auth.user.id, id, key);
@@ -112,6 +137,8 @@ export async function PATCH(
     // proposal 缺省与显式 null 语义不同（null = 明确清空），指纹要能区分。
     proposalProvided: body.proposal !== undefined,
     proposal: proposal ?? null,
+    openActorProvided: body.openActor !== undefined,
+    openActor: openActor ?? null,
   });
 
   try {
@@ -130,6 +157,7 @@ export async function PATCH(
             oracleText,
             actionPayload,
             proposal,
+            openActor,
           }),
         fp,
         key,

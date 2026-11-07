@@ -94,6 +94,7 @@ function makeServerDraftView(overrides: Partial<WorkflowDraftView> = {}): Workfl
     rejectReason: null,
     executed: false,
     executedVersion: null,
+    needsActor: false,
     ...overrides,
   };
 }

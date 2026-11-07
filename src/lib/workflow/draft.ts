@@ -417,6 +417,8 @@ export interface UpdateWorkflowDraftInput {
   actionPayload?: Record<string, unknown>;
   /** R5：结构化执行提案（对象或 null），由服务端确定性构建 argv 后写回 actionPayload。 */
   proposal?: unknown;
+  /** A16：开放旨意补充主办人（字符串），服务端将其补入当前草稿的 edict_open 提案中并重新构建。 */
+  openActor?: string;
 }
 
 /**
@@ -444,7 +446,7 @@ function legacyRouteCasWhere() {
 }
 
 /**
- * 修改草稿并首次/重新送审（契约 §2.3 + R9 原文绑定）。
+ * 修改草稿并首次/重新送审（契约 §2.3 + R9 原文绑定 + A16 主办人补全）。
  * 状态由 draft 或 awaiting_review 流转为 awaiting_review，revision + 1。
  *
  * R9：`oracleText`（trim 后）发生变化时——
@@ -470,7 +472,8 @@ export async function updateWorkflowDraft(
         eq(governanceWorkflow.saveId, input.saveId),
         eq(governanceWorkflow.userId, input.userId),
       ),
-    );
+    )
+    .for("update");
   if (!row) {
     throw new WorkflowNotFoundError();
   }
@@ -482,12 +485,30 @@ export async function updateWorkflowDraft(
     throw new RevisionConflictError();
   }
 
-  // R5：直接传 actionPayload 与传 proposal 二选一；同时传 400。
+  // R5 & A16：直接传 actionPayload、传 proposal、传 openActor 三选一；多传 400。
   if (input.actionPayload !== undefined && input.proposal !== undefined) {
     throw new WorkflowValidationError("actionPayload 与 proposal 不能同时提供，请二选一");
   }
+  if (input.openActor !== undefined && input.proposal !== undefined) {
+    throw new WorkflowValidationError("openActor 与 proposal 不能同时提供，请二选一");
+  }
+  if (input.openActor !== undefined && input.actionPayload !== undefined) {
+    throw new WorkflowValidationError("openActor 与 actionPayload 不能同时提供，请二选一");
+  }
   if (input.proposal !== undefined && input.proposal !== null && !isPlainObject(input.proposal)) {
     throw new WorkflowValidationError("proposal 必须为纯对象或 null");
+  }
+  if (input.openActor !== undefined) {
+    if (typeof input.openActor !== "string" || !input.openActor.trim()) {
+      throw new WorkflowValidationError("openActor 不能为空");
+    }
+    const trimmedActor = input.openActor.trim();
+    if (trimmedActor.length > 40) {
+      throw new WorkflowValidationError("openActor 长度不能超过 40 字");
+    }
+    if (trimmedActor.startsWith("-")) {
+      throw new WorkflowValidationError('openActor 不得以 "-" 开头');
+    }
   }
 
   const patch: Record<string, any> = {
@@ -505,6 +526,31 @@ export async function updateWorkflowDraft(
     oracleTextChanged = nextOracleText !== row.oracleText.trim();
   }
 
+  function buildFromOpenActor(basePayload: unknown) {
+    const currentPayload = normalizeJsonPayload(row!.actionPayload);
+    const currentProposal = isPlainObject(currentPayload?.proposal) ? currentPayload.proposal : null;
+    const currentPlan = isPlainObject(currentProposal?.plan) ? currentProposal.plan : null;
+    if (!currentProposal || currentProposal.kind !== "edict_open" || !currentPlan) {
+      throw new WorkflowValidationError("当前草稿没有开放旨意方案（edict_open），无法设置主办人");
+    }
+    const { needsActor: _needsActor, ...restProposal } = currentProposal;
+    const effectiveProposal = {
+      ...restProposal,
+      plan: {
+        ...currentPlan,
+        actor: input.openActor!.trim(),
+      },
+    };
+    const built = buildExecutablePayload(basePayload, effectiveProposal);
+    if (!built.ok) {
+      throw new WorkflowValidationError(built.message, {
+        errorCode: built.errorCode,
+        missing: built.missing,
+      });
+    }
+    return validateActionPayload(built.actionPayload);
+  }
+
   if (oracleTextChanged) {
     // R9：原文变了，旧 argv/ops 是针对旧原文构建的，绝不允许同一 PATCH 直接带 actionPayload 绕过。
     if (input.actionPayload !== undefined) {
@@ -515,7 +561,9 @@ export async function updateWorkflowDraft(
     }
 
     const strippedBase = stripExecutableFields(row.actionPayload);
-    if (input.proposal !== undefined && input.proposal !== null) {
+    if (input.openActor !== undefined) {
+      patch.actionPayload = buildFromOpenActor(strippedBase);
+    } else if (input.proposal !== undefined && input.proposal !== null) {
       // 给定了新提案：以「删掉旧可执行字段」的载荷为底重新确定性构建并落库。
       const built = buildExecutablePayload(strippedBase, input.proposal);
       if (!built.ok) {
@@ -531,7 +579,9 @@ export async function updateWorkflowDraft(
     }
   } else {
     if (input.actionPayload !== undefined) patch.actionPayload = validateActionPayload(input.actionPayload);
-    if (input.proposal !== undefined) {
+    if (input.openActor !== undefined) {
+      patch.actionPayload = buildFromOpenActor(row.actionPayload);
+    } else if (input.proposal !== undefined) {
       // R5：以当前行 actionPayload 为底、proposal 为覆盖，服务端确定性构建可执行载荷。
       // 构建失败时在此抛出，事务回滚，原行与 revision 均不变。
       const built = buildExecutablePayload(row.actionPayload, input.proposal);
