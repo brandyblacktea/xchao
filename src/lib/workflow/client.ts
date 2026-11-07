@@ -9,6 +9,43 @@ import type { WorkflowFailureInfo } from "./ui";
 
 export type OralDecreeSourceMode = "summon" | "single_message";
 
+export interface WorkflowDraftProposalPlan {
+  title?: string;
+  actor?: string | null;
+  ops?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface WorkflowDraftProposal {
+  kind?: string;
+  plan?: WorkflowDraftProposalPlan;
+  unverified?: boolean;
+  checkStatus?: string;
+  [key: string]: unknown;
+}
+
+export interface WorkflowDraftActionPayload {
+  proposal?: WorkflowDraftProposal | null;
+  rejectReason?: string | null;
+  reject_reason?: string | null;
+  unverified?: boolean;
+  argv?: string[];
+  ops?: unknown[];
+  summary?: string;
+  target?: string;
+  details?: string;
+  pendingNotice?: string | null;
+  [key: string]: unknown;
+}
+
+export interface WorkflowExecutionResult {
+  code: number;
+  persisted: boolean;
+  version: number;
+  pendingNotice?: string;
+  [key: string]: unknown;
+}
+
 export interface WorkflowDraft {
   id: string;
   title: string;
@@ -20,6 +57,11 @@ export interface WorkflowDraft {
   /** A 线成谕 API 返回来源；旧库/旧接口没有时按 sourceMessageId 推断。 */
   sourceMode?: OralDecreeSourceMode | "meeting_resolution" | string | null;
   resolutionDraftId?: string | null;
+  proposalKind?: string | null;
+  unverified?: boolean;
+  rejectReason?: string | null;
+  executed?: boolean;
+  executedVersion?: number | null;
 }
 
 export interface WorkflowApiFailure {
@@ -32,11 +74,12 @@ export interface WorkflowApiFailure {
   /** 服务端 fail 的 data.errorCode（PAYLOAD_* / PREVIEW_STALE / CONFIRMATION_* 等）。 */
   errorCode?: string;
   missing?: string[];
+  reason?: string;
 }
 
 export type WorkflowApiResult<T> = { ok: true; data: T } | WorkflowApiFailure;
 
-function failureDetail(data: unknown, key: "errorCode" | "missing"): unknown {
+function failureDetail(data: unknown, key: "errorCode" | "missing" | "reason"): unknown {
   if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
   return (data as Record<string, unknown>)[key];
 }
@@ -72,6 +115,7 @@ async function request<T>(
     if (!res.ok || !body?.ok) {
       const errorCode = failureDetail(body?.data, "errorCode");
       const missing = failureDetail(body?.data, "missing");
+      const reason = failureDetail(body?.data, "reason");
       return {
         ok: false,
         status: res.status,
@@ -80,6 +124,7 @@ async function request<T>(
         data: body?.data,
         errorCode: typeof errorCode === "string" ? errorCode : undefined,
         missing: Array.isArray(missing) ? missing.filter((value): value is string => typeof value === "string") : undefined,
+        reason: typeof reason === "string" ? reason : undefined,
       };
     }
     return { ok: true, data: body.data as T };
@@ -205,6 +250,24 @@ export async function rejectWorkflowDraft(
   });
 }
 
+export interface WorkflowOpenEstimate {
+  cost: number;
+  benefit: number;
+  factor: number;
+  verdict: string;
+  dc: number;
+  dc_parts?: Record<string, number>;
+  pays?: [string, number][];
+  hurt: string[];
+  repeat: number;
+  isExtreme?: boolean;
+  isShiwai?: boolean;
+  note?: string;
+  cards?: number;
+  cardCount?: number;
+  [key: string]: unknown;
+}
+
 export interface WorkflowPayloadPreview {
   kind: "edict" | "apply";
   argv?: string[];
@@ -215,6 +278,8 @@ export interface WorkflowPayloadPreview {
   actor?: string | null;
   actorSource?: "payload" | "argv" | "engine_default" | "none";
   notes?: string[];
+  estimate?: WorkflowOpenEstimate;
+  estimateVersion?: number;
 }
 
 export interface WorkflowPayloadPreviewData {
@@ -224,6 +289,8 @@ export interface WorkflowPayloadPreviewData {
   preview: WorkflowPayloadPreview;
   actionPayload: Record<string, unknown>;
   previewPayloadFp: string;
+  estimate?: WorkflowOpenEstimate;
+  estimateVersion?: number;
 }
 
 export interface WorkflowPayloadConfirmData extends WorkflowPayloadPreviewData {
@@ -280,6 +347,30 @@ export async function approveWorkflowDraft(
     method: "POST",
     key,
     body: JSON.stringify({ expectedRevision, action: "approve", confirmationToken }),
+  });
+}
+
+export interface ExecuteWorkflowSuccessData {
+  replayed: boolean;
+  workflow: WorkflowDraft;
+  execution: WorkflowExecutionResult;
+}
+
+/** 执行已批准工作流 */
+export async function executeWorkflowDraft(
+  saveId: string,
+  workflowId: string,
+  expectedRevision?: number,
+  actor?: string,
+  key?: string,
+): Promise<WorkflowApiResult<ExecuteWorkflowSuccessData>> {
+  return request(`/api/saves/${saveId}/workflow/${workflowId}/execute`, {
+    method: "POST",
+    ...(key ? { key } : {}),
+    body: JSON.stringify({
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      ...(actor ? { actor } : {}),
+    }),
   });
 }
 

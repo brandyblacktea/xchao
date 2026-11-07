@@ -106,7 +106,71 @@ export function describeWorkflowFailure(
     return { kind: "retryable", message: message || "服务暂时不可用，请重试" };
   }
   if (status === 400) {
+    const dataObj = body?.data as Record<string, unknown> | undefined;
+    if (
+      dataObj?.errorCode === "PAYLOAD_INVALID" &&
+      typeof dataObj.reason === "string" &&
+      dataObj.reason.trim()
+    ) {
+      return { kind: "message", message: dataObj.reason.trim() };
+    }
     return { kind: "message", message: message || "请求不合法" };
   }
   return { kind: "message", message: message || "操作失败" };
+}
+
+/** 开放旨意原语转换为人话（调某项/多旬事项/长期政令/人事好恶/纯礼仪） */
+export function formatOpenOpHuman(op: Record<string, unknown>): string {
+  const opType = String(op.op ?? "");
+  const tier = typeof op.tier === "string" && op.tier ? `（${op.tier}）` : "";
+  switch (opType) {
+    case "adj": {
+      const key = typeof op.key === "string" ? ` · ${op.key}` : "";
+      const dir = typeof op.dir === "string" ? ` ${op.dir}` : "";
+      return `调某项${key}${dir}${tier}`;
+    }
+    case "project": {
+      const name = typeof op.name === "string" ? ` · ${op.name}` : "";
+      const kind = typeof op.kind === "string" && op.kind !== "工程" ? ` · ${op.kind}` : "";
+      return `多旬事项${name}${kind}${tier}`;
+    }
+    case "decree": {
+      const name = typeof op.name === "string" ? ` · ${op.name}` : "";
+      return `长期政令${name}${tier}`;
+    }
+    case "favor": {
+      const who = typeof op.who === "string" ? ` · ${op.who}` : "";
+      const dir = typeof op.dir === "string" ? ` ${op.dir}` : "";
+      return `人事好恶${who}${dir}${tier}`;
+    }
+    case "story": {
+      return `纯礼仪${tier}`;
+    }
+    case "spend": {
+      const src = typeof op.src === "string" ? ` · ${op.src}` : "";
+      return `支出${src}${tier}`;
+    }
+    default:
+      return `${opType || "原语"}${tier}`;
+  }
+}
+
+/** 执行结果文案：pendingNotice 存在时提示圣裁，否则已办结 */
+export function executionSuccessNotice(pendingNotice?: string | null): string {
+  if (pendingNotice) {
+    return `已受理，${pendingNotice}：世界已写入，后续由圣裁决定`;
+  }
+  return "已办结";
+}
+
+export function describeExecutionResult(execution?: { pendingNotice?: string | null } | null): string {
+  return executionSuccessNotice(execution?.pendingNotice);
+}
+
+/** 草稿批准状态说明文案（R2）：未执行时显示“已御览，尚未执行”，已执行显示“已执行（存档版本 <version>）” */
+export function approvedDraftNotice(draft: { executed?: boolean; executedVersion?: number | null }): string {
+  if (draft.executed) {
+    return `已执行（存档版本 ${draft.executedVersion ?? "-"}）`;
+  }
+  return "已御览，尚未执行";
 }
