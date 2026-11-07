@@ -12,7 +12,7 @@ import { chatEscapeTarget } from "@/lib/ui/chat-overlay-escape";
 import { useMobileComposer } from "@/lib/ui/use-mobile-composer";
 
 import { ChatWardrobe } from "./chat-wardrobe";
-import { OralDecreePanel } from "./oral-decree-panel";
+import { OralDecreePanel, type OralDecreeRoster } from "./oral-decree-panel";
 import { PortraitImage, usePortraitLibrary } from "./portrait-view";
 import { StageTextBody } from "./stage-text";
 
@@ -124,12 +124,14 @@ export function ChatDialog({
   name,
   post,
   onClose,
+  roster,
 }: {
   saveId: string;
   characterId?: string;
   name: string;
   post?: string;
   onClose: () => void;
+  roster?: OralDecreeRoster;
 }) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   /**
@@ -212,7 +214,7 @@ export function ChatDialog({
           onKeyDown={trapFocus}
           className="relative flex h-dvh w-full flex-col overflow-hidden border border-[var(--color-gold)]/40 bg-[var(--color-paper)] text-[var(--color-ink)] shadow-2xl lg:m-auto lg:h-[calc(100dvh-4rem)] lg:max-w-6xl lg:rounded-xl"
         >
-          <ChatPanel saveId={saveId} characterId={characterId} name={name} post={post} onClose={onClose} />
+          <ChatPanel saveId={saveId} characterId={characterId} name={name} post={post} onClose={onClose} roster={roster} />
         </div>
       </div>
     </div>
@@ -225,12 +227,14 @@ function ChatPanel({
   name,
   post,
   onClose,
+  roster,
 }: {
   saveId: string;
   characterId?: string;
   name: string;
   post?: string;
   onClose: () => void;
+  roster?: OralDecreeRoster;
 }) {
   /** 稳定 ID 优先；旧档没有稳定 ID 时用姓名，与服务层的兼容键保持一致。 */
   const key = characterId || name;
@@ -808,6 +812,7 @@ function ChatPanel({
         onUpdate={async (draft, title, oracleText) => (await oral.update(draft, title, oracleText)).ok}
         onWithdraw={async (draft) => (await oral.withdraw(draft)).ok}
         onReject={async (draft) => (await oral.reject(draft)).ok}
+        roster={roster}
       />
       {wardrobeOpen && (
         <ChatWardrobe
