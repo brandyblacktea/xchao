@@ -3,9 +3,14 @@ import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { and, asc, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
+import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  MeetingMessageData,
+  MeetingPlayerMessageResultData,
+} from "@/app/court/[saveId]/characters/meeting-types";
 
 const state = vi.hoisted(() => ({
   db: null as unknown,
@@ -34,6 +39,7 @@ import {
 import * as schema from "@/db/schema";
 import {
   createMeeting,
+  createResolutionDraft,
   generateMeetingSummary,
   generateNextSpeech,
   loadMeetingView,
@@ -915,60 +921,668 @@ describe("会议中皇上发言（任务 A14 验收）", () => {
   // 5. 真实本地 PostgreSQL 多连接并发验证（it.skipIf(!pgAvailable)）
   // ────────────────────────────────────────────────────────────────
   describe("真实本地 PostgreSQL 多连接并发验证", () => {
+    const sqlClient = postgres(pgUrl, { max: 15, prepare: false });
+    const realDb = drizzlePostgres(sqlClient, { schema });
+    const realUserId = "00000000-0000-0000-0000-000000000001";
+    const realSaveId = "a0000000-0000-0000-0000-000000000001";
+    const realMeetingId = "a0000000-0000-0000-0000-000000000002";
+
+    async function cleanupRealPg() {
+      if (!pgAvailable) return;
+      await sqlClient`DELETE FROM message WHERE conversation_id = ${realMeetingId}`;
+      await sqlClient`DELETE FROM meeting_round WHERE meeting_id = ${realMeetingId}`;
+      await sqlClient`DELETE FROM meeting_participant WHERE meeting_id = ${realMeetingId}`;
+      await sqlClient`DELETE FROM conversation WHERE id = ${realMeetingId}`;
+      await sqlClient`DELETE FROM save WHERE id = ${realSaveId}`;
+    }
+
+    async function setupRealPgMeeting(initialVersion = 1) {
+      await cleanupRealPg();
+      await sqlClient`INSERT INTO app_user (id, email) VALUES (${realUserId}, 'concurrent-player@test.local') ON CONFLICT DO NOTHING`;
+      await sqlClient`INSERT INTO save (id, user_id, name, rules_version) VALUES (${realSaveId}, ${realUserId}, 'PG Player Concurrency', 'test')`;
+      await sqlClient`INSERT INTO conversation (id, save_id, user_id, kind, title, status, version) VALUES (${realMeetingId}, ${realSaveId}, ${realUserId}, 'meeting', '并发发言会议', 'active', ${initialVersion})`;
+      await sqlClient`INSERT INTO meeting_participant (id, meeting_id, save_id, user_id, character_id, character_name, status)
+        VALUES ('b0000000-0000-0000-0000-000000000001', ${realMeetingId}, ${realSaveId}, ${realUserId}, '秦惊鸿', '秦惊鸿', 'joined'),
+               ('b0000000-0000-0000-0000-000000000002', ${realMeetingId}, ${realSaveId}, ${realUserId}, '顾惜珠', '顾惜珠', 'joined')`;
+    }
+
+    afterAll(async () => {
+      await cleanupRealPg().catch(() => {});
+      await sqlClient.end({ timeout: 1 }).catch(() => {});
+    });
+
     it.skipIf(!pgAvailable)(
-      "真实本地PG多连接并发写入皇上发言：seq严格递增无冲突，无23505唯一键错误",
+      "并发 8 条不同键：全部成功，seq 唯一连续，版本 +8",
       async () => {
-        const sqlClient = postgres(pgUrl, { max: 10 });
-        const realUserId = "00000000-0000-0000-0000-000000000001";
-        const realSaveId = "a0000000-0000-0000-0000-000000000001";
-        const realMeetingId = "a0000000-0000-0000-0000-000000000002";
-
+        await setupRealPgMeeting(1);
+        state.db = realDb;
+        state.user = { id: realUserId };
         try {
-          // 清理环境
-          await sqlClient`DELETE FROM message WHERE conversation_id = ${realMeetingId}`;
-          await sqlClient`DELETE FROM conversation WHERE id = ${realMeetingId}`;
-          await sqlClient`DELETE FROM save WHERE id = ${realSaveId}`;
-          await sqlClient`INSERT INTO app_user (id, email) VALUES (${realUserId}, 'concurrent-player@test.local') ON CONFLICT DO NOTHING`;
-          await sqlClient`INSERT INTO save (id, user_id, name, rules_version) VALUES (${realSaveId}, ${realUserId}, 'PG Player Concurrency', 'test')`;
-          await sqlClient`INSERT INTO conversation (id, save_id, user_id, kind, title, status, version) VALUES (${realMeetingId}, ${realSaveId}, ${realUserId}, 'meeting', '并发发言会议', 'active', 1)`;
-
           const N = 8;
-          const tasks = Array.from({ length: N }, async (_, idx) => {
-            return sqlClient.begin(async (tx) => {
-              // 锁会议行
-              const [locked] = await tx`SELECT id, version FROM conversation WHERE id = ${realMeetingId} FOR UPDATE`;
-              const [maxSeqRow] = await tx`SELECT COALESCE(MAX(seq), 0)::int as max_seq FROM message WHERE conversation_id = ${realMeetingId}`;
-              const seq = Number(maxSeqRow?.max_seq ?? 0) + 1;
-              const [msgRow] = await tx`
-                INSERT INTO message (
-                  conversation_id, user_id, save_id, role, character_id, summon_no, round_no, seq, body, status, idempotency_key
-                ) VALUES (
-                  ${realMeetingId}, ${realUserId}, ${realSaveId}, 'player', NULL, 1, 1, ${seq}, ${'皇上发言 ' + idx}, 'done', ${'concurrent-k-' + idx}
-                ) RETURNING id, seq
-              `;
-              await tx`UPDATE conversation SET version = version + 1 WHERE id = ${realMeetingId}`;
-              return msgRow;
-            });
-          });
-
+          const tasks = Array.from({ length: N }, (_, idx) =>
+            sendMeetingPlayerMessage({
+              saveId: realSaveId,
+              meetingId: realMeetingId,
+              userId: realUserId,
+              text: `皇上御言第 ${idx} 句`,
+              idempotencyKey: `real-concurrent-k-${idx}`,
+            })
+          );
           const results = await Promise.all(tasks);
           expect(results).toHaveLength(N);
 
-          // 验证 seq 是从 1 到 N 严格连续的集合
-          const seqs = results.map((r) => r?.seq).sort((a, b) => Number(a) - Number(b));
+          const seqs = results.map((r) => r.message.seq).sort((a, b) => a - b);
           expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 
-          // 会议 version 自增了 N 次
           const [meetingAfter] = await sqlClient`SELECT version FROM conversation WHERE id = ${realMeetingId}`;
-          expect(meetingAfter?.version).toBe(1 + N);
+          expect(Number(meetingAfter?.version)).toBe(1 + N);
+
+          const dbMsgs = await sqlClient`SELECT id, seq, role, idempotency_key FROM message WHERE conversation_id = ${realMeetingId} ORDER BY seq ASC`;
+          expect(dbMsgs).toHaveLength(N);
+          expect(dbMsgs.map((m) => Number(m.seq))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+          for (const m of dbMsgs) {
+            expect(m.role).toBe("player");
+          }
         } finally {
-          await sqlClient`DELETE FROM message WHERE conversation_id = ${realMeetingId}`;
-          await sqlClient`DELETE FROM conversation WHERE id = ${realMeetingId}`;
-          await sqlClient`DELETE FROM save WHERE id = ${realSaveId}`;
-          await sqlClient.end({ timeout: 1 }).catch(() => {});
+          state.db = db;
+          state.user = { id: ownerId };
         }
       },
       60_000,
     );
+
+    it.skipIf(!pgAvailable)(
+      "同键并发 4 次：只写一条，其余全部返回已存在消息且 replayed 为 true",
+      async () => {
+        await setupRealPgMeeting(1);
+        state.db = realDb;
+        state.user = { id: realUserId };
+        try {
+          const sameKey = "real-same-key-4";
+          const tasks = Array.from({ length: 4 }, () =>
+            sendMeetingPlayerMessage({
+              saveId: realSaveId,
+              meetingId: realMeetingId,
+              userId: realUserId,
+              text: "（端坐）同键并发发言载荷。",
+              idempotencyKey: sameKey,
+            })
+          );
+          const results = await Promise.all(tasks);
+          expect(results).toHaveLength(4);
+
+          const firstId = results[0]!.message.id;
+          for (const r of results) {
+            expect(r.message.id).toBe(firstId);
+            expect(r.message.body).toBe("（端坐）同键并发发言载荷。");
+          }
+
+          const replayedCount = results.filter((r) => r.replayed).length;
+          expect(replayedCount).toBe(3);
+
+          const [dbCount] = await sqlClient`SELECT count(*)::int as count FROM message WHERE conversation_id = ${realMeetingId} AND idempotency_key = ${sameKey}`;
+          expect(dbCount?.count).toBe(1);
+
+          const [meetingAfter] = await sqlClient`SELECT version FROM conversation WHERE id = ${realMeetingId}`;
+          expect(Number(meetingAfter?.version)).toBe(2);
+        } finally {
+          state.db = db;
+          state.user = { id: ownerId };
+        }
+      },
+      60_000,
+    );
+
+    it.skipIf(!pgAvailable)(
+      "有未结束轮次点名：返回 409 且零写入（消息数、版本、轮次数均不变）",
+      async () => {
+        await setupRealPgMeeting(1);
+        state.db = realDb;
+        state.user = { id: realUserId };
+        try {
+          await sqlClient`INSERT INTO meeting_round (meeting_id, save_id, user_id, round_no, status, queue, cursor, max_calls)
+            VALUES (${realMeetingId}, ${realSaveId}, ${realUserId}, 1, 'running', ${JSON.stringify(["顾惜珠"])}::jsonb, 0, 1)`;
+
+          const [msgCountBefore] = await sqlClient`SELECT count(*)::int as count FROM message WHERE conversation_id = ${realMeetingId}`;
+          const [versionBefore] = await sqlClient`SELECT version FROM conversation WHERE id = ${realMeetingId}`;
+          const [roundCountBefore] = await sqlClient`SELECT count(*)::int as count FROM meeting_round WHERE meeting_id = ${realMeetingId}`;
+
+          await expect(
+            sendMeetingPlayerMessage({
+              saveId: realSaveId,
+              meetingId: realMeetingId,
+              userId: realUserId,
+              text: "秦卿回奏军务。",
+              respondentIds: ["秦惊鸿"],
+              idempotencyKey: "k-real-conflict-running",
+            })
+          ).rejects.toThrowError(MeetingConflictError);
+
+          const [msgCountAfter] = await sqlClient`SELECT count(*)::int as count FROM message WHERE conversation_id = ${realMeetingId}`;
+          const [versionAfter] = await sqlClient`SELECT version FROM conversation WHERE id = ${realMeetingId}`;
+          const [roundCountAfter] = await sqlClient`SELECT count(*)::int as count FROM meeting_round WHERE meeting_id = ${realMeetingId}`;
+
+          expect(msgCountAfter?.count).toBe(msgCountBefore?.count);
+          expect(Number(versionAfter?.version)).toBe(Number(versionBefore?.version));
+          expect(roundCountAfter?.count).toBe(roundCountBefore?.count);
+        } finally {
+          state.db = db;
+          state.user = { id: ownerId };
+        }
+      },
+      60_000,
+    );
+
+    it.skipIf(!pgAvailable)(
+      "无轮次点名：同一事务内写入皇上发言并原子开轮",
+      async () => {
+        await setupRealPgMeeting(1);
+        state.db = realDb;
+        state.user = { id: realUserId };
+        try {
+          const res = await sendMeetingPlayerMessage({
+            saveId: realSaveId,
+            meetingId: realMeetingId,
+            userId: realUserId,
+            text: "秦尚书，兵饷几何？",
+            respondentIds: ["秦惊鸿"],
+            idempotencyKey: "k-real-atomic-open-round",
+          });
+
+          expect(res.message.role).toBe("player");
+          expect(res.message.body).toBe("秦尚书，兵饷几何？");
+          expect(res.message.seq).toBe(1);
+          expect(res.startedRound).toBeDefined();
+          expect(res.startedRound?.roundNo).toBe(1);
+          expect(res.startedRound?.status).toBe("running");
+          expect(res.startedRound?.queue).toEqual(["秦惊鸿"]);
+
+          const [dbMsg] = await sqlClient`SELECT id, role, seq, round_no, body FROM message WHERE conversation_id = ${realMeetingId}`;
+          expect(dbMsg?.role).toBe("player");
+          expect(Number(dbMsg?.seq)).toBe(1);
+          expect(dbMsg?.body).toBe("秦尚书，兵饷几何？");
+
+          const [dbRound] = await sqlClient`SELECT round_no, status, queue FROM meeting_round WHERE meeting_id = ${realMeetingId}`;
+          expect(Number(dbRound?.round_no)).toBe(1);
+          expect(dbRound?.status).toBe("running");
+
+          const [meetingAfter] = await sqlClient`SELECT version FROM conversation WHERE id = ${realMeetingId}`;
+          expect(Number(meetingAfter?.version)).toBe(2);
+        } finally {
+          state.db = db;
+          state.user = { id: ownerId };
+        }
+      },
+      60_000,
+    );
+
+    it.skipIf(!pgAvailable)(
+      "同键重放不重复开轮：轮次数与消息数不变，返回已有发言与 startedRound",
+      async () => {
+        await setupRealPgMeeting(1);
+        state.db = realDb;
+        state.user = { id: realUserId };
+        try {
+          const idemKey = "k-real-replay-open-round";
+          const first = await sendMeetingPlayerMessage({
+            saveId: realSaveId,
+            meetingId: realMeetingId,
+            userId: realUserId,
+            text: "户部先行报来。",
+            respondentIds: ["顾惜珠"],
+            idempotencyKey: idemKey,
+          });
+          expect(first.replayed).toBeFalsy();
+
+          const [msgCount1] = await sqlClient`SELECT count(*)::int as count FROM message WHERE conversation_id = ${realMeetingId}`;
+          const [roundCount1] = await sqlClient`SELECT count(*)::int as count FROM meeting_round WHERE meeting_id = ${realMeetingId}`;
+          const [version1] = await sqlClient`SELECT version FROM conversation WHERE id = ${realMeetingId}`;
+
+          const replay = await sendMeetingPlayerMessage({
+            saveId: realSaveId,
+            meetingId: realMeetingId,
+            userId: realUserId,
+            text: "户部先行报来。",
+            respondentIds: ["顾惜珠"],
+            idempotencyKey: idemKey,
+          });
+          expect(replay.replayed).toBe(true);
+          expect(replay.message.id).toBe(first.message.id);
+
+          const [msgCount2] = await sqlClient`SELECT count(*)::int as count FROM message WHERE conversation_id = ${realMeetingId}`;
+          const [roundCount2] = await sqlClient`SELECT count(*)::int as count FROM meeting_round WHERE meeting_id = ${realMeetingId}`;
+          const [version2] = await sqlClient`SELECT version FROM conversation WHERE id = ${realMeetingId}`;
+
+          expect(msgCount2?.count).toBe(msgCount1?.count);
+          expect(roundCount2?.count).toBe(roundCount1?.count);
+          expect(Number(version2?.version)).toBe(Number(version1?.version));
+        } finally {
+          state.db = db;
+          state.user = { id: ownerId };
+        }
+      },
+      60_000,
+    );
+
+    it.skipIf(!pgAvailable)(
+      "生成中注入延迟并发写入皇上发言：序号唯一连续、生成正常回写、下一位上下文包含皇上发言",
+      async () => {
+        await setupRealPgMeeting(1);
+        state.db = realDb;
+        state.user = { id: realUserId };
+        try {
+          const started = await startMeetingRound({
+            meetingId: realMeetingId,
+            userId: realUserId,
+            saveId: realSaveId,
+            speakerIds: ["顾惜珠", "秦惊鸿"],
+          });
+          expect(started.startedRound?.queue).toEqual(["顾惜珠", "秦惊鸿"]);
+
+          let releaseRunTask: () => void = () => {};
+          const runTaskEntered = new Promise<void>((resolve) => {
+            state.runTask.mockImplementationOnce(async () => {
+              resolve();
+              await new Promise<void>((r) => { releaseRunTask = r; });
+              return fakeAnswer("（躬身）户部已备妥钱粮十万两。〔国库尚实〕");
+            });
+          });
+
+          const gen1Promise = generateNextSpeech({
+            meetingId: realMeetingId,
+            userId: realUserId,
+            saveId: realSaveId,
+            roundNo: 1,
+          });
+
+          await runTaskEntered;
+
+          const playerRes = await sendMeetingPlayerMessage({
+            saveId: realSaveId,
+            meetingId: realMeetingId,
+            userId: realUserId,
+            text: "（端坐）两卿当同舟共济。〔需防营私舞弊〕",
+            idempotencyKey: "k-real-concurrent-during-generation",
+          });
+          expect(playerRes.message.role).toBe("player");
+          expect(playerRes.message.seq).toBe(2);
+
+          releaseRunTask();
+          const gen1 = await gen1Promise;
+          expect(gen1.speech?.status).toBe("done");
+          expect(gen1.speech?.seq).toBe(1);
+
+          const dbMsgs = await sqlClient`SELECT id, role, seq, status, body FROM message WHERE conversation_id = ${realMeetingId} ORDER BY seq ASC`;
+          expect(dbMsgs).toHaveLength(2);
+          expect(dbMsgs[0]?.role).toBe("character");
+          expect(Number(dbMsgs[0]?.seq)).toBe(1);
+          expect(dbMsgs[0]?.status).toBe("done");
+          expect(dbMsgs[1]?.role).toBe("player");
+          expect(Number(dbMsgs[1]?.seq)).toBe(2);
+          expect(dbMsgs[1]?.status).toBe("done");
+
+          let speaker2UserPrompt = "";
+          state.runTask.mockImplementationOnce(async (args: any) => {
+            speaker2UserPrompt = args.user;
+            return fakeAnswer("（按剑）臣定不负圣望。");
+          });
+
+          await generateNextSpeech({
+            meetingId: realMeetingId,
+            userId: realUserId,
+            saveId: realSaveId,
+            roundNo: 1,
+          });
+
+          expect(speaker2UserPrompt).toContain("两卿当同舟共济。");
+          expect(speaker2UserPrompt).toContain("（端坐）");
+          expect(speaker2UserPrompt).not.toContain("需防营私舞弊");
+          expect(speaker2UserPrompt).toContain("皇上");
+
+          const call1 = state.runTask.mock.calls[0]![0];
+          expect(call1.user).not.toContain("两卿当同舟共济");
+        } finally {
+          state.db = db;
+          state.user = { id: ownerId };
+        }
+      },
+      60_000,
+    );
+  });
+
+  // ────────────────────────────────────────────────────────────────
+  // 6. 变异防护与真实历史组装端到端测试（R2 验收守卫）
+  // ────────────────────────────────────────────────────────────────
+  describe("变异防护与真实历史组装端到端测试（R2 验收守卫）", () => {
+    it("真实历史加载与提示词组装端到端：皇上发言出现在后续发言人上下文按 seq 排序，生成中按 seq 截止（变异守卫：改坏 loadMeetingHistory 必红）", async () => {
+      const saveRow = await createTestSave("测试真实端到端历史组装");
+      const meeting = await createMeeting({
+        saveId: saveRow.id,
+        userId: ownerId,
+        topic: "东南边务与盐法",
+        participantIds: ["顾惜珠", "秦惊鸿"],
+      });
+
+      await startMeetingRound({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        speakerIds: ["顾惜珠", "秦惊鸿"],
+      });
+
+      let releaseTask1: () => void = () => {};
+      const task1Promise = new Promise<void>((resolve) => {
+        state.runTask.mockImplementationOnce(async () => {
+          resolve();
+          await new Promise<void>((r) => { releaseTask1 = r; });
+          return fakeAnswer("（躬身）户部已筹得岁入银两。〔切不可走漏风声〕");
+        });
+      });
+
+      // 启动顾惜珠生成
+      const gen1Promise = generateNextSpeech({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        roundNo: 1,
+      });
+
+      await task1Promise;
+
+      // 生成中插入皇上发言
+      await sendMeetingPlayerMessage({
+        saveId: saveRow.id,
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        text: "（肃容）盐务利弊，务求澄清。〔且看谁人徇私〕",
+        idempotencyKey: "k-e2e-player-seq-test",
+      });
+
+      releaseTask1();
+      await gen1Promise;
+
+      // 为秦惊鸿生成，捕获真实 history 拼成的 user prompt
+      let speaker2User = "";
+      state.runTask.mockImplementationOnce(async (args: any) => {
+        speaker2User = args.user;
+        return fakeAnswer("（拱手）兵部受教。");
+      });
+
+      await generateNextSpeech({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        roundNo: 1,
+      });
+
+      // 验证 ①：皇上发言出现在后续发言人上下文里，按 seq 排序
+      expect(speaker2User).toContain("盐务利弊，务求澄清。");
+      expect(speaker2User).toContain("（肃容）");
+      expect(speaker2User).not.toContain("且看谁人徇私"); // 心声剔除
+      expect(speaker2User).toContain("皇上");
+
+      const idxGu = speaker2User.indexOf("户部已筹得岁入银两");
+      const idxEmperor = speaker2User.indexOf("盐务利弊，务求澄清");
+      expect(idxGu).toBeGreaterThanOrEqual(0);
+      expect(idxEmperor).toBeGreaterThanOrEqual(0);
+      expect(idxGu).toBeLessThan(idxEmperor); // seq 排序：顾惜珠在前，皇上在后
+
+      // 验证 ②：生成中那位按 seq 截止，看不到之后插入的皇上发言
+      const call1 = state.runTask.mock.calls[0]![0];
+      expect(call1.user).not.toContain("盐务利弊");
+    }, 60_000);
+
+    it("防护 1（loadMeetingHistory）：历史查询包含 role='player' 且 character_id 为 NULL 的消息（变异守卫）", async () => {
+      const saveRow = await createTestSave("测试loadMeetingHistory变异");
+      const meeting = await createMeeting({
+        saveId: saveRow.id,
+        userId: ownerId,
+        topic: "吏部稽核",
+        participantIds: ["顾惜珠"],
+      });
+
+      // 插入一条皇上发言（role='player', characterId=null）
+      await sendMeetingPlayerMessage({
+        saveId: saveRow.id,
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        text: "（展卷）吏部考成法须从实核验。〔切忌空文附会〕",
+        idempotencyKey: "k-guard-load-history-player",
+      });
+
+      await startMeetingRound({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        speakerIds: ["顾惜珠"],
+      });
+
+      let capturedPrompt = "";
+      state.runTask.mockImplementationOnce(async (args: any) => {
+        capturedPrompt = args.user;
+        return fakeAnswer("臣遵旨照办。");
+      });
+
+      await generateNextSpeech({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        roundNo: 1,
+      });
+
+      expect(capturedPrompt).toContain("吏部考成法须从实核验。");
+      expect(capturedPrompt).toContain("皇上");
+    }, 60_000);
+
+    it("防护 2（发言提示词组装）：对 characterId 为 null 的 player 消息映射为“皇上”且动作保留心声剔除（变异守卫）", async () => {
+      const saveRow = await createTestSave("测试发言提示词组装");
+      const meeting = await createMeeting({
+        saveId: saveRow.id,
+        userId: ownerId,
+        topic: "两江水利",
+        participantIds: ["顾惜珠"],
+      });
+
+      await sendMeetingPlayerMessage({
+        saveId: saveRow.id,
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        text: "（批答）两江大堤务于汛前合龙。〔勿误农时〕",
+        idempotencyKey: "k-guard-prompt-assembly",
+      });
+
+      await startMeetingRound({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        speakerIds: ["顾惜珠"],
+      });
+
+      let promptUser = "";
+      state.runTask.mockImplementationOnce(async (args: any) => {
+        promptUser = args.user;
+        return fakeAnswer("臣已遣官督办。");
+      });
+
+      await generateNextSpeech({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        roundNo: 1,
+      });
+
+      expect(promptUser).toMatch(/皇上[：:]/);
+      expect(promptUser).not.toContain("未知");
+      expect(promptUser).toContain("（批答）两江大堤务于汛前合龙。");
+      expect(promptUser).not.toContain("勿误农时");
+    }, 60_000);
+
+    it("防护 3（纪要输入）：纪要汇总输入包含 characterId 为 null 的皇上发言且台词动作纯化（变异守卫）", async () => {
+      const saveRow = await createTestSave("测试纪要输入变异");
+      const meeting = await createMeeting({
+        saveId: saveRow.id,
+        userId: ownerId,
+        topic: "开海事宜",
+        participantIds: ["顾惜珠"],
+      });
+
+      await sendMeetingPlayerMessage({
+        saveId: saveRow.id,
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        text: "（拂袖）开海通商乃富国之策。〔市舶司税银需解京〕",
+        idempotencyKey: "k-guard-summary-input",
+      });
+
+      state.runTask.mockImplementationOnce(async (args: any) => {
+        const userPrompt = args.user;
+        expect(userPrompt).toContain("皇上");
+        expect(userPrompt).not.toContain("未知");
+        expect(userPrompt).toContain("开海通商乃富国之策。");
+        expect(userPrompt).not.toContain("（拂袖）");
+        expect(userPrompt).not.toContain("市舶司税银需解京");
+        return fakeAnswer(
+          JSON.stringify({
+            opinions: [{ text: "皇上定论开海", sourceMessageIds: [] }],
+            disagreements: [],
+            todos: [],
+            candidates: [],
+          }),
+        );
+      });
+
+      const res = await generateMeetingSummary({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+      });
+
+      expect(res.summary).toBeDefined();
+      expect(res.summary?.sourceMessageIds.length).toBeGreaterThan(0);
+    }, 60_000);
+
+    it("防护 4（决议来源）：决议引用 characterId 为 null 的皇上发言顺利确认且排查重复排查排除（变异守卫）", async () => {
+      const saveRow = await createTestSave("测试决议来源变异");
+      const meeting = await createMeeting({
+        saveId: saveRow.id,
+        userId: ownerId,
+        topic: "决议来源守卫",
+        participantIds: ["顾惜珠"],
+      });
+
+      const playerMsg = await sendMeetingPlayerMessage({
+        saveId: saveRow.id,
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        text: "（降旨）着户部核准开仓放粮。〔刻不容缓〕",
+        idempotencyKey: "k-guard-resolution-source",
+      });
+
+      const [sumRow] = await db
+        .insert(meetingSummary)
+        .values({
+          meetingId: meeting.meeting.id,
+          userId: ownerId,
+          saveId: saveRow.id,
+          sourceMessageIds: [playerMsg.message.id],
+          sourceSeq: playerMsg.message.seq,
+          candidates: [
+            {
+              id: "cand-open-granary",
+              title: "开仓放粮议案",
+              body: "准发太仓粮石十万石赈济灾民",
+              sourceMessageIds: [playerMsg.message.id],
+            },
+          ],
+        })
+        .returning();
+
+      const draftRes = await createResolutionDraft({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        candidateId: "cand-open-granary",
+      });
+
+      expect(draftRes.resolution).toBeDefined();
+      expect(draftRes.resolution?.candidateId).toBe("cand-open-granary");
+      expect(draftRes.resolution?.sourceMessageIds).toContain(playerMsg.message.id);
+
+      const risks = await findDuplicateRisks(db, {
+        saveId: saveRow.id,
+        userId: ownerId,
+        meetingId: meeting.meeting.id,
+        resolutionDraftId: draftRes.resolution!.id,
+        sourceMessageIds: [playerMsg.message.id],
+      });
+      expect(Array.isArray(risks)).toBe(true);
+    }, 60_000);
+
+    it("防护 5（会议视图）：loadMeetingView 对 player 消息返回 characterId=null、characterName='皇上'，且 player 发言使纪要 stale=true（变异守卫）", async () => {
+      const saveRow = await createTestSave("测试会议视图变异");
+      const meeting = await createMeeting({
+        saveId: saveRow.id,
+        userId: ownerId,
+        topic: "朝议视图",
+        participantIds: ["顾惜珠"],
+      });
+
+      await db.insert(meetingSummary).values({
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        saveId: saveRow.id,
+        sourceMessageIds: [],
+        sourceSeq: 0,
+      });
+
+      const viewBefore = await loadMeetingView(meeting.meeting.id, ownerId, saveRow.id);
+      expect(viewBefore?.summary?.stale).toBe(false);
+
+      const playerMsg = await sendMeetingPlayerMessage({
+        saveId: saveRow.id,
+        meetingId: meeting.meeting.id,
+        userId: ownerId,
+        text: "朕已知悉。",
+        idempotencyKey: "k-guard-view-player",
+      });
+
+      const viewAfter = await loadMeetingView(meeting.meeting.id, ownerId, saveRow.id);
+      expect(viewAfter).toBeDefined();
+
+      const msgView = viewAfter?.messages.find((m) => m.id === playerMsg.message.id);
+      expect(msgView).toBeDefined();
+      expect(msgView?.role).toBe("player");
+      expect(msgView?.characterId).toBeNull();
+      expect(msgView?.characterName).toBe("皇上");
+
+      expect(viewAfter?.summary?.stale).toBe(true);
+    }, 60_000);
+
+    it("防护 6（前端类型）：meeting-types.ts 导出符合 characterId 为 null 的契约（变异守卫）", () => {
+      const playerMsgData: MeetingMessageData = {
+        id: "m-type-check",
+        role: "player",
+        characterId: null,
+        characterName: "皇上",
+        body: "圣训正文",
+        seq: 1,
+        roundNo: 1,
+        status: "done",
+        error: null,
+        createdAt: "2026-11-06T00:00:00.000Z",
+      };
+      expect(playerMsgData.role).toBe("player");
+      expect(playerMsgData.characterId).toBeNull();
+      expect(playerMsgData.characterName).toBe("皇上");
+
+      const typesFile = readFileSync(
+        path.join(repoRoot, "src", "app", "court", "[saveId]", "characters", "meeting-types.ts"),
+        "utf8",
+      );
+      expect(typesFile).toContain("role: \"character\" | \"player\";");
+      expect(typesFile).toContain("characterId: string | null;");
+      expect(typesFile).toContain("characterName: string | null;");
+      expect(typesFile).toContain("export interface MeetingPlayerMessageResultData");
+    });
   });
 });
