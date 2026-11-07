@@ -464,9 +464,17 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
     if (note && note.length > 500) {
       return invalid("旨意备注过长（上限 500 字）。");
     }
+    let actor: string | null = null;
+    if (plan.actor !== undefined && plan.actor !== null) {
+      const actorParsed = parseActor(plan.actor);
+      if (!actorParsed.ok) {
+        return invalid(actorParsed.message ?? "主办人不合法，系统不会猜测。");
+      }
+      actor = actorParsed.value;
+    }
     const canonicalPlan = {
       title: typeof plan.title === "string" && plan.title.trim() ? plan.title.trim() : "开放旨意",
-      ...(typeof plan.actor === "string" && plan.actor.trim() ? { actor: plan.actor.trim() } : {}),
+      ...(actor ? { actor } : {}),
       ops: plan.ops,
     };
     const canonicalArgv = parsed.argv;
@@ -477,9 +485,9 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
       preview: {
         kind: "edict",
         argv: canonicalArgv,
-        text: `开放旨意：${canonicalPlan.title}${canonicalPlan.actor ? `；主办 ${canonicalPlan.actor}` : ""}`,
-        actor: canonicalPlan.actor ?? null,
-        actorSource: canonicalPlan.actor ? "argv" : "none",
+        text: `开放旨意：${canonicalPlan.title}${actor ? `；主办 ${actor}` : ""}`,
+        actor,
+        actorSource: actor ? "argv" : "none",
         notes: ["估价仅供参考，实际由引擎结算时的世界决定"],
       },
     };
@@ -514,15 +522,14 @@ function buildFromOpenProposal(
   }
   const title = rawTitle.trim();
 
-  const rawActor = rawPlan.actor;
-  let actor: string | null = null;
-  if (rawActor !== undefined && rawActor !== null) {
-    const parsedActor = parseActor(rawActor);
-    if (!parsedActor.ok) {
-      return invalid(parsedActor.reason === "invalid" && parsedActor.message ? parsedActor.message : "主办人不合法。");
+  const parsedActor = parseActor(rawPlan.actor);
+  if (!parsedActor.ok) {
+    if (parsedActor.reason === "missing") {
+      return incomplete("请先选择主办人", ["actor"]);
     }
-    actor = parsedActor.value;
+    return invalid(parsedActor.message ?? "主办人不合法，系统不会猜测。");
   }
+  const actor = parsedActor.value;
 
   const rawOps = rawPlan.ops;
   if (!Array.isArray(rawOps) || rawOps.length === 0) {
@@ -569,7 +576,7 @@ function buildFromOpenProposal(
 
   const canonicalPlan = {
     title,
-    ...(actor ? { actor } : {}),
+    actor,
     ops: rawOps,
   };
 
@@ -599,7 +606,7 @@ function buildFromOpenProposal(
     merged.summary = title;
   }
   if (merged.target === undefined || merged.target === null) {
-    merged.target = actor ?? "朝廷";
+    merged.target = actor;
   }
 
   return {
@@ -609,9 +616,9 @@ function buildFromOpenProposal(
     preview: {
       kind: "edict",
       argv: canonicalArgv,
-      text: `开放旨意：${title}${actor ? `；主办 ${actor}` : ""}`,
-      actor: actor ?? null,
-      actorSource: actor ? "payload" : "none",
+      text: `开放旨意：${title}；主办 ${actor}`,
+      actor,
+      actorSource: "payload",
       notes: ["估价仅供参考，实际由引擎结算时的世界决定"],
     },
   };

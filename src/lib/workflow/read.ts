@@ -46,6 +46,8 @@ export interface WorkflowDraftView {
   executed: boolean;
   /** 执行时的存档版本；未执行为 null */
   executedVersion: number | null;
+  /** 开放旨意是否缺少主办人（需要玩家在面板上补全） */
+  needsActor: boolean;
 }
 
 export class WorkflowReadError extends Error {
@@ -153,6 +155,15 @@ export async function listWorkflowDrafts(
     const executed = row.executedVersion != null;
     const executedVersion = row.executedVersion != null ? Number(row.executedVersion) : null;
 
+    const plan =
+      proposal?.plan && typeof proposal.plan === "object" && !Array.isArray(proposal.plan)
+        ? (proposal.plan as Record<string, unknown>)
+        : null;
+    const planActor = typeof plan?.actor === "string" ? plan.actor.trim() : "";
+    const needsActor =
+      proposalKind === "edict_open" &&
+      (!planActor || proposal?.needsActor === true || payload?.needsActor === true);
+
     return {
       id: row.id,
       title: row.title,
@@ -173,6 +184,7 @@ export async function listWorkflowDrafts(
       rejectReason,
       executed,
       executedVersion,
+      needsActor,
     };
   });
 }

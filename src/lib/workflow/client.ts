@@ -62,6 +62,7 @@ export interface WorkflowDraft {
   rejectReason?: string | null;
   executed?: boolean;
   executedVersion?: number | null;
+  needsActor?: boolean;
 }
 
 export interface WorkflowApiFailure {
@@ -211,7 +212,14 @@ export async function createMeetingDecree(
 export async function updateWorkflowDraft(
   saveId: string,
   workflowId: string,
-  input: { expectedRevision: number; title: string; oracleText: string },
+  input: {
+    expectedRevision: number;
+    title?: string;
+    oracleText?: string;
+    openActor?: string;
+    proposal?: unknown;
+    actionPayload?: unknown;
+  },
   key: string,
 ): Promise<WorkflowApiResult<WorkflowDraft>> {
   return request(`/api/saves/${saveId}/workflow/${workflowId}/draft`, {

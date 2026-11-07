@@ -270,6 +270,76 @@ describe("口谕草稿读取接口（只读、隔离、UUID 校验、字段派�
     expect(target.rejectReason).toBeNull();
     expect(target.executed).toBe(false);
     expect(target.executedVersion).toBeNull();
+    expect(target.needsActor).toBe(true);
+  });
+
+  it("needsActor 派生：开放旨意缺 actor 为 true，补齐 actor 为 false，非开放旨意为 false", async () => {
+    const [wfNeedActor] = await db.insert(governanceWorkflow).values({
+      saveId: fix.saveA,
+      userId: fix.userA,
+      conversationId: fix.convA,
+      sourceType: "chat",
+      sourceMode: "summon",
+      summonNo: 1,
+      contextFingerprint: "fp-need-actor",
+      title: "缺主办人草稿",
+      oracleText: "开放口谕",
+      status: "draft",
+      actionPayload: {
+        proposal: {
+          kind: "edict_open",
+          needsActor: true,
+          plan: { title: "开海", ops: [{ op: "project", name: "市舶司", kind: "工程", tier: "中" }] },
+        },
+      },
+    }).returning();
+
+    const [wfHasActor] = await db.insert(governanceWorkflow).values({
+      saveId: fix.saveA,
+      userId: fix.userA,
+      conversationId: fix.convA,
+      sourceType: "chat",
+      sourceMode: "summon",
+      summonNo: 2,
+      contextFingerprint: "fp-has-actor",
+      title: "有主办人草稿",
+      oracleText: "开放口谕2",
+      status: "draft",
+      actionPayload: {
+        proposal: {
+          kind: "edict_open",
+          plan: { title: "开海", actor: "温若兰", ops: [{ op: "project", name: "市舶司", kind: "工程", tier: "中" }] },
+        },
+      },
+    }).returning();
+
+    const [wfAct] = await db.insert(governanceWorkflow).values({
+      saveId: fix.saveA,
+      userId: fix.userA,
+      conversationId: fix.convA,
+      sourceType: "chat",
+      sourceMode: "summon",
+      summonNo: 3,
+      contextFingerprint: "fp-act",
+      title: "非开放草稿",
+      oracleText: "拨款口谕",
+      status: "draft",
+      actionPayload: {
+        proposal: {
+          kind: "edict_act",
+          type: "拨款",
+        },
+      },
+    }).returning();
+
+    const drafts = await listWorkflowDrafts(fix.saveA, fix.userA, fix.convA);
+    const dNeed = drafts.find((d) => d.id === wfNeedActor!.id)!;
+    const dHas = drafts.find((d) => d.id === wfHasActor!.id)!;
+    const dAct = drafts.find((d) => d.id === wfAct!.id)!;
+
+    expect(dNeed.needsActor).toBe(true);
+    expect(dHas.needsActor).toBe(false);
+    expect(dAct.needsActor).toBe(false);
   });
 
   it("unverified 派生：proposal.unverified=true 或 actionPayload.unverified=true 均派生 unverified=true", async () => {
@@ -517,6 +587,7 @@ describe("真实 PostgreSQL 读取与字段派生（无库显式跳过）", { ti
         expect(draftOpen.rejectReason).toBeNull();
         expect(draftOpen.executed).toBe(true);
         expect(draftOpen.executedVersion).toBe(88);
+        expect(draftOpen.needsActor).toBe(true);
         expect(Object.keys(draftOpen)).not.toContain("actionPayload");
         expect((draftOpen as unknown as Record<string, unknown>).actionPayload).toBeUndefined();
 
@@ -527,6 +598,7 @@ describe("真实 PostgreSQL 读取与字段派生（无库显式跳过）", { ti
         expect(draftRejected.rejectReason).toBe("此旨不可办理");
         expect(draftRejected.executed).toBe(false);
         expect(draftRejected.executedVersion).toBeNull();
+        expect(draftRejected.needsActor).toBe(false);
         expect(Object.keys(draftRejected)).not.toContain("actionPayload");
         expect((draftRejected as unknown as Record<string, unknown>).actionPayload).toBeUndefined();
       } finally {
