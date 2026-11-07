@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
-import { and, asc, eq, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import {
@@ -12,11 +12,13 @@ import {
   resolutionDraft,
 } from "@/db/schema";
 import { hasRoute as realHasRoute, runTask as realRunTask } from "@/ai/runTask";
-import { characterConversationKey } from "@/lib/chat/core";
+import { characterConversationKey, sameRequestPayload } from "@/lib/chat/core";
+import { parseStageDirections } from "@/lib/chat/stage-directions";
 import { loadNpcPersona } from "@/lib/chat/persona";
 import { TONE_TEMPERATURE, loadChatSettings } from "@/lib/chat/settings";
 import { loadChatCharacter, type ChatCharacterProfile } from "@/lib/chat/service";
 import { readOrg, type OrgReadResult } from "@/lib/org/load";
+import { isUuid } from "@/lib/workflow/draft";
 import {
   buildMeetingSpeechPrompt,
   buildMeetingSummaryPrompt,
@@ -234,6 +236,59 @@ export interface MeetingSummaryResult extends MeetingView {
 export interface MeetingResolutionResult extends MeetingView {
   resolution: ResolutionDraftView;
   replayed: boolean;
+}
+
+export interface SendMeetingPlayerMessageInput {
+  saveId: string;
+  meetingId: string;
+  userId: string;
+  text: unknown;
+  respondentIds?: unknown;
+  expectedVersion?: unknown;
+  idempotencyKey: string;
+}
+
+export interface MeetingPlayerMessageResult extends MeetingView {
+  message: MeetingMessageView;
+  replayed?: boolean;
+  startedRound?: {
+    roundNo: number;
+    maxCalls: number;
+    queue: string[];
+    status: string;
+  };
+}
+
+/**
+ * 校验皇上发言文本与格式（沿用单聊玩家消息，SPEC §4.9 / §4.13）：
+ * - 消息不能为空，去首尾空白，不超过 4000 字；
+ * - 动作用全角圆括号，最多一处，不超过约 30 字；
+ * - 心理活动用〔〕，最多一处，不超过约 30 字。
+ */
+export function validatePlayerSpeechFormat(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new MeetingError("消息正文必须是字符串", 2, 400);
+  }
+  const text = raw.trim();
+  if (!text || text.length > 4000) {
+    throw new MeetingError("消息不能为空，且不超过 4000 字", 2, 400);
+  }
+  const segments = parseStageDirections(text);
+  const actions = segments.filter((s) => s.kind === "action");
+  const inners = segments.filter((s) => s.kind === "inner");
+  if (actions.length > 1) {
+    throw new MeetingError("动作最多一处", 2, 400);
+  }
+  if (actions.some((a) => a.text.length > 30)) {
+    throw new MeetingError("动作不得超过 30 字", 2, 400);
+  }
+  if (inners.length > 1) {
+    throw new MeetingError("心理活动最多一处", 2, 400);
+  }
+  if (inners.some((i) => i.text.length > 30)) {
+    throw new MeetingError("心理活动不得超过 30 字", 2, 400);
+  }
+  return text;
 }
 
 interface ResolvedParticipant {
@@ -598,7 +653,10 @@ export async function loadMeetingView(
       id: row.id,
       role: row.role === "player" ? "player" : "character",
       characterId,
-      characterName: characterId ? nameById.get(characterId) ?? row.characterId : null,
+      characterName:
+        row.role === "player"
+          ? "皇上"
+          : (characterId ? nameById.get(characterId) ?? row.characterId : null),
       body: row.body,
       seq: row.seq,
       roundNo: row.roundNo,
@@ -625,7 +683,7 @@ export async function loadMeetingView(
 
   const summaryRow = summaries[0];
   const maxSeq = messages
-    .filter((row) => row.role === "character" && row.status === "done")
+    .filter((row) => (row.role === "character" || row.role === "player") && row.status === "done")
     .reduce((max, row) => Math.max(max, row.seq), 0);
   const summaryView: MeetingSummaryView | null = summaryRow
     ? {
@@ -686,6 +744,85 @@ export async function loadMeetingView(
   };
 }
 
+/**
+ * 在事务中开启一轮（核心逻辑抽出供普通开轮与皇上点名开轮共享）。
+ * 入参 meeting 必须已由调用方加行锁（FOR UPDATE）。
+ */
+export async function startMeetingRoundTx(
+  tx: Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0],
+  input: {
+    meeting: typeof conversation.$inferSelect;
+    userId: string;
+    saveId: string;
+    speakerIds?: string[];
+    expectedVersion?: number;
+    incrementVersion?: boolean;
+  },
+): Promise<{ round: typeof meetingRound.$inferSelect; queue: string[] }> {
+  const meeting = input.meeting;
+  if (meeting.status !== "active") {
+    throw new MeetingConflictError("会议当前不是进行中，不能开启新一轮");
+  }
+  if (input.expectedVersion !== undefined && meeting.version !== input.expectedVersion) {
+    throw new MeetingConflictError(
+      `会议版本已变（当前 ${meeting.version}，请求基于 ${input.expectedVersion}），请刷新`,
+    );
+  }
+
+  const participants = await tx
+    .select()
+    .from(meetingParticipant)
+    .where(and(
+      eq(meetingParticipant.meetingId, meeting.id),
+      eq(meetingParticipant.userId, input.userId),
+      eq(meetingParticipant.saveId, input.saveId),
+    ))
+    .orderBy(asc(meetingParticipant.joinedAt));
+  // 点名既接受稳定 ID，也接受当前姓名；统一归到稳定键再建队列。
+  const normalizedRequested = input.speakerIds?.map(
+    (value) => participants.find((p) => p.characterId === value || p.characterName === value)?.characterId ?? value,
+  );
+  const built = buildRoundQueue(participants, normalizedRequested);
+  if (built.unknown.length > 0 || built.notJoined.length > 0) {
+    throw new MeetingError("点名名单里有不在会或已离开的人，请刷新名单", 3, 409);
+  }
+  if (built.queue.length === 0) throw new MeetingError("本轮没有可发言的人", 3, 400);
+
+  const existingRounds = await tx
+    .select()
+    .from(meetingRound)
+    .where(and(
+      eq(meetingRound.meetingId, meeting.id),
+      eq(meetingRound.userId, input.userId),
+      eq(meetingRound.saveId, input.saveId),
+    ));
+  if (existingRounds.some((r) => ["running", "generating", "paused"].includes(r.status))) {
+    throw new MeetingConflictError("已有一轮尚未结束；请先继续/暂停/结束它，再开新一轮");
+  }
+  const roundNo = existingRounds.reduce((max, r) => Math.max(max, r.roundNo), 0) + 1;
+  const [round] = await tx
+    .insert(meetingRound)
+    .values({
+      meetingId: meeting.id,
+      userId: input.userId,
+      saveId: meeting.saveId,
+      roundNo,
+      status: "running",
+      queue: built.queue,
+      cursor: 0,
+      maxCalls: built.queue.length,
+    })
+    .returning();
+  if (!round) throw new MeetingError("轮次创建失败，请重试");
+  if (input.incrementVersion !== false) {
+    await tx
+      .update(conversation)
+      .set({ version: sql`${conversation.version} + 1`, updatedAt: sql`now()` })
+      .where(eq(conversation.id, meeting.id));
+  }
+  return { round, queue: built.queue };
+}
+
 /** 开启一轮。`speakerIds` 给定时按点名顺序；不传则全体 joined 依次发言。 */
 export async function startMeetingRound(
   input: {
@@ -728,65 +865,13 @@ export async function startMeetingRound(
       .for("update")
       .limit(1);
     if (!meeting) throw new MeetingNotFoundError();
-    if (meeting.status !== "active") {
-      throw new MeetingConflictError("会议当前不是进行中，不能开启新一轮");
-    }
-    if (input.expectedVersion !== undefined && meeting.version !== input.expectedVersion) {
-      throw new MeetingConflictError(
-        `会议版本已变（当前 ${meeting.version}，请求基于 ${input.expectedVersion}），请刷新`,
-      );
-    }
-
-    const participants = await tx
-      .select()
-      .from(meetingParticipant)
-      .where(and(
-        eq(meetingParticipant.meetingId, meeting.id),
-        eq(meetingParticipant.userId, input.userId),
-        eq(meetingParticipant.saveId, input.saveId),
-      ))
-      .orderBy(asc(meetingParticipant.joinedAt));
-    // 点名既接受稳定 ID，也接受当前姓名；统一归到稳定键再建队列。
-    const normalizedRequested = requested?.map(
-      (value) => participants.find((p) => p.characterId === value || p.characterName === value)?.characterId ?? value,
-    );
-    const built = buildRoundQueue(participants, normalizedRequested);
-    if (built.unknown.length > 0 || built.notJoined.length > 0) {
-      throw new MeetingError("点名名单里有不在会或已离开的人，请刷新名单", 3, 409);
-    }
-    if (built.queue.length === 0) throw new MeetingError("本轮没有可发言的人", 3, 400);
-
-    const existingRounds = await tx
-      .select()
-      .from(meetingRound)
-      .where(and(
-        eq(meetingRound.meetingId, meeting.id),
-        eq(meetingRound.userId, input.userId),
-        eq(meetingRound.saveId, input.saveId),
-      ));
-    if (existingRounds.some((r) => ["running", "generating", "paused"].includes(r.status))) {
-      throw new MeetingConflictError("已有一轮尚未结束；请先继续/暂停/结束它，再开新一轮");
-    }
-    const roundNo = existingRounds.reduce((max, r) => Math.max(max, r.roundNo), 0) + 1;
-    const [round] = await tx
-      .insert(meetingRound)
-      .values({
-        meetingId: meeting.id,
-        userId: input.userId,
-        saveId: meeting.saveId,
-        roundNo,
-        status: "running",
-        queue: built.queue,
-        cursor: 0,
-        maxCalls: built.queue.length,
-      })
-      .returning();
-    if (!round) throw new MeetingError("轮次创建失败，请重试");
-    await tx
-      .update(conversation)
-      .set({ version: sql`${conversation.version} + 1`, updatedAt: sql`now()` })
-      .where(eq(conversation.id, meeting.id));
-    return { round, queue: built.queue };
+    return startMeetingRoundTx(tx, {
+      meeting,
+      userId: input.userId,
+      saveId: input.saveId,
+      speakerIds: requested,
+      expectedVersion: typeof input.expectedVersion === "number" ? input.expectedVersion : undefined,
+    });
   });
 
   const view = await loadMeetingView(input.meetingId, input.userId, input.saveId, deps);
@@ -799,6 +884,268 @@ export async function startMeetingRound(
       queue: started.queue,
       status: started.round.status,
     },
+  };
+}
+
+/**
+ * 发送一条会议皇上发言（SPEC §4.13 / 委员会裁决 2026-11-06）。
+ *
+ * 关键实现：
+ * - 单事务同一锁序：锁会议行（conversation FOR UPDATE）→ 锁内取号 seq=max+1 → 插入 role='player'、character_id=NULL、status='done' 消息 → conversation.version+1；
+ * - 不锁存档，不碰轮次状态/游标/队列/租约；
+ * - 点名回应（respondentIds 非空）：若有未结束轮次直接 409 且零写入；若无则原子开轮；
+ * - 幂等：按 message_player_idem_key 唯一索引与请求指纹回放。
+ */
+export async function sendMeetingPlayerMessage(
+  input: SendMeetingPlayerMessageInput,
+  deps: MeetingDeps = defaultMeetingDeps,
+): Promise<MeetingPlayerMessageResult> {
+  if (!isUuid(input.saveId) || !isUuid(input.meetingId)) {
+    throw new MeetingNotFoundError();
+  }
+  await assertMeetingInSave(input.meetingId, input.userId, input.saveId);
+
+  const validatedText = validatePlayerSpeechFormat(input.text);
+
+  if (input.respondentIds !== undefined && !Array.isArray(input.respondentIds)) {
+    throw new MeetingError("respondentIds 必须是数组", 2, 400);
+  }
+  if (
+    input.expectedVersion !== undefined
+    && (!Number.isInteger(input.expectedVersion) || (input.expectedVersion as number) < 0)
+  ) {
+    throw new MeetingError("expectedVersion 必须是非负整数", 2, 400);
+  }
+
+  const requestedRespondents = Array.isArray(input.respondentIds)
+    ? input.respondentIds.filter((x): x is string => typeof x === "string")
+    : undefined;
+  const hasRespondents = requestedRespondents !== undefined && requestedRespondents.length > 0;
+
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify({ text: validatedText, respondentIds: requestedRespondents ?? null }))
+    .digest("hex");
+
+  const db = getDb();
+  const prepared = await db.transaction(async (tx) => {
+    // 1. 锁会议行（conversation FOR UPDATE）
+    const [meeting] = await tx
+      .select()
+      .from(conversation)
+      .where(
+        and(
+          eq(conversation.id, input.meetingId),
+          eq(conversation.userId, input.userId),
+          eq(conversation.saveId, input.saveId),
+          eq(conversation.kind, "meeting"),
+        ),
+      )
+      .for("update")
+      .limit(1);
+    if (!meeting) throw new MeetingNotFoundError();
+
+    // 2. 幂等检查：同键回放返回已有消息，不重复写、不重复开轮
+    const [existing] = await tx
+      .select()
+      .from(message)
+      .where(
+        and(
+          eq(message.conversationId, meeting.id),
+          eq(message.userId, input.userId),
+          eq(message.role, "player"),
+          eq(message.idempotencyKey, input.idempotencyKey),
+        ),
+      )
+      .limit(1);
+    if (existing) {
+      if (!sameRequestPayload(existing.requestFingerprint, fingerprint)) {
+        throw new MeetingConflictError("同键不同载荷");
+      }
+      return {
+        meeting,
+        playerMessage: existing,
+        replayed: true,
+        startedRound: null as { roundNo: number; maxCalls: number; queue: string[]; status: string } | null,
+      };
+    }
+
+    // 3. 会议非进行中（结束/取消/暂停）拒绝
+    if (meeting.status !== "active") {
+      throw new MeetingConflictError("会议当前不是进行中，不能发言");
+    }
+
+    // 4. 旧 expectedVersion 返回 409
+    if (input.expectedVersion !== undefined && meeting.version !== input.expectedVersion) {
+      throw new MeetingConflictError(
+        `会议版本已变（当前 ${meeting.version}，请求基于 ${input.expectedVersion}），请刷新`,
+      );
+    }
+
+    // 查询已有轮次
+    const existingRounds = await tx
+      .select()
+      .from(meetingRound)
+      .where(
+        and(
+          eq(meetingRound.meetingId, meeting.id),
+          eq(meetingRound.userId, input.userId),
+          eq(meetingRound.saveId, input.saveId),
+        ),
+      );
+
+    // 5. 若点名：先检查是否有未结束轮次及校验参会人，有未结束轮次直接 409 且零写入
+    if (hasRespondents) {
+      if (existingRounds.some((r) => ["running", "generating", "paused"].includes(r.status))) {
+        throw new MeetingConflictError("已有一轮尚未结束；请先继续/暂停/结束它，再开新一轮");
+      }
+      const participants = await tx
+        .select()
+        .from(meetingParticipant)
+        .where(
+          and(
+            eq(meetingParticipant.meetingId, meeting.id),
+            eq(meetingParticipant.userId, input.userId),
+            eq(meetingParticipant.saveId, input.saveId),
+          ),
+        )
+        .orderBy(asc(meetingParticipant.joinedAt));
+      const normalizedRequested = requestedRespondents.map(
+        (value) => participants.find((p) => p.characterId === value || p.characterName === value)?.characterId ?? value,
+      );
+      const built = buildRoundQueue(participants, normalizedRequested);
+      if (built.unknown.length > 0 || built.notJoined.length > 0) {
+        throw new MeetingError("点名名单里有不在会或已离开的人，请刷新名单", 3, 409);
+      }
+      if (built.queue.length === 0) throw new MeetingError("本轮没有可发言的人", 3, 400);
+
+      // 6. 在锁内取号 seq = max+1
+      const [maxSeqRow] = await tx
+        .select({ maxSeq: sql<number>`coalesce(max(${message.seq}), 0)::int` })
+        .from(message)
+        .where(eq(message.conversationId, meeting.id));
+      const seq = (maxSeqRow?.maxSeq ?? 0) + 1;
+
+      // round_no 取当前最大轮次号，没有轮次取 1
+      const currentMaxRoundNo = existingRounds.reduce((max, r) => Math.max(max, r.roundNo), 0);
+      const messageRoundNo = currentMaxRoundNo > 0 ? currentMaxRoundNo : 1;
+
+      // 插入皇上发言
+      const [playerMessage] = await tx
+        .insert(message)
+        .values({
+          conversationId: meeting.id,
+          userId: input.userId,
+          saveId: meeting.saveId,
+          role: "player",
+          characterId: null,
+          summonNo: 1,
+          roundNo: messageRoundNo,
+          seq,
+          body: validatedText,
+          status: "done",
+          idempotencyKey: input.idempotencyKey,
+          requestFingerprint: fingerprint,
+        })
+        .returning();
+      if (!playerMessage) throw new MeetingError("发言保存失败，请重试");
+
+      // 开回应轮
+      const newRoundNo = currentMaxRoundNo + 1;
+      const [round] = await tx
+        .insert(meetingRound)
+        .values({
+          meetingId: meeting.id,
+          userId: input.userId,
+          saveId: meeting.saveId,
+          roundNo: newRoundNo,
+          status: "running",
+          queue: built.queue,
+          cursor: 0,
+          maxCalls: built.queue.length,
+        })
+        .returning();
+      if (!round) throw new MeetingError("轮次创建失败，请重试");
+
+      await tx
+        .update(conversation)
+        .set({ version: sql`${conversation.version} + 1`, updatedAt: sql`now()` })
+        .where(eq(conversation.id, meeting.id));
+
+      return {
+        meeting,
+        playerMessage,
+        replayed: false,
+        startedRound: {
+          roundNo: round.roundNo,
+          maxCalls: round.maxCalls,
+          queue: built.queue,
+          status: round.status,
+        },
+      };
+    } else {
+      // 6. 在锁内取号 seq = max+1
+      const [maxSeqRow] = await tx
+        .select({ maxSeq: sql<number>`coalesce(max(${message.seq}), 0)::int` })
+        .from(message)
+        .where(eq(message.conversationId, meeting.id));
+      const seq = (maxSeqRow?.maxSeq ?? 0) + 1;
+
+      const currentMaxRoundNo = existingRounds.reduce((max, r) => Math.max(max, r.roundNo), 0);
+      const messageRoundNo = currentMaxRoundNo > 0 ? currentMaxRoundNo : 1;
+
+      // 插入皇上发言（不碰轮次）
+      const [playerMessage] = await tx
+        .insert(message)
+        .values({
+          conversationId: meeting.id,
+          userId: input.userId,
+          saveId: meeting.saveId,
+          role: "player",
+          characterId: null,
+          summonNo: 1,
+          roundNo: messageRoundNo,
+          seq,
+          body: validatedText,
+          status: "done",
+          idempotencyKey: input.idempotencyKey,
+          requestFingerprint: fingerprint,
+        })
+        .returning();
+      if (!playerMessage) throw new MeetingError("发言保存失败，请重试");
+
+      await tx
+        .update(conversation)
+        .set({ version: sql`${conversation.version} + 1`, updatedAt: sql`now()` })
+        .where(eq(conversation.id, meeting.id));
+
+      return {
+        meeting,
+        playerMessage,
+        replayed: false,
+        startedRound: null,
+      };
+    }
+  });
+
+  const view = await loadMeetingView(input.meetingId, input.userId, input.saveId, deps);
+  if (!view) throw new MeetingNotFoundError();
+
+  return {
+    ...view,
+    message: {
+      id: prepared.playerMessage.id,
+      role: "player",
+      characterId: null,
+      characterName: "皇上",
+      body: prepared.playerMessage.body,
+      seq: prepared.playerMessage.seq,
+      roundNo: prepared.playerMessage.roundNo,
+      status: messageStatus(prepared.playerMessage.status),
+      error: prepared.playerMessage.error,
+      createdAt: prepared.playerMessage.createdAt.toISOString(),
+    },
+    ...(prepared.replayed ? { replayed: true } : {}),
+    ...(prepared.startedRound ? { startedRound: prepared.startedRound } : {}),
   };
 }
 
@@ -1003,11 +1350,16 @@ export async function retryMeetingSpeech(
           eq(message.conversationId, meeting.id),
           eq(message.userId, input.userId),
           eq(message.saveId, input.saveId),
-          eq(message.role, "character"),
         ),
       )
       .limit(1);
     if (!speech) throw new MeetingNotFoundError("找不到这条发言");
+    if (speech.role === "player") {
+      throw new MeetingConflictError("皇上发言无需重试");
+    }
+    if (speech.role !== "character") {
+      throw new MeetingNotFoundError("找不到这条发言");
+    }
 
     const [round] = await tx
       .select()
@@ -1202,9 +1554,11 @@ async function generateSpeechText(
         messageId: row.id,
         roundNo: row.roundNo,
         speaker:
-          prepared.participants.find((p) => p.characterId === row.characterId)?.characterName
-          ?? row.characterId
-          ?? "未知",
+          row.role === "player"
+            ? "皇上"
+            : (prepared.participants.find((p) => p.characterId === row.characterId)?.characterName
+               ?? row.characterId
+               ?? "未知"),
         characterId: row.characterId,
         body: row.body,
       })),
@@ -1612,7 +1966,7 @@ export async function generateMeetingSummary(
       and(
         eq(message.conversationId, meeting.id),
         eq(message.userId, input.userId),
-        eq(message.role, "character"),
+        inArray(message.role, ["character", "player"]),
         eq(message.status, "done"),
       ),
     )
@@ -1643,7 +1997,10 @@ export async function generateMeetingSummary(
       speeches.map((speech) => ({
         messageId: speech.id,
         roundNo: speech.roundNo,
-        speaker: (speech.characterId ? nameById.get(speech.characterId) : undefined) ?? "未知",
+        speaker:
+          speech.role === "player"
+            ? "皇上"
+            : ((speech.characterId ? nameById.get(speech.characterId) : undefined) ?? "未知"),
         characterId: speech.characterId,
         body: speech.body,
       })),
@@ -1907,7 +2264,7 @@ function toResolutionView(row: typeof resolutionDraft.$inferSelect): ResolutionD
   };
 }
 
-/** 会议历史只取本会已完成的角色发言；私聊消息不在这里。 */
+/** 会议历史只取本会已完成的角色发言与皇上发言；私聊消息不在这里。 */
 async function loadMeetingHistory(
   tx: Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0],
   meetingId: string,
@@ -1923,7 +2280,7 @@ async function loadMeetingHistory(
         eq(message.conversationId, meetingId),
         eq(message.userId, userId),
         eq(message.saveId, saveId),
-        eq(message.role, "character"),
+        inArray(message.role, ["character", "player"]),
         eq(message.status, "done"),
         sql`${message.seq} < ${beforeSeq}`,
       ),

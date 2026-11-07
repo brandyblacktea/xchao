@@ -4,6 +4,7 @@ import { fail, ok } from "@/lib/api";
 
 import {
   MeetingError,
+  type MeetingPlayerMessageResult,
   type MeetingResolutionResult,
   type MeetingRoundStartResult,
   type MeetingSpeechResult,
@@ -18,7 +19,13 @@ import {
  * 界面要拿到会议、失败发言或纪要设置入口，不能只看到一句错误。
  */
 export function meetingResult(
-  data: MeetingView | MeetingRoundStartResult | MeetingSpeechResult | MeetingSummaryResult | MeetingResolutionResult,
+  data:
+    | MeetingView
+    | MeetingRoundStartResult
+    | MeetingSpeechResult
+    | MeetingSummaryResult
+    | MeetingResolutionResult
+    | MeetingPlayerMessageResult,
 ): Response {
   if ("speech" in data && data.speech?.status === "failed" && !data.speech.discarded) {
     return fail(4, data.speech.notice ?? data.speech.error ?? "会议发言生成失败", 200, data);

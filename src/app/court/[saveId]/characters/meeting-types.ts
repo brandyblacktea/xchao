@@ -153,3 +153,16 @@ export interface MeetingOption {
   name: string;
   posts: string[];
 }
+
+export interface MeetingPlayerMessageResultData extends MeetingData {
+  message: MeetingMessageData;
+  startedRound?: {
+    roundNo: number;
+    maxCalls: number;
+    queue: string[];
+    status: string;
+  };
+  replayed?: boolean;
+}
+
+
