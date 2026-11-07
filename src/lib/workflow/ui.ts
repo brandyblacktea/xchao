@@ -166,3 +166,11 @@ export function executionSuccessNotice(pendingNotice?: string | null): string {
 export function describeExecutionResult(execution?: { pendingNotice?: string | null } | null): string {
   return executionSuccessNotice(execution?.pendingNotice);
 }
+
+/** 草稿批准状态说明文案（R2）：未执行时显示“已御览，尚未执行”，已执行显示“已执行（存档版本 <version>）” */
+export function approvedDraftNotice(draft: { executed?: boolean; executedVersion?: number | null }): string {
+  if (draft.executed) {
+    return `已执行（存档版本 ${draft.executedVersion ?? "-"}）`;
+  }
+  return "已御览，尚未执行";
+}

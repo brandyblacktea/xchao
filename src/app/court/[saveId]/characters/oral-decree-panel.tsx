@@ -6,11 +6,11 @@ import { useEffect, useRef, useState } from "react";
 import {
   approveWorkflowDraft,
   confirmWorkflowPayload,
+  executeWorkflowDraft,
   newWorkflowIdempotencyKey,
   previewWorkflowPayload,
   type WorkflowApiFailure,
   type WorkflowDraft,
-  type WorkflowDraftProposal,
   type WorkflowPayloadPreview,
 } from "@/lib/workflow/client";
 import {
@@ -20,6 +20,7 @@ import {
   type StoredEditBuffer,
 } from "@/lib/workflow/edit-buffers";
 import {
+  approvedDraftNotice,
   describeExecutionResult,
   draftActions,
   executionSuccessNotice,
@@ -133,6 +134,12 @@ export function OralDecreePanel({
   const [payloadBusy, setPayloadBusy] = useState<string | null>(null);
   const [payloadErrors, setPayloadErrors] = useState<Record<string, string>>({});
   const payloadInFlight = useRef<Set<string>>(new Set());
+
+  /** R4：执行下旨状态与提示 */
+  const [executeBusy, setExecuteBusy] = useState<string | null>(null);
+  const [executionNotices, setExecutionNotices] = useState<Record<string, string>>({});
+  const [executionErrors, setExecutionErrors] = useState<Record<string, string>>({});
+  const executeInFlight = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (open) closeRef.current?.focus();
@@ -523,6 +530,36 @@ export function OralDecreePanel({
     }
   }
 
+  async function executeDraft(draft: WorkflowDraft): Promise<void> {
+    const operation = `execute:${draft.id}`;
+    if (!saveId || executeInFlight.current.has(operation)) return;
+    executeInFlight.current.add(operation);
+    setExecuteBusy(draft.id);
+    setExecutionErrors((prev) => ({ ...prev, [draft.id]: "" }));
+    try {
+      const result = await executeWorkflowDraft(saveId, draft.id, draft.revision);
+      if (!result.ok) {
+        let msg = result.error || "执行失败";
+        if (result.status === 409) {
+          if (
+            result.code === 3 ||
+            (typeof result.error === "string" && (result.error.includes("进行中") || result.error.includes("同键")))
+          ) {
+            msg = "请稍候重试";
+          }
+        }
+        setExecutionErrors((prev) => ({ ...prev, [draft.id]: msg }));
+        return;
+      }
+      const notice = executionSuccessNotice(result.data.execution?.pendingNotice);
+      setExecutionNotices((prev) => ({ ...prev, [draft.id]: notice }));
+      onReload();
+    } finally {
+      executeInFlight.current.delete(operation);
+      setExecuteBusy(null);
+    }
+  }
+
   function renderPayloadPreview(draft: WorkflowDraft, flow: PayloadFlow) {
     const preview = flow.preview;
     const estimate = preview.estimate;
@@ -539,7 +576,7 @@ export function OralDecreePanel({
       if (Array.isArray(preview.ops) && preview.ops.length > 0 && typeof preview.ops[0] === "object") {
         openOps = preview.ops as Array<Record<string, unknown>>;
       } else {
-        const flowProposal = (flow.actionPayload as any)?.proposal ?? (draft.actionPayload as any)?.proposal ?? (draft as any).proposal;
+        const flowProposal = (flow.actionPayload as any)?.proposal;
         if (Array.isArray(flowProposal?.plan?.ops)) {
           openOps = flowProposal.plan.ops;
         } else if (preview.argv && preview.argv[0] === "open") {
@@ -835,13 +872,8 @@ export function OralDecreePanel({
               const buffer = buffers[draft.id];
               const payloadFlow = payloadFlows[draft.id];
               const payloadError = payloadErrors[draft.id];
-              const actionPayload = draft.actionPayload;
-              const proposal = draft.proposal ?? (actionPayload?.proposal as WorkflowDraftProposal | undefined);
-              const isUnverified = Boolean(proposal?.unverified || actionPayload?.unverified || (draft as any).unverified);
-              const rawRejectReason = draft.rejectReason ?? actionPayload?.rejectReason ?? (actionPayload as any)?.reject_reason;
-              const rejectReason = typeof rawRejectReason === "string" && rawRejectReason.trim() ? rawRejectReason.trim() : null;
-              const hasProposal = Boolean(proposal && typeof proposal === "object" && (proposal.kind || proposal.plan || proposal.type));
-              const hasRejectReason = !hasProposal && Boolean(rejectReason);
+              const isUnverified = Boolean(draft.unverified);
+              const hasRejectReason = draft.proposalKind === null && Boolean(draft.rejectReason && draft.rejectReason.trim());
 
               return (
                 <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
@@ -882,7 +914,7 @@ export function OralDecreePanel({
                               data-testid={`oral-payload-rejected-${draft.id}`}
                               className="text-xs text-[var(--color-cinnabar)]"
                             >
-                              此决议暂不能由系统执行：{rejectReason}。可自行在回合里下旨办理。
+                              此决议暂不能由系统执行：{draft.rejectReason}。可自行在回合里下旨办理。
                             </p>
                           ) : (
                             <>
@@ -942,16 +974,51 @@ export function OralDecreePanel({
 
                   {draft.status === "approved" && (
                     <div
-                      className="mt-1 text-xs text-[var(--color-ink-soft)]"
+                      className="mt-1 space-y-1 text-xs text-[var(--color-ink-soft)]"
                       data-testid={`oral-approved-${draft.id}`}
                     >
-                      <p>
-                        {executionSuccessNotice(
-                          draft.pendingNotice ??
-                            (draft.actionPayload as any)?.pendingNotice ??
-                            (draft as any).execution?.pendingNotice,
-                        )}
-                      </p>
+                      {draft.executed ? (
+                        <p data-testid={`oral-executed-${draft.id}`}>
+                          {approvedDraftNotice(draft)}
+                        </p>
+                      ) : (
+                        <p data-testid={`oral-approved-status-${draft.id}`}>
+                          {approvedDraftNotice(draft)}
+                        </p>
+                      )}
+
+                      {executionNotices[draft.id] && (
+                        <p
+                          data-testid={`oral-execution-notice-${draft.id}`}
+                          className="text-[var(--color-gold)]"
+                        >
+                          {executionNotices[draft.id]}
+                        </p>
+                      )}
+
+                      {!draft.executed && (
+                        <div>
+                          <button
+                            type="button"
+                            data-testid={`oral-execute-${draft.id}`}
+                            disabled={executeBusy !== null || busy !== null || payloadBusy !== null}
+                            onClick={() => void executeDraft(draft)}
+                            className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/10 px-3 py-1 text-xs text-[var(--color-cinnabar)] disabled:opacity-40"
+                          >
+                            {executeBusy === draft.id ? "执行中…" : "下旨执行"}
+                          </button>
+                        </div>
+                      )}
+
+                      {executionErrors[draft.id] && (
+                        <p
+                          role="alert"
+                          data-testid={`oral-execute-error-${draft.id}`}
+                          className="text-[var(--color-cinnabar)]"
+                        >
+                          {executionErrors[draft.id]}
+                        </p>
+                      )}
                     </div>
                   )}
 

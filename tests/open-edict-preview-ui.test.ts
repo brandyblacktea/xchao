@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OralDecreePanel } from "@/app/court/[saveId]/characters/oral-decree-panel";
 import type { WorkflowDraft, WorkflowPayloadPreview } from "@/lib/workflow/client";
 import { clearOralEditBufferMemory } from "@/lib/workflow/edit-buffers";
-import { executionSuccessNotice, formatOpenOpHuman } from "@/lib/workflow/ui";
+import { approvedDraftNotice, executionSuccessNotice, formatOpenOpHuman } from "@/lib/workflow/ui";
 
 const SAVE_ID = "00000000-0000-4000-8000-000000000001";
 
@@ -15,6 +15,24 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+function makeDraft(overrides: Partial<WorkflowDraft> = {}): WorkflowDraft {
+  return {
+    id: "draft-default-1",
+    title: "测试口谕草稿",
+    oracleText: "测试口谕正文",
+    status: "awaiting_review",
+    revision: 1,
+    sourceMessageId: null,
+    updatedAt: "2026-11-06T00:00:00.000Z",
+    proposalKind: "edict_open",
+    unverified: false,
+    rejectReason: null,
+    executed: false,
+    executedVersion: null,
+    ...overrides,
+  };
 }
 
 function openEdictPreview(): WorkflowPayloadPreview {
@@ -87,7 +105,7 @@ afterEach(() => {
   clearOralEditBufferMemory();
 });
 
-describe("开放旨意口谕草稿界面展示", () => {
+describe("开放旨意口谕草稿界面展示与执行流", () => {
   it("估价展示字段齐全且带“仅供参考”", async () => {
     const previewData = openEdictPreview();
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -101,7 +119,23 @@ describe("开放旨意口谕草稿界面展示", () => {
             revision: 2,
             kind: "edict",
             preview: previewData,
-            actionPayload: { argv: previewData.argv },
+            actionPayload: {
+              proposal: {
+                kind: "edict_open",
+                plan: {
+                  title: "修缮太庙",
+                  actor: "工部尚书",
+                  ops: [
+                    { op: "project", name: "太庙修缮", kind: "工程", tier: "中" },
+                    { op: "adj", key: "人心", dir: "升", tier: "小" },
+                    { op: "decree", name: "祭祀例", tier: "小" },
+                    { op: "favor", who: "礼部侍郎", dir: "加恩", tier: "小" },
+                    { op: "story", tier: "小" },
+                    { op: "spend", src: "太仓", tier: "中" },
+                  ],
+                },
+              },
+            },
             previewPayloadFp: "fp-open-1",
             estimate: previewData.estimate,
             estimateVersion: previewData.estimateVersion,
@@ -112,30 +146,13 @@ describe("开放旨意口谕草稿界面展示", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const draft: WorkflowDraft = {
+    const draft = makeDraft({
       id: "draft-open-1",
       title: "修缮太庙谕",
       oracleText: "太庙年久失修，着工部从太仓支银三十万两速行修葺。",
       status: "awaiting_review",
       revision: 2,
-      actionPayload: {
-        proposal: {
-          kind: "edict_open",
-          plan: {
-            title: "修缮太庙",
-            actor: "工部尚书",
-            ops: [
-              { op: "project", name: "太庙修缮", kind: "工程", tier: "中" },
-              { op: "adj", key: "人心", dir: "升", tier: "小" },
-              { op: "decree", name: "祭祀例", tier: "小" },
-              { op: "favor", who: "礼部侍郎", dir: "加恩", tier: "小" },
-              { op: "story", tier: "小" },
-              { op: "spend", src: "太仓", tier: "中" },
-            ],
-          },
-        },
-      },
-    };
+    });
 
     const view = renderPanel([draft]);
     const previewButton = view.getByTestId("oral-preview-draft-open-1");
@@ -184,7 +201,12 @@ describe("开放旨意口谕草稿界面展示", () => {
             revision: 1,
             kind: "edict",
             preview: extremePreview,
-            actionPayload: { argv: extremePreview.argv },
+            actionPayload: {
+              proposal: {
+                kind: "edict_open",
+                plan: { title: "极端世外大计", ops: [{ op: "project", name: "改制" }] },
+              },
+            },
             previewPayloadFp: "fp-extreme-1",
           },
         });
@@ -193,19 +215,13 @@ describe("开放旨意口谕草稿界面展示", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const draft: WorkflowDraft = {
+    const draft = makeDraft({
       id: "draft-extreme-1",
       title: "极端世外大计",
       oracleText: "变法改制，封禅求仙。",
       status: "awaiting_review",
       revision: 1,
-      actionPayload: {
-        proposal: {
-          kind: "edict_open",
-          plan: { title: "极端世外大计", ops: [{ op: "project", name: "改制" }] },
-        },
-      },
-    };
+    });
 
     const view = renderPanel([draft]);
     fireEvent.click(view.getByTestId("oral-preview-draft-extreme-1"));
@@ -219,72 +235,46 @@ describe("开放旨意口谕草稿界面展示", () => {
     );
   });
 
-  it("unverified 标", () => {
-    const unverifiedDraft: WorkflowDraft = {
+  it("R3三个展示：unverified标、proposalKind为null有rejectReason替换红字并隐藏按钮、proposalKind为null无原因保持原提示", async () => {
+    // 1. unverified 标展示
+    const unverifiedDraft = makeDraft({
       id: "draft-unverified-1",
       title: "待校验口谕",
-      oracleText: "引擎超时时起草的草稿",
-      status: "awaiting_review",
-      revision: 1,
-      actionPayload: {
-        proposal: {
-          kind: "edict_open",
-          unverified: true,
-          plan: { title: "待校验方案", ops: [] },
-        },
-      },
-    };
-
-    const normalDraft: WorkflowDraft = {
+      oracleText: "起草时引擎不可达",
+      unverified: true,
+    });
+    const normalDraft = makeDraft({
       id: "draft-normal-1",
       title: "已校验口谕",
-      oracleText: "起草时已完成校验的草稿",
-      status: "awaiting_review",
-      revision: 1,
-      actionPayload: {
-        proposal: {
-          kind: "edict_open",
-          plan: { title: "已校验方案", ops: [] },
-        },
-      },
-    };
+      oracleText: "起草时校验正常",
+      unverified: false,
+    });
 
-    const view = renderPanel([unverifiedDraft, normalDraft]);
-    const unverifiedBadge = view.getByTestId("oral-unverified-draft-unverified-1");
-    expect(unverifiedBadge).toBeTruthy();
-    expect(unverifiedBadge.textContent).toBe("未校验");
+    const viewUnverified = renderPanel([unverifiedDraft, normalDraft]);
+    const badge = viewUnverified.getByTestId("oral-unverified-draft-unverified-1");
+    expect(badge.textContent).toBe("未校验");
+    expect(viewUnverified.queryByTestId("oral-unverified-draft-normal-1")).toBeNull();
+    cleanup();
 
-    expect(view.queryByTestId("oral-unverified-draft-normal-1")).toBeNull();
-  });
-
-  it("无 proposal 有 rejectReason（含“暂不能由系统执行”且无“预览拟执行”按钮）", () => {
-    const rejectedDraft: WorkflowDraft = {
+    // 2. proposalKind === null 且有 rejectReason：替换红字并隐藏按钮
+    const rejectedDraft = makeDraft({
       id: "draft-rejected-1",
-      title: "荒唐决议草稿",
-      oracleText: "天降祥瑞，免天下赋税三年。",
-      status: "awaiting_review",
-      revision: 1,
-      actionPayload: {
-        rejectReason: "所耗过巨，国库空虚无从施行",
-      },
-    };
+      title: "被拒决议草稿",
+      oracleText: "免天下赋税三年",
+      proposalKind: null,
+      rejectReason: "所耗过巨，国库空虚无从施行",
+    });
 
-    const view = renderPanel([rejectedDraft]);
-
-    // 隐藏“预览拟执行”按钮
-    expect(view.queryByTestId("oral-preview-draft-rejected-1")).toBeNull();
-
-    // 展示暂不能由系统执行文案
-    const rejectedNotice = view.getByTestId("oral-payload-rejected-draft-rejected-1");
+    const viewRejected = renderPanel([rejectedDraft]);
+    expect(viewRejected.queryByTestId("oral-preview-draft-rejected-1")).toBeNull();
+    const rejectedNotice = viewRejected.getByTestId("oral-payload-rejected-draft-rejected-1");
     expect(rejectedNotice.textContent).toBe(
       "此决议暂不能由系统执行：所耗过巨，国库空虚无从施行。可自行在回合里下旨办理。",
     );
+    expect(viewRejected.container.textContent).not.toContain("缺少：proposal");
+    cleanup();
 
-    // 不包含红字“缺少：proposal”
-    expect(view.container.textContent).not.toContain("缺少：proposal");
-  });
-
-  it("无 proposal 无原因保持原提示", async () => {
+    // 3. proposalKind === null 且无 rejectReason：保持原提示与预览按钮
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/payload")) {
@@ -305,28 +295,24 @@ describe("开放旨意口谕草稿界面展示", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const draftWithoutProposal: WorkflowDraft = {
+    const draftWithoutProposal = makeDraft({
       id: "draft-no-prop-1",
       title: "普通无提案草稿",
       oracleText: "随口一说并无提案",
-      status: "awaiting_review",
-      revision: 1,
-      actionPayload: {},
-    };
+      proposalKind: null,
+      rejectReason: null,
+    });
 
-    const view = renderPanel([draftWithoutProposal]);
-
-    // 没有 rejectReason 时，保持原提示：“预览拟执行”按钮存在
-    const previewBtn = view.getByTestId("oral-preview-draft-no-prop-1");
+    const viewNoProp = renderPanel([draftWithoutProposal]);
+    const previewBtn = viewNoProp.getByTestId("oral-preview-draft-no-prop-1");
     expect(previewBtn).toBeTruthy();
+    expect(viewNoProp.container.textContent).toContain("待御览（先预览并确认拟执行内容，再批准）。");
 
     fireEvent.click(previewBtn);
-
-    // 失败时保持原提示（缺少：proposal）
     await waitFor(() =>
-      expect(view.getByTestId("oral-payload-error-draft-no-prop-1")).toBeTruthy(),
+      expect(viewNoProp.getByTestId("oral-payload-error-draft-no-prop-1")).toBeTruthy(),
     );
-    expect(view.getByTestId("oral-payload-error-draft-no-prop-1").textContent).toContain(
+    expect(viewNoProp.getByTestId("oral-payload-error-draft-no-prop-1").textContent).toContain(
       "缺少：proposal",
     );
   });
@@ -352,19 +338,13 @@ describe("开放旨意口谕草稿界面展示", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const draft: WorkflowDraft = {
+    const draft = makeDraft({
       id: "draft-invalid-1",
       title: "白得之利草稿",
       oracleText: "无本生利十万两",
       status: "awaiting_review",
       revision: 1,
-      actionPayload: {
-        proposal: {
-          kind: "edict_open",
-          plan: { title: "白得之利", ops: [] },
-        },
-      },
-    };
+    });
 
     const view = renderPanel([draft]);
 
@@ -390,8 +370,12 @@ describe("开放旨意口谕草稿界面展示", () => {
     expect(view.container.textContent).not.toContain("网络错误");
   });
 
-  it("pendingNotice 两种提示", () => {
+  it("R2两种文案：未执行显示“已御览，尚未执行”，真正执行成功显示“已办结”与pendingNotice两种提示", () => {
     // 纯函数逻辑验证
+    expect(approvedDraftNotice({ executed: false })).toBe("已御览，尚未执行");
+    expect(approvedDraftNotice({ executed: true, executedVersion: 108 })).toBe(
+      "已执行（存档版本 108）",
+    );
     expect(executionSuccessNotice("待廷议")).toBe(
       "已受理，待廷议：世界已写入，后续由圣裁决定",
     );
@@ -401,34 +385,270 @@ describe("开放旨意口谕草稿界面展示", () => {
     expect(executionSuccessNotice(undefined)).toBe("已办结");
     expect(executionSuccessNotice(null)).toBe("已办结");
 
-    // 卡片展示验证
-    const approvedTingyi: WorkflowDraft = {
-      id: "draft-app-1",
-      title: "待廷议旨意",
-      oracleText: "开廷议公决",
+    // 草稿未执行时的卡片展示验证：必须显示“已御览，尚未执行”，绝不能预先显示“已办结”
+    const unexecutedDraft = makeDraft({
+      id: "draft-approved-unexecuted",
+      title: "已御览未执行旨意",
       status: "approved",
-      revision: 3,
-      pendingNotice: "待廷议",
-    };
+      executed: false,
+    });
 
-    const approvedPiaoni: WorkflowDraft = {
-      id: "draft-app-2",
-      title: "待票拟旨意",
-      oracleText: "挂待内阁票拟",
+    const view = renderPanel([unexecutedDraft]);
+    const card = view.getByTestId("oral-approved-draft-approved-unexecuted");
+    expect(card.textContent).toContain("已御览，尚未执行");
+    expect(card.textContent).not.toContain("已办结");
+  });
+
+  it("R4按钮显隐：未执行显示下旨执行按钮，已执行不再显示按钮", () => {
+    const unexecutedDraft = makeDraft({
+      id: "draft-not-exec",
+      title: "待执行草稿",
       status: "approved",
-      revision: 3,
-      pendingNotice: "待票拟",
-    };
+      executed: false,
+    });
+    const executedDraft = makeDraft({
+      id: "draft-already-exec",
+      title: "已执行草稿",
+      status: "approved",
+      executed: true,
+      executedVersion: 99,
+    });
 
-    const view = renderPanel([approvedTingyi, approvedPiaoni]);
+    const view = renderPanel([unexecutedDraft, executedDraft]);
 
-    const card1 = view.getByTestId("oral-approved-draft-app-1");
-    expect(card1.textContent).toBe("已受理，待廷议：世界已写入，后续由圣裁决定");
-    expect(card1.textContent).not.toContain("已办结");
+    // 未执行草稿：显示“下旨执行”按钮
+    const execBtn = view.getByTestId("oral-execute-draft-not-exec");
+    expect(execBtn).toBeTruthy();
+    expect(execBtn.textContent).toBe("下旨执行");
 
-    const card2 = view.getByTestId("oral-approved-draft-app-2");
-    expect(card2.textContent).toBe("已受理，待票拟：世界已写入，后续由圣裁决定");
-    expect(card2.textContent).not.toContain("已办结");
+    // 已执行草稿：不再显示按钮，显示“已执行（存档版本 99）”
+    expect(view.queryByTestId("oral-execute-draft-already-exec")).toBeNull();
+    const executedText = view.getByTestId("oral-executed-draft-already-exec");
+    expect(executedText.textContent).toBe("已执行（存档版本 99）");
+  });
+
+  it("R4进行中禁用与防连点", async () => {
+    let resolveExecute!: (res: Response) => void;
+    const executePromise = new Promise<Response>((resolve) => {
+      resolveExecute = resolve;
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execute")) {
+        return executePromise;
+      }
+      return json({ ok: false, code: 1, error: "not found" }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const draft = makeDraft({
+      id: "draft-inflight-1",
+      title: "执行中防连点草稿",
+      status: "approved",
+      revision: 2,
+      executed: false,
+    });
+
+    const view = renderPanel([draft]);
+    const execBtn = view.getByTestId("oral-execute-draft-inflight-1");
+    expect(execBtn).toBeTruthy();
+
+    // 第一次点击：发起执行
+    fireEvent.click(execBtn);
+
+    // 按钮变为进行中，且处于 disabled 状态
+    await waitFor(() => {
+      expect(execBtn.getAttribute("disabled")).not.toBeNull();
+      expect(execBtn.textContent).toBe("执行中…");
+    });
+
+    // 再次点击（连点测试）：不得重复发起 fetch
+    fireEvent.click(execBtn);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 完成请求
+    resolveExecute(
+      json({
+        ok: true,
+        code: 0,
+        data: {
+          replayed: false,
+          workflow: { ...draft, revision: 3, executed: true, executedVersion: 101 },
+          execution: { code: 0, persisted: true, version: 101 },
+        },
+      }),
+    );
+
+    await waitFor(() => {
+      expect(view.getByTestId("oral-execution-notice-draft-inflight-1").textContent).toBe("已办结");
+    });
+  });
+
+  it("R4成功两种文案：执行成功按响应展示两种文案并刷新列表", async () => {
+    // 1. pendingNotice 为“待廷议”
+    const tingyiFetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execute")) {
+        return json({
+          ok: true,
+          code: 0,
+          data: {
+            replayed: false,
+            workflow: makeDraft({ id: "draft-tingyi", status: "approved", executed: true, executedVersion: 201 }),
+            execution: { code: 0, persisted: true, version: 201, pendingNotice: "待廷议" },
+          },
+        });
+      }
+      return json({ ok: false, code: 1, error: "not found" }, 404);
+    });
+    vi.stubGlobal("fetch", tingyiFetchMock);
+
+    const tingyiDraft = makeDraft({
+      id: "draft-tingyi",
+      title: "重大国策待廷议",
+      status: "approved",
+      executed: false,
+    });
+
+    const viewTingyi = renderPanel([tingyiDraft]);
+    fireEvent.click(viewTingyi.getByTestId("oral-execute-draft-tingyi"));
+
+    await waitFor(() => {
+      expect(viewTingyi.getByTestId("oral-execution-notice-draft-tingyi").textContent).toBe(
+        "已受理，待廷议：世界已写入，后续由圣裁决定",
+      );
+      expect(viewTingyi.onReload).toHaveBeenCalled();
+    });
+    cleanup();
+
+    // 2. pendingNotice 为“待票拟”
+    const piaoniFetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execute")) {
+        return json({
+          ok: true,
+          code: 0,
+          data: {
+            replayed: false,
+            workflow: makeDraft({ id: "draft-piaoni", status: "approved", executed: true, executedVersion: 202 }),
+            execution: { code: 0, persisted: true, version: 202, pendingNotice: "待票拟" },
+          },
+        });
+      }
+      return json({ ok: false, code: 1, error: "not found" }, 404);
+    });
+    vi.stubGlobal("fetch", piaoniFetchMock);
+
+    const piaoniDraft = makeDraft({
+      id: "draft-piaoni",
+      title: "重大国策待票拟",
+      status: "approved",
+      executed: false,
+    });
+
+    const viewPiaoni = renderPanel([piaoniDraft]);
+    fireEvent.click(viewPiaoni.getByTestId("oral-execute-draft-piaoni"));
+
+    await waitFor(() => {
+      expect(viewPiaoni.getByTestId("oral-execution-notice-draft-piaoni").textContent).toBe(
+        "已受理，待票拟：世界已写入，后续由圣裁决定",
+      );
+      expect(viewPiaoni.onReload).toHaveBeenCalled();
+    });
+    cleanup();
+
+    // 3. 无 pendingNotice，显示“已办结”
+    const normalFetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execute")) {
+        return json({
+          ok: true,
+          code: 0,
+          data: {
+            replayed: false,
+            workflow: makeDraft({ id: "draft-normal-exec", status: "approved", executed: true, executedVersion: 203 }),
+            execution: { code: 0, persisted: true, version: 203 },
+          },
+        });
+      }
+      return json({ ok: false, code: 1, error: "not found" }, 404);
+    });
+    vi.stubGlobal("fetch", normalFetchMock);
+
+    const normalDraft = makeDraft({
+      id: "draft-normal-exec",
+      title: "普通政务直接执行",
+      status: "approved",
+      executed: false,
+    });
+
+    const viewNormal = renderPanel([normalDraft]);
+    fireEvent.click(viewNormal.getByTestId("oral-execute-draft-normal-exec"));
+
+    await waitFor(() => {
+      expect(viewNormal.getByTestId("oral-execution-notice-draft-normal-exec").textContent).toBe(
+        "已办结",
+      );
+      expect(viewNormal.onReload).toHaveBeenCalled();
+    });
+  });
+
+  it("R4失败保留界面，409在途提示请稍候重试", async () => {
+    // 1. 普通执行失败：展示服务端原因，保留已有卡片界面
+    const failFetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execute")) {
+        return json({ ok: false, code: 2, error: "国库白银不足，无法支拨" }, 400);
+      }
+      return json({ ok: false, code: 1, error: "not found" }, 404);
+    });
+    vi.stubGlobal("fetch", failFetchMock);
+
+    const draftFail = makeDraft({
+      id: "draft-exec-fail",
+      title: "国库不足草稿",
+      status: "approved",
+      executed: false,
+    });
+
+    const viewFail = renderPanel([draftFail]);
+    fireEvent.click(viewFail.getByTestId("oral-execute-draft-exec-fail"));
+
+    await waitFor(() => {
+      expect(viewFail.getByTestId("oral-execute-error-draft-exec-fail").textContent).toBe(
+        "国库白银不足，无法支拨",
+      );
+    });
+    // 界面与执行按钮仍然保留，方便玩家重试或核对
+    expect(viewFail.getByTestId("oral-execute-draft-exec-fail")).toBeTruthy();
+    cleanup();
+
+    // 2. 409 在途：提示“请稍候重试”
+    const pending409FetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execute")) {
+        return json({ ok: false, code: 3, error: "同键在途执行中" }, 409);
+      }
+      return json({ ok: false, code: 1, error: "not found" }, 404);
+    });
+    vi.stubGlobal("fetch", pending409FetchMock);
+
+    const draft409 = makeDraft({
+      id: "draft-exec-409",
+      title: "同键在途草稿",
+      status: "approved",
+      executed: false,
+    });
+
+    const view409 = renderPanel([draft409]);
+    fireEvent.click(view409.getByTestId("oral-execute-draft-exec-409"));
+
+    await waitFor(() => {
+      expect(view409.getByTestId("oral-execute-error-draft-exec-409").textContent).toBe(
+        "请稍候重试",
+      );
+    });
   });
 
   it("批准入口仍只出现在待御览且预览通过之后（别把已有规则弄坏：批准前必须预览并确认）", async () => {
@@ -476,19 +696,13 @@ describe("开放旨意口谕草稿界面展示", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const draft: WorkflowDraft = {
+    const draft = makeDraft({
       id: "draft-flow-1",
       title: "修缮太庙流程测试",
       oracleText: "太庙修缮",
       status: "awaiting_review",
       revision: 2,
-      actionPayload: {
-        proposal: {
-          kind: "edict_open",
-          plan: { title: "修缮太庙", ops: [] },
-        },
-      },
-    };
+    });
 
     const view = renderPanel([draft]);
 

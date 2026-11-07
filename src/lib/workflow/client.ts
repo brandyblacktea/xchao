@@ -57,11 +57,11 @@ export interface WorkflowDraft {
   /** A 线成谕 API 返回来源；旧库/旧接口没有时按 sourceMessageId 推断。 */
   sourceMode?: OralDecreeSourceMode | "meeting_resolution" | string | null;
   resolutionDraftId?: string | null;
-  actionPayload?: WorkflowDraftActionPayload | null;
-  proposal?: WorkflowDraftProposal | null;
+  proposalKind?: string | null;
+  unverified?: boolean;
   rejectReason?: string | null;
-  pendingNotice?: string | null;
-  execution?: WorkflowExecutionResult | null;
+  executed?: boolean;
+  executedVersion?: number | null;
 }
 
 export interface WorkflowApiFailure {
@@ -360,13 +360,13 @@ export interface ExecuteWorkflowSuccessData {
 export async function executeWorkflowDraft(
   saveId: string,
   workflowId: string,
-  key: string,
   expectedRevision?: number,
   actor?: string,
+  key?: string,
 ): Promise<WorkflowApiResult<ExecuteWorkflowSuccessData>> {
   return request(`/api/saves/${saveId}/workflow/${workflowId}/execute`, {
     method: "POST",
-    key,
+    ...(key ? { key } : {}),
     body: JSON.stringify({
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       ...(actor ? { actor } : {}),
