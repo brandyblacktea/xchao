@@ -1,4 +1,4 @@
-import { speechOnly } from "@/lib/chat/stage-directions";
+import { speechOnly, stripInnerVoice } from "@/lib/chat/stage-directions";
 
 import type { ChatLength } from "@/lib/chat/settings";
 
@@ -34,6 +34,8 @@ export function meetingScale(scale: string | null | undefined): "庄重" | "含�
  * 1. 会议上下文只含**会议可见材料**：主题、议题、参会人与本场已有发言。
  *    私聊内容、私密记忆不进来。
  * 2. 发言是意见，不是命令；纪要与决议候选都不得写成已执行、已拨款、已任免。
+ * 3. 皇上发言（SPEC §4.13）：皇上发言用“皇上”标注，只给台词与动作，心声一律剔除；
+ *    角色回应不得替皇上表态或决定，纪要不得把皇上的话改写成“已批准/已决定/已下旨”。
  */
 
 export interface MeetingVisibleSpeech {
@@ -42,6 +44,18 @@ export interface MeetingVisibleSpeech {
   roundNo: number;
   speaker: string;
   body: string;
+  /** 发言人身份，'player' 为皇上发言，'character' 为大臣发言 */
+  role?: "player" | "character";
+  /** 发言人角色 ID，皇上发言为 null 或省略 */
+  characterId?: string | null;
+}
+
+/** 判断一条会议可见发言是否为皇上（玩家）发言（SPEC §4.13） */
+export function isPlayerSpeech(speech: MeetingVisibleSpeech): boolean {
+  if (speech.role === "player") return true;
+  if (speech.characterId === null && speech.speaker === "皇上") return true;
+  const s = speech.speaker?.trim();
+  return s === "皇上" || s === "皇上（玩家）" || s === "玩家";
 }
 
 export interface MeetingSpeechContext {
@@ -98,6 +112,7 @@ function identityLines(ctx: MeetingSpeechContext): string[] {
 /** system：会议发言的人设、口吻与边界。 */
 export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
   const p = ctx.persona;
+  const hasPlayerSpeech = ctx.history.some(isPlayerSpeech);
   const lines = [
     `你在参加X朝的一次会议，皇帝主持。你只以角色「${p.name}」的身份说话。`,
   ];
@@ -126,6 +141,12 @@ export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
     "7. 动作与心理活动都只写本角色自己：不替皇上或其他参会者做动作、不揣写别人的心思；"
       + "动作不得宣称已办成任何事；心理活动可以有偏见、可以误判，但不得出现上下文没有的新数字、日期、钱粮、兵力，"
       + "也不得编造未记载的事实；内容雅正。",
+    ...(hasPlayerSpeech
+      ? [
+          "8. 面对皇上发言：本场已有皇上发言时，须把「皇上」的话当作对其说话的最高上位者的话来回应，"
+            + "可以回应、请示、提出不同意见，但不得替皇上表态或决定，不得声称已执行、已批准，不得捏造皇上没说过的内容。",
+        ]
+      : []),
     ...MEETING_INITIATIVE_LINES,
     ...scaleLines(meetingScale(p.scale), null),
     LENGTH_DIRECTIVES[meetingLength(ctx.length ?? "适中")],
@@ -138,6 +159,7 @@ export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
 /** user：会议可见材料与已有发言。 */
 export function meetingSpeechUser(ctx: MeetingSpeechContext): string {
   const p = ctx.persona;
+  const hasPlayerSpeech = ctx.history.some(isPlayerSpeech);
   const lines: string[] = [
     "【会议主题】",
     ctx.topic,
@@ -154,13 +176,20 @@ export function meetingSpeechUser(ctx: MeetingSpeechContext): string {
     lines.push("（尚无发言）");
   } else {
     for (const speech of ctx.history) {
-      lines.push(`[${speech.messageId} · 第${speech.roundNo}轮] ${speech.speaker}：${speech.body}`);
+      const isPlayer = isPlayerSpeech(speech);
+      const speaker = isPlayer ? "皇上" : speech.speaker;
+      const body = isPlayer ? stripInnerVoice(speech.body) : speech.body;
+      lines.push(`[${speech.messageId} · 第${speech.roundNo}轮] ${speaker}：${body}`);
     }
   }
   const effectiveLength = meetingLength(ctx.length ?? "适中");
+  const playerSpeechGuidance = hasPlayerSpeech
+    ? "若回应皇上，作为对其说话的最高上位者，可以回应、请示或提出不同意见，但不得替皇上表态或决定，不得声称已执行、已批准，不得捏造皇上没说过的内容；"
+    : "";
   lines.push(
     `【此刻】轮到你在第 ${ctx.roundNo} 轮发言。请直接以${p.name}的口吻作这一次发言，篇幅按「${effectiveLength}」档的要求；`
     + "按会议规则与内容尺度的格式输出台词（可带最多一处动作与一处心理活动）；"
+    + playerSpeechGuidance
     + "在合适时对议题自然提出看法、追问或建议，但不必每轮追问，也不要输出其它内容。",
   );
   return lines.join("\n");
@@ -176,6 +205,7 @@ export const MEETING_SUMMARY_SYS =
 
 /** 纪要 user：附来源发言 ID，要求候选可追溯。 */
 export function meetingSummaryUser(ctx: MeetingSummaryContext): string {
+  const hasPlayerSpeech = ctx.speeches.some(isPlayerSpeech);
   const lines: string[] = [
     `【会议主题】${ctx.topic}`,
     `【会议议题】${ctx.agenda?.trim() || "（未另列议题）"}`,
@@ -185,10 +215,10 @@ export function meetingSummaryUser(ctx: MeetingSummaryContext): string {
     ),
     "【本场发言（唯一事实来源；sourceMessageIds 只能填这些 ID）】",
     // 纪要与决议只看台词：即便调用方漏了投影，这里也再兜一层，动作与心理活动都不进纪要。
-    ...ctx.speeches.map(
-      (speech) =>
-        `[${speech.messageId} · 第${speech.roundNo}轮] ${speech.speaker}：${speechOnly(speech.body)}`,
-    ),
+    ...ctx.speeches.map((speech) => {
+      const speaker = isPlayerSpeech(speech) ? "皇上" : speech.speaker;
+      return `[${speech.messageId} · 第${speech.roundNo}轮] ${speaker}：${speechOnly(speech.body)}`;
+    }),
     "【输出格式】严格 JSON：",
     JSON.stringify(
       {
@@ -213,10 +243,69 @@ export function meetingSummaryUser(ctx: MeetingSummaryContext): string {
     "3. 候选只是**决议候选**，不是已执行命令；不得写“已拨款/已任免/已调兵/已办成”。",
     "4. 不得引入发言里没有的新数字、日期、钱粮、兵力或进度。",
     "5. 不改写发言原意；不确定的内容留空，不要猜。",
+    ...(hasPlayerSpeech
+      ? [
+          "6. 皇上发言与授权约束：皇上发言用发言人「皇上」标注；纪要引用原发言时可以引用皇上的话，并保留指向消息编号的可追溯引用；纪要不得把皇上的话改写成“已批准/已决定/已下旨”（皇上说“就这么办”或“朕准了”也只能写成“皇上表示……”等意见或列为决议候选，决议仍由玩家另行确认）。",
+        ]
+      : []),
   ];
   return lines.join("\n");
 }
 
 export function buildMeetingSummaryPrompt(ctx: MeetingSummaryContext): { system: string; user: string } {
   return { system: MEETING_SUMMARY_SYS, user: meetingSummaryUser(ctx) };
+}
+
+/**
+ * 校验会议纪要输出是否符合授权与格式约束（SPEC §4.13／§5.7）。
+ *
+ * 核心约束：
+ * 1. 结构为合法 JSON 对象；
+ * 2. 纪要与决议候选不得写成已执行命令（不得出现“已拨款/已任免/已调兵/已办成”）；
+ * 3. 纪要不得把皇上的话改写成“已批准/已决定/已下旨”（即便皇上说“朕准了/就这么办”，也只能写成“皇上表示……”）。
+ */
+export function validateMeetingSummaryOutput(summary: unknown): {
+  valid: boolean;
+  errors: string[];
+} {
+  const errors: string[] = [];
+  let obj: unknown = summary;
+  if (typeof summary === "string") {
+    try {
+      obj = JSON.parse(summary);
+    } catch {
+      return { valid: false, errors: ["纪要输出必须为合法 JSON"] };
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { valid: false, errors: ["纪要输出必须为 JSON 对象"] };
+  }
+
+  const FORBIDDEN_UNAUTHORIZED_DECISION_PATTERN =
+    /(已批准|已经批准|已获批准|已决定|已经决定|已下旨|已经下旨|已定案|已成定案|已准行|已准奏|已拨款|已任免|已调兵|已办成)/;
+
+  function scanValue(val: unknown, path: string) {
+    if (typeof val === "string") {
+      const match = val.match(FORBIDDEN_UNAUTHORIZED_DECISION_PATTERN);
+      if (match) {
+        errors.push(
+          `${path} 含有「${match[0]}」，违反会议纪要约束：纪要不得把皇上的话改写成“已批准/已决定/已下旨”（皇上说“就这么办”或“朕准了”也只能写成“皇上表示……”），决议候选不得写成已执行命令`,
+        );
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      val.forEach((item, idx) => scanValue(item, `${path}[${idx}]`));
+      return;
+    }
+    if (val && typeof val === "object") {
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        scanValue(v, `${path}.${k}`);
+      }
+    }
+  }
+
+  scanValue(obj, "summary");
+
+  return { valid: errors.length === 0, errors };
 }
