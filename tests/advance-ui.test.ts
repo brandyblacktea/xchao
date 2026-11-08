@@ -11,6 +11,7 @@ import {
   formatCatchUpCappedNotice,
   formatCatchUpComplete,
   formatCatchUpProgress,
+  newAdvanceModeKey,
   shouldShowCatchUpBanner,
   ADVANCE_MODE_VERSION_CONFLICT_MSG,
   ADVANCE_MODE_SLOTS_CADENCE_MSG,
@@ -114,4 +115,45 @@ describe("推进方式纯函数与文案测试（T05 C⑯）", () => {
       expect(describeAdvanceModeError(500, "")).toBe("设置保存失败，请重试");
     });
   });
+
+  describe("newAdvanceModeKey 幂等键生成测试（≤64 字符且高唯一性）", () => {
+    it("连续生成 1000 个键全部 ≤ 64 字符且全部互不相同", () => {
+      const COUNT = 1000;
+      const keys = new Array(COUNT).fill(null).map(() => newAdvanceModeKey());
+
+      expect(keys).toHaveLength(COUNT);
+      for (const k of keys) {
+        expect(typeof k).toBe("string");
+        expect(k.length).toBeGreaterThan(0);
+        expect(k.length).toBeLessThanOrEqual(64);
+        expect(k).toMatch(/^am-/);
+      }
+
+      const uniqueKeys = new Set(keys);
+      expect(uniqueKeys.size).toBe(COUNT);
+    });
+
+    it("在 crypto.randomUUID 不可用时退回时间戳+随机串，同样保证 ≤ 64 字符且非空", () => {
+      const originalUUID = globalThis.crypto?.randomUUID;
+      try {
+        if (globalThis.crypto) {
+          // @ts-expect-error 测试环境覆盖不可用场景
+          delete globalThis.crypto.randomUUID;
+        }
+        const fallbackKeys = Array.from({ length: 50 }, () => newAdvanceModeKey());
+        for (const k of fallbackKeys) {
+          expect(typeof k).toBe("string");
+          expect(k.length).toBeGreaterThan(0);
+          expect(k.length).toBeLessThanOrEqual(64);
+          expect(k).toMatch(/^am-/);
+        }
+        expect(new Set(fallbackKeys).size).toBe(50);
+      } finally {
+        if (globalThis.crypto && originalUUID) {
+          globalThis.crypto.randomUUID = originalUUID;
+        }
+      }
+    });
+  });
 });
+
