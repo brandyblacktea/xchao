@@ -196,7 +196,12 @@ export async function executeCronTick(
         if (result.skipped?.some((sk) => sk.kind === "slot_already_taken")) {
           alreadyDone++;
         } else if (!result.persisted) {
-          errors++;
+          if (result.code === 0) {
+            // 推进后字节无变化（如引擎已记过但本槽无新字节改动，tick_run 仍已标记完成）：并入已办
+            alreadyDone++;
+          } else {
+            errors++;
+          }
         } else {
           const outcome = parseTickOutcome(result.stdout);
           if (outcome.isSkipEdict) {
