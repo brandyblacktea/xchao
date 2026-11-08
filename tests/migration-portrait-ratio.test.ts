@@ -327,9 +327,17 @@ describe("R17-7 旧 0008 错标副本：重算入口与正常 migrator 都能恢
     const when0015 = journal.entries.find((entry) => entry.tag.startsWith("0015_"))?.when;
     const when0016 = journal.entries.find((entry) => entry.tag.startsWith("0016_"))?.when;
     const when0017 = journal.entries.find((entry) => entry.tag.startsWith("0017_"))?.when;
+    const when0018 = journal.entries.find((entry) => entry.tag.startsWith("0018_"))?.when;
     // 回退 0009（conduct）、0010（scale 两列 + user_chat_setting）、0011（governance_workflow）、
-    // 0012（voided）、0013（导演提示表/设置列）、0014（召见成谕列）、0015（P2 来源根）、0016（删除触发器）与 0017（会议成旨），
+    // 0012（voided）、0013（导演提示表/设置列）、0014（召见成谕列）、0015（P2 来源根）、0016（删除触发器）、
+    // 0017（会议成旨）与 0018（推进方式），
     // 否则 migrator 会因更新的迁移记录跳过修订版 0008。
+    if (when0018) {
+      await db.execute(`drop index if exists "save_background_cron_idx"`);
+      await db.execute(`alter table "save" drop constraint if exists "save_advance_mode_check"`);
+      await db.execute(`alter table "save" drop column if exists "advance_mode"`);
+      await db.execute(`delete from drizzle.__drizzle_migrations where created_at = ${when0018}`);
+    }
     if (when0017) {
       await db.execute(`delete from drizzle.__drizzle_migrations where created_at = ${when0017}`);
     }

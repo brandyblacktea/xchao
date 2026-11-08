@@ -541,7 +541,8 @@ export type IdempotencyDomain =
   | "dept-order"
   | "meeting"
   | "drafts"
-  | "workflow";
+  | "workflow"
+  | "advance-mode";
 
 /**
  * 按「操作域 + 用户 + 存档 + 原始 key」派生幂等键（审阅 F05 · T04 §3.2）。

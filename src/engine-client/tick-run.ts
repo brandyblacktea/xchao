@@ -404,3 +404,34 @@ export function getTickOutcomeForSlot(
 export function parseTickOutcome(stdout: string, ticksBuffer?: Buffer): TickOutcome {
   return getTickOutcomeForSlot(ticksBuffer, undefined, stdout);
 }
+
+/**
+ * 从推进前后 ticks.jsonl 的差分中提取新产生的“缺”槽位（T05 技术方案 §5.2 与裁决第 1 问）。
+ */
+export function extractMissedSlots(
+  beforeTicksJsonl?: Buffer | null,
+  afterTicksJsonl?: Buffer | null,
+): string[] {
+  if (!afterTicksJsonl) return [];
+  const beforeText = beforeTicksJsonl ? beforeTicksJsonl.toString("utf8") : "";
+  const afterText = afterTicksJsonl.toString("utf8");
+  if (beforeText === afterText) return [];
+
+  const beforeLines = new Set(beforeText.split("\n").filter((l) => l.trim().length > 0));
+  const afterLines = afterText.split("\n").filter((l) => l.trim().length > 0);
+
+  const missed: string[] = [];
+  for (const line of afterLines) {
+    if (beforeLines.has(line)) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && obj.r === "缺" && typeof obj.slot === "string") {
+        missed.push(obj.slot);
+      }
+    } catch {
+      // 忽略无法解析的脏行
+    }
+  }
+  return missed;
+}
+

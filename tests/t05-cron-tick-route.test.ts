@@ -160,12 +160,14 @@ async function createSaveFixture(opts?: {
   name?: string;
   withOrgExt?: boolean;
   autoOn?: boolean;
+  advanceMode?: "off" | "lazy" | "background";
   archived?: boolean;
   autoOverrides?: Record<string, any>;
   extraFiles?: Record<string, Buffer>;
 }): Promise<{ id: string; ext?: OrgExt }> {
   const withOrgExt = opts?.withOrgExt ?? true;
   const autoOn = opts?.autoOn ?? true;
+  const advanceMode = opts?.advanceMode ?? (autoOn ? "background" : "off");
   const targetUserId = opts?.userId ?? ownerId;
   const [row] = await db
     .insert(save)
@@ -174,6 +176,7 @@ async function createSaveFixture(opts?: {
       name: opts?.name ?? "T05-Cron 测试存档",
       rulesVersion: "v1.2-s0-a2f4c0c",
       version: 1,
+      advanceMode,
       autoOn,
       archived: opts?.archived ?? false,
     })
@@ -397,18 +400,23 @@ describe("T05 定时自动推进路由与时间预算调度（GET /api/cron/tick
     expect(tickRow!.status).toBe("skip_edict");
   }, 60_000);
 
-  it("用例 5: archived = true 或 auto_on = false 的档不被推进（守住选档与批处理中的 archived 过滤）", async () => {
-    // 存档 1: 正常活跃存档（用于激活批次执行，守住批查询中的 archived 过滤变异）
+  it("用例 5: archived = true、auto_on = false 或 advance_mode != 'background' 的档不被定时推进", async () => {
+    // 存档 1: 正常活跃 background 存档（用于激活批次执行）
     const fActive = await createSaveFixture({
-      name: "活跃存档",
+      name: "后台自动推进存档",
+      advanceMode: "background",
       autoOn: true,
       archived: false,
       autoOverrides: { cadence: "day", xun_per_tick: 1, skip_if_edict: 0 },
     });
     // 存档 2: auto_on = false（关闭自动推进）
-    const fDisabled = await createSaveFixture({ name: "关闭自动推进存档", autoOn: false, archived: false });
+    const fDisabled = await createSaveFixture({ name: "关闭自动推进存档", autoOn: false, advanceMode: "background", archived: false });
     // 存档 3: archived = true（已归档，即使 auto_on=true 也不得推进、不得计入 processed / remaining）
-    const fArchived = await createSaveFixture({ name: "已归档存档", autoOn: true, archived: true });
+    const fArchived = await createSaveFixture({ name: "已归档存档", autoOn: true, advanceMode: "background", archived: true });
+    // 存档 4: advance_mode = 'lazy'（打开时补算，绝不在后台定时推进中被选入）
+    const fLazy = await createSaveFixture({ name: "打开时补算存档", autoOn: true, advanceMode: "lazy", archived: false });
+    // 存档 5: advance_mode = 'off'（关闭推进）
+    const fOff = await createSaveFixture({ name: "完全关闭存档", autoOn: false, advanceMode: "off", archived: false });
 
     const slot = "1522-01-01";
     const res = await GET(cronRequest(`http://localhost/api/cron/tick?slot=${slot}`));
@@ -416,7 +424,7 @@ describe("T05 定时自动推进路由与时间预算调度（GET /api/cron/tick
     const body = (await res.json()) as CronTickResponseBody;
 
     expect(body.ok).toBe(true);
-    // 只有 1 个活跃存档被调度处理；已归档与已关闭的存档绝不被选入 batch，也不计入 remaining
+    // 只有 1 个活跃 background 存档被调度处理；已归档、已关闭或非 background 的存档绝不被选入 batch，也不计入 remaining
     expect(body.processed).toBe(1);
     expect(body.advanced).toBe(1);
     expect(body.alreadyDone).toBe(0);
@@ -429,19 +437,23 @@ describe("T05 定时自动推进路由与时间预算调度（GET /api/cron/tick
     const [sActive] = await db.select().from(save).where(eq(save.id, fActive.id));
     expect(sActive!.version).toBe(2);
 
-    // 已关闭与已归档存档版本保持为 1，tick_run 零记录
+    // 已关闭、已归档与 lazy 存档版本保持为 1，tick_run 零记录
     const [sDisabled] = await db.select().from(save).where(eq(save.id, fDisabled.id));
     expect(sDisabled!.version).toBe(1);
     const [sArchived] = await db.select().from(save).where(eq(save.id, fArchived.id));
     expect(sArchived!.version).toBe(1);
+    const [sLazy] = await db.select().from(save).where(eq(save.id, fLazy.id));
+    expect(sLazy!.version).toBe(1);
+    const [sOff] = await db.select().from(save).where(eq(save.id, fOff.id));
+    expect(sOff!.version).toBe(1);
 
     const nonActiveRuns = await db
       .select()
       .from(tickRun)
-      .where(inArray(tickRun.saveId, [fDisabled.id, fArchived.id]));
+      .where(inArray(tickRun.saveId, [fDisabled.id, fArchived.id, fLazy.id, fOff.id]));
     expect(nonActiveRuns.length).toBe(0);
 
-    // 独立子断言：若库中仅有归档与关闭存档，processed 与 remaining 均严格为 0
+    // 独立子断言：若库中仅有归档、关闭与 lazy 存档，processed 与 remaining 均严格为 0
     await db.delete(save).where(eq(save.id, fActive.id));
     const emptyRes = await GET(cronRequest(`http://localhost/api/cron/tick?slot=${slot}`));
     const emptyBody = (await emptyRes.json()) as CronTickResponseBody;
@@ -687,6 +699,23 @@ describe("T05 定时自动推进路由与时间预算调度（GET /api/cron/tick
     }
   });
 
+  it("用例 13: background 存档若为旧档节律（cadence: slots）则拒绝推进并计入 errors", async () => {
+    await createSaveFixture({
+      name: "旧档 slots 节律",
+      advanceMode: "background",
+      autoOn: true,
+      autoOverrides: { cadence: "slots" },
+    });
+
+    const res = await GET(cronRequest("http://localhost/api/cron/tick?slot=1522-01-01"));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as CronTickResponseBody;
+    expect(body.ok).toBe(true);
+    expect(body.processed).toBe(1);
+    expect(body.errors).toBe(1);
+    expect(body.advanced).toBe(0);
+  });
+
   // ────────────────────────────────────────────────────────────────
   // 11. 真实本地 PostgreSQL 多连接并发验证（it.skipIf(!pgAvailable)）
   // ────────────────────────────────────────────────────────────────
@@ -725,8 +754,8 @@ describe("T05 定时自动推进路由与时间预算调度（GET /api/cron/tick
       }
 
       await sqlClient`INSERT INTO app_user (id, email) VALUES (${realUserId}, 'cron-concurrent@test.local') ON CONFLICT DO NOTHING`;
-      await sqlClient`INSERT INTO save (id, user_id, name, rules_version, version, auto_on, archived)
-        VALUES (${realSaveId}, ${realUserId}, 'PG Cron Concurrency', 'v1.2-s0-a2f4c0c', 1, true, false)`;
+      await sqlClient`INSERT INTO save (id, user_id, name, rules_version, version, advance_mode, auto_on, archived)
+        VALUES (${realSaveId}, ${realUserId}, 'PG Cron Concurrency', 'v1.2-s0-a2f4c0c', 1, 'background', true, false)`;
 
       const worldCopy = JSON.parse(JSON.stringify(baseWorld)) as Record<string, any>;
       worldCopy.roster = roster;
@@ -808,9 +837,9 @@ describe("T05 定时自动推进路由与时间预算调度（GET /api/cron/tick
         try {
           // 在库中创建一个属于其他用户的已开启 auto_on 存档
           await sqlClient`INSERT INTO app_user (id, email) VALUES (${dummyOtherUserId}, 'other-user@test.local') ON CONFLICT DO NOTHING`;
-          await sqlClient`INSERT INTO save (id, user_id, name, rules_version, version, auto_on, archived)
-            VALUES (${dummyOtherSaveId}, ${dummyOtherUserId}, 'Other Auto Save', 'v1.2-s0-a2f4c0c', 1, true, false)
-            ON CONFLICT (id) DO UPDATE SET auto_on = true, archived = false`;
+          await sqlClient`INSERT INTO save (id, user_id, name, rules_version, version, advance_mode, auto_on, archived)
+            VALUES (${dummyOtherSaveId}, ${dummyOtherUserId}, 'Other Auto Save', 'v1.2-s0-a2f4c0c', 1, 'background', true, false)
+            ON CONFLICT (id) DO UPDATE SET advance_mode = 'background', auto_on = true, archived = false`;
 
           // 初始化本测试存档
           await setupRealPgSave();

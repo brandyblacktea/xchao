@@ -64,6 +64,8 @@ export const save = pgTable(
     rulesVersion: text("rules_version").notNull(),
     /** 乐观锁，每次写 +1 */
     version: bigint("version", { mode: "number" }).notNull().default(0),
+    /** 推进方式（T05-b3）：off（关，默认） / lazy（打开时补算） / background（后台自动） */
+    advanceMode: text("advance_mode").notNull().default("off"),
     /** 冗余自 world.auto，便于 Cron 只查需要推进的档 */
     autoOn: boolean("auto_on").notNull().default(false),
     /** act/open/tick/book/admin —— 空旬不可撤靠它判断 */
@@ -81,8 +83,12 @@ export const save = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    check("save_advance_mode_check", sql`${t.advanceMode} in ('off', 'lazy', 'background')`),
     index("save_user_idx").on(t.userId).where(sql`${t.archived} = false`),
     index("save_auto_idx").on(t.autoOn).where(sql`${t.autoOn} = true and ${t.archived} = false`),
+    index("save_background_cron_idx")
+      .on(t.updatedAt)
+      .where(sql`${t.advanceMode} = 'background' and ${t.autoOn} = true and ${t.archived} = false`),
   ],
 );
 

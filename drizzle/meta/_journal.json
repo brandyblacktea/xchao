@@ -127,6 +127,13 @@
       "when": 1793800000000,
       "tag": "0017_meeting_resolution_decree",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1793900000000,
+      "tag": "0018_save_advance_mode",
+      "breakpoints": true
     }
   ]
 }
