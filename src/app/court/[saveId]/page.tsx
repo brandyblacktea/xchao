@@ -7,6 +7,8 @@ import { logout } from "@/app/login/actions";
 
 import { EdictPanel } from "./edict-panel";
 import { UndoButton } from "./undo-button";
+import { CatchUpBanner } from "./catch-up-banner";
+import { AdvanceModePanel } from "./advance-mode-panel";
 import { loadCourt, type Tile } from "./data";
 
 /**
@@ -70,6 +72,9 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
           </form>
         </nav>
       </header>
+
+      {/* 天时补算横幅（仅在 canCatchUp 且 pendingSlots > 0 时展示） */}
+      <CatchUpBanner saveId={court.save.id} />
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_minmax(0,16rem)]">
         {/* 左：国势要目 */}
@@ -174,6 +179,9 @@ export default async function CourtPage({ params }: { params: Promise<{ saveId: 
               </ul>
             )}
           </section>
+
+          {/* 推进方式设置 */}
+          <AdvanceModePanel saveId={court.save.id} />
         </aside>
       </div>
     </main>
