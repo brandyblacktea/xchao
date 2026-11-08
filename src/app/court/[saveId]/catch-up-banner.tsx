@@ -4,12 +4,14 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import {
+  CATCH_UP_STALL_ERROR_MSG,
   CATCH_UP_WARNING_SKIP,
   CATCH_UP_WARNING_UNDO,
   formatCatchUpBannerText,
   formatCatchUpCappedNotice,
   formatCatchUpComplete,
   formatCatchUpProgress,
+  MAX_CATCH_UP_ITERATIONS,
   shouldShowCatchUpBanner,
   type AdvanceModeView,
   type CatchUpExecutionData,
@@ -30,7 +32,9 @@ import {
  *    ③ 若 capped === true，提示“超过 90 旬的部分已放弃，只补最近的 X 旬（已略去 Y 天）”；
  * 6. 多步循环：POST /catch-up（空 body {}）。若 done === false，自动循环调 POST 直至 done === true，
  *    实时显示进度“已补算 X 旬，还剩 Y 旬”；
- * 7. 中途失败保留已推进旬数，并允许重试；全部完成后 router.refresh() 刷新朝堂并提示“已补算 X 旬”。
+ * 7. 防无限循环兜底：连续两次响应的 remainingXun 没有比上次减少时停止循环，提示“补算未能继续推进，请稍后重试”，
+ *    并保留已补算结果、按钮转为“继续补算”；同时设置 100 次迭代上限；
+ * 8. 中途失败保留已推进旬数，并允许重试；全部完成后 router.refresh() 刷新朝堂并提示“已补算 X 旬”。
  */
 export function CatchUpBanner({ saveId }: { saveId: string }) {
   const router = useRouter();
@@ -81,14 +85,22 @@ export function CatchUpBanner({ saveId }: { saveId: string }) {
   }, [saveId]);
 
   async function handleConfirmCatchUp(): Promise<void> {
+    if (busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
 
     let currentAdvancedXun = accumulatedXun;
+    let iterations = 0;
+    let previousRemainingXun: number | null = null;
 
     try {
       while (true) {
+        iterations++;
+        if (iterations > MAX_CATCH_UP_ITERATIONS) {
+          throw new Error(CATCH_UP_STALL_ERROR_MSG);
+        }
+
         const res = await fetch(`/api/saves/${saveId}/catch-up`, {
           method: "POST",
           headers: {
@@ -122,6 +134,12 @@ export function CatchUpBanner({ saveId }: { saveId: string }) {
           router.refresh();
           break;
         }
+
+        // 连续两次响应的 remainingXun 没有比上次减少时停止循环
+        if (previousRemainingXun !== null && result.remainingXun >= previousRemainingXun) {
+          throw new Error(CATCH_UP_STALL_ERROR_MSG);
+        }
+        previousRemainingXun = result.remainingXun;
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

@@ -180,6 +180,10 @@ export function formatCatchUpComplete(totalAdvancedXun: number): string {
 export const ADVANCE_MODE_VERSION_CONFLICT_MSG = "存档已变化，已刷新，请重试";
 export const ADVANCE_MODE_SLOTS_CADENCE_MSG =
   "本存档是按时段推进，改成按天会覆盖原有节律，请在设置里明确选择一个预设后再切换";
+export const SLOTS_CADENCE_SELECT_PRESET_HINT = "原档按时段推进，切换请选定预设";
+
+export const CATCH_UP_STALL_ERROR_MSG = "补算未能继续推进，请稍后重试";
+export const MAX_CATCH_UP_ITERATIONS = 100;
 
 /**
  * 将保存推进方式接口的错误信息格式化为玩家可读文案。

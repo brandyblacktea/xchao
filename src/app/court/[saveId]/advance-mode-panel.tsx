@@ -9,6 +9,7 @@ import {
   advanceModeLabel,
   describeAdvanceModeError,
   formatAdvanceSpeed,
+  SLOTS_CADENCE_SELECT_PRESET_HINT,
   type AdvanceMode,
   type AdvanceModeView,
   type AdvancePreset,
@@ -23,7 +24,7 @@ import {
  * 3. 明确标明：“后台自动”需要定时任务，目前尚未启用，选了也不会在后台推进；“打开游戏时补算”不产生后台计算；
  * 4. 提交带 Idempotency-Key 与 expectedVersion；
  * 5. 409 版本冲突提示「存档已变化，已刷新，请重试」并重新拉取视图；
- * 6. 409 slots 保护提示「本存档是按时段推进，改成按天会覆盖原有节律，请在设置里明确选择一个预设后再切换」。
+ * 6. 409 slots 保护：cadence 为 slots 时不得自动代选预设；在明确点选预设之前禁用保存按钮并提示。
  */
 export function AdvanceModePanel({ saveId }: { saveId: string }) {
   const router = useRouter();
@@ -37,6 +38,9 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const isSlotsCadenceMissingPreset =
+    view?.cadence === "slots" && selectedMode !== "off" && !selectedPreset;
 
   async function fetchView(): Promise<AdvanceModeView | null> {
     try {
@@ -71,6 +75,11 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
 
   async function handleSubmit(e: React.FormEvent): Promise<void> {
     e.preventDefault();
+    if (isSlotsCadenceMissingPreset) {
+      setError(SLOTS_CADENCE_SELECT_PRESET_HINT);
+      return;
+    }
+
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -168,7 +177,7 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
                   checked={selectedMode === opt.mode}
                   onChange={() => {
                     setSelectedMode(opt.mode);
-                    if (opt.mode !== "off" && !selectedPreset) {
+                    if (opt.mode !== "off" && !selectedPreset && view?.cadence !== "slots") {
                       setSelectedPreset("每天 1 旬");
                     }
                   }}
@@ -190,8 +199,11 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-[var(--color-ink-soft)]">推进节律</span>
                 {view?.cadence === "slots" && !selectedPreset && (
-                  <span className="text-[11px] text-[var(--color-cinnabar)]">
-                    原档按时段推进，切换请选定预设
+                  <span
+                    data-testid="advance-mode-slots-hint"
+                    className="text-[11px] text-[var(--color-cinnabar)]"
+                  >
+                    {SLOTS_CADENCE_SELECT_PRESET_HINT}
                   </span>
                 )}
               </div>
@@ -239,7 +251,7 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
           <div className="flex items-center justify-end gap-2 pt-1">
             <button
               type="submit"
-              disabled={busy || loading}
+              disabled={busy || loading || isSlotsCadenceMissingPreset}
               data-testid="advance-mode-submit"
               className="border border-[var(--color-gold)] bg-[var(--color-gold)]/10 px-3 py-1.5 text-xs font-medium text-[var(--color-ink)] hover:bg-[var(--color-gold)]/20 disabled:opacity-50"
             >

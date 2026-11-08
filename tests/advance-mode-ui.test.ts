@@ -6,10 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CatchUpBanner } from "@/app/court/[saveId]/catch-up-banner";
 import { AdvanceModePanel } from "@/app/court/[saveId]/advance-mode-panel";
 import {
+  CATCH_UP_STALL_ERROR_MSG,
   CATCH_UP_WARNING_SKIP,
   CATCH_UP_WARNING_UNDO,
   ADVANCE_MODE_VERSION_CONFLICT_MSG,
   ADVANCE_MODE_SLOTS_CADENCE_MSG,
+  SLOTS_CADENCE_SELECT_PRESET_HINT,
   type AdvanceModeView,
   type CatchUpPlanData,
 } from "@/lib/advance/ui";
@@ -87,11 +89,15 @@ describe("天时补算横幅组件（CatchUpBanner）", () => {
     render(createElement(CatchUpBanner, { saveId: SAVE_ID }));
 
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("/advance-mode"))).toBe(true);
     });
 
-    // 确认只请求了 advance-mode，未请求 catch-up
-    expect(fetchMock.mock.calls[0]?.[0]).toContain("/advance-mode");
+    // 等待潜在异步微任务
+    await new Promise((r) => setTimeout(r, 60));
+
+    // 严格断言：fetch 绝不得被以 /catch-up 调用
+    const catchUpCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes("/catch-up"));
+    expect(catchUpCalls).toHaveLength(0);
     expect(screen.queryByTestId("catch-up-banner")).toBeNull();
   });
 
@@ -342,6 +348,122 @@ describe("天时补算横幅组件（CatchUpBanner）", () => {
     expect(screen.getByTestId("catch-up-success").textContent).toContain("已补算 10 旬");
   });
 
+  it("补算进行中确认按钮禁用且重复点击绝不多发 POST 请求", async () => {
+    let resolvePost: ((val: Response) => void) | null = null;
+    let postCallCount = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/advance-mode")) {
+        return json({ ok: true, data: defaultAdvanceModeView() });
+      }
+      if (url.includes("/catch-up") && (!init || init.method !== "POST")) {
+        return json({ ok: true, data: defaultCatchUpPlan() });
+      }
+      if (url.includes("/catch-up") && init?.method === "POST") {
+        postCallCount++;
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve;
+        });
+      }
+      return json({ ok: false }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(createElement(CatchUpBanner, { saveId: SAVE_ID }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("catch-up-confirm")).not.toBeNull();
+    });
+
+    const confirmBtn = screen.getByTestId("catch-up-confirm") as HTMLButtonElement;
+    // 首次点击触发 POST
+    fireEvent.click(confirmBtn);
+
+    // 确认按钮已禁用且文案变为“补算中…”
+    expect(confirmBtn.disabled).toBe(true);
+    expect(confirmBtn.textContent).toContain("补算中…");
+    expect(postCallCount).toBe(1);
+
+    // 进行中重复点击多次
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+
+    // 断言在请求挂起期间，绝不会发起第二次 POST
+    expect(postCallCount).toBe(1);
+
+    // 恢复挂起的 POST 请求回包
+    resolvePost!(
+      json({
+        ok: true,
+        data: {
+          done: true,
+          advancedSlots: 3,
+          advancedXun: 3,
+          remainingSlots: 0,
+          remainingXun: 0,
+          currentDate: "2026-11-07",
+          turn: 12,
+        },
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("catch-up-success")).not.toBeNull();
+    });
+
+    expect(postCallCount).toBe(1);
+  });
+
+  it("服务端连续无进展时停止循环并提示错误（最多 2 次 POST）", async () => {
+    let postCallCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/advance-mode")) {
+        return json({ ok: true, data: defaultAdvanceModeView() });
+      }
+      if (url.includes("/catch-up") && (!init || init.method !== "POST")) {
+        return json({ ok: true, data: defaultCatchUpPlan({ pendingSlots: 5, pendingXun: 5 }) });
+      }
+      if (url.includes("/catch-up") && init?.method === "POST") {
+        postCallCount++;
+        // 始终返回无进展（done: false, advancedXun: 0, remainingXun: 5）
+        return json({
+          ok: true,
+          data: {
+            done: false,
+            advancedSlots: 0,
+            advancedXun: 0,
+            remainingSlots: 5,
+            remainingXun: 5,
+            currentDate: "2026-11-05",
+            turn: 10,
+          },
+        });
+      }
+      return json({ ok: false }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(createElement(CatchUpBanner, { saveId: SAVE_ID }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("catch-up-confirm")).not.toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId("catch-up-confirm"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("catch-up-error")).not.toBeNull();
+    });
+
+    // 连续两次响应 remainingXun 未减少即停止
+    expect(postCallCount).toBe(2);
+    expect(screen.getByTestId("catch-up-error").textContent).toBe(CATCH_UP_STALL_ERROR_MSG);
+    expect(screen.getByTestId("catch-up-error").textContent).toBe("补算未能继续推进，请稍后重试");
+    expect(screen.getByTestId("catch-up-confirm").textContent).toBe("继续补算");
+  });
+
   it("点击稍后可隐藏横幅", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -529,5 +651,73 @@ describe("推进方式设置面板组件（AdvanceModePanel）", () => {
     expect(screen.getByTestId("advance-mode-error").textContent).toBe(
       ADVANCE_MODE_SLOTS_CADENCE_MSG,
     );
+  });
+
+  it("slots 档切 lazy 时不自动选预设且禁用保存，明确选定预设后方可提交带 preset 请求", async () => {
+    let capturedPutBody: any = null;
+    let putCalled = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/advance-mode") && init?.method === "PUT") {
+        putCalled = true;
+        capturedPutBody = JSON.parse(String(init.body));
+        return json({
+          ok: true,
+          data: defaultAdvanceModeView({
+            mode: "lazy",
+            cadence: "day",
+            xunPerTick: 3,
+            version: 6,
+          }),
+        });
+      }
+      return json({
+        ok: true,
+        data: defaultAdvanceModeView({ mode: "off", cadence: "slots", version: 5 }),
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(createElement(AdvanceModePanel, { saveId: SAVE_ID }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("advance-mode-panel")).not.toBeNull();
+    });
+
+    const submitBtn = screen.getByTestId("advance-mode-submit") as HTMLButtonElement;
+    // 点击切到 lazy
+    fireEvent.click(screen.getByTestId("advance-mode-radio-lazy"));
+
+    // 此时原档为 slots，严禁自动选定预设
+    // 1) 节律提示出现
+    expect(screen.getByTestId("advance-mode-slots-hint").textContent).toBe(
+      SLOTS_CADENCE_SELECT_PRESET_HINT,
+    );
+    // 2) 保存按钮处于禁用状态
+    expect(submitBtn.disabled).toBe(true);
+
+    // 尝试强制触发点击或提交，断言绝不发出 PUT 请求
+    fireEvent.click(submitBtn);
+    expect(putCalled).toBe(false);
+
+    // 玩家明确点选预设“每天 3 旬”
+    fireEvent.click(screen.getByTestId("advance-preset-radio-每天 3 旬"));
+
+    // 选定预设后保存按钮解除禁用
+    expect(submitBtn.disabled).toBe(false);
+
+    // 点击保存
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(putCalled).toBe(true);
+    });
+
+    expect(capturedPutBody).toEqual({
+      mode: "lazy",
+      preset: "每天 3 旬",
+      expectedVersion: 5,
+    });
   });
 });
