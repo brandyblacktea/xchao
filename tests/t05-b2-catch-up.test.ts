@@ -13,7 +13,7 @@ import * as schema from "@/db/schema";
 import { appUser, eventLog, save, saveFile, tickRun, worldState } from "@/db/schema";
 import { writeDir } from "@/engine-client/dir";
 import { GET, POST } from "@/app/api/saves/[id]/catch-up/route";
-import { addDays, generateDateSequence } from "@/lib/cron/catch-up";
+import { addDays, executeCatchUp, generateDateSequence } from "@/lib/cron/catch-up";
 
 const state = vi.hoisted(() => ({
   user: null as { id: string; role?: string } | null,
@@ -501,39 +501,65 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
       }
     }, 60_000);
 
-    it("POST: 时间预算截断与分批断点续跑（预算耗尽返回 done: false，再次调用从断点继续补全）", async () => {
+    it("函数级: 时间预算截断与分批断点续跑（预算耗尽返回 done: false，再次调用从断点继续补全）", async () => {
       process.env.XCHAO_NOW = "2026-11-04T12:00:00";
       try {
         // 待补 11-02, 11-03, 11-04 共 3 槽
         const s = await createSaveFixture({ lastSlotDate: "2026-11-01", xunPerTick: 1 });
 
-        // 第一次调用：设置极小预算，执行完第 1 槽后预算用尽截断退出
-        const res1 = await POST(
+        // 第一次调用：测试专用 options 设置极小预算，执行完第 1 槽后预算用尽截断退出
+        const result1 = await executeCatchUp(db, s.id, ownerId, { totalBudgetMs: 50, perSlotBudgetMs: 5000 });
+        expect(result1.done).toBe(false);
+        expect(result1.advancedSlots).toBe(1);
+        expect(result1.remainingSlots).toBe(2);
+
+        // 第二次调用：正常预算，从第 2 槽继续推进剩余 2 槽直到完成
+        const result2 = await executeCatchUp(db, s.id, ownerId);
+        expect(result2.done).toBe(true);
+        expect(result2.advancedSlots).toBe(2);
+        expect(result2.remainingSlots).toBe(0);
+      } finally {
+        delete process.env.XCHAO_NOW;
+      }
+    });
+
+    it("POST: 路由完全忽略客户端传入的预算参数（传入超大预算或 0 均不生效，仍按默认常量运行）", async () => {
+      process.env.XCHAO_NOW = "2026-11-04T12:00:00";
+      try {
+        // 待补 11-02, 11-03, 11-04 共 3 槽
+        const s = await createSaveFixture({ lastSlotDate: "2026-11-01", xunPerTick: 1 });
+
+        // 客户端尝试传入超大预算 99999999
+        const res = await POST(
           new Request(`http://localhost/api/saves/${s.id}/catch-up`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ totalBudgetMs: 50, perSlotBudgetMs: 5000 }),
+            body: JSON.stringify({ totalBudgetMs: 99999999, perSlotBudgetMs: 0 }),
           }),
           { params: Promise.resolve({ id: s.id }) },
         );
-        expect(res1.status).toBe(200);
-        const body1 = await res1.json();
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.ok).toBe(true);
+        expect(body.data.done).toBe(true);
+        expect(body.data.advancedSlots).toBe(3);
+        expect(body.data.remainingSlots).toBe(0);
 
-        expect(body1.data.done).toBe(false);
-        expect(body1.data.advancedSlots).toBe(1);
-        expect(body1.data.remainingSlots).toBe(2);
-
-        // 第二次调用：正常预算，从第 2 槽继续推进剩余 2 槽直到完成
-        const res2 = await POST(
-          new Request(`http://localhost/api/saves/${s.id}/catch-up`, { method: "POST" }),
-          { params: Promise.resolve({ id: s.id }) },
+        // 客户端尝试传入微小预算 0（若生效会导致在跑完第 1 槽后立即截断并返回 done: false）
+        const s2 = await createSaveFixture({ lastSlotDate: "2026-11-01", xunPerTick: 1 });
+        const resZero = await POST(
+          new Request(`http://localhost/api/saves/${s2.id}/catch-up`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ totalBudgetMs: 0, perSlotBudgetMs: 5000 }),
+          }),
+          { params: Promise.resolve({ id: s2.id }) },
         );
-        expect(res2.status).toBe(200);
-        const body2 = await res2.json();
-
-        expect(body2.data.done).toBe(true);
-        expect(body2.data.advancedSlots).toBe(2);
-        expect(body2.data.remainingSlots).toBe(0);
+        expect(resZero.status).toBe(200);
+        const bodyZero = await resZero.json();
+        expect(bodyZero.ok).toBe(true);
+        expect(bodyZero.data.done).toBe(true);
+        expect(bodyZero.data.advancedSlots).toBe(3);
       } finally {
         delete process.env.XCHAO_NOW;
       }

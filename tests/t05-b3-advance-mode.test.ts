@@ -9,7 +9,9 @@ import path from "node:path";
 
 import * as schema from "@/db/schema";
 import { appUser, eventLog, save, saveFile, tickRun } from "@/db/schema";
-import { writeDir } from "@/engine-client/dir";
+import { loadFiles, writeDir } from "@/engine-client/dir";
+import * as argvWhitelist from "@/engine-client/argv-whitelist";
+import { PlayerFacingError } from "@/lib/api-error";
 import { GET, PUT } from "@/app/api/saves/[id]/advance-mode/route";
 
 const state = vi.hoisted(() => ({
@@ -188,12 +190,12 @@ describe("T05-b3 推进方式开关与预设路由（GET/PUT /api/saves/:id/adva
       .returning();
 
     const world = JSON.parse(JSON.stringify(baseWorld)) as Record<string, any>;
-    if (autoOn) {
-      world.auto = JSON.parse(JSON.stringify(autoBase));
-      world.auto.cfg.cadence = opts?.cadence ?? "day";
-      world.auto.cfg.xun_per_tick = opts?.xunPerTick ?? 1;
-      world.auto.cfg.every_days = opts?.everyDays ?? 1;
-    } else {
+    world.auto = JSON.parse(JSON.stringify(autoBase));
+    world.auto.cfg.cadence = opts?.cadence ?? "day";
+    world.auto.cfg.xun_per_tick = opts?.xunPerTick ?? 1;
+    world.auto.cfg.every_days = opts?.everyDays ?? 1;
+    if (!autoOn) {
+      world.auto_saved = JSON.parse(JSON.stringify(world.auto));
       delete world.auto;
     }
 
@@ -367,25 +369,88 @@ describe("T05-b3 推进方式开关与预设路由（GET/PUT /api/saves/:id/adva
     expect(row!.autoOn).toBe(false);
   });
 
-  it("PUT: cadence=slots 的旧档在切换到 lazy 时自动应用 daily 预设转为 day", async () => {
+  it("PUT: slots 档不带 preset 切 lazy → 409 且 save.advance_mode、世界都不变；带 preset → 成功", async () => {
     const s = await createSaveFixture({
       advanceMode: "off",
       autoOn: false,
       cadence: "slots",
     });
 
-    const res = await PUT(
+    // 1) 不带 preset 切换到 lazy：必须返回 409 且提示文案精确匹配
+    const resFail = await PUT(
       new Request(`http://localhost/api/saves/${s.id}/advance-mode`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json", "Idempotency-Key": "test-key-7" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": "test-key-slots-nopreset" },
+        body: JSON.stringify({ mode: "lazy" }),
+      }),
+      { params: Promise.resolve({ id: s.id }) },
+    );
+    expect(resFail.status).toBe(409);
+    const bodyFail = await resFail.json();
+    expect(bodyFail.ok).toBe(false);
+    expect(bodyFail.error).toBe("本存档是按时段推进，改成按天会覆盖原有节律，请在设置里明确选择一个预设后再切换");
+
+    // 零改动验证：save.advance_mode 仍为 off，世界 cadence 仍为 slots
+    const [rowUnchanged] = await db.select().from(save).where(eq(save.id, s.id));
+    expect(rowUnchanged!.advanceMode).toBe("off");
+    expect(rowUnchanged!.autoOn).toBe(false);
+
+    const files = await loadFiles(db, s.id, ["world.json"]);
+    const world = JSON.parse(files["world.json"]!.toString("utf8"));
+    const cfgBefore = world.auto?.cfg ?? world.auto_saved?.cfg;
+    expect(cfgBefore?.cadence).toBe("slots");
+
+    // 2) 明确带 preset 切换到 lazy：成功且转为 day
+    const resOk = await PUT(
+      new Request(`http://localhost/api/saves/${s.id}/advance-mode`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": "test-key-slots-preset" },
         body: JSON.stringify({ mode: "lazy", preset: "每天 1 旬" }),
       }),
       { params: Promise.resolve({ id: s.id }) },
     );
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.ok).toBe(true);
-    expect(body.data.cadence).toBe("day");
+    expect(resOk.status).toBe(200);
+    const bodyOk = await resOk.json();
+    expect(bodyOk.ok).toBe(true);
+    expect(bodyOk.data.mode).toBe("lazy");
+    expect(bodyOk.data.cadence).toBe("day");
+
+    const [rowUpdated] = await db.select().from(save).where(eq(save.id, s.id));
+    expect(rowUpdated!.advanceMode).toBe("lazy");
+  });
+
+  it("PUT: 白名单守门证明（若白名单不允许 set xun_per_tick 3，则每天 3 旬的 PUT 必须随之失败）", async () => {
+    const s = await createSaveFixture({ advanceMode: "off", autoOn: false });
+
+    // 模拟白名单把 xun_per_tick 3 移出允许项
+    const original = argvWhitelist.parseAutoArgvStrict;
+    const spy = vi.spyOn(argvWhitelist, "parseAutoArgvStrict").mockImplementation((argv: string[]) => {
+      if (argv.includes("xun_per_tick") && argv.includes("3")) {
+        throw new PlayerFacingError('xun_per_tick 的值只能是 1（收到: "3"）');
+      }
+      return original(argv);
+    });
+
+    try {
+      const res = await PUT(
+        new Request(`http://localhost/api/saves/${s.id}/advance-mode`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": "test-key-whitelist-fail" },
+          body: JSON.stringify({ mode: "lazy", preset: "每天 3 旬" }),
+        }),
+        { params: Promise.resolve({ id: s.id }) },
+      );
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body.ok).toBe(false);
+      expect(body.error).toContain("xun_per_tick 的值只能是 1");
+
+      // 数据库未写入 advanceMode
+      const [row] = await db.select().from(save).where(eq(save.id, s.id));
+      expect(row!.advanceMode).toBe("off");
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("PUT: 相同入参幂等回放", async () => {

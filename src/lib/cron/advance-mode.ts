@@ -3,7 +3,7 @@ import { getDb, type Db } from "@/db";
 import { save, tickRun } from "@/db/schema";
 import { loadFiles, type Tx } from "@/engine-client/dir";
 import { runInSaveTx } from "@/engine-client/run";
-import { AUTO_FIXED_BY } from "@/engine-client/argv-whitelist";
+import { parseAutoArgvStrict } from "@/engine-client/argv-whitelist";
 import { PlayerFacingError } from "@/lib/api-error";
 
 export type AdvanceMode = "off" | "lazy" | "background";
@@ -85,7 +85,9 @@ export async function getAdvanceModeView(
     ? (JSON.parse(files["world.json"].toString("utf8")) as Record<string, any>)
     : null;
 
-  const cfg = ((world?.auto as Record<string, any> | undefined)?.cfg ?? {}) as Record<string, any>;
+  const cfg = ((world?.auto as Record<string, any> | undefined)?.cfg ??
+    (world?.auto_saved as Record<string, any> | undefined)?.cfg ??
+    {}) as Record<string, any>;
   const cadence = (cfg.cadence === "slots" ? "slots" : "day") as "day" | "slots";
   const xunPerTick = Number(cfg.xun_per_tick ?? 1);
   const everyDays = Number(cfg.every_days ?? 1);
@@ -159,63 +161,92 @@ export async function updateAdvanceModeTx(
     ? (JSON.parse(files["world.json"].toString("utf8")) as Record<string, any>)
     : null;
 
+  const cfg = ((world?.auto as Record<string, any> | undefined)?.cfg ??
+    (world?.auto_saved as Record<string, any> | undefined)?.cfg ??
+    {}) as Record<string, any>;
+  const currentCadence = cfg.cadence === "slots" ? "slots" : "day";
   const isWorldAutoOn = Boolean(world?.auto);
 
-  // 3) 根据目标模式依次执行引擎命令
+  // 4. 按时段节律（cadence=slots）的老存档保护：
+  // 目标是 lazy/background 且存档当前 cadence 为 slots 时，如果请求里没有明确传 preset，返回 409
+  if ((mode === "lazy" || mode === "background") && currentCadence === "slots") {
+    if (!preset) {
+      const err = new PlayerFacingError("本存档是按时段推进，改成按天会覆盖原有节律，请在设置里明确选择一个预设后再切换");
+      (err as any).status = 409;
+      throw err;
+    }
+  }
+
+  // 3) 根据目标模式依次执行引擎命令（所有 auto 命令严格先过 parseAutoArgvStrict 验证并获取 canonicalArgv）
   if (mode === "off") {
     if (isWorldAutoOn) {
+      const { canonicalArgv } = parseAutoArgvStrict(["auto", "off"]);
       await runInSaveTx(tx, {
         saveId,
         userId,
         kind: "admin",
-        argv: ["auto", "off", "--by", AUTO_FIXED_BY],
+        argv: canonicalArgv,
       });
     }
   } else {
     // lazy 或 background
     if (!isWorldAutoOn) {
+      const { canonicalArgv } = parseAutoArgvStrict(["auto", "on"]);
       await runInSaveTx(tx, {
         saveId,
         userId,
         kind: "admin",
-        argv: ["auto", "on", "--by", AUTO_FIXED_BY],
+        argv: canonicalArgv,
       });
     }
 
-    // 应用节律预设（若原档是 slots，preset daily 会将 cadence 转为 day）
+    // 应用节律预设（若原档是 slots，且显式传了 preset，preset daily 会将 cadence 转为 day）
     if (preset === "每天 3 旬") {
+      const cmd1 = parseAutoArgvStrict(["auto", "preset", "daily"]).canonicalArgv;
       await runInSaveTx(tx, {
         saveId,
         userId,
         kind: "admin",
-        argv: ["auto", "preset", "daily", "--by", AUTO_FIXED_BY],
+        argv: cmd1,
       });
+      const cmd2 = parseAutoArgvStrict(["auto", "set", "xun_per_tick", "3"]).canonicalArgv;
       await runInSaveTx(tx, {
         saveId,
         userId,
         kind: "admin",
-        argv: ["auto", "set", "xun_per_tick", "3", "--by", AUTO_FIXED_BY],
+        argv: cmd2,
       });
     } else if (preset === "隔天 1 旬") {
+      const cmd1 = parseAutoArgvStrict(["auto", "preset", "daily"]).canonicalArgv;
       await runInSaveTx(tx, {
         saveId,
         userId,
         kind: "admin",
-        argv: ["auto", "preset", "daily", "--by", AUTO_FIXED_BY],
+        argv: cmd1,
       });
+      const cmd2 = parseAutoArgvStrict(["auto", "set", "every_days", "2"]).canonicalArgv;
       await runInSaveTx(tx, {
         saveId,
         userId,
         kind: "admin",
-        argv: ["auto", "set", "every_days", "2", "--by", AUTO_FIXED_BY],
+        argv: cmd2,
       });
-    } else {
-      // 默认 "每天 1 旬" 或 "daily"
+    } else if (preset === "每天 1 旬" || preset === "daily") {
+      const cmd1 = parseAutoArgvStrict(["auto", "preset", "daily"]).canonicalArgv;
       await runInSaveTx(tx, {
         saveId,
         userId,
         kind: "admin",
-        argv: ["auto", "preset", "daily", "--by", AUTO_FIXED_BY],
+        argv: cmd1,
+      });
+    } else if (currentCadence !== "slots") {
+      // 默认 "每天 1 旬" 或 "daily"（仅当原档不是 slots 时，默认应用 preset daily）
+      const cmd1 = parseAutoArgvStrict(["auto", "preset", "daily"]).canonicalArgv;
+      await runInSaveTx(tx, {
+        saveId,
+        userId,
+        kind: "admin",
+        argv: cmd1,
       });
     }
   }

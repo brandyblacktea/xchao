@@ -1,6 +1,6 @@
 import { getDb } from "@/db";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
-import { failFromError } from "@/lib/api-error";
+import { failFromError, PlayerFacingError } from "@/lib/api-error";
 import {
   IdempotencyConflict,
   IdempotencyPending,
@@ -117,6 +117,10 @@ export async function PUT(
     }
     if (err?.name === "VersionConflict") {
       return fail(3, err.message, 409);
+    }
+    if (err instanceof PlayerFacingError) {
+      const is409 = (err as any).status === 409 || err.message.includes("覆盖原有节律");
+      return fail(is409 ? 3 : 2, err.message, is409 ? 409 : 400);
     }
     return failFromError(err, { code: 1, status: 500, area: "PUT /api/saves/:id/advance-mode" });
   }

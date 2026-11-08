@@ -716,6 +716,70 @@ describe("T05 定时自动推进路由与时间预算调度（GET /api/cron/tick
     expect(body.advanced).toBe(0);
   });
 
+  it("用例 14: 引擎返回 code===0 且未落盘时并入 alreadyDone", async () => {
+    await createSaveFixture({
+      name: "未落盘 code 0 档",
+      advanceMode: "background",
+      autoOn: true,
+      withOrgExt: false,
+    });
+
+    // 模拟引擎返回 0 但 files 为 null（未产生落盘内容）
+    const spy = vi.spyOn(engineClient, "callEngine").mockResolvedValueOnce({
+      code: 0,
+      stdout: "（无落盘数据）\n",
+      stderr: "",
+      ms: 10,
+      files: null,
+      manifest: null,
+    });
+
+    try {
+      const res = await GET(cronRequest("http://localhost/api/cron/tick?slot=1522-01-01"));
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as CronTickResponseBody;
+      expect(body.ok).toBe(true);
+      expect(body.processed).toBe(1);
+      expect(body.alreadyDone).toBe(1);
+      expect(body.errors).toBe(0);
+      expect(body.advanced).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("用例 15: 引擎返回 code!==0 且未落盘时计入 errors", async () => {
+    await createSaveFixture({
+      name: "未落盘 code 1 档",
+      advanceMode: "background",
+      autoOn: true,
+      withOrgExt: false,
+    });
+
+    // 模拟引擎返回非零错误码（如 code=1）且 files 为 null
+    const spy = vi.spyOn(engineClient, "callEngine").mockResolvedValueOnce({
+      code: 1,
+      stdout: "",
+      stderr: "引擎执行失败\n",
+      ms: 10,
+      files: null,
+      manifest: null,
+    });
+
+    try {
+      const res = await GET(cronRequest("http://localhost/api/cron/tick?slot=1522-01-01"));
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as CronTickResponseBody;
+      expect(body.ok).toBe(true);
+      expect(body.processed).toBe(1);
+      expect(body.alreadyDone).toBe(0);
+      expect(body.errors).toBe(1);
+      expect(body.advanced).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   // ────────────────────────────────────────────────────────────────
   // 11. 真实本地 PostgreSQL 多连接并发验证（it.skipIf(!pgAvailable)）
   // ────────────────────────────────────────────────────────────────
