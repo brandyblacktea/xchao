@@ -29,6 +29,8 @@ import {
   draftActions,
   executionSuccessNotice,
   formatOpenOpHuman,
+  isNoProposalDraft,
+  NO_PROPOSAL_HINT,
   oracleValidationError,
   titleValidationError,
   WORKFLOW_ORACLE_TEXT_MAX,
@@ -1048,6 +1050,7 @@ export function OralDecreePanel({
                 !draft.needsActor &&
                 !isActorRequired &&
                 !isChangingActor;
+              const isNoProposal = isNoProposalDraft(draft);
 
               return (
                 <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
@@ -1160,6 +1163,13 @@ export function OralDecreePanel({
                                 </p>
                               )}
                             </div>
+                          ) : isNoProposal ? (
+                            <p
+                              data-testid={`oral-payload-no-proposal-${draft.id}`}
+                              className="text-xs text-[var(--color-ink-soft)] leading-relaxed"
+                            >
+                              {NO_PROPOSAL_HINT}
+                            </p>
                           ) : (
                             <>
                               {canChangeActor && (
