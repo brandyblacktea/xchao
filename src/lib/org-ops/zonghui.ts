@@ -60,7 +60,7 @@ export const zonghuiOps: OrgOpDefinition[] = [
     ],
     requiredPosts: [],
     cosign: false,
-    resolveHost: (world) => findRosterHolder(world, { fen: "总裁" }),
+    resolveHost: () => null,
     buildArgv: (params) => [
       "zh",
       "inject",

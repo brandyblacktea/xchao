@@ -603,7 +603,115 @@ describe("T07 组织经营：总会（edict_org）试跑、确认与真实引擎
     expect(bExec.error).toContain("指纹不符");
   });
 
-  // 8. 假组织模块测试：零侵入验证
+  // 8. 执行时严格白名单复验：即使库中已有不合规 argv 且批准指纹匹配，执行时依然坚决拦截拒绝
+  it("执行时严格白名单复验：即使库中已有不合规 argv 且批准指纹匹配，执行时依然坚决 400 拦截、零写库", async () => {
+    const badCases = [
+      {
+        argv: ["zh", "load", "/etc/passwd", "--by", "圣裁（网页口谕）"],
+        expected: "zh load 命令涉及文件读取，严禁开放",
+      },
+      {
+        argv: ["zh", "rule", "set", "big", "0", "--by", "圣裁（网页口谕）"],
+        expected: "zh rule 命令未开放",
+      },
+      {
+        argv: ["zh", "inject", "5", "--by", "恶意出处"],
+        expected: "--by 由服务端指定，不接受客户端传入",
+      },
+      {
+        argv: ["zh", "on", "--by", "圣裁（网页口谕）"],
+        expected: "zh on 命令未开放",
+      },
+    ];
+
+    for (let i = 0; i < badCases.length; i++) {
+      const { argv: badArgv, expected: expectedErr } = badCases[i]!;
+
+      // 记录执行前状态：存档版本与存档文件
+      const [beforeSave] = await db
+        .select()
+        .from(save)
+        .where(eq(save.id, fix.saveA));
+      const beforeVersion = beforeSave!.version;
+      const beforeFiles = await loadFiles(db, fix.saveA, ["world.json"]);
+
+      const actionPayload = { argv: badArgv };
+      const oracleText = `非法组织命令测试 ${i}: ${badArgv.join(" ")}`;
+      // 恶意或历史绕过构建器存入：批准指纹完全匹配 actionPayload
+      const fp = payloadFingerprint({
+        oracleText,
+        actionPayload,
+      });
+
+      const [msg] = await db
+        .insert(message)
+        .values({
+          conversationId: fix.convA,
+          userId: fix.userA,
+          saveId: fix.saveA,
+          role: "player",
+          body: `非法命令 ${i}`,
+          seq: 100 + i,
+          summonNo: 1,
+          roundNo: 10 + i,
+          idempotencyKey: `k-msg-bad-${i}`,
+        })
+        .returning();
+
+      const [wf] = await db
+        .insert(governanceWorkflow)
+        .values({
+          saveId: fix.saveA,
+          userId: fix.userA,
+          sourceType: "chat",
+          sourceMessageId: msg!.id,
+          title: `恶意命令-${i}`,
+          oracleText,
+          actionPayload,
+          approvedPayloadFp: fp,
+          approvedBy: "emperor",
+          approvedOrgRevision: 0,
+          status: "approved",
+          revision: 2,
+        })
+        .returning();
+
+      const rExec = await postExecute(
+        jsonRequest(
+          `http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/execute`,
+          { expectedRevision: 2 },
+          `k-exec-bad-argv-${i}`,
+        ),
+        idParams(fix.saveA, wf!.id),
+      );
+
+      // 验证执行器在锁内入引擎前调用 parseZhArgvStrict 拦截，返回 400
+      expect(rExec.status).toBe(400);
+      const bExec = (await rExec.json()) as any;
+      expect(bExec.ok).toBe(false);
+      expect(bExec.code).toBe(2);
+      expect(bExec.error).toContain(expectedErr);
+
+      // 验证零写库：存档版本未变、存档文件未变、workflow.executedVersion 为 null
+      const [afterSave] = await db
+        .select()
+        .from(save)
+        .where(eq(save.id, fix.saveA));
+      expect(afterSave!.version).toBe(beforeVersion);
+
+      const afterFiles = await loadFiles(db, fix.saveA, ["world.json"]);
+      expect(afterFiles["world.json"]).toEqual(beforeFiles["world.json"]);
+
+      const [wfRow] = await db
+        .select()
+        .from(governanceWorkflow)
+        .where(eq(governanceWorkflow.id, wf!.id));
+      expect(wfRow!.executedVersion).toBeNull();
+      expect(wfRow!.status).toBe("approved");
+    }
+  });
+
+  // 9. 假组织模块测试：零侵入验证
   it("假组织模块：通过 registerOrgModuleForTest 注册新模块，全流程零改动核心代码", async () => {
     const unregister = registerOrgModuleForTest({
       id: "neiwufu",
@@ -829,5 +937,99 @@ describe("T07 组织经营：总会（edict_org）试跑、确认与真实引擎
         await sqlClient.end({ timeout: 5 }).catch(() => {});
       }
     });
+
+    it.skipIf(!pgAvailable)(
+      "在真实 PG 15 中验证执行时拦截坏 argv：库中匹配指纹的坏 argv 坚决在执行前 400 拦截、零写库",
+      async () => {
+        const sqlClient = postgres(pgUrl, { max: 2 });
+        const realUserId = "00000000-0000-0000-0000-000000000089";
+        const realSaveId = "e0000000-0000-0000-0000-000000000011";
+        const realConvId = "e0000000-0000-0000-0000-000000000012";
+        const realMsgId = "e0000000-0000-0000-0000-000000000013";
+        const realWfId = "e0000000-0000-0000-0000-000000000014";
+
+        const originalDb = state.db;
+        const originalUserId = state.userId;
+
+        try {
+          await sqlClient`DELETE FROM idempotency WHERE user_id = ${realUserId}`;
+          await sqlClient`DELETE FROM event_log WHERE save_id = ${realSaveId}`;
+          await sqlClient`DELETE FROM governance_workflow WHERE save_id = ${realSaveId}`;
+          await sqlClient`DELETE FROM save_file WHERE save_id = ${realSaveId}`;
+          await sqlClient`DELETE FROM message WHERE conversation_id = ${realConvId}`;
+          await sqlClient`DELETE FROM conversation WHERE id = ${realConvId}`;
+          await sqlClient`DELETE FROM save WHERE id = ${realSaveId}`;
+          await sqlClient`DELETE FROM app_user WHERE id = ${realUserId}`;
+
+          await sqlClient`INSERT INTO app_user (id, email) VALUES (${realUserId}, 'realpg-bad-zh@test.local') ON CONFLICT DO NOTHING`;
+          await sqlClient`INSERT INTO save (id, user_id, name, rules_version, version) VALUES (${realSaveId}, ${realUserId}, 'PG Bad ZH Save', 'test', 1)`;
+          await sqlClient`INSERT INTO conversation (id, save_id, user_id, kind, character_id, character_name, status, summon_no)
+            VALUES (${realConvId}, ${realSaveId}, ${realUserId}, 'direct', 'c_linzhixia', '林知夏', 'active', 1)`;
+          await sqlClient`INSERT INTO message (id, conversation_id, save_id, user_id, seq, summon_no, round_no, idempotency_key, role, body, status)
+            VALUES (${realMsgId}, ${realConvId}, ${realSaveId}, ${realUserId}, 1, 1, 1, 'k-real-bad-zh-msg', 'player', '恶意口谕', 'done')`;
+
+          const realDb = drizzlePostgres(sqlClient, { schema });
+          state.db = realDb;
+          state.userId = realUserId;
+
+          // 写入初始 world.json
+          await realDb.transaction((tx) =>
+            writeDir(tx, realSaveId, {
+              "world.json": Buffer.from(JSON.stringify(baseWorldWithZh, null, 2), "utf8"),
+              "log.md": Buffer.from("# 嘉靖元年春\n- 登极改元\n", "utf8"),
+            }),
+          );
+
+          // 构造直接存库的恶意 load 指令并计算匹配的批准指纹
+          const badArgv = ["zh", "load", "/etc/passwd", "--by", "圣裁（网页口谕）"];
+          const actionPayload = { argv: badArgv };
+          const oracleText = "读取敏感文件";
+          const fp = payloadFingerprint({ oracleText, actionPayload });
+
+          await sqlClient`INSERT INTO governance_workflow (
+            id, save_id, user_id, source_type, source_message_id, source_mode, title, oracle_text,
+            action_payload, approved_payload_fp, approved_by, approved_org_revision, status, revision, updated_at
+          ) VALUES (
+            ${realWfId}, ${realSaveId}, ${realUserId}, 'chat', ${realMsgId}, 'single_message', '恶意读取', ${oracleText},
+            ${JSON.stringify(actionPayload)}::jsonb, ${fp}, 'emperor', 0, 'approved', 2, NOW()
+          )`;
+
+          const rExec = await postExecute(
+            jsonRequest(
+              `http://local/api/saves/${realSaveId}/workflow/${realWfId}/execute`,
+              { expectedRevision: 2 },
+              "k-real-bad-zh-exec",
+            ),
+            idParams(realSaveId, realWfId),
+          );
+
+          expect(rExec.status).toBe(400);
+          const bExec = (await rExec.json()) as any;
+          expect(bExec.ok).toBe(false);
+          expect(bExec.code).toBe(2);
+          expect(bExec.error).toContain("zh load 命令涉及文件读取，严禁开放");
+
+          // 验证真实 PG 中的 save 与 world_state / save_file 零改动
+          const [savedSave] = await sqlClient`SELECT version FROM save WHERE id = ${realSaveId}`;
+          expect(savedSave?.version).toBe("1");
+
+          const [savedWf] = await sqlClient`SELECT executed_version, status FROM governance_workflow WHERE id = ${realWfId}`;
+          expect(savedWf?.executed_version).toBeNull();
+          expect(savedWf?.status).toBe("approved");
+        } finally {
+          state.db = originalDb;
+          state.userId = originalUserId;
+          await sqlClient`DELETE FROM idempotency WHERE user_id = ${realUserId}`.catch(() => {});
+          await sqlClient`DELETE FROM event_log WHERE save_id = ${realSaveId}`.catch(() => {});
+          await sqlClient`DELETE FROM governance_workflow WHERE save_id = ${realSaveId}`.catch(() => {});
+          await sqlClient`DELETE FROM save_file WHERE save_id = ${realSaveId}`.catch(() => {});
+          await sqlClient`DELETE FROM message WHERE conversation_id = ${realConvId}`.catch(() => {});
+          await sqlClient`DELETE FROM conversation WHERE id = ${realConvId}`.catch(() => {});
+          await sqlClient`DELETE FROM save WHERE id = ${realSaveId}`.catch(() => {});
+          await sqlClient`DELETE FROM app_user WHERE id = ${realUserId}`.catch(() => {});
+          await sqlClient.end({ timeout: 5 }).catch(() => {});
+        }
+      },
+    );
   });
 });
