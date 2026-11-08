@@ -390,6 +390,9 @@ def _tick_cos_annual(sim, w, notes):
                         z["cash"] = r1(z["cash"] + ch_rec)
                         _led(w, "co_divest", ch_rec, "商号倒闭清算回款 %s %s（持股%g%%）" % (c["id"], c["name"], stk["pct"]))
                         chamber_rec_total = r1(chamber_rec_total + ch_rec)
+                    loss = r1(ch_rec - stk["cost"])
+                    for b in ("q", "y", "all"):
+                        z["acc"][b]["co_loss"] = r1(z["acc"][b].get("co_loss", 0) + loss)
                 else:
                     rem_stakes.append(stk)
             z["stakes"] = rem_stakes
@@ -457,7 +460,7 @@ def tick(sim, w, dice, notes):
     if t % 36 == 0:
         if "cos" in w:
             _tick_cos_annual(sim, w, notes)
-        y = z["acc"]["y"]; s = r1(y.get("rent", 0) + y.get("cost", 0) + y.get("spend", 0) + y.get("co_div", 0) + y.get("co_divest", 0) + y.get("co_loss", 0))
+        y = z["acc"]["y"]; s = r1(y.get("rent", 0) + y.get("cost", 0) + y.get("spend", 0) + y.get("co_div", 0) + y.get("co_divest_gain", 0) + y.get("co_loss", 0))
         sp = R["split"] or [None] * 3
         if s > 0 and None not in sp:
             pool = r1(min(s * sp[0], max(0.0, z["cash"]))); rs = r1(min(s * sp[2], max(0.0, z["cash"] - pool)))
@@ -470,7 +473,7 @@ def tick(sim, w, dice, notes):
             if div and R["div_neiwan"]: sim.eff(w, "fac:neiwan", R["div_neiwan"])
             notes.append("总会年结：盈余%.1f万两，分红内帑%.1f%s、转储备%.1f、再投资留%.1f" % (s, div, "、外股%.1f" % ext if ext else "", rs, r1(s - pool - rs)))
             if ext and R["joint_audit"]: notes.append("总会合投账：年底请户部派员同看（只此合投账可互查）")
-        elif s <= 0 and (y.get("rent") or y.get("cost") or y.get("co_div") or y.get("co_divest") or y.get("co_loss")):
+        elif s <= 0 and (y.get("rent") or y.get("cost") or y.get("co_div") or y.get("co_divest_gain") or y.get("co_loss")):
             notes.append("总会年结：无盈余（%.1f万两），不分红" % s)
         z["acc"]["y"] = {}
 
@@ -680,6 +683,9 @@ def cmd_zh(sim, st, a):
                 z["cash"] = r1(z["cash"] + proceed)
                 _led(w, "co_divest", proceed, "撤资商号 %s %s %g%%（得银%.1f万两）" % (c["id"], c["name"], pct, proceed))
                 cost_drop = r1(stk["cost"] * (pct / stk["pct"]))
+                gain = r1(proceed - cost_drop)
+                for b in ("q", "y", "all"):
+                    z["acc"][b]["co_divest_gain"] = r1(z["acc"][b].get("co_divest_gain", 0) + gain)
                 stk["pct"] = round(stk["pct"] - pct, 3)
                 stk["cost"] = r1(max(0.0, stk["cost"] - cost_drop))
                 if stk["pct"] <= 1e-6:
