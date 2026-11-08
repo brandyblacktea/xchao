@@ -1,0 +1,64 @@
+/**
+ * 引擎试跑客户端（T07 组织经营与预检 · 裁决 2026-11-08）。
+ *
+ * 契约：
+ * 1. 纯只读调用：按需读取存档目录文件，送入引擎无状态试跑；
+ * 2. 彻底丢弃返回的所有文件（files/manifest），返回类型层面不可写回；
+ * 3. 不拿存档锁、不开写事务、不动 save.version、不写 save_file；
+ * 4. 引擎不可达或调用异常时返回明确的 status: "unreachable"。
+ */
+
+import { getDb, type Db } from "@/db";
+import { callEngine } from "./client";
+import { dirToPayload, loadDir, type Tx } from "./dir";
+
+export interface TrialRunSuccess {
+  status: "ok";
+  rc: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface TrialRunUnreachable {
+  status: "unreachable";
+  error: string;
+}
+
+export type TrialRunResult = TrialRunSuccess | TrialRunUnreachable;
+
+export interface TrialRunOptions {
+  saveId: string;
+  argv: string[];
+  dbOrTx?: Db | Tx;
+  timeout?: number;
+}
+
+/**
+ * 用完全相同的 argv 读存档文件并调引擎试跑一次，丢弃所有写回文件。
+ */
+export async function trialRunEngine(options: TrialRunOptions): Promise<TrialRunResult> {
+  const db = options.dbOrTx ?? getDb();
+  try {
+    const files = await loadDir(db as any, options.saveId);
+    if (!files["world.json"]) {
+      throw new Error(`存档 ${options.saveId} 缺失 world.json，无法进行引擎试跑`);
+    }
+    const payload = dirToPayload(files);
+    const res = await callEngine({
+      argv: options.argv,
+      files: payload,
+      timeout: options.timeout ?? 15,
+    });
+    return {
+      status: "ok",
+      rc: res.code,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    };
+  } catch (err: unknown) {
+    return {
+      status: "unreachable",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
