@@ -2,7 +2,7 @@
 """Z0 人事动态化（world.roster）+ Z1–Z5 内帑皇产总会（world.zh）。纯标准库；只在 roster/zh 命令或存档里已有 roster/zh 时由 sim.py 惰性导入。
 铁律：内帑与总会之间只走「注资」（inject）与「年结分红」（三分）两条路；太仓永不入总会；所有比例/门槛都是 zh.rule 里的参数，
 只按董事会决议改（zh rule set … --by），每次改动记 log。"""
-import json, re, os, sys
+import json, re, os, sys, random
 
 # ---------------- 参数（存档 zh.rule；以下只是新开时的初值） ----------------
 RULE_SPEC = {  # 键: (初值, 下限, 上限, 说明)
@@ -31,6 +31,73 @@ NEW_STAFF = [  # 圣裁 10/22 10:13 第5条：进名册
     {"name": "温婉宁", "post": "总会人力", "fac": "neiwan", "org": "总会", "fen": "总人力资源官"},
 ]
 INFLOW = ("xfer_in", "rent", "sale")          # 进总会（注资来自内帑；租入/卖股来自外部）
+
+# ---------------- 商号投资（Z6：world.cos、zh.stakes） ----------------
+# 站主 2026-11-08 审定，改数须经站主
+CO_SECTORS = {
+    "粮行":   dict(mu=0.067, sigma=0.030, payout=0.85, size="中"),
+    "货栈码头": dict(mu=0.091, sigma=0.035, payout=0.85, size="中"),
+    "布庄丝绸": dict(mu=0.109, sigma=0.050, payout=0.80, size="中"),
+    "盐业":   dict(mu=0.115, sigma=0.060, payout=0.80, size="大"),
+    "钱庄":   dict(mu=0.120, sigma=0.060, payout=0.80, size="大"),
+    "铁冶矿山": dict(mu=0.119, sigma=0.075, payout=0.75, size="大"),
+    "海商":   dict(mu=0.181, sigma=0.095, payout=0.75, size="中"),
+}
+CO_SIZES = {"小": 20.0, "中": 50.0, "大": 120.0}
+CO_CRISIS_P = {"粮行": 0.010, "货栈码头": 0.014, "布庄丝绸": 0.018, "盐业": 0.026, "钱庄": 0.032, "铁冶矿山": 0.038, "海商": 0.058}
+CO_CRISIS_HIT = -0.25
+CO_CRISIS_DEAD = 0.40
+CO_LOSS_AMP = 1.5
+CO_BANKRUPT_VAL = 0.30
+CO_BANKRUPT_P = 0.50
+CO_BANKRUPT_LOSS_RUN = 2
+CO_BANKRUPT_LOSS_THR = -0.06
+CO_RECOVER = (0.15, 0.35)
+CO_SELL = 0.85
+CO_BUY = 1.00
+
+# 世界指标冲击（引擎无海禁，并入倭患；无动态税率，重税未接）
+CO_SHOCKS = {
+    "灾荒": {"粮行": +0.030, "货栈码头": -0.030, "布庄丝绸": -0.035, "钱庄": -0.020, "盐业": -0.010},
+    "倭患": {"海商": -0.130, "布庄丝绸": -0.030, "货栈码头": -0.015},
+    "北虏": {"盐业": -0.070, "货栈码头": -0.015, "铁冶矿山": +0.040},
+    "民心": {k: -0.015 for k in CO_SECTORS},
+}
+SHOCK_WOKOU_THR = 60
+SHOCK_BEILU_THR = 70
+SHOCK_MINXIN_THR = 50
+
+CO_PRESET_SEEDS = [
+    {"name": "丰裕米行", "sector": "粮行", "prov": "北直隶", "size": "中", "boss": "高承德", "blurb": "通州水次仓侧老字号，专办漕粮转运与京城籴粜"},
+    {"name": "通济仓行", "sector": "粮行", "prov": "其余诸省", "size": "中", "boss": "陆元祥", "blurb": "湖广粮道要埠仓栈，收聚两湖稻谷通济四方"},
+    {"name": "永泰货栈", "sector": "货栈码头", "prov": "北直隶", "size": "中", "boss": "齐顺之", "blurb": "张家湾运河码头大栈，南来百货屯庋中转之所"},
+    {"name": "汇通码头", "sector": "货栈码头", "prov": "浙江", "size": "中", "boss": "余敬亭", "blurb": "杭嘉湖运河交汇巨埠，兼领驳船转坝诸役"},
+    {"name": "锦云布庄", "sector": "布庄丝绸", "prov": "浙江", "size": "中", "boss": "徐锦年", "blurb": "湖州辑里丝庄，采办各庄生丝供织造官作"},
+    {"name": "昌记绸庄", "sector": "布庄丝绸", "prov": "其余诸省", "size": "中", "boss": "程以昌", "blurb": "南京三山街老绢铺，揽贩苏松棉布及江南绫罗"},
+    {"name": "恒源盐号", "sector": "盐业", "prov": "宣大", "size": "大", "boss": "范永康", "blurb": "边镇中折大号，持两淮长芦引目召商中盐输边"},
+    {"name": "晋泰票号", "sector": "钱庄", "prov": "宣大", "size": "大", "boss": "乔介卿", "blurb": "晋帮总号兼通南北，专司汇兑军饷及商帮贴现"},
+    {"name": "利锋铁冶", "sector": "铁冶矿山", "prov": "北直隶", "size": "大", "boss": "鲁大勇", "blurb": "遵化铁场官商分冶，炼生熟铁料供工部军器所"},
+    {"name": "顺昌海行", "sector": "海商", "prov": "浙江", "size": "中", "boss": "周克明", "blurb": "宁波海商巨室，舶聚闽广丝茶，探涉外洋潮候"},
+]
+
+def make_seed_cos(born_turn):
+    cos = []
+    for i, s in enumerate(CO_PRESET_SEEDS, 1):
+        cos.append({
+            "id": "C%02d" % i,
+            "name": s["name"],
+            "sector": s["sector"],
+            "prov": s["prov"],
+            "size": s["size"],
+            "val": float(CO_SIZES[s["size"]]),
+            "status": "在营",
+            "loss_run": 0,
+            "boss": s["boss"],
+            "blurb": s["blurb"],
+            "born": born_turn,
+            "hist": []
+        })
+    return cos
 class ZhError(Exception):
     pass
 
@@ -265,9 +332,100 @@ def rent_of(w, s):
     if lease: return (lease["base"] + lease["share"] * base * jq) / 36.0
     return base * jq / 36.0
 
+def _tick_cos_annual(sim, w, notes):
+    cos = w.get("cos")
+    if not cos: return
+    z = w.get("zh")
+    if not z: return
+    y_sh = cos.get("y_shock", {})
+    co_div_total = 0.0
+    for c in cos.get("list", []):
+        if c.get("status") != "在营": continue
+        sec = c["sector"]
+        s_def = CO_SECTORS.get(sec)
+        if not s_def: continue
+        seed_str = "%s|%s|co|%s" % (w.get("seed", 0), w["turn"], c["id"])
+        rng = random.Random(seed_str)
+        tot_shock = 0.0
+        for sh_name, sh_info in CO_SHOCKS.items():
+            cnt = y_sh.get(sh_name, 0)
+            if cnt > 0 and sec in sh_info:
+                tot_shock += sh_info[sec] * (cnt / 36.0)
+        prof = rng.gauss(s_def["mu"], s_def["sigma"]) + tot_shock
+        crisis = rng.random() < CO_CRISIS_P.get(sec, 0.0)
+        if crisis: prof += CO_CRISIS_HIT
+        init_val = float(CO_SIZES.get(c.get("size", "中"), 50.0))
+        val = float(c["val"])
+        loss_run = int(c.get("loss_run", 0))
+        if prof >= 0:
+            d_total = val * prof * s_def["payout"]
+            val *= (1.0 + prof * (1.0 - s_def["payout"]))
+            loss_run = 0
+            for stk in z.get("stakes", []):
+                if stk["co"] == c["id"] and stk["pct"] > 0:
+                    chamber_div = r1(d_total * (stk["pct"] / 100.0))
+                    if chamber_div > 0:
+                        z["cash"] = r1(z["cash"] + chamber_div)
+                        stk["div_acc"] = r1(stk.get("div_acc", 0.0) + chamber_div)
+                        _led(w, "co_div", chamber_div, "商号分红 %s %s（持股%g%%）" % (c["id"], c["name"], stk["pct"]))
+                        co_div_total = r1(co_div_total + chamber_div)
+        else:
+            val *= (1.0 + prof * CO_LOSS_AMP)
+            loss_run = (loss_run + 1) if prof < CO_BANKRUPT_LOSS_THR else 0
+        dead = (crisis and rng.random() < CO_CRISIS_DEAD) or \
+               (loss_run > CO_BANKRUPT_LOSS_RUN) or \
+               (val < init_val * CO_BANKRUPT_VAL and rng.random() < CO_BANKRUPT_P)
+        if dead:
+            c["status"] = "倒闭"
+            c["loss_run"] = loss_run
+            recover_ratio = rng.uniform(*CO_RECOVER)
+            total_recover = r1(val * recover_ratio)
+            c["val"] = 0.0
+            chamber_rec_total = 0.0
+            rem_stakes = []
+            for stk in z.get("stakes", []):
+                if stk["co"] == c["id"]:
+                    ch_rec = r1(total_recover * (stk["pct"] / 100.0))
+                    if ch_rec > 0:
+                        z["cash"] = r1(z["cash"] + ch_rec)
+                        _led(w, "co_divest", ch_rec, "商号倒闭清算回款 %s %s（持股%g%%）" % (c["id"], c["name"], stk["pct"]))
+                        chamber_rec_total = r1(chamber_rec_total + ch_rec)
+                else:
+                    rem_stakes.append(stk)
+            z["stakes"] = rem_stakes
+            hist_msg = "第%d旬：倒闭清算（残值%.1f万两）" % (w["turn"], total_recover)
+            c.setdefault("hist", []).append(hist_msg)
+            if len(c["hist"]) > 12: del c["hist"][:-12]
+            notes.append("商号倒闭清算：%s %s（%s·%s，残值%.1f万两%s）" % (
+                c["id"], c["name"], c["prov"], c["sector"], total_recover,
+                ("，总会回款%.1f万两" % chamber_rec_total) if chamber_rec_total > 0 else ""))
+        else:
+            c["val"] = r1(max(0.1, val))
+            c["loss_run"] = loss_run
+            if prof >= 0:
+                hist_msg = "第%d旬：年结利润率%+0.1f%%，估值%.1f万两" % (w["turn"], prof * 100, c["val"])
+            else:
+                hist_msg = "第%d旬：年结亏损%+0.1f%%，估值%.1f万两" % (w["turn"], prof * 100, c["val"])
+            c.setdefault("hist", []).append(hist_msg)
+            if len(c["hist"]) > 12: del c["hist"][:-12]
+    cos["y_shock"] = {}
+    if co_div_total > 0:
+        notes.append("总会商号分红：得银%.1f万两" % co_div_total)
+
 def tick(sim, w, dice, notes):
     """每旬：租入 → 管理费 → 在办推进 → 租约到期 → 季结 → 年结三分。不新掷主骰；暗标出事用本旬骰。"""
     z = w["zh"]; R = z["rule"]
+    if "cos" in w:
+        cos = w["cos"]
+        y_sh = cos.setdefault("y_shock", {})
+        if bool(w.get("flags", {}).get("zai")):
+            y_sh["灾荒"] = y_sh.get("灾荒", 0) + 1
+        if w.get("wokou", 0) >= SHOCK_WOKOU_THR:
+            y_sh["倭患"] = y_sh.get("倭患", 0) + 1
+        if w.get("beilu", 0) >= SHOCK_BEILU_THR:
+            y_sh["北虏"] = y_sh.get("北虏", 0) + 1
+        if w.get("minxin", 60) <= SHOCK_MINXIN_THR:
+            y_sh["民心"] = y_sh.get("民心", 0) + 1
     fr = z.setdefault("frac", {"rent": 0.0, "fee": 0.0})  # 不足一钱（0.1 万两）的零头结转下旬，不丢不凭空
     fr["rent"] += sum(rent_of(w, s) for s in z["assets"]); rent = int(fr["rent"] * 10 + 1e-9) / 10.0; fr["rent"] = round(fr["rent"] - rent, 6)
     if rent: z["cash"] = r1(z["cash"] + rent); _led(w, "rent", rent, "租入")
@@ -297,7 +455,9 @@ def tick(sim, w, dice, notes):
             sim.eff(w, "fac:neiwan", 1)
         z["acc"]["q"] = {}
     if t % 36 == 0:
-        y = z["acc"]["y"]; s = r1(y.get("rent", 0) + y.get("cost", 0) + y.get("spend", 0))
+        if "cos" in w:
+            _tick_cos_annual(sim, w, notes)
+        y = z["acc"]["y"]; s = r1(y.get("rent", 0) + y.get("cost", 0) + y.get("spend", 0) + y.get("co_div", 0) + y.get("co_divest", 0) + y.get("co_loss", 0))
         sp = R["split"] or [None] * 3
         if s > 0 and None not in sp:
             pool = r1(min(s * sp[0], max(0.0, z["cash"]))); rs = r1(min(s * sp[2], max(0.0, z["cash"] - pool)))
@@ -310,7 +470,7 @@ def tick(sim, w, dice, notes):
             if div and R["div_neiwan"]: sim.eff(w, "fac:neiwan", R["div_neiwan"])
             notes.append("总会年结：盈余%.1f万两，分红内帑%.1f%s、转储备%.1f、再投资留%.1f" % (s, div, "、外股%.1f" % ext if ext else "", rs, r1(s - pool - rs)))
             if ext and R["joint_audit"]: notes.append("总会合投账：年底请户部派员同看（只此合投账可互查）")
-        elif s <= 0 and (y.get("rent") or y.get("cost")):
+        elif s <= 0 and (y.get("rent") or y.get("cost") or y.get("co_div") or y.get("co_divest") or y.get("co_loss")):
             notes.append("总会年结：无盈余（%.1f万两），不分红" % s)
         z["acc"]["y"] = {}
 
@@ -326,6 +486,11 @@ def status_lines(w):
         X.append("总会 银%.1f 储%.1f 粮%.0f · 资产%d处 · 旬租入%.1f · 在办%d · 下次分红：第%d旬（%s）" % (
             z["cash"], z["reserve"], z["grain"], len(z["assets"]), rent, len(z["pipe"]), nxt,
             "三分 %s" % "/".join("%g" % (x * 10) for x in sp) if sp and None not in sp else "三分待定"))
+    if "cos" in w:
+        cos = w["cos"]
+        n_co = len(cos.get("list", [])); n_alive = sum(1 for c in cos.get("list", []) if c.get("status") == "在营")
+        n_stk = len(w.get("zh", {}).get("stakes", [])) if w.get("zh") else 0
+        X.append("商号：在营%d家·倒闭%d家 · 总会参股%d家" % (n_alive, n_co - n_alive, n_stk))
     return X
 def month_view(w):
     z = w["zh"]; q = z["acc"]["q"]
@@ -341,6 +506,19 @@ def cmd_zh(sim, st, a):
     w = st.load(); op = a.op or "show"; args = a.args or []
     if op == "show":
         print(json.dumps(w.get("zh") or {"总会": "功能关（sim.py zh on --by … 开启）"}, ensure_ascii=False, indent=1)); return
+    if op == "co" and args and args[0] == "show":
+        if not w.get("zh"): _fail("总会功能关（先 sim.py zh on --by …）")
+        if "cos" not in w:
+            print(json.dumps({"商号": "未开启商号名册（sim.py zh co on --by … 开启）"}, ensure_ascii=False, indent=1)); return
+        cos = w["cos"]; z = w["zh"]
+        out = {
+            "商号数": len(cos.get("list", [])),
+            "名册": cos.get("list", []),
+            "持股": z.get("stakes", []),
+            "在营": sum(1 for c in cos.get("list", []) if c.get("status") == "在营"),
+            "倒闭": sum(1 for c in cos.get("list", []) if c.get("status") == "倒闭"),
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=1)); return
     if op == "rule" and (not args or args[0] == "list"):
         z = w.get("zh") or new_zh()
         print(json.dumps({k: {"值": z["rule"].get(k), "说明": v[3]} for k, v in RULE_SPEC.items()}, ensure_ascii=False, indent=1)); return
@@ -444,8 +622,74 @@ def cmd_zh(sim, st, a):
                             "jian": vals["jian"], "val": vals["val"], "mode": s.get("mode") or "佃", "src": "10/25清单", "abm": 1 if s.get("abm") else 0})
             z["nid"] += len(new); z["assets"] = keep + new
             msg = "清单入账：%d 处（替换旧清单项）" % len(new)
+        elif op == "co":
+            if not args: _fail("用法：zh co on|show|invest|divest")
+            sub = args[0]
+            if sub == "on":
+                if "cos" in w: _fail("商号名册已开")
+                w["cos"] = {
+                    "v": 1,
+                    "list": make_seed_cos(w["turn"]),
+                    "nid": 11,
+                    "y_shock": {}
+                }
+                z.setdefault("stakes", [])
+                msg = "商号名册入档（预设 10 家）"
+            elif sub == "invest":
+                if "cos" not in w: _fail("商号名册未开（先 sim.py zh co on --by …）")
+                if len(args) != 3: _fail("用法：zh co invest <商号id> <股数%> --by …")
+                cid = args[1]
+                c = next((x for x in w["cos"]["list"] if x["id"] == cid or x["name"] == cid), None)
+                if not c: _fail("无此商号：%s" % cid)
+                if c.get("status") == "倒闭": _fail("该商号已倒闭，不得投资")
+                pct = _num(args[2], "股数（%）", 1, 49)
+                held = sum(s["pct"] for s in z.get("stakes", []) if s["co"] == c["id"])
+                if held + pct > 49 + 1e-9:
+                    _fail("总持股上限 49%%（不控股）；现持 %g%%，加购 %g%% 超限" % (held, pct))
+                price = r1(c["val"] * pct / 100.0 * CO_BUY)
+                if price > z["cash"] + 1e-9:
+                    _fail("总会银库只余%.1f万两，不足投资%.1f" % (z["cash"], price))
+                cio = holder(w, fen="CIO")
+                if not cio: _fail("名册无总会 CIO（看地、估价、竞拍），不能投资商号")
+                sign = cosigner(sim, w) if price >= R["big"] else None
+                if price >= R["big"] and not sign:
+                    _fail("大额（≥%g万两）须总裁加签，名册无总裁" % R["big"])
+                z["cash"] = r1(z["cash"] - price)
+                _led(w, "co_invest", -price, "投资商号 %s %s %g%%（%.1f万两%s）" % (c["id"], c["name"], pct, price, "，%s加签" % sign if sign else ""))
+                stk = next((s for s in z.setdefault("stakes", []) if s["co"] == c["id"]), None)
+                if stk:
+                    stk["pct"] = round(stk["pct"] + pct, 3)
+                    stk["cost"] = r1(stk["cost"] + price)
+                else:
+                    z["stakes"].append({"co": c["id"], "pct": pct, "cost": price, "since": w["turn"], "div_acc": 0.0})
+                msg = "%s 投资商号 %s %s %g%%（%.1f万两%s）" % (cio, c["id"], c["name"], pct, price, "，%s加签" % sign if sign else "")
+            elif sub == "divest":
+                if "cos" not in w: _fail("商号名册未开（先 sim.py zh co on --by …）")
+                if len(args) != 3: _fail("用法：zh co divest <商号id> <股数%> --by …")
+                cid = args[1]
+                c = next((x for x in w["cos"]["list"] if x["id"] == cid or x["name"] == cid), None)
+                if not c: _fail("无此商号：%s" % cid)
+                stk = next((s for s in z.get("stakes", []) if s["co"] == c["id"]), None)
+                if not stk or stk["pct"] <= 0: _fail("总会未持有 %s 股份" % c["name"])
+                pct = _num(args[2], "股数（%）", 0.1, 100)
+                if pct > stk["pct"] + 1e-9:
+                    _fail("总会持股仅 %g%%，不足撤资 %g%%" % (stk["pct"], pct))
+                cio = holder(w, fen="CIO")
+                if not cio: _fail("名册无总会 CIO，不能撤资商号")
+                proceed = r1(c["val"] * pct / 100.0 * CO_SELL)
+                z["cash"] = r1(z["cash"] + proceed)
+                _led(w, "co_divest", proceed, "撤资商号 %s %s %g%%（得银%.1f万两）" % (c["id"], c["name"], pct, proceed))
+                cost_drop = r1(stk["cost"] * (pct / stk["pct"]))
+                stk["pct"] = round(stk["pct"] - pct, 3)
+                stk["cost"] = r1(max(0.0, stk["cost"] - cost_drop))
+                if stk["pct"] <= 1e-6:
+                    z["stakes"].remove(stk)
+                msg = "%s 撤资商号 %s %s %g%%，得银%.1f万两（余股 %g%%）" % (
+                    cio, c["id"], c["name"], pct, proceed, stk["pct"] if stk in z["stakes"] else 0)
+            else:
+                _fail("zh co 子命令：on|show|invest|divest")
         else:
-            _fail("zh 子命令：show|on|off|inject|bid|post|lease|sell|rule|load")
+            _fail("zh 子命令：show|on|off|inject|bid|post|lease|sell|rule|load|co")
     st.save(w)
     st.append_log("- R%d %s｜总会：%s（据：%s）" % (w["turn"], w["date"], msg, by))
     out = {"回合": w["turn"], "总会": msg}
@@ -456,7 +700,7 @@ def add_parsers(sp):
     p = sp.add_parser("roster", help="名册（人事动态化）：list|init|add|replace|remove；改动须 --by 决议出处")
     p.add_argument("op", choices=["list", "init", "add", "replace", "remove", "sync"]); p.add_argument("names", nargs="*")
     p.add_argument("--post"); p.add_argument("--fac"); p.add_argument("--org", choices=["朝廷", "总会"]); p.add_argument("--fen"); p.add_argument("--by")
-    p = sp.add_parser("zh", help="内帑皇产总会：show|on|off|inject|bid|post|lease|rule|load；改动须 --by 决议出处")
-    p.add_argument("op", nargs="?", choices=["show", "on", "off", "inject", "bid", "post", "lease", "sell", "rule", "load"]); p.add_argument("args", nargs="*")
+    p = sp.add_parser("zh", help="内帑皇产总会：show|on|off|inject|bid|post|lease|rule|load|co；改动须 --by 决议出处")
+    p.add_argument("op", nargs="?", choices=["show", "on", "off", "inject", "bid", "post", "lease", "sell", "rule", "load", "co"]); p.add_argument("args", nargs="*")
     p.add_argument("--by"); p.add_argument("--need"); p.add_argument("--prov"); p.add_argument("--kind"); p.add_argument("--turns", type=int)
     p.add_argument("--open", action="store_true"); p.add_argument("--who"); p.add_argument("--base"); p.add_argument("--share")
