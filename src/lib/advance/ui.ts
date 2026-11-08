@@ -199,3 +199,18 @@ export function describeAdvanceModeError(status: number, message: string): strin
   }
   return message || "设置保存失败，请重试";
 }
+
+/**
+ * 生成推进方式设置写请求的 Idempotency-Key（严格 ≤ 64 字符，服务端要求长度 ≤ 64）。
+ * 优先采用 crypto.randomUUID()（36 位）配合固定前缀 "am-"（共 39 位）。
+ * 降级方案采用时间戳 36 进制与随机串组合（约 22 位），同样保证 ≤ 64 字符。
+ */
+export function newAdvanceModeKey(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) {
+    return `am-${uuid}`;
+  }
+  const timestamp = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `am-${timestamp}-${rand}`;
+}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import {
@@ -9,6 +9,7 @@ import {
   advanceModeLabel,
   describeAdvanceModeError,
   formatAdvanceSpeed,
+  newAdvanceModeKey,
   SLOTS_CADENCE_SELECT_PRESET_HINT,
   type AdvanceMode,
   type AdvanceModeView,
@@ -22,7 +23,7 @@ import {
  * 1. 3 档单选：关闭（off）/ 打开时补算（lazy）/ 后台自动（background）；
  * 2. 选 lazy / background 时允许选 3 个预设之一（每天 1 旬 / 每天 3 旬 / 隔天 1 旬）；
  * 3. 明确标明：“后台自动”需要定时任务，目前尚未启用，选了也不会在后台推进；“打开游戏时补算”不产生后台计算；
- * 4. 提交带 Idempotency-Key 与 expectedVersion；
+ * 4. 提交带 Idempotency-Key（严格 ≤ 64 字符，重试复用同一个键，表单变化或服务响应换新键）与 expectedVersion；
  * 5. 409 版本冲突提示「存档已变化，已刷新，请重试」并重新拉取视图；
  * 6. 409 slots 保护：cadence 为 slots 时不得自动代选预设；在明确点选预设之前禁用保存按钮并提示。
  */
@@ -38,6 +39,8 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const activeKeyRef = useRef<string | null>(null);
 
   const isSlotsCadenceMissingPreset =
     view?.cadence === "slots" && selectedMode !== "off" && !selectedPreset;
@@ -59,6 +62,7 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
         } else {
           setSelectedPreset("每天 1 旬");
         }
+        activeKeyRef.current = null;
         return body.data;
       }
       return null;
@@ -84,7 +88,10 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
     setError(null);
     setNotice(null);
 
-    const idempotencyKey = `advance-mode-${saveId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (!activeKeyRef.current) {
+      activeKeyRef.current = newAdvanceModeKey();
+    }
+    const idempotencyKey = activeKeyRef.current;
     const body: {
       mode: AdvanceMode;
       preset?: AdvancePreset;
@@ -108,12 +115,15 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
         body: JSON.stringify(body),
       });
 
-      const resJson = (await res.json()) as {
-        ok: boolean;
+      const resJson = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
         data?: AdvanceModeView;
         error?: string;
         message?: string;
       };
+
+      // 明确收到服务端响应（成功或 4xx/5xx 服务端错误），后续新操作使用新键
+      activeKeyRef.current = null;
 
       if (!res.ok || !resJson.ok) {
         const rawErr = resJson.error ?? resJson.message ?? "设置保存失败";
@@ -135,6 +145,7 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
       setNotice("设置已保存");
       router.refresh();
     } catch (err) {
+      // 网络错误等异常保留 activeKeyRef.current，使得玩家点击重试时复用同一个键
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -177,6 +188,7 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
                   checked={selectedMode === opt.mode}
                   onChange={() => {
                     setSelectedMode(opt.mode);
+                    activeKeyRef.current = null;
                     if (opt.mode !== "off" && !selectedPreset && view?.cadence !== "slots") {
                       setSelectedPreset("每天 1 旬");
                     }
@@ -212,7 +224,10 @@ export function AdvanceModePanel({ saveId }: { saveId: string }) {
                   <button
                     key={p.preset}
                     type="button"
-                    onClick={() => setSelectedPreset(p.preset)}
+                    onClick={() => {
+                      setSelectedPreset(p.preset);
+                      activeKeyRef.current = null;
+                    }}
                     disabled={busy}
                     data-testid={`advance-preset-radio-${p.preset}`}
                     className={`border px-2 py-1.5 text-xs text-center transition-colors ${

@@ -15,6 +15,7 @@ import {
   type AdvanceModeView,
   type CatchUpPlanData,
 } from "@/lib/advance/ui";
+import { idempotencyKey } from "@/lib/api";
 
 const SAVE_ID = "00000000-0000-4000-8000-000000000001";
 const refreshMock = vi.fn();
@@ -573,13 +574,139 @@ describe("推进方式设置面板组件（AdvanceModePanel）", () => {
     });
 
     expect(screen.getByTestId("advance-mode-notice").textContent).toContain("设置已保存");
-    expect(capturedIdempotencyKey).toMatch(/^advance-mode-/);
+    expect(capturedIdempotencyKey).toMatch(/^am-/);
+    const req = new Request(`http://localhost/api/saves/${SAVE_ID}/advance-mode`, {
+      method: "PUT",
+      headers: { "idempotency-key": capturedIdempotencyKey! },
+    });
+    const validatedKey = idempotencyKey(req);
+    expect(validatedKey).not.toBeNull();
+    expect(validatedKey).toBe(capturedIdempotencyKey);
+    expect(validatedKey!.length).toBeLessThanOrEqual(64);
+
     expect(capturedPutBody).toEqual({
       mode: "lazy",
       preset: "每天 3 旬",
       expectedVersion: 10,
     });
     expect(refreshMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("【幂等键机制】36 位 saveId 下 Idempotency-Key 经 @/lib/api 校验通过，网络失败重试复用同一键，表单变化换新键", async () => {
+    const UUID_36 = "12345678-abcd-4ef0-9012-123456789abc";
+    expect(UUID_36).toHaveLength(36);
+
+    const capturedKeys: string[] = [];
+    let simulateNetworkFail = true;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/advance-mode") && init?.method === "PUT") {
+        const key = String((init?.headers as Record<string, string> | undefined)?.["idempotency-key"] ?? "");
+        capturedKeys.push(key);
+
+        // 用服务端真实 idempotencyKey() 校验该请求
+        const req = new Request(`http://localhost${url}`, { method: "PUT", headers: init?.headers });
+        const parsedKey = idempotencyKey(req);
+        // 若超过 64 字符或为空，服务端 idempotencyKey(req) 必然返回 null
+        expect(parsedKey).not.toBeNull();
+        expect(parsedKey).toBe(key);
+        expect(parsedKey!.length).toBeLessThanOrEqual(64);
+
+        if (simulateNetworkFail) {
+          throw new TypeError("Failed to fetch");
+        }
+
+        return json({
+          ok: true,
+          data: defaultAdvanceModeView({ mode: "lazy", xunPerTick: 1, version: 11 }),
+        });
+      }
+      return json({ ok: true, data: defaultAdvanceModeView({ mode: "off", version: 10 }) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(createElement(AdvanceModePanel, { saveId: UUID_36 }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("advance-mode-radio-lazy")).not.toBeNull();
+    });
+
+    // 选中 lazy 单选框
+    fireEvent.click(screen.getByTestId("advance-mode-radio-lazy"));
+
+    // 1. 首次提交：模拟网络异常
+    simulateNetworkFail = true;
+    fireEvent.click(screen.getByTestId("advance-mode-submit"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("advance-mode-error")).not.toBeNull();
+    });
+    expect(screen.getByTestId("advance-mode-error").textContent).toContain("Failed to fetch");
+    expect(capturedKeys).toHaveLength(1);
+    const firstKey = capturedKeys[0];
+    expect(firstKey).toMatch(/^am-/);
+
+    // 2. 网络失败后，玩家未修改表单直接重试：复用同一键
+    simulateNetworkFail = false;
+    fireEvent.click(screen.getByTestId("advance-mode-submit"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("advance-mode-notice")).not.toBeNull();
+    });
+    expect(capturedKeys).toHaveLength(2);
+    // 关键断言：同一次操作网络重试必须复用同一个键！
+    expect(capturedKeys[1]).toBe(firstKey);
+
+    // 3. 接下来玩家修改预设，再次提交：应当生成全新的幂等键
+    fireEvent.click(screen.getByTestId("advance-preset-radio-每天 3 旬"));
+    fireEvent.click(screen.getByTestId("advance-mode-submit"));
+
+    await waitFor(() => {
+      expect(capturedKeys).toHaveLength(3);
+    });
+    // 关键断言：表单内容变化后必须换新键！
+    expect(capturedKeys[2]).not.toBe(firstKey);
+    expect(capturedKeys[2]).toMatch(/^am-/);
+
+    // 4. 服务端明确返回（如 409 冲突），下次提交即使表单未变也必须生成新键
+    let send409 = true;
+    const secondFetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/advance-mode") && init?.method === "PUT") {
+        const key = String((init?.headers as Record<string, string> | undefined)?.["idempotency-key"] ?? "");
+        capturedKeys.push(key);
+        if (send409) {
+          send409 = false;
+          return json({ ok: false, error: "版本不匹配：库中 12，请求 11" }, 409);
+        }
+        return json({
+          ok: true,
+          data: defaultAdvanceModeView({ mode: "lazy", xunPerTick: 3, version: 13 }),
+        });
+      }
+      return json({
+        ok: true,
+        data: defaultAdvanceModeView({ mode: "lazy", xunPerTick: 3, version: 12 }),
+      });
+    });
+    vi.stubGlobal("fetch", secondFetchMock);
+
+    // 点击提交获得 409
+    fireEvent.click(screen.getByTestId("advance-mode-submit"));
+    await waitFor(() => {
+      expect(screen.getByTestId("advance-mode-error")).not.toBeNull();
+    });
+    const keyAfter409 = capturedKeys[capturedKeys.length - 1];
+    expect(keyAfter409).not.toBe(capturedKeys[2]);
+
+    // 再次提交，必须是新键
+    fireEvent.click(screen.getByTestId("advance-mode-submit"));
+    await waitFor(() => {
+      expect(screen.getByTestId("advance-mode-notice")).not.toBeNull();
+    });
+    const finalKey = capturedKeys[capturedKeys.length - 1];
+    expect(finalKey).not.toBe(keyAfter409);
   });
 
   it("409 版本冲突时展示友好文案并自动重新拉取视图", async () => {
