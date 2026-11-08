@@ -469,3 +469,124 @@ export function validateEdictArgv(argv: string[]): void {
     }
   }
 }
+
+export const AUTO_FIXED_BY = "圣裁（网页设置）";
+
+export interface ParsedAutoArgv {
+  canonicalArgv: string[];
+  op: "show" | "on" | "off" | "preset" | "set";
+  key?: "xun_per_tick" | "every_days";
+  value?: number;
+  preset?: "daily";
+}
+
+/**
+ * auto 子命令严格解析与封闭白名单拦截（T05-b3 委员会裁决）。
+ *
+ * 封闭白名单只允许以下命令：
+ * - auto on
+ * - auto off
+ * - auto show
+ * - auto preset daily
+ * - auto set xun_per_tick 1 | 3
+ * - auto set every_days 1 | 2
+ *
+ * 其余一律拒绝：preset tri、route、set 其他键或其他值、重复旗标、未知旗标、位置参数。
+ * --by 由服务端固定为「圣裁（网页设置）」，严禁客户端自传。
+ */
+export function parseAutoArgvStrict(argv: string[]): ParsedAutoArgv {
+  if (!Array.isArray(argv) || argv.length < 2) {
+    throw new PlayerFacingError("缺少可执行的 auto 子命令");
+  }
+
+  const [cmd, op, ...rest] = argv;
+  if (cmd !== "auto") {
+    throw new PlayerFacingError(`只接受 auto 开头的子命令（收到: "${cmd}"）`);
+  }
+
+  // 严禁客户端自传 --by 或任何旗标
+  for (const token of argv) {
+    if (!token) continue;
+    if (token === "--by" || token.startsWith("--by=")) {
+      throw new PlayerFacingError("--by 由服务端指定，不接受客户端传入");
+    }
+    if (token.startsWith("-")) {
+      throw new PlayerFacingError(`未知或非法旗标: "${token}"`);
+    }
+  }
+
+  if (op === "show") {
+    if (rest.length > 0) {
+      throw new PlayerFacingError("auto show 不接受额外参数");
+    }
+    return { canonicalArgv: ["auto", "show"], op: "show" };
+  }
+
+  if (op === "on") {
+    if (rest.length > 0) {
+      throw new PlayerFacingError("auto on 不接受额外参数");
+    }
+    return { canonicalArgv: ["auto", "on", "--by", AUTO_FIXED_BY], op: "on" };
+  }
+
+  if (op === "off") {
+    if (rest.length > 0) {
+      throw new PlayerFacingError("auto off 不接受额外参数");
+    }
+    return { canonicalArgv: ["auto", "off", "--by", AUTO_FIXED_BY], op: "off" };
+  }
+
+  if (op === "preset") {
+    if (rest.length !== 1) {
+      throw new PlayerFacingError("auto preset 必须且仅接受一个预设名参数");
+    }
+    const presetName = rest[0];
+    if (presetName === "daily") {
+      return {
+        canonicalArgv: ["auto", "preset", "daily", "--by", AUTO_FIXED_BY],
+        op: "preset",
+        preset: "daily",
+      };
+    }
+    if (presetName === "tri") {
+      throw new PlayerFacingError("网页暂不支持 tri 预设，仅允许 daily 预设");
+    }
+    throw new PlayerFacingError(`不允许的预设名 "${presetName}"（仅允许 daily）`);
+  }
+
+  if (op === "set") {
+    if (rest.length !== 2) {
+      throw new PlayerFacingError("auto set 必须且仅接受一个键与一个值参数");
+    }
+    const [key, valStr] = rest;
+    if (key === "xun_per_tick") {
+      if (valStr !== "1" && valStr !== "3") {
+        throw new PlayerFacingError(`xun_per_tick 的值只能是 1 或 3（收到: "${valStr}"）`);
+      }
+      return {
+        canonicalArgv: ["auto", "set", "xun_per_tick", valStr, "--by", AUTO_FIXED_BY],
+        op: "set",
+        key: "xun_per_tick",
+        value: Number(valStr),
+      };
+    }
+    if (key === "every_days") {
+      if (valStr !== "1" && valStr !== "2") {
+        throw new PlayerFacingError(`every_days 的值只能是 1 或 2（收到: "${valStr}"）`);
+      }
+      return {
+        canonicalArgv: ["auto", "set", "every_days", valStr, "--by", AUTO_FIXED_BY],
+        op: "set",
+        key: "every_days",
+        value: Number(valStr),
+      };
+    }
+    throw new PlayerFacingError(`auto set 不允许设置键 "${key}"（仅允许 xun_per_tick, every_days）`);
+  }
+
+  if (op === "route") {
+    throw new PlayerFacingError("auto route 命令不在白名单中，一律拒绝");
+  }
+
+  throw new PlayerFacingError(`不允许的 auto 操作 "${op}"（仅允许 show, on, off, preset, set）`);
+}

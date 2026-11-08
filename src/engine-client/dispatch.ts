@@ -56,6 +56,7 @@ import type { OrgExt } from "@/lib/org/schema";
 import {
   acquireTickRun,
   completeTickRun,
+  extractMissedSlots,
   getTickOutcomeForSlot,
   hasByteChanges,
   InvalidSlotError,
@@ -66,6 +67,7 @@ import {
   resolveTickSlot,
   SlotConflictError,
 } from "./tick-run";
+import { PlayerFacingError } from "@/lib/api-error";
 
 export interface DispatchContext {
   /** 锁内推导并规范化后的实际槽名 */
@@ -92,6 +94,8 @@ export interface DispatchOptions {
   artifactId?: string;
   /** 调度执行上下文（记录锁内解析槽与抢占状态，供异常回滚后可靠补记） */
   context?: DispatchContext;
+  /** 网页推进门禁：若为 true 且存档 cadence 为 slots，前置拒绝推进 */
+  rejectSlotsCadence?: boolean;
 }
 
 export interface DispatchResult {
@@ -201,6 +205,9 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     let resolvedSlot: string | undefined = opts.slot;
     if (opts.mode === "tick") {
       const slotResolution = resolveTickSlot(worldBefore, opts.slot);
+      if (opts.rejectSlotsCadence && slotResolution.cadence === "slots") {
+        throw new PlayerFacingError("本存档的节律暂不支持网页推进");
+      }
       resolvedSlot = slotResolution.slot;
       // 把推导出的规范化 slot 同步回 opts，便于外部调用方/异常捕获
       opts.slot = resolvedSlot;
@@ -494,6 +501,17 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         turnTo: turn,
         woke: outcomeTick.woke,
       });
+
+      // 缺槽落盘（T05 技术方案 §5.2 与裁决第 1 问第 3 条）：
+      // 提取本轮执行中 ticks.jsonl 新增的“缺”记录，同步写入 tick_run(status='missed')
+      const missedSlots = extractMissedSlots(loadedFiles["ticks.jsonl"], returnedFiles["ticks.jsonl"]);
+      for (const mSlot of missedSlots) {
+        await tx.execute(sql`
+          INSERT INTO tick_run (save_id, slot, status, turn_from, turn_to, created_at)
+          VALUES (${opts.saveId}, ${mSlot}, 'missed', ${Number(worldBefore?.["turn"] ?? 0)}, ${Number(worldBefore?.["turn"] ?? 0)}, NOW())
+          ON CONFLICT (save_id, slot) DO NOTHING;
+        `);
+      }
     }
 
     return {

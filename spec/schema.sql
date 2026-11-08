@@ -19,6 +19,7 @@ CREATE TABLE save (
   name           text NOT NULL,
   rules_version  text NOT NULL,                          -- 冻结的规则版本（对应 Python 基线 git 提交）
   version        bigint NOT NULL DEFAULT 0,              -- 乐观锁，每次写 +1
+  advance_mode   text NOT NULL DEFAULT 'off' CHECK (advance_mode IN ('off','lazy','background')),
   auto_on        boolean NOT NULL DEFAULT false,         -- 冗余自 world.auto，便于 Cron 查询
   last_kind      text,                                   -- act/open/tick/book/admin（空旬不可撤用）
   llm_budget_usd numeric(8,4) NOT NULL DEFAULT 0.20,     -- 每日预算（待确认）
@@ -28,6 +29,7 @@ CREATE TABLE save (
 );
 CREATE INDEX save_user_idx ON save(user_id) WHERE NOT archived;
 CREATE INDEX save_auto_idx ON save(auto_on) WHERE auto_on AND NOT archived;
+CREATE INDEX save_background_cron_idx ON save(updated_at) WHERE advance_mode = 'background' AND auto_on AND NOT archived;
 
 CREATE TABLE world_state (
   save_id     uuid PRIMARY KEY REFERENCES save(id) ON DELETE CASCADE,

@@ -515,7 +515,11 @@ describe("迁移 0009：空库与已有数据的库都能跑", () => {
     await migrate(db, { migrationsFolder: await migrationsUpto(8) });
 
     const [user] = await db.insert(appUser).values({ email: "persona-mig@test.invalid" }).returning();
-    const [saveRow] = await db.insert(save).values({ userId: user!.id, name: "旧档", rulesVersion: "test" }).returning();
+    const [saveRow] = (
+      await db.execute<{ id: string }>(
+        sql`insert into "save" ("user_id", "name", "rules_version") values (${user!.id}::uuid, '旧档', 'test') returning "id"`,
+      )
+    ).rows;
     // 用旧列名直接插（此时 schema 里的 conduct 列还没迁进来，不能走 drizzle 的 insert）。
     await db.execute(sql`insert into npc_card (save_id, name, persona, voice, self_ref, examples)
       values (null, '顾惜珠', '旧全局人设', '旧全局口吻', '臣', '["旧示例"]'::jsonb)`);
@@ -710,7 +714,11 @@ describe("迁移 0010：user_chat_setting 与 npc_card.scale／scale_note", () =
     await migrate(db, { migrationsFolder: await migrationsUpto(9) });
 
     const [user] = await db.insert(appUser).values({ email: "persona-scale-mig@test.invalid" }).returning();
-    const [saveRow] = await db.insert(save).values({ userId: user!.id, name: "旧档", rulesVersion: "test" }).returning();
+    const [saveRow] = (
+      await db.execute<{ id: string }>(
+        sql`insert into "save" ("user_id", "name", "rules_version") values (${user!.id}::uuid, '旧档', 'test') returning "id"`,
+      )
+    ).rows;
     await db.execute(sql`insert into npc_card (save_id, name, persona, conduct)
       values (null, '顾惜珠', '旧全局人设', '旧行事')`);
     await db.execute(sql`insert into npc_card (save_id, name, persona)

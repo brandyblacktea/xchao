@@ -131,11 +131,11 @@ export async function executeCronTick(
 
   const startTime = now();
 
-  // 统计活跃存档总数
+  // 统计活跃存档总数（仅推进方式为 background 且 auto_on 为真且未归档）
   const countRows = await db
     .select({ count: sql<number>`count(*)::int` })
     .from(save)
-    .where(and(eq(save.autoOn, true), eq(save.archived, false)));
+    .where(and(eq(save.advanceMode, "background"), eq(save.autoOn, true), eq(save.archived, false)));
   const totalEligible = Number(countRows[0]?.count ?? 0);
 
   if (totalEligible === 0) {
@@ -160,7 +160,7 @@ export async function executeCronTick(
       userId: save.userId,
     })
     .from(save)
-    .where(and(eq(save.autoOn, true), eq(save.archived, false)))
+    .where(and(eq(save.advanceMode, "background"), eq(save.autoOn, true), eq(save.archived, false)))
     .orderBy(asc(save.updatedAt))
     .limit(maxBatchSize);
 
@@ -191,6 +191,7 @@ export async function executeCronTick(
           userId: s.userId,
           mode: "tick",
           slot: requestedSlot,
+          rejectSlotsCadence: true,
         });
         processed++;
         if (result.skipped?.some((sk) => sk.kind === "slot_already_taken")) {
