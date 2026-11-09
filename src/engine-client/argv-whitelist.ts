@@ -590,3 +590,387 @@ export function parseAutoArgvStrict(argv: string[]): ParsedAutoArgv {
 
   throw new PlayerFacingError(`不允许的 auto 操作 "${op}"（仅允许 show, on, off, preset, set）`);
 }
+
+// ── 总会（zh）命令封闭白名单解析（SPEC §4.14 与裁决 2026-11-08） ──
+
+export const ZH_FIXED_BY = "圣裁（网页口谕）";
+
+/** 总会允许的省名（与 sim.PROVS 逐字一致）。 */
+export const ZH_VALID_PROVS = ["北直隶", "浙江", "宣大", "其余诸省"] as const;
+export type ZhValidProv = (typeof ZH_VALID_PROVS)[number];
+
+/** 总会置产允许的类型（与 zonghui.py 逐字一致）。 */
+export const ZH_VALID_KINDS = ["货栈", "铺面", "码头地", "仓房"] as const;
+export type ZhValidKind = (typeof ZH_VALID_KINDS)[number];
+
+export interface ParsedZhArgv {
+  canonicalArgv: string[];
+  op: "inject" | "bid" | "sell" | "lease" | "post";
+  [key: string]: any;
+}
+
+function parseZhNumber(raw: unknown, what: string, lo: number, hi: number): { str: string; num: number } {
+  if (raw === undefined || raw === null || raw === "") {
+    throw new PlayerFacingError(`${what}不能为空`);
+  }
+  const clean = String(raw).replace(/万两/g, "").replace(/万/g, "").trim();
+  const num = Number(clean);
+  if (isNaN(num) || !isFinite(num)) {
+    throw new PlayerFacingError(`${what}须为有效数字（收到: "${raw}"）`);
+  }
+  if (num < lo || num > hi) {
+    throw new PlayerFacingError(`${what}须在 ${lo}–${hi} 之间（收到: "${raw}"）`);
+  }
+  return { str: clean, num };
+}
+
+function validateZhWho(who: string): string {
+  const trimmed = who.trim();
+  if (trimmed.length === 0) {
+    throw new PlayerFacingError("who 参数不能为空");
+  }
+  if (trimmed.length > 16) {
+    throw new PlayerFacingError(`who 参数长度不得超过 16 字（收到 ${trimmed.length} 字）`);
+  }
+  if (/[\x00-\x1F\x7F]/.test(trimmed)) {
+    throw new PlayerFacingError("who 参数不得包含控制字符或换行");
+  }
+  return trimmed;
+}
+
+function validateZhName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed.length === 0) {
+    throw new PlayerFacingError("竞拍置产名称不能为空");
+  }
+  if (trimmed.startsWith("-")) {
+    throw new PlayerFacingError(`竞拍置产名称不得以 "-" 开头`);
+  }
+  if (trimmed.length > 12) {
+    throw new PlayerFacingError(`竞拍置产名称不得超过 12 字（收到 ${trimmed.length} 字）`);
+  }
+  if (/[\x00-\x1F\x7F]/.test(trimmed)) {
+    throw new PlayerFacingError("竞拍置产名称不得包含控制字符或换行");
+  }
+  return trimmed;
+}
+
+function validateZhId(id: string, what: string): string {
+  const trimmed = id.trim();
+  if (trimmed.length === 0) {
+    throw new PlayerFacingError(`${what}不能为空`);
+  }
+  if (trimmed.startsWith("-")) {
+    throw new PlayerFacingError(`${what}不得以 "-" 开头`);
+  }
+  return trimmed;
+}
+
+/**
+ * 严格解析与规范化总会命令 argv（纯函数）。
+ *
+ * 封闭白名单规则：
+ * 1. 仅允许 inject, bid, sell, lease, post 五个子命令；
+ * 2. 拒绝 on, off, rule, load（涉文件路径）, show 等所有其他子命令；
+ * 3. 任何客户端/模型传入的 --by 一律拒绝，服务端固定为「圣裁（网页口谕）」；
+ * 4. 严禁重复旗标、未知旗标、多余位置参数；
+ * 5. 数额范围严格对照 zonghui.py cmd_zh；
+ * 6. 省名只能取 sim.PROVS；--kind 只能是 货栈/铺面/码头地/仓房；
+ * 7. --who 限 16 字且过滤控制字符与换行；名称限 12 字。
+ */
+export function parseZhArgvStrict(argv: string[]): ParsedZhArgv {
+  if (!Array.isArray(argv) || argv.length === 0) {
+    throw new PlayerFacingError("缺少可执行的 zh 命令");
+  }
+
+  // 允许重验已由服务端规范化追加过 "--by 圣裁（网页口谕）" 的 canonical argv。
+  // 若末尾正是服务端的固定出处，则暂剥离后校验；若仍含有其他 --by 则一律拒绝。
+  let tokens = argv;
+  if (
+    argv.length >= 2 &&
+    argv[argv.length - 2] === "--by" &&
+    argv[argv.length - 1] === ZH_FIXED_BY
+  ) {
+    tokens = argv.slice(0, -2);
+  }
+
+  const [cmd, op, ...rest] = tokens;
+  if (cmd !== "zh") {
+    throw new PlayerFacingError(`只接受 zh 开头的子命令（收到: "${cmd}"）`);
+  }
+
+  // 严禁客户端自传 --by 或任何 --by= 变体
+  for (const token of tokens) {
+    if (!token) continue;
+    if (token === "--by" || token.startsWith("--by=")) {
+      throw new PlayerFacingError("--by 由服务端指定，不接受客户端传入");
+    }
+  }
+
+  if (!op) {
+    throw new PlayerFacingError("缺少 zh 子命令");
+  }
+
+  // 明确拒绝非开放子命令
+  if (op === "load") {
+    throw new PlayerFacingError("zh load 命令涉及文件读取，严禁开放");
+  }
+  if (op === "rule") {
+    throw new PlayerFacingError("zh rule 命令未开放");
+  }
+  if (op === "on" || op === "off") {
+    throw new PlayerFacingError(`zh ${op} 命令未开放`);
+  }
+  if (op === "show") {
+    throw new PlayerFacingError("zh show 命令未开放");
+  }
+  if (!["inject", "bid", "sell", "lease", "post"].includes(op)) {
+    throw new PlayerFacingError(`不允许的 zh 操作 "${op}"（仅允许 inject, bid, sell, lease, post）`);
+  }
+
+  // 解析位置参数与旗标
+  const positionals: string[] = [];
+  const flags = new Map<string, string | true>();
+  const seenFlags = new Set<string>();
+
+  for (let i = 0; i < rest.length; i++) {
+    const token = rest[i];
+    if (!token) continue;
+
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      const flagName = eq >= 0 ? token.slice(0, eq) : token;
+
+      if (seenFlags.has(flagName)) {
+        throw new PlayerFacingError(`旗标 "${flagName}" 重复出现：zh 严格拒绝重复旗标`);
+      }
+      seenFlags.add(flagName);
+
+      if (flagName === "--open") {
+        if (eq >= 0) {
+          throw new PlayerFacingError(`旗标 "--open" 为布尔旗标，不接受值`);
+        }
+        flags.set("--open", true);
+        continue;
+      }
+
+      let val: string;
+      if (eq >= 0) {
+        val = token.slice(eq + 1);
+      } else {
+        const next = rest[i + 1];
+        if (next === undefined) {
+          throw new PlayerFacingError(`旗标 "${flagName}" 缺少值`);
+        }
+        if (next.startsWith("-")) {
+          throw new PlayerFacingError(`旗标 "${flagName}" 缺少值：下一个参数 "${next}" 是旗标`);
+        }
+        val = next;
+        i++;
+      }
+
+      const trimmedVal = val.trim();
+      if (!trimmedVal) {
+        throw new PlayerFacingError(`旗标 "${flagName}" 的值不能为空`);
+      }
+      if (trimmedVal.startsWith("-")) {
+        throw new PlayerFacingError(`旗标 "${flagName}" 的值 "${trimmedVal}" 不得以 "-" 开头`);
+      }
+      flags.set(flagName, trimmedVal);
+    } else if (token.startsWith("-")) {
+      throw new PlayerFacingError(`未知或非法旗标: "${token}"`);
+    } else {
+      positionals.push(token);
+    }
+  }
+
+  // 1. inject <数额>
+  if (op === "inject") {
+    if (flags.size > 0) {
+      const unknownFlag = Array.from(flags.keys())[0];
+      throw new PlayerFacingError(`zh inject 不支持旗标 "${unknownFlag}"`);
+    }
+    if (positionals.length !== 1) {
+      throw new PlayerFacingError(`zh inject 必须且仅接受一个数额参数（收到 ${positionals.length} 个）`);
+    }
+    const amt = parseZhNumber(positionals[0]!, "注资数额", 0.1, 1e5);
+    return {
+      canonicalArgv: ["zh", "inject", amt.str, "--by", ZH_FIXED_BY],
+      op: "inject",
+      amount: amt.num,
+    };
+  }
+
+  // 2. bid <名称> --need <数额> [--prov <省>] [--kind <类>] [--open]
+  if (op === "bid") {
+    const allowed = new Set(["--need", "--prov", "--kind", "--open"]);
+    for (const flag of flags.keys()) {
+      if (!allowed.has(flag)) {
+        throw new PlayerFacingError(`zh bid 不支持旗标 "${flag}"`);
+      }
+    }
+    if (positionals.length !== 1) {
+      throw new PlayerFacingError(`zh bid 必须且仅接受一个名称参数（收到 ${positionals.length} 个）`);
+    }
+    const name = validateZhName(positionals[0]!);
+    const rawNeed = flags.get("--need");
+    if (typeof rawNeed !== "string" || !rawNeed.trim()) {
+      throw new PlayerFacingError("zh bid 缺少必需的 --need 参数");
+    }
+    const need = parseZhNumber(rawNeed, "竞拍数额", 0.5, 1e4);
+
+    let prov: string | undefined;
+    if (flags.has("--prov")) {
+      const p = flags.get("--prov") as string;
+      if (!(ZH_VALID_PROVS as readonly string[]).includes(p)) {
+        throw new PlayerFacingError(`省名只有：${ZH_VALID_PROVS.join("、")}（收到: "${p}"）`);
+      }
+      prov = p;
+    }
+
+    let kind: string | undefined;
+    if (flags.has("--kind")) {
+      const k = flags.get("--kind") as string;
+      if (!(ZH_VALID_KINDS as readonly string[]).includes(k)) {
+        throw new PlayerFacingError(`类型只有：${ZH_VALID_KINDS.join("、")}（收到: "${k}"）`);
+      }
+      kind = k;
+    }
+
+    const isOpen = flags.get("--open") === true;
+
+    const canonical: string[] = ["zh", "bid", name, "--need", need.str];
+    if (prov) canonical.push("--prov", prov);
+    if (kind) canonical.push("--kind", kind);
+    if (isOpen) canonical.push("--open");
+    canonical.push("--by", ZH_FIXED_BY);
+
+    return {
+      canonicalArgv: canonical,
+      op: "bid",
+      name,
+      need: need.num,
+      prov,
+      kind,
+      open: isOpen,
+    };
+  }
+
+  // 3. sell <股数> --need <价银> [--who <认购人>]
+  if (op === "sell") {
+    const allowed = new Set(["--need", "--who"]);
+    for (const flag of flags.keys()) {
+      if (!allowed.has(flag)) {
+        throw new PlayerFacingError(`zh sell 不支持旗标 "${flag}"`);
+      }
+    }
+    if (positionals.length !== 1) {
+      throw new PlayerFacingError(`zh sell 必须且仅接受一个股数参数（收到 ${positionals.length} 个）`);
+    }
+    const pct = parseZhNumber(positionals[0]!, "股数（%）", 1, 49);
+    const rawNeed = flags.get("--need");
+    if (typeof rawNeed !== "string" || !rawNeed.trim()) {
+      throw new PlayerFacingError("zh sell 缺少必需的 --need 参数");
+    }
+    const need = parseZhNumber(rawNeed, "卖股价银", 0.1, 1e5);
+
+    let who: string | undefined;
+    if (flags.has("--who")) {
+      who = validateZhWho(flags.get("--who") as string);
+    }
+
+    const canonical: string[] = ["zh", "sell", pct.str, "--need", need.str];
+    if (who) canonical.push("--who", who);
+    canonical.push("--by", ZH_FIXED_BY);
+
+    return {
+      canonicalArgv: canonical,
+      op: "sell",
+      pct: pct.num,
+      need: need.num,
+      who,
+    };
+  }
+
+  // 4. lease <资产编号> [--base <数额>] [--share <比例>] [--who <对象>] [--turns <旬数>]
+  if (op === "lease") {
+    const allowed = new Set(["--base", "--share", "--who", "--turns"]);
+    for (const flag of flags.keys()) {
+      if (!allowed.has(flag)) {
+        throw new PlayerFacingError(`zh lease 不支持旗标 "${flag}"`);
+      }
+    }
+    if (positionals.length !== 1) {
+      throw new PlayerFacingError(`zh lease 必须且仅接受一个资产编号参数（收到 ${positionals.length} 个）`);
+    }
+    const assetId = validateZhId(positionals[0]!, "资产编号");
+
+    let base: { str: string; num: number } | undefined;
+    if (flags.has("--base")) {
+      base = parseZhNumber(flags.get("--base"), "底租（年）", 0, 1e5);
+    }
+
+    let share: { str: string; num: number } | undefined;
+    if (flags.has("--share")) {
+      share = parseZhNumber(flags.get("--share"), "分成", 0, 1.0);
+    }
+
+    let who: string | undefined;
+    if (flags.has("--who")) {
+      who = validateZhWho(flags.get("--who") as string);
+    }
+
+    let turns: number | undefined;
+    if (flags.has("--turns")) {
+      const rawTurns = flags.get("--turns");
+      if (typeof rawTurns !== "string" || !rawTurns.trim()) {
+        throw new PlayerFacingError("zh lease 缺少 --turns 参数值");
+      }
+      const t = parseInt(rawTurns, 10);
+      if (isNaN(t) || t <= 0 || String(t) !== rawTurns.trim()) {
+        throw new PlayerFacingError(`租期（旬数）须为正整数（收到: "${rawTurns}"）`);
+      }
+      if (t > 360) {
+        throw new PlayerFacingError(`租期（旬数）不能超过 360 旬（收到: "${rawTurns}"）`);
+      }
+      turns = t;
+    }
+
+    const canonical: string[] = ["zh", "lease", assetId];
+    if (base) canonical.push("--base", base.str);
+    if (share) canonical.push("--share", share.str);
+    if (who) canonical.push("--who", who);
+    if (turns !== undefined) canonical.push("--turns", String(turns));
+    canonical.push("--by", ZH_FIXED_BY);
+
+    return {
+      canonicalArgv: canonical,
+      op: "lease",
+      assetId,
+      base: base?.num,
+      share: share?.num,
+      who,
+      turns,
+    };
+  }
+
+  // 5. post <在拍编号>
+  if (op === "post") {
+    if (flags.size > 0) {
+      const unknownFlag = Array.from(flags.keys())[0];
+      throw new PlayerFacingError(`zh post 不支持旗标 "${unknownFlag}"`);
+    }
+    if (positionals.length !== 1) {
+      throw new PlayerFacingError(`zh post 必须且仅接受一个在拍编号参数（收到 ${positionals.length} 个）`);
+    }
+    const pipeId = validateZhId(positionals[0]!, "在拍编号");
+    return {
+      canonicalArgv: ["zh", "post", pipeId, "--by", ZH_FIXED_BY],
+      op: "post",
+      pipeId,
+    };
+  }
+
+  throw new PlayerFacingError(`未知的 zh 操作 "${op}"`);
+}
+

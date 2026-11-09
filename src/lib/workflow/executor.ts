@@ -35,6 +35,7 @@ import {
   parseOpenArgvStrict,
   validateEdictArgv,
 } from "@/engine-client/argv-whitelist";
+import { findOrgModuleByVerb } from "@/lib/org-ops/registry";
 import { payloadFingerprint } from "@/lib/api";
 import { PlayerFacingError } from "@/lib/api-error";
 import { ledgerKey } from "@/lib/org/changes/undo-ledger";
@@ -172,7 +173,15 @@ function extractAndValidateEdictArgv(actionPayload: unknown): string[] {
   if (argv[0] === "open") {
     return parseOpenArgvStrict(argv).argv;
   }
-  // 非 act/open 子命令（roster/policy）保持既有白名单校验。
+  const headVerb = argv[0];
+  const orgMod = headVerb ? findOrgModuleByVerb(headVerb) : undefined;
+  if (orgMod) {
+    if (orgMod.parseArgvStrict) {
+      return orgMod.parseArgvStrict(argv).canonicalArgv;
+    }
+    return argv;
+  }
+  // 非 act/open/org 子命令（roster/policy）保持既有白名单校验。
   validateEdictArgv(argv);
   return argv;
 }
