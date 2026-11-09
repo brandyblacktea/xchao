@@ -5,6 +5,7 @@ import type { ChatLength } from "@/lib/chat/settings";
 import {
   formatNpcPower,
   LENGTH_DIRECTIVES,
+  resolveZonghuiLedgerSummary,
   scaleLines,
   type NpcChatPersona,
   type NpcChatPost,
@@ -73,6 +74,10 @@ export interface MeetingSpeechContext {
   turn?: number | null;
   /** 账号设置的篇幅档；会议内部再降一档 */
   length?: ChatLength;
+  /** 游戏存档世界数据（用于按需派生总会账本等只读信息；SPEC §4.14） */
+  world?: Record<string, any> | null;
+  /** 显式注入的账本摘要（测试或外部提供；非总会成员自动忽略） */
+  orgLedgerSummary?: string | null;
 }
 
 export interface MeetingSummaryContext {
@@ -101,6 +106,15 @@ function identityLines(ctx: MeetingSpeechContext): string[] {
   } else {
     for (const power of ctx.powers) lines.push(formatNpcPower(power));
   }
+  const zonghuiSummary = resolveZonghuiLedgerSummary(
+    ctx.posts,
+    ctx.world,
+    ctx.orgLedgerSummary,
+  );
+  if (zonghuiSummary) {
+    lines.push("【总会账本（只读）】");
+    lines.push(`- ${zonghuiSummary}`);
+  }
   const caveats = [...(ctx.unconfigured ?? []), ...(ctx.conflicts ?? [])];
   if (caveats.length > 0) {
     lines.push("【待核验事项】");
@@ -113,6 +127,11 @@ function identityLines(ctx: MeetingSpeechContext): string[] {
 export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
   const p = ctx.persona;
   const hasPlayerSpeech = ctx.history.some(isPlayerSpeech);
+  const zonghuiSummary = resolveZonghuiLedgerSummary(
+    ctx.posts,
+    ctx.world,
+    ctx.orgLedgerSummary,
+  );
   const lines = [
     `你在参加X朝的一次会议，皇帝主持。你只以角色「${p.name}」的身份说话。`,
   ];
@@ -145,6 +164,11 @@ export function meetingSpeechSystem(ctx: MeetingSpeechContext): string {
       ? [
           "8. 面对皇上发言：本场已有皇上发言时，须把「皇上」的话当作对其说话的最高上位者的话来回应，"
             + "可以回应、请示、提出不同意见，但不得替皇上表态或决定，不得声称已执行、已批准，不得捏造皇上没说过的内容。",
+        ]
+      : []),
+    ...(zonghuiSummary
+      ? [
+          "9. 总会经营约束：作为总会成员，涉及总会账本与经营时，只引用已发生的事实，不编造数字、不声称已执行任何经营、不替玩家下旨。",
         ]
       : []),
     ...MEETING_INITIATIVE_LINES,
