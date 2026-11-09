@@ -18,6 +18,7 @@ import { loadNpcPersona } from "@/lib/chat/persona";
 import { TONE_TEMPERATURE, loadChatSettings } from "@/lib/chat/settings";
 import { loadChatCharacter, type ChatCharacterProfile } from "@/lib/chat/service";
 import { readOrg, type OrgReadResult } from "@/lib/org/load";
+import { loadFiles } from "@/engine-client/dir";
 import { isUuid } from "@/lib/workflow/draft";
 import {
   buildMeetingSpeechPrompt,
@@ -1565,6 +1566,17 @@ async function generateSpeechText(
       prepared.participant.characterId,
     );
     const settings = await loadChatSettings(getDb(), prepared.meeting.userId);
+    let world: Record<string, any> | null = null;
+    if (current.posts.some((p) => p.org === "总会")) {
+      try {
+        const files = await loadFiles(getDb(), prepared.meeting.saveId, ["world.json"]);
+        if (files["world.json"]) {
+          world = JSON.parse(files["world.json"].toString("utf8"));
+        }
+      } catch {
+        world = null;
+      }
+    }
     const prompt = buildMeetingSpeechPrompt({
       persona: await loadNpcPersona(getDb(), prepared.meeting.saveId, current.name),
       posts: current.posts,
@@ -1579,6 +1591,7 @@ async function generateSpeechText(
       date: current.date,
       turn: current.turn,
       length: settings.length,
+      world,
     });
     const out = await deps.runTask({
       taskKey: "npc_chat",

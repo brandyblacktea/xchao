@@ -8,6 +8,7 @@ import {
   WorkflowValidationError,
 } from "@/lib/workflow/draft";
 import { SPEND_VALID_SRCS } from "@/lib/workflow/payload";
+import { validateOrgEdictProposal } from "@/prompts/story-interpret";
 
 /** 模型输出无效或超限（重试提示，HTTP 503 code=4）。 */
 export class ModelInterpretOutputError extends WorkflowError {
@@ -137,6 +138,26 @@ export async function mapPayloadFromModel(
             throw valErr;
           }
         }
+      }
+    }
+  }
+
+  if (proposal && proposal.kind === "edict_org") {
+    const valRes = validateOrgEdictProposal(proposal);
+    if (!valRes.valid) {
+      delete payload.proposal;
+      const reason = `此组织经营提案不合法：${valRes.errors.join("；")}`;
+      payload.rejectReason = reason;
+      payload.reject_reason = reason;
+      try {
+        return validateActionPayload(payload);
+      } catch (err) {
+        if (err instanceof WorkflowValidationError) {
+          throw new ModelInterpretOutputError(
+            `钦天监未能解析口谕，模型返回拟办载荷不合法（${err.message}），未创建草稿，请重试。`,
+          );
+        }
+        throw err;
       }
     }
   }
