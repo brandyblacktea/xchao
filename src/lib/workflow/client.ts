@@ -63,6 +63,13 @@ export interface WorkflowDraft {
   executed?: boolean;
   executedVersion?: number | null;
   needsActor?: boolean;
+  proposal?: {
+    kind?: string;
+    org?: string;
+    op?: string;
+    [key: string]: unknown;
+  } | null;
+  summary?: string | null;
 }
 
 export interface WorkflowApiFailure {
@@ -288,6 +295,21 @@ export interface WorkflowPayloadPreview {
   notes?: string[];
   estimate?: WorkflowOpenEstimate;
   estimateVersion?: number;
+  trialRun?: {
+    ok: boolean;
+    rc?: number;
+    text: string;
+    host?: string | null;
+    cosigner?: string | null;
+    unreachable?: boolean;
+    unverified?: boolean;
+    error?: string | null;
+    undoBlocked?: boolean;
+  };
+  undoBlocked?: boolean;
+  host?: string | null;
+  cosigner?: string | null;
+  unverified?: boolean;
 }
 
 export interface WorkflowPayloadPreviewData {
@@ -299,6 +321,8 @@ export interface WorkflowPayloadPreviewData {
   previewPayloadFp: string;
   estimate?: WorkflowOpenEstimate;
   estimateVersion?: number;
+  trialRun?: WorkflowPayloadPreview["trialRun"];
+  undoBlocked?: boolean;
 }
 
 export interface WorkflowPayloadConfirmData extends WorkflowPayloadPreviewData {

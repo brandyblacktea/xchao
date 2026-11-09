@@ -26,9 +26,11 @@ import {
 import {
   approvedDraftNotice,
   describeExecutionResult,
+  describeOrgPreview,
   draftActions,
   executionSuccessNotice,
   formatOpenOpHuman,
+  formatOrgDraftBadge,
   isNoProposalDraft,
   NO_PROPOSAL_HINT,
   oracleValidationError,
@@ -514,6 +516,18 @@ export function OralDecreePanel({
       setPayloadErrors((prev) => ({ ...prev, [draft.id]: "拟执行内容已变化，请重新预览后再确认。" }));
       return;
     }
+    const isOrg = Boolean(
+      flow.preview.trialRun ||
+      (flow.actionPayload as any)?.proposal?.kind === "edict_org" ||
+      draft.proposalKind === "edict_org"
+    );
+    if (isOrg) {
+      const desc = describeOrgPreview(flow.preview, (flow.actionPayload as any)?.proposal);
+      if (!desc.canApprove) {
+        setPayloadErrors((prev) => ({ ...prev, [draft.id]: "试跑未通过，不可确认拟执行内容。" }));
+        return;
+      }
+    }
     const operation = `confirm:${draft.id}`;
     if (payloadInFlight.current.has(operation)) return;
     payloadInFlight.current.add(operation);
@@ -556,6 +570,8 @@ export function OralDecreePanel({
         const previewData = result.data.preview;
         const estimate = previewData.estimate ?? result.data.estimate ?? current.preview.estimate;
         const estimateVersion = previewData.estimateVersion ?? result.data.estimateVersion ?? current.preview.estimateVersion;
+        const trialRun = previewData.trialRun ?? result.data.trialRun ?? current.preview.trialRun;
+        const undoBlocked = previewData.undoBlocked ?? result.data.undoBlocked ?? current.preview.undoBlocked;
         return {
           ...prev,
           [draft.id]: {
@@ -564,6 +580,8 @@ export function OralDecreePanel({
               ...previewData,
               ...(estimate ? { estimate } : {}),
               ...(estimateVersion !== undefined ? { estimateVersion } : {}),
+              ...(trialRun !== undefined ? { trialRun } : {}),
+              ...(undoBlocked !== undefined ? { undoBlocked } : {}),
             },
             actionPayload: result.data.actionPayload ?? current.actionPayload,
             previewPayloadFp: result.data.previewPayloadFp,
@@ -590,6 +608,18 @@ export function OralDecreePanel({
     if (flow.preview.kind !== "edict") {
       setPayloadErrors((prev) => ({ ...prev, [draft.id]: "该草稿不是旨意类，暂不在此界面批准。" }));
       return;
+    }
+    const isOrgApprove = Boolean(
+      flow.preview.trialRun ||
+      (flow.actionPayload as any)?.proposal?.kind === "edict_org" ||
+      draft.proposalKind === "edict_org"
+    );
+    if (isOrgApprove) {
+      const desc = describeOrgPreview(flow.preview, (flow.actionPayload as any)?.proposal);
+      if (!desc.canApprove) {
+        setPayloadErrors((prev) => ({ ...prev, [draft.id]: "试跑未通过，不可批准草稿。" }));
+        return;
+      }
     }
     const operation = `approve:${draft.id}`;
     if (payloadInFlight.current.has(operation) || !saveId) return;
@@ -729,6 +759,91 @@ export function OralDecreePanel({
 
   function renderPayloadPreview(draft: WorkflowDraft, flow: PayloadFlow) {
     const preview = flow.preview;
+    const isOrgEdict = Boolean(
+      preview.trialRun ||
+      (flow.actionPayload as any)?.proposal?.kind === "edict_org" ||
+      draft.proposalKind === "edict_org"
+    );
+
+    if (isOrgEdict) {
+      const orgDesc = describeOrgPreview(preview, (flow.actionPayload as any)?.proposal);
+      return (
+        <div data-testid="oral-payload-preview" className="mt-2 space-y-2 border border-[var(--color-gold)]/30 bg-[var(--color-gold)]/5 p-2.5 text-xs">
+          <div className="flex items-center justify-between border-b border-[var(--color-gold)]/20 pb-1.5">
+            <span data-testid="oral-org-title" className="font-medium text-sm text-[var(--color-gold)]">
+              {orgDesc.title}
+            </span>
+            {orgDesc.undoBlocked && (
+              <span data-testid="oral-org-undo-blocked-badge" className="border border-[var(--color-cinnabar)]/40 px-1.5 py-0.5 text-[10px] text-[var(--color-cinnabar)]">
+                不可收回
+              </span>
+            )}
+          </div>
+
+          {/* 事项（preview.text，逐项数额，不省略） */}
+          <div data-testid="oral-org-matter" className="space-y-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--color-ink)]">
+            {orgDesc.lines.map((line, idx) => (
+              <p key={idx}>{line}</p>
+            ))}
+          </div>
+
+          {/* 主办人与加签人（有才显示，不猜） */}
+          {(orgDesc.hostLine || orgDesc.cosignLine) && (
+            <div data-testid="oral-org-officials" className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
+              {orgDesc.hostLine && (
+                <span data-testid="oral-org-host" className="font-medium text-[var(--color-ink)]">
+                  {orgDesc.hostLine}
+                </span>
+              )}
+              {orgDesc.cosignLine && (
+                <span data-testid="oral-org-cosigner" className="text-[var(--color-ink-soft)]">
+                  {orgDesc.cosignLine}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* 引擎试跑结果文字（成功用中性色，拒办用醒目色并写明原因与修改提示，不可达/未经核对提示色） */}
+          {orgDesc.trialLine && (
+            <div
+              data-testid="oral-org-trial"
+              className={`p-2 text-xs border ${
+                orgDesc.trialTone === "refused"
+                  ? "border-[var(--color-cinnabar)]/40 bg-[var(--color-cinnabar)]/10 text-[var(--color-cinnabar)]"
+                  : orgDesc.trialTone === "unverified"
+                    ? "border-[var(--color-gold)]/40 bg-[var(--color-gold)]/10 text-[var(--color-gold)]"
+                    : "border-[var(--color-ink-soft)]/20 bg-[var(--color-paper)] text-[var(--color-ink-soft)]"
+              }`}
+            >
+              <p data-testid="oral-org-trial-text" className="font-medium">
+                {orgDesc.trialLine}
+              </p>
+              {!orgDesc.canApprove && (
+                <p data-testid="oral-org-refused-hint" className="mt-1 text-[11px] font-normal text-[var(--color-cinnabar)]">
+                  可修改旨意后重提
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* 提示文案列表（固定提示、undoBlocked、unverified等） */}
+          {orgDesc.notes.length > 0 && (
+            <div data-testid="oral-org-notes" className="space-y-0.5 text-[10px] text-[var(--color-ink-soft)]">
+              {orgDesc.notes.map((note, idx) => (
+                <p key={idx} data-testid={`oral-org-note-${idx}`}>{note}</p>
+              ))}
+            </div>
+          )}
+
+          {flow.confirmationToken && (
+            <p data-testid="oral-payload-confirmed" className="text-[var(--color-gold)]">
+              已确认以上拟执行内容（{draft.revision} 版）。
+            </p>
+          )}
+        </div>
+      );
+    }
+
     const estimate = preview.estimate;
     const estimateVersion = preview.estimateVersion;
     const isOpenEdict = Boolean(estimate || (preview.argv && preview.argv[0] === "open"));
@@ -1051,6 +1166,15 @@ export function OralDecreePanel({
                 !isActorRequired &&
                 !isChangingActor;
               const isNoProposal = isNoProposalDraft(draft);
+              const isOrgDraft = Boolean(
+                payloadFlow?.preview.trialRun ||
+                (payloadFlow?.actionPayload as any)?.proposal?.kind === "edict_org" ||
+                draft.proposalKind === "edict_org"
+              );
+              const orgDescription = payloadFlow && isOrgDraft
+                ? describeOrgPreview(payloadFlow.preview, (payloadFlow.actionPayload as any)?.proposal)
+                : null;
+              const canApprovePayload = !isOrgDraft || (orgDescription ? orgDescription.canApprove : true);
 
               return (
                 <li key={draft.id} data-testid={`oral-draft-${draft.id}`}
@@ -1058,6 +1182,17 @@ export function OralDecreePanel({
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <p className="font-medium">{draft.title}</p>
                     <div className="flex flex-wrap items-baseline gap-2">
+                      {draft.proposalKind === "edict_org" && (
+                        <span
+                          data-testid={`oral-org-badge-${draft.id}`}
+                          className="border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/10 px-1.5 py-0.5 text-[10px] text-[var(--color-gold)]"
+                        >
+                          {formatOrgDraftBadge({
+                            ...draft,
+                            actionPayload: payloadFlow?.actionPayload ?? (draft as any).actionPayload,
+                          })}
+                        </span>
+                      )}
                       <span data-testid={`oral-source-${draft.id}`}
                         className="border border-[var(--color-gold)]/30 px-1.5 py-0.5 text-[10px] text-[var(--color-ink-soft)]">
                         {draftSourceLabel(draft)}
@@ -1215,7 +1350,7 @@ export function OralDecreePanel({
                               {payloadFlow && !payloadFlow.confirmationToken && (
                                 <div className="flex flex-wrap gap-2">
                                   <button type="button" data-testid={`oral-confirm-payload-${draft.id}`}
-                                    disabled={payloadBusy !== null || busy !== null}
+                                    disabled={!canApprovePayload || payloadBusy !== null || busy !== null}
                                     onClick={() => void confirmPayload(draft)}
                                     className="border border-[var(--color-gold)]/60 bg-[var(--color-gold)]/10 px-3 py-1 text-xs disabled:opacity-40">
                                     {payloadBusy === `confirm:${draft.id}` ? "确认中…" : "确认以上拟执行内容"}
@@ -1230,12 +1365,22 @@ export function OralDecreePanel({
                               )}
 
                               {draft.status === "awaiting_review" && payloadFlow?.confirmationToken && payloadFlow.preview.kind === "edict" && (
-                                <button type="button" data-testid={`oral-approve-${draft.id}`}
-                                  disabled={payloadBusy !== null || busy !== null}
-                                  onClick={() => void approvePayload(draft)}
-                                  className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/10 px-3 py-1 text-xs text-[var(--color-cinnabar)] disabled:opacity-40">
-                                  {payloadBusy === `approve:${draft.id}` ? "批准中…" : "确认无误，批准"}
-                                </button>
+                                <div className="space-y-1.5">
+                                  <button type="button" data-testid={`oral-approve-${draft.id}`}
+                                    disabled={!canApprovePayload || payloadBusy !== null || busy !== null}
+                                    onClick={() => void approvePayload(draft)}
+                                    className="border border-[var(--color-cinnabar)]/60 bg-[var(--color-cinnabar)]/10 px-3 py-1 text-xs text-[var(--color-cinnabar)] disabled:opacity-40">
+                                    {payloadBusy === `approve:${draft.id}` ? "批准中…" : "确认无误，批准"}
+                                  </button>
+                                  {(payloadFlow.preview.undoBlocked || orgDescription?.undoBlocked) && (
+                                    <p
+                                      data-testid={`oral-approve-undo-blocked-${draft.id}`}
+                                      className="text-[11px] text-[var(--color-cinnabar)]"
+                                    >
+                                      批准后此项不可收回
+                                    </p>
+                                  )}
+                                </div>
                               )}
 
                               {payloadFlow?.confirmationToken && payloadFlow.preview.kind !== "edict" && (

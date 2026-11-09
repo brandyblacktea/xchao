@@ -198,3 +198,206 @@ export function isNoProposalDraft(draft: {
   );
 }
 
+import { findOrgModuleByVerb, getOrgModule, listOrgModules } from "@/lib/org-ops/registry";
+import type { WorkflowPayloadPreview } from "./client";
+
+export interface OrgPreviewDescription {
+  title: string;
+  lines: string[];
+  hostLine?: string;
+  cosignLine?: string;
+  trialLine: string;
+  trialTone: "ok" | "refused" | "unverified";
+  notes: string[];
+  undoBlocked: boolean;
+  canApprove: boolean;
+}
+
+/**
+ * 组织经营预览描述纯函数（SPEC §4.14 与委员会裁决 2026-11-08）。
+ *
+ * 契约：
+ * 1. 纯展示逻辑，无副作用，不依赖网络；
+ * 2. 组织名与操作名通过登记表模块动态解析，绝不写死组织名分支；
+ * 3. 输出标准化形状供前端组件渲染。
+ */
+export function describeOrgPreview(
+  preview: WorkflowPayloadPreview & {
+    trialRun?: {
+      ok: boolean;
+      rc?: number;
+      text: string;
+      host?: string | null;
+      cosigner?: string | null;
+      unreachable?: boolean;
+      unverified?: boolean;
+      error?: string | null;
+      undoBlocked?: boolean;
+    };
+    undoBlocked?: boolean;
+    host?: string | null;
+    cosigner?: string | null;
+  },
+  proposal?: {
+    org?: string;
+    op?: string;
+    [key: string]: unknown;
+  } | null,
+): OrgPreviewDescription {
+  // 1. 标题按登记表解析
+  let title = "组织经营";
+  const orgKey = proposal?.org;
+  const opKey = proposal?.op;
+  if (orgKey) {
+    const mod = getOrgModule(orgKey);
+    const orgName = mod?.name ?? orgKey;
+    const opDef = opKey ? mod?.ops.find((o) => o.key === opKey) : undefined;
+    const opLabel = opDef?.label ?? opKey ?? "";
+    title = opLabel ? `${orgName}·${opLabel}` : orgName;
+  } else if (preview.argv && preview.argv.length >= 2 && preview.argv[0]) {
+    const verb = preview.argv[0];
+    const opArg = preview.argv[1];
+    const mod = findOrgModuleByVerb(verb);
+    if (mod) {
+      const orgName = mod.name ?? mod.id;
+      const opDef = mod.ops.find((o) => o.key === opArg);
+      const opLabel = opDef?.label ?? opArg;
+      title = `${orgName}·${opLabel}`;
+    }
+  } else if (preview.text) {
+    for (const mod of listOrgModules()) {
+      const orgName = mod.name ?? mod.id;
+      for (const op of mod.ops) {
+        if (
+          preview.text.startsWith(`${orgName}${op.label}：`) ||
+          preview.text.startsWith(`${orgName}·${op.label}：`) ||
+          preview.text.startsWith(`${orgName}·${op.label}`)
+        ) {
+          title = `${orgName}·${op.label}`;
+          break;
+        }
+      }
+      if (title !== "组织经营") break;
+    }
+  }
+
+  // 2. 事项（逐项数额，不省略）
+  const lines = preview.text
+    ? preview.text
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  // 3. 主办人（没有则不显示，不猜）
+  const rawHost = preview.trialRun?.host ?? preview.host;
+  const hostLine =
+    rawHost && typeof rawHost === "string" && rawHost.trim().length > 0
+      ? `主办：${rawHost.trim()}`
+      : undefined;
+
+  // 4. 加签人（有才显示）
+  const rawCosigner = preview.trialRun?.cosigner ?? preview.cosigner;
+  const cosignLine =
+    rawCosigner && typeof rawCosigner === "string" && rawCosigner.trim().length > 0
+      ? rawCosigner.trim().includes("加签")
+        ? rawCosigner.trim()
+        : `须总裁加签：${rawCosigner.trim()}`
+      : undefined;
+
+  // 5. 试跑状态与文案
+  const trialRun = preview.trialRun;
+  let trialTone: "ok" | "refused" | "unverified" = "ok";
+  let trialLine = "";
+
+  if (trialRun) {
+    if (trialRun.unreachable || trialRun.unverified || preview.unverified) {
+      trialTone = "unverified";
+      trialLine = trialRun.text || "引擎不可达，未经引擎核对";
+    } else if (trialRun.ok === false) {
+      trialTone = "refused";
+      trialLine = trialRun.text;
+    } else {
+      trialTone = "ok";
+      trialLine = trialRun.text;
+    }
+  }
+
+  // 6. 拒办时禁用确认/批准
+  const canApprove = trialTone !== "refused";
+
+  // 7. undoBlocked
+  const undoBlocked = Boolean(preview.undoBlocked || trialRun?.undoBlocked);
+
+  // 8. 提示列表
+  const notes: string[] = ["预检仅供参考，执行时以当时的总会账为准"];
+  if (undoBlocked) {
+    notes.push("批准后此项不可收回");
+  }
+  if (trialTone === "unverified") {
+    notes.push("未经引擎核对");
+  }
+  if (Array.isArray(preview.notes)) {
+    for (const n of preview.notes) {
+      if (
+        !n ||
+        n.includes("仅供参考，执行时以当时的总会账为准") ||
+        (undoBlocked && n === "批准后此项不可收回") ||
+        (trialTone === "unverified" && n === "未经引擎核对")
+      ) {
+        continue;
+      }
+      notes.push(n);
+    }
+  }
+
+  return {
+    title,
+    lines,
+    hostLine,
+    cosignLine,
+    trialLine,
+    trialTone,
+    notes,
+    undoBlocked,
+    canApprove,
+  };
+}
+
+/**
+ * 草稿列表里的组织短标题（SPEC §4.14 契约）。
+ * 优先级：
+ * 1. 取自 proposal.org 与 proposal.op，匹配登记表得到诸如“总会·竞拍置产”；
+ * 2. actionPayload.summary（若有）；
+ * 3. 拿不到时兜底显示“组织经营”；
+ * 4. 非 edict_org 草稿返回 null。
+ */
+export function formatOrgDraftBadge(draft: {
+  proposalKind?: string | null;
+  proposal?: { org?: string; op?: string; [key: string]: unknown } | null;
+  actionPayload?: {
+    proposal?: { org?: string; op?: string; [key: string]: unknown } | null;
+    summary?: string | null;
+    [key: string]: unknown;
+  } | null;
+  summary?: string | null;
+}): string | null {
+  if (draft.proposalKind !== "edict_org") return null;
+  const proposal = draft.proposal ?? draft.actionPayload?.proposal;
+  const orgKey = proposal?.org;
+  const opKey = proposal?.op;
+  if (orgKey) {
+    const mod = getOrgModule(orgKey);
+    const orgName = mod?.name ?? orgKey;
+    const opDef = opKey ? mod?.ops.find((o) => o.key === opKey) : undefined;
+    const opLabel = opDef?.label ?? opKey ?? "";
+    return opLabel ? `${orgName}·${opLabel}` : orgName;
+  }
+  const summary = draft.summary ?? draft.actionPayload?.summary;
+  if (summary && typeof summary === "string" && summary.trim()) {
+    return summary.trim();
+  }
+  return "组织经营";
+}
+
+
