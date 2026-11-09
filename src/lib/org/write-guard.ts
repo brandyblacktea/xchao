@@ -9,11 +9,34 @@ export function orgWriteBlocked(before: Buffer | undefined, after: Buffer | unde
   try { readOrgExt(oldWorld); } catch { return true; }
   if (!after) return true;
   const nextWorld = JSON.parse(after.toString("utf8"));
-  const facts = (world: Record<string, any>) => ({
-    ext: world.org_ext, roster: world.roster, gone: world.roster_gone, posts: world.posts,
-    route: world.auto?.route,
-    authorityConfig: Object.fromEntries(Object.entries(world.auto?.cfg ?? {}).filter(([key]) =>
-      ["unit_heads", "piao_posts", "nobot_posts"].includes(key) || key.startsWith("duty_"))),
-  });
-  return !isDeepStrictEqual(facts(oldWorld), facts(nextWorld));
+  const facts = (world: Record<string, any>) => {
+    const autoObj = world.auto ?? world.auto_saved;
+    return {
+      ext: world.org_ext,
+      roster: world.roster,
+      gone: world.roster_gone,
+      posts: world.posts,
+      route: autoObj?.route,
+      authorityConfig: Object.fromEntries(
+        Object.entries(autoObj?.cfg ?? {}).filter(([key]) =>
+          ["unit_heads", "piao_posts", "nobot_posts"].includes(key) || key.startsWith("duty_")
+        )
+      ),
+    };
+  };
+
+  const oldF = facts(oldWorld);
+  const nextF = facts(nextWorld);
+
+  // 若旧世界未开 auto 且无 auto_saved，新世界开启 auto 且未修改组织事实（ext/roster/gone/posts），允许开启
+  if (oldWorld.auto == null && oldWorld.auto_saved == null && nextWorld.auto != null) {
+    return !(
+      isDeepStrictEqual(oldF.ext, nextF.ext) &&
+      isDeepStrictEqual(oldF.roster, nextF.roster) &&
+      isDeepStrictEqual(oldF.gone, nextF.gone) &&
+      isDeepStrictEqual(oldF.posts, nextF.posts)
+    );
+  }
+
+  return !isDeepStrictEqual(oldF, nextF);
 }

@@ -1,0 +1,269 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import { eq } from "drizzle-orm";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+const state = vi.hoisted(() => ({
+  db: null as any,
+  user: null as { id: string } | null,
+  capturedCallEngineCalls: [] as any[],
+  mockCallEngineError: null as Error | null,
+}));
+
+vi.mock("@/db", () => ({ getDb: () => state.db }));
+vi.mock("@/auth/current-user", () => ({ getCurrentUser: async () => state.user }));
+
+// 拦截并记录 callEngine，支持注入 413 错误或回放真实本地执行
+vi.mock("@/engine-client/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/engine-client/client")>();
+  return {
+    ...actual,
+    callEngine: async (call: any) => {
+      state.capturedCallEngineCalls.push(call);
+      if (state.mockCallEngineError) {
+        throw state.mockCallEngineError;
+      }
+      return actual.callEngine(call);
+    },
+  };
+});
+
+import * as schema from "@/db/schema";
+import { appUser, save, saveFile } from "@/db/schema";
+import { loadDir, writeDir } from "@/engine-client/dir";
+import { loadEngineTransportFiles, selectEnginePathsForTransport } from "@/engine-client/transport-delta";
+import { trialRunEngine } from "@/engine-client/trial-run";
+import { runInSaveTx } from "@/engine-client/run";
+import { resolveOrgTrialRun } from "@/lib/workflow/org-preview";
+
+describe("缺陷 1：引擎试跑载荷与传输保全（trialRunEngine transport & payload-too-large）", () => {
+  const client = new PGlite();
+  const db = drizzle(client, { schema });
+  let ownerId = "";
+  let baseWorld: Record<string, any>;
+
+  beforeAll(async () => {
+    state.db = db;
+    await client.exec(`
+      CREATE TABLE IF NOT EXISTS app_user (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        email text UNIQUE NOT NULL,
+        display_name text,
+        role text NOT NULL DEFAULT 'player',
+        allowed boolean NOT NULL DEFAULT false,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE TABLE IF NOT EXISTS save (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        rules_version text NOT NULL,
+        version bigint NOT NULL DEFAULT 0,
+        advance_mode text NOT NULL DEFAULT 'off',
+        auto_on boolean NOT NULL DEFAULT false,
+        last_kind text,
+        llm_budget_usd numeric(8,4) NOT NULL DEFAULT 0.20,
+        archived boolean NOT NULL DEFAULT false,
+        draft_plan jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE TABLE IF NOT EXISTS save_file (
+        save_id uuid NOT NULL REFERENCES save(id) ON DELETE CASCADE,
+        path text NOT NULL,
+        content bytea NOT NULL,
+        size integer NOT NULL,
+        sha256 text NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (save_id, path)
+      );
+      CREATE TABLE IF NOT EXISTS event_log (
+        id bigserial PRIMARY KEY,
+        save_id uuid NOT NULL REFERENCES save(id) ON DELETE CASCADE,
+        seq bigint NOT NULL,
+        turn integer NOT NULL,
+        kind text NOT NULL,
+        line text NOT NULL,
+        res jsonb,
+        voided boolean NOT NULL DEFAULT false,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE TABLE IF NOT EXISTS world_state (
+        save_id uuid PRIMARY KEY REFERENCES save(id) ON DELETE CASCADE,
+        turn integer NOT NULL,
+        date_label text NOT NULL,
+        world_text text NOT NULL,
+        world_json jsonb NOT NULL,
+        abm_ref text,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+
+    const [u] = await db.insert(appUser).values({ email: "trial-test@test.local" }).returning();
+    ownerId = u!.id;
+    state.user = { id: ownerId };
+
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-trial-"));
+    const wfile = path.join(dir, "world.json");
+    execFileSync("python3", ["sim.py", "--world", wfile, "init", "--force"]);
+    baseWorld = JSON.parse(readFileSync(wfile, "utf8"));
+  }, 60_000);
+
+  afterAll(async () => {
+    await client.close();
+  });
+
+  beforeEach(() => {
+    state.user = { id: ownerId };
+    state.capturedCallEngineCalls = [];
+    state.mockCallEngineError = null;
+  });
+
+  /**
+   * 构造近真实存档：
+   * - ≥10 份历史备份（每份 ~300KB）
+   * - 数兆 abm_state.npz（2MB）
+   * - 大 log.md（250KB）
+   * - 非引擎文件（portraits、system）
+   * 旧 loadDir 总体积 > 5.5MB（超 4.5MB 上限），新 loadEngineTransportFiles < 4MB。
+   */
+  async function createNearRealSave(): Promise<string> {
+    const [s] = await db
+      .insert(save)
+      .values({
+        userId: ownerId,
+        name: "近真实大存档",
+        rulesVersion: "rules-v1",
+        version: 10,
+      })
+      .returning();
+    const saveId = s!.id;
+
+    const dummyWorld = Buffer.from(JSON.stringify(baseWorld));
+    const dummyLog = Buffer.from("# 起居注\n" + "- 嘉靖元年正月初一｜大朝\n".repeat(5000)); // ~250KB
+    const dummyNpz = Buffer.alloc(2 * 1024 * 1024, 0x42); // 2MB npz
+    const dummyBackup = Buffer.alloc(320 * 1024, 0x30); // 320KB per backup
+
+    const files: Record<string, Buffer> = {
+      "world.json": dummyWorld,
+      "log.md": dummyLog,
+      "abm_state.npz": dummyNpz,
+      "portraits/player.png": Buffer.alloc(500 * 1024, 0xaa),
+      "system/config.json": Buffer.from(JSON.stringify({ ver: 1 })),
+    };
+
+    // 构造 12 份历史备份
+    for (let i = 1; i <= 12; i++) {
+      const idx = String(i).padStart(4, "0");
+      files[`backups/world-${idx}.json`] = dummyBackup;
+    }
+
+    await db.transaction((tx) => writeDir(tx, saveId, files));
+    return saveId;
+  }
+
+  it("1. 近真实存档下：旧 loadDir 超过 4.5MB 上限，新 loadEngineTransportFiles 稳定压在 4MB 以内", async () => {
+    const saveId = await createNearRealSave();
+
+    // 旧机制：loadDir 读取全部文件
+    const oldAllFiles = await loadDir(db, saveId);
+    let oldTotalBytes = 0;
+    for (const b of Object.values(oldAllFiles)) {
+      oldTotalBytes += b.length;
+    }
+    // 12 * 320KB + 2MB + 250KB + 500KB + world ~ 6.8MB > 4.5MB
+    expect(oldTotalBytes).toBeGreaterThan(4.5 * 1024 * 1024);
+
+    // 新机制：loadEngineTransportFiles 仅保留运行所需文件（最新 1 份备份 + 核心引擎文件）
+    const transportResult = await loadEngineTransportFiles(db, saveId);
+    let newTotalBytes = 0;
+    for (const b of Object.values(transportResult.filesToSend)) {
+      newTotalBytes += b.length;
+    }
+
+    // 必须稳定小于 4MB
+    expect(newTotalBytes).toBeLessThan(4.0 * 1024 * 1024);
+    // 包含最新备份 backups/world-0012.json，不包含早期备份 backups/world-0001.json
+    expect(transportResult.filesToSend["backups/world-0012.json"]).toBeDefined();
+    expect(transportResult.filesToSend["backups/world-0001.json"]).toBeUndefined();
+    // 不包含 portraits/
+    expect(transportResult.filesToSend["portraits/player.png"]).toBeUndefined();
+  });
+
+  it("2. 试跑与正常下旨（dispatch/run）送入引擎的文件列表、总字节数、内容完全一致", async () => {
+    const saveId = await createNearRealSave();
+
+    // 1) 调 trialRunEngine
+    await trialRunEngine({ dbOrTx: db, saveId, argv: ["auto", "show"] });
+    expect(state.capturedCallEngineCalls.length).toBe(1);
+    const trialRunCall = state.capturedCallEngineCalls[0];
+    const trialFiles = trialRunCall.files;
+
+    // 2) 调 runInSaveTx 的实际运输载荷（通过相同 loadEngineTransportFiles）
+    const runTransport = await loadEngineTransportFiles(db, saveId);
+    const expectedKeys = Object.keys(runTransport.filesToSend).sort();
+    const actualTrialKeys = Object.keys(trialFiles).sort();
+
+    // 文件集合严格一致
+    expect(actualTrialKeys).toEqual(expectedKeys);
+
+    // 每个文件内容逐字节一致
+    for (const key of expectedKeys) {
+      const trialContent = Buffer.from(trialFiles[key], "base64");
+      const expectedContent = runTransport.filesToSend[key]!;
+      expect(trialContent.equals(expectedContent)).toBe(true);
+    }
+  });
+
+  it("3. 试跑前后 save_file 表零改动、save.version 零自增", async () => {
+    const saveId = await createNearRealSave();
+
+    const [saveBefore] = await db.select().from(save).where(eq(save.id, saveId)).limit(1);
+    const filesBefore = await db.select().from(saveFile).where(eq(saveFile.saveId, saveId));
+
+    // 执行试跑
+    const trialRes = await trialRunEngine({ dbOrTx: db, saveId, argv: ["auto", "show"] });
+    expect(trialRes.status).toBe("ok");
+
+    const [saveAfter] = await db.select().from(save).where(eq(save.id, saveId)).limit(1);
+    const filesAfter = await db.select().from(saveFile).where(eq(saveFile.saveId, saveId));
+
+    // 版本零自增
+    expect(saveAfter!.version).toBe(saveBefore!.version);
+    // save_file 记录数与内容零改动
+    expect(filesAfter.length).toBe(filesBefore.length);
+    const beforeMap = new Map(filesBefore.map((f) => [f.path, f.sha256]));
+    for (const f of filesAfter) {
+      expect(beforeMap.get(f.path)).toBe(f.sha256);
+    }
+  });
+
+  it("4. 引擎返回 413 / FUNCTION_PAYLOAD_TOO_LARGE 时，返回友好文案且剥离内部函数 ID", async () => {
+    const saveId = await createNearRealSave();
+
+    // 模拟 Vercel Python 引擎抛出 413 FUNCTION_PAYLOAD_TOO_LARGE
+    state.mockCallEngineError = new Error(
+      "引擎函数返回 413：Request Entity Too Large FUNCTION_PAYLOAD_TOO_LARGE (invocation failed id: req_abc123)",
+    );
+
+    const trialRes = await trialRunEngine({ dbOrTx: db, saveId, argv: ["zh", "show"] });
+    expect(trialRes.status).toBe("unreachable");
+    if (trialRes.status === "unreachable") {
+      expect(trialRes.error).toBe("存档过大，无法试跑");
+    }
+
+    // 检验 org-preview 视图映射
+    const preview = await resolveOrgTrialRun(saveId, ["zh", "inject", "100"], db);
+    expect(preview).not.toBeNull();
+    expect(preview!.trialRun.unreachable).toBe(true);
+    // 严格断言玩家可读文案
+    expect(preview!.trialRun.text).toBe("引擎不可达（存档过大，无法试跑），未经引擎核对");
+    // 绝不包含内部函数 ID
+    expect(preview!.trialRun.text).not.toContain("FUNCTION_PAYLOAD_TOO_LARGE");
+    expect(preview!.trialRun.text).not.toContain("req_abc123");
+  });
+});

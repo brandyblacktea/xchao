@@ -36,7 +36,7 @@ import {
   writeDirDelta,
   type Tx,
 } from "./dir";
-import { computeDirDelta, selectEnginePathsForTransport } from "./transport-delta";
+import { computeDirDelta, loadEngineTransportFiles, selectEnginePathsForTransport } from "./transport-delta";
 import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
 
 /**
@@ -130,15 +130,12 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
 
     // 2) 轻量元数据发现 + 按需加载（方案 §2.2 / §3.2）
     const isUndo = opts.argv[0] === "undo";
-    const existingEntries = await listDirEntries(tx, opts.saveId);
-    const { pathsToLoad, pathsToSend, latestBackup } = selectEnginePathsForTransport(existingEntries, {
+    const transport = await loadEngineTransportFiles(tx, opts.saveId, {
       kind: opts.kind,
       isUndo,
+      artifactId: opts.artifactId,
     });
-    const loadedFiles = await loadFiles(tx, opts.saveId, pathsToLoad);
-    assertReadOnlyVersionGate(loadedFiles);
-    const binding = readVersionBindingFromDir(loadedFiles);
-    const artifactId = opts.artifactId ?? binding?.artifactId;
+    const { existingEntries, pathsToSend, latestBackup, loadedFiles, artifactId, payload } = transport;
 
     // **引擎 undo 前**先确定它要消费哪份备份、这份备份由哪次落库生成。
     // 此时备份还在库里；调用之后引擎会删掉它。
@@ -155,7 +152,6 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
         sourceVersion: undoSource?.sourceVersion ?? null,
       });
     }
-    const payload = dirToPayload(Object.fromEntries(pathsToSend.map((p) => [p, loadedFiles[p]!])));
     const hasOrgExt = worldHasOrgExt(loadedFiles["world.json"]);
     const redeliveryKind: RedeliveryKind | null = hasOrgExt && ["act", "open", "tick"].includes(opts.argv[0] ?? "")
       ? (opts.argv[0] as RedeliveryKind)

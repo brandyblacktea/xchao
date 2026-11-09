@@ -34,8 +34,8 @@ import {
   writeDirDelta,
   type DirMap,
   type Tx,
-} from "@/engine-client/dir";
-import { computeDirDelta, selectEnginePathsForTransport } from "@/engine-client/transport-delta";
+} from "./dir";
+import { computeDirDelta, loadEngineTransportFiles, selectEnginePathsForTransport } from "@/engine-client/transport-delta";
 import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
 import { orgWriteBlocked } from "@/lib/org/write-guard";
 import { extractEvents, routeOf } from "@/lib/org/engine-events";
@@ -184,15 +184,12 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       throw err;
     }
 
-    const existingEntries = await listDirEntries(tx, opts.saveId);
-    const { pathsToLoad, pathsToSend, latestBackup } = selectEnginePathsForTransport(existingEntries, {
+    const transport = await loadEngineTransportFiles(tx, opts.saveId, {
       kind: opts.mode,
+      isUndo: false,
+      artifactId: opts.artifactId,
     });
-    const loadedFiles = await loadFiles(tx, opts.saveId, pathsToLoad);
-    assertReadOnlyVersionGate(loadedFiles);
-    const binding = readVersionBindingFromDir(loadedFiles);
-    const artifactId = opts.artifactId ?? binding?.artifactId;
-    const payload = dirToPayload(Object.fromEntries(pathsToSend.map((p) => [p, loadedFiles[p]!])));
+    const { existingEntries, pathsToSend, latestBackup, loadedFiles, artifactId, payload } = transport;
 
     const beforeWorld = loadedFiles["world.json"]
       ? JSON.parse(loadedFiles["world.json"].toString("utf8")) as { org_ext?: unknown; turn?: number }
