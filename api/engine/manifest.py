@@ -108,6 +108,11 @@ def load_manifest(custom_path: str | None = None) -> dict:
     current_id = manifest.get("currentArtifactId")
     if not current_id or current_id not in manifest.get("artifacts", {}):
         raise ValueError("清单缺少合法的 currentArtifactId 或对应制品未声明")
+    for aid, art in manifest.get("artifacts", {}).items():
+        if "compatibleFrom" in art:
+            cf = art["compatibleFrom"]
+            if not isinstance(cf, list) or not all(isinstance(x, str) and x.strip() for x in cf):
+                raise ValueError("制品 %s 的 compatibleFrom 必须是字符串数组：%r" % (aid, cf))
     return manifest
 
 

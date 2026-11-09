@@ -82,6 +82,17 @@ export function loadEngineManifest(manifestPath?: string): EngineManifest {
     throw new Error(`清单中未声明合法的 currentArtifactId 或缺少对应制品条目`);
   }
 
+  for (const [aid, art] of Object.entries(parsed.artifacts)) {
+    if (art.compatibleFrom !== undefined) {
+      if (
+        !Array.isArray(art.compatibleFrom) ||
+        !art.compatibleFrom.every((x) => typeof x === "string" && x.trim().length > 0)
+      ) {
+        throw new Error(`制品 ${aid} 的 compatibleFrom 必须是字符串数组`);
+      }
+    }
+  }
+
   return parsed;
 }
 

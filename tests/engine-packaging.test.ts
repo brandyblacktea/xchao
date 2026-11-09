@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import fs, { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 // @ts-expect-error -- minimatch 5 has no bundled types
@@ -36,6 +36,24 @@ function readVercelConfig(): { functions: Record<string, { includeFiles?: string
 
 function getVercelIncludePattern(entry = ENGINE_ENTRY): string {
   return readVercelConfig().functions[entry]?.includeFiles ?? "";
+}
+
+function isVercelIgnored(relPath: string): boolean {
+  const lines = readFileSync(path.join(ROOT, ".vercelignore"), "utf8")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
+  const normalized = relPath.replace(/\/+$/, "");
+  for (const line of lines) {
+    const rawPattern = line.replace(/\/+$/, "");
+    if (minimatch(normalized, rawPattern) || minimatch(normalized, rawPattern + "/**")) {
+      return true;
+    }
+    if (line.endsWith("/") && (normalized === rawPattern || normalized.startsWith(rawPattern + "/"))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function diagEngineList(): string[] {
@@ -281,7 +299,7 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
     expect(check.ok, check.reason).toBe(true);
   }, 30000);
 
-  it("api/engine GET 探针 (diag) 报告 manifestOk: true 且当前制品有效", () => {
+  it("api/engine GET 探针 (diag) 报告 manifestOk: true 且清单中所有制品均 valid", () => {
     const code = [
       "import sys, json",
       `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, "api", "engine"))})`,
@@ -292,6 +310,159 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
     const diag = JSON.parse(out);
     expect(diag.manifestOk, `diag 返回 manifestOk 失败：${JSON.stringify(diag)}`).toBe(true);
     expect(diag.currentArtifactId).toBeTruthy();
-    expect(diag.artifactsChecked[diag.currentArtifactId]?.valid).toBe(true);
+
+    const m = loadEngineManifest();
+    const artifactIds = Object.keys(m.artifacts);
+    expect(artifactIds.length).toBeGreaterThanOrEqual(2);
+    for (const aid of artifactIds) {
+      expect(
+        diag.artifactsChecked[aid]?.valid,
+        `制品 ${aid} 在 diag.artifactsChecked 中未通过校验`
+      ).toBe(true);
+    }
   }, 30000);
+
+  it("任一非当前制品无效时 manifestOk 为假", () => {
+    const m = loadEngineManifest();
+    const nonCurrentId = Object.keys(m.artifacts).find((id) => id !== m.currentArtifactId);
+    expect(nonCurrentId, "必须存在至少一个非当前制品以供测试").toBeTruthy();
+
+    const badManifest = JSON.parse(JSON.stringify(m));
+    badManifest.artifacts[nonCurrentId!].executionPath = "ref/a2f4c0c";
+
+    const tempDir = path.join(ROOT, "_golden", "_sandbox");
+    fs.mkdirSync(tempDir, { recursive: true });
+    const tempFile = path.join(tempDir, `bad-manifest-${Date.now()}.json`);
+    fs.writeFileSync(tempFile, JSON.stringify(badManifest), "utf8");
+
+    try {
+      const code = [
+        "import os, sys, json",
+        `os.environ["ENGINE_MANIFEST_PATH"] = ${JSON.stringify(tempFile)}`,
+        `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, "api", "engine"))})`,
+        "import index",
+        "print(json.dumps(index.diag()))",
+      ].join("\n");
+      const out = execFileSync(process.env.PYTHON_BIN ?? "python3", ["-c", code], { encoding: "utf8" });
+      const diag = JSON.parse(out);
+
+      expect(diag.currentArtifactId).toBe(m.currentArtifactId);
+      expect(diag.artifactsChecked[m.currentArtifactId]?.valid).toBe(true);
+      expect(diag.artifactsChecked[nonCurrentId!]?.valid).toBe(false);
+      expect(diag.manifestOk).toBe(false);
+    } finally {
+      fs.rmSync(tempFile, { force: true });
+    }
+  }, 30000);
+
+  it("compatibleFrom 字段格式与校验支持（TS 与 Python 侧双重校验）", () => {
+    const m = loadEngineManifest();
+    const current = m.artifacts[m.currentArtifactId]!;
+    expect(Array.isArray(current.compatibleFrom)).toBe(true);
+    expect(current.compatibleFrom).toContain("v1.2-s0-a2f4c0c");
+
+    // 校验 TS 侧非法格式拒绝
+    const invalidManifest = JSON.parse(JSON.stringify(m));
+    invalidManifest.artifacts[m.currentArtifactId].compatibleFrom = "not-an-array";
+    const tempFile = path.join(ROOT, "_golden", "_sandbox", `invalid-manifest-${Date.now()}.json`);
+    fs.mkdirSync(path.dirname(tempFile), { recursive: true });
+    fs.writeFileSync(tempFile, JSON.stringify(invalidManifest), "utf8");
+    try {
+      expect(() => loadEngineManifest(tempFile)).toThrow("compatibleFrom 必须是字符串数组");
+    } finally {
+      fs.rmSync(tempFile, { force: true });
+    }
+
+    // 校验 Python 侧非法格式拒绝
+    const pyCode = [
+      "import sys, os",
+      `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, "api", "engine"))})`,
+      "import manifest",
+      `manifest.load_manifest(${JSON.stringify(tempFile)})`,
+    ].join("\n");
+    fs.writeFileSync(tempFile, JSON.stringify(invalidManifest), "utf8");
+    try {
+      expect(() => {
+        execFileSync(process.env.PYTHON_BIN ?? "python3", ["-c", pyCode], { encoding: "utf8" });
+      }).toThrow();
+    } finally {
+      fs.rmSync(tempFile, { force: true });
+    }
+  });
+});
+
+describe("engine_manifest.json 全量制品打包完整性与运行守卫", { timeout: 60000 }, () => {
+  const m = loadEngineManifest();
+  const pattern = getVercelIncludePattern(ENGINE_ENTRY);
+
+  for (const [aid, art] of Object.entries(m.artifacts)) {
+    describe(`制品 ${aid} 完整性与运行`, () => {
+      it(`制品 ${aid} 的 executionPath 目录存在，且未被 .vercelignore 排除且被 includeFiles 真实匹配`, () => {
+        const artDir = art.executionPath === "." ? ROOT : path.resolve(ROOT, art.executionPath);
+        expect(existsSync(artDir), `制品 ${aid} 的 executionPath 目录不存在：${art.executionPath}`).toBe(true);
+
+        if (art.executionPath !== ".") {
+          expect(
+            minimatch(art.executionPath, pattern) || minimatch(art.executionPath + "/", pattern),
+            `制品 ${aid} 的 executionPath ${art.executionPath} 未被 includeFiles 匹配`
+          ).toBe(true);
+          expect(
+            isVercelIgnored(art.executionPath),
+            `制品 ${aid} 的 executionPath ${art.executionPath} 被 .vercelignore 排除`
+          ).toBe(false);
+        }
+
+        // 制品内全部 12 个 Python 模块文件均被打包包含且未被排除
+        for (const rel of Object.keys(art.pythonFiles)) {
+          const fileRelToRoot = art.executionPath === "." ? rel : path.join(art.executionPath, rel);
+          expect(
+            minimatch(fileRelToRoot, pattern),
+            `制品 ${aid} 的文件 ${fileRelToRoot} 未被 includeFiles 匹配`
+          ).toBe(true);
+          expect(
+            isVercelIgnored(fileRelToRoot),
+            `制品 ${aid} 的文件 ${fileRelToRoot} 被 .vercelignore 排除`
+          ).toBe(false);
+        }
+      });
+
+      it(`制品 ${aid} 的 pythonTreeDigest 经实算严格等于清单值`, () => {
+        const artDir = art.executionPath === "." ? ROOT : path.resolve(ROOT, art.executionPath);
+        const computed = computePythonTreeDigest(artDir);
+        expect(computed).toBe(art.pythonTreeDigest);
+      });
+
+      it(`制品 ${aid} 的 12 个 Python 文件全部存在且 SHA-256 逐一吻合`, () => {
+        const artDir = art.executionPath === "." ? ROOT : path.resolve(ROOT, art.executionPath);
+        const files = Object.keys(art.pythonFiles).sort();
+        expect(files.length).toBe(12);
+
+        for (const rel of files) {
+          const full = path.join(artDir, rel);
+          expect(existsSync(full), `制品 ${aid} 缺少文件：${rel}`).toBe(true);
+          const buf = readFileSync(full);
+          const hash = "sha256:" + createHash("sha256").update(buf).digest("hex");
+          expect(hash, `制品 ${aid} 的文件 ${rel} SHA-256 摘要与清单不符`).toBe(art.pythonFiles[rel]);
+        }
+      });
+
+      it(`通过 api/engine/index.py 的 run({"artifactId": "${aid}"}) 真实拉起一次 status 退出码为 0`, () => {
+        const code = [
+          "import sys, json",
+          `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, "api", "engine"))})`,
+          "import index",
+          `init_res = index.run({"artifactId": ${JSON.stringify(aid)}, "argv": ["init", "--force"], "files": {}})`,
+          `if init_res.get("code") != 0:`,
+          `    print(json.dumps(init_res))`,
+          `    sys.exit(0)`,
+          `status_res = index.run({"artifactId": ${JSON.stringify(aid)}, "argv": ["status"], "files": init_res.get("files") or {}})`,
+          "print(json.dumps(status_res))",
+        ].join("\n");
+        const out = execFileSync(process.env.PYTHON_BIN ?? "python3", ["-c", code], { encoding: "utf8" });
+        const res = JSON.parse(out);
+        expect(res.code, `制品 ${aid} run 执行失败：${res.stderr}`).toBe(0);
+        expect(res.stdout).toContain("嘉靖");
+      }, 30000);
+    });
+  }
 });

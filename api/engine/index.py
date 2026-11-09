@@ -488,7 +488,12 @@ def diag() -> dict:
                 "valid": tree_ok,
                 "pythonTreeDigest": art_def.get("pythonTreeDigest"),
             }
-        manifest_ok = bool(current_artifact_id and artifacts_checked.get(current_artifact_id, {}).get("valid"))
+        manifest_ok = bool(
+            current_artifact_id
+            and current_artifact_id in artifacts_checked
+            and bool(artifacts_checked)
+            and all(isinstance(item, dict) and item.get("valid") is True for item in artifacts_checked.values())
+        )
     except Exception as exc:  # noqa: BLE001
         artifacts_checked["error"] = str(exc)
 
