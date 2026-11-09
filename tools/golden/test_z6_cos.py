@@ -28,7 +28,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-REF_A2F = os.path.join(ROOT, "ref", "a2f4c0c")
+REF_A2F = os.path.join(ROOT, "engine", "artifacts", "v1.2-s0-a2f4c0c")
 ZH_PATH = os.path.join(ROOT, "zonghui.py")
 
 # 引入 zonghui 常量
@@ -607,7 +607,7 @@ def test_mutation_testing():
         orig_code = f.read()
 
     def clean_pycache():
-        for d in [os.path.join(ROOT, "__pycache__"), os.path.join(ROOT, "ref", "a2f4c0c", "__pycache__")]:
+        for d in [os.path.join(ROOT, "__pycache__"), os.path.join(REF_A2F, "__pycache__")]:
             shutil.rmtree(d, ignore_errors=True)
 
     def mutate_and_assert_red(name: str, target: str, replacement: str, check_fn):

@@ -192,6 +192,7 @@ export interface EngineManifestArtifact {
   artifactId: string;
   commitSha: string;
   executionPath: string;
+  compatibleFrom?: string[];
   pythonFiles: Record<string, string>;
   pythonTreeDigest: string;
   tsAdapter: {

@@ -1,11 +1,11 @@
 {
   "schemaVersion": "v1",
-  "currentArtifactId": "v1.2-s0-b63df2c",
+  "currentArtifactId": "v1.3-z6-210cda4",
   "artifacts": {
     "v1.2-s0-a2f4c0c": {
       "artifactId": "v1.2-s0-a2f4c0c",
       "commitSha": "a2f4c0cf1b223963402e66ad599b7730202d6387",
-      "executionPath": "ref/a2f4c0c",
+      "executionPath": "engine/artifacts/v1.2-s0-a2f4c0c",
       "pythonFiles": {
         "api/org/authority_change.py": "sha256:e9157fd4ae2751414598082f30a508c0ce32af88d2f179b9465fafeed452e4f2",
         "api/org/dispatch.py": "sha256:a0174eff37c8d8e9b08c8512634c56e76ec105be4d398377c1b4f9d2ab464a0d",
@@ -54,10 +54,13 @@
       },
       "status": "active"
     },
-    "v1.2-s0-b63df2c": {
-      "artifactId": "v1.2-s0-b63df2c",
-      "commitSha": "b63df2cb5cf4324f4e240217f9e54a37e19d7042",
+    "v1.3-z6-210cda4": {
+      "artifactId": "v1.3-z6-210cda4",
+      "commitSha": "210cda488f14c8c1aaecd39b698aedb6d22527ef",
       "executionPath": ".",
+      "compatibleFrom": [
+        "v1.2-s0-a2f4c0c"
+      ],
       "pythonFiles": {
         "api/org/authority_change.py": "sha256:e9157fd4ae2751414598082f30a508c0ce32af88d2f179b9465fafeed452e4f2",
         "api/org/dispatch.py": "sha256:a0174eff37c8d8e9b08c8512634c56e76ec105be4d398377c1b4f9d2ab464a0d",
@@ -70,9 +73,9 @@
         "sim.py": "sha256:dd0bbf953cf91b01b3f7403b17cf22ec6819762b5697fd7b719326930497d7e2",
         "socsim.py": "sha256:ef272403a0b2372d36be917ec85dbfe0e311ad34961abdf396459bf946a1b08a",
         "xiangbing.py": "sha256:60eb26805e15e612eb2f3f02afd7d6d930372c79f381a962f9b9a288e65a82ea",
-        "zonghui.py": "sha256:ae8aa6328205baa90c39a5577c0cdaf173e90fed7ce44694404d72c5696c13b9"
+        "zonghui.py": "sha256:804758f204d4f6ff184de32be37ec38463f6c50726ccbde96a73505c4fd05978"
       },
-      "pythonTreeDigest": "sha256:deea0ef2bfcedf5c947157745975c17078bc6971fe58634bd95883d58aa93a87",
+      "pythonTreeDigest": "sha256:31672dbbfc43b320d8266c5bd7381251134f50aabfc4df64fcaf37511702a4ca",
       "tsAdapter": {
         "id": "ts-org-v1b2-s0",
         "digest": "sha256:bf134458cfb6e2b27e0fe8630df234e1db5898ac7d3ffa59f4414f46d6cdd033"

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import fs, { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 // @ts-expect-error -- minimatch 5 has no bundled types
@@ -294,4 +294,39 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
     expect(diag.currentArtifactId).toBeTruthy();
     expect(diag.artifactsChecked[diag.currentArtifactId]?.valid).toBe(true);
   }, 30000);
+
+  it("compatibleFrom 字段格式与校验支持（TS 与 Python 侧双重校验）", () => {
+    const m = loadEngineManifest();
+    const current = m.artifacts[m.currentArtifactId]!;
+    expect(Array.isArray(current.compatibleFrom)).toBe(true);
+    expect(current.compatibleFrom).toContain("v1.2-s0-a2f4c0c");
+
+    // 校验 TS 侧非法格式拒绝
+    const invalidManifest = JSON.parse(JSON.stringify(m));
+    invalidManifest.artifacts[m.currentArtifactId].compatibleFrom = "not-an-array";
+    const tempFile = path.join(ROOT, "_golden", "_sandbox", `invalid-manifest-${Date.now()}.json`);
+    fs.mkdirSync(path.dirname(tempFile), { recursive: true });
+    fs.writeFileSync(tempFile, JSON.stringify(invalidManifest), "utf8");
+    try {
+      expect(() => loadEngineManifest(tempFile)).toThrow("compatibleFrom 必须是字符串数组");
+    } finally {
+      fs.rmSync(tempFile, { force: true });
+    }
+
+    // 校验 Python 侧非法格式拒绝
+    const pyCode = [
+      "import sys, os",
+      `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, "api", "engine"))})`,
+      "import manifest",
+      `manifest.load_manifest(${JSON.stringify(tempFile)})`,
+    ].join("\n");
+    fs.writeFileSync(tempFile, JSON.stringify(invalidManifest), "utf8");
+    try {
+      expect(() => {
+        execFileSync(process.env.PYTHON_BIN ?? "python3", ["-c", pyCode], { encoding: "utf8" });
+      }).toThrow();
+    } finally {
+      fs.rmSync(tempFile, { force: true });
+    }
+  });
 });
