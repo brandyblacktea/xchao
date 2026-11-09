@@ -605,7 +605,7 @@ export type ZhValidKind = (typeof ZH_VALID_KINDS)[number];
 
 export interface ParsedZhArgv {
   canonicalArgv: string[];
-  op: "inject" | "bid" | "sell" | "lease" | "post";
+  op: "inject" | "bid" | "sell" | "lease" | "post" | "co_invest" | "co_divest";
   [key: string]: any;
 }
 
@@ -724,8 +724,8 @@ export function parseZhArgvStrict(argv: string[]): ParsedZhArgv {
   if (op === "show") {
     throw new PlayerFacingError("zh show 命令未开放");
   }
-  if (!["inject", "bid", "sell", "lease", "post"].includes(op)) {
-    throw new PlayerFacingError(`不允许的 zh 操作 "${op}"（仅允许 inject, bid, sell, lease, post）`);
+  if (!["inject", "bid", "sell", "lease", "post", "co"].includes(op)) {
+    throw new PlayerFacingError(`不允许的 zh 操作 "${op}"（仅允许 inject, bid, sell, lease, post, co）`);
   }
 
   // 解析位置参数与旗标
@@ -969,6 +969,58 @@ export function parseZhArgvStrict(argv: string[]): ParsedZhArgv {
       op: "post",
       pipeId,
     };
+  }
+
+  // 6. co invest / divest
+  if (op === "co") {
+    if (flags.size > 0) {
+      const unknownFlag = Array.from(flags.keys())[0];
+      throw new PlayerFacingError(`zh co 不支持旗标 "${unknownFlag}"`);
+    }
+    const subop = positionals[0];
+    if (!subop) {
+      throw new PlayerFacingError("缺少 zh co 操作（仅允许 invest, divest）");
+    }
+    if (subop === "on") {
+      throw new PlayerFacingError("zh co on 只能通过商号开启接口执行，不进口谕白名单");
+    }
+    if (subop === "show") {
+      throw new PlayerFacingError("zh co show 命令未开放");
+    }
+    if (subop !== "invest" && subop !== "divest") {
+      throw new PlayerFacingError(`不允许的 zh co 操作 "${subop}"（仅允许 invest, divest）`);
+    }
+
+    if (positionals.length !== 3) {
+      throw new PlayerFacingError(
+        `zh co ${subop} 必须且仅接受商号编号与股数两个参数（收到 ${positionals.length - 1} 个）`,
+      );
+    }
+
+    const cid = positionals[1]!.trim();
+    if (!/^C\d{2}$/.test(cid)) {
+      throw new PlayerFacingError(`商号编号格式必须为 C 加两位数字（如 C01，收到: "${cid}"）`);
+    }
+
+    if (subop === "invest") {
+      const pct = parseZhNumber(positionals[2], "股数（%）", 1, 49);
+      return {
+        canonicalArgv: ["zh", "co", "invest", cid, pct.str, "--by", ZH_FIXED_BY],
+        op: "co_invest",
+        subop: "invest",
+        coId: cid,
+        pct: pct.num,
+      };
+    } else {
+      const pct = parseZhNumber(positionals[2], "股数（%）", 0.1, 100);
+      return {
+        canonicalArgv: ["zh", "co", "divest", cid, pct.str, "--by", ZH_FIXED_BY],
+        op: "co_divest",
+        subop: "divest",
+        coId: cid,
+        pct: pct.num,
+      };
+    }
   }
 
   throw new PlayerFacingError(`未知的 zh 操作 "${op}"`);

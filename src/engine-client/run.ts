@@ -542,7 +542,8 @@ export type IdempotencyDomain =
   | "meeting"
   | "drafts"
   | "workflow"
-  | "advance-mode";
+  | "advance-mode"
+  | "org-cos-open";
 
 /**
  * 按「操作域 + 用户 + 存档 + 原始 key」派生幂等键（审阅 F05 · T04 §3.2）。

@@ -543,7 +543,8 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
 /** 格式化组织命令为玩家可读的人话描述（逐项数额）。 */
 export function describeOrgArgv(orgMod: OrgModule, argv: string[]): string {
   const opKey = argv[1];
-  const opDef = orgMod.ops.find((o) => o.key === opKey);
+  const lookupKey = opKey === "co" ? `co_${argv[2]}` : opKey;
+  const opDef = orgMod.ops.find((o) => o.key === lookupKey || o.key === opKey);
   const prefix = `${orgMod.name ?? orgMod.id}·${opDef?.label ?? opKey}`;
 
   if (orgMod.id === "zonghui") {
@@ -590,6 +591,17 @@ export function describeOrgArgv(orgMod: OrgModule, argv: string[]): string {
     if (opKey === "post") {
       const pipeId = argv[2] ?? "";
       return `总会在拍张榜：在拍编号 ${pipeId}`;
+    }
+    if (opKey === "co") {
+      const sub = argv[2];
+      const coId = argv[3] ?? "";
+      const pct = argv[4] ?? "";
+      if (sub === "invest") {
+        return `总会投资商号：商号 ${coId}，股数 ${pct}%（预计价银由引擎试跑给出）`;
+      }
+      if (sub === "divest") {
+        return `总会撤资：商号 ${coId}，股数 ${pct}%（预计得银由引擎试跑给出）`;
+      }
     }
   }
 
@@ -772,6 +784,23 @@ function buildFromOrgProposal(
   }
   if (missingParams.length > 0) {
     return incomplete(`缺少必要参数：${missingParams.join("、")}`, missingParams);
+  }
+
+  // 检查 opDef.isEnabled 是否满足（当提供 world 上下文时）
+  const world =
+    (params as any)?._world ??
+    (params as any)?.world ??
+    (proposal as any)?._world ??
+    (proposal as any)?.world ??
+    (base as any)?._world ??
+    (base as any)?.world;
+  if (opDef.isEnabled && world !== undefined) {
+    const check = opDef.isEnabled(world);
+    const ok = typeof check === "boolean" ? check : check.enabled;
+    if (!ok) {
+      const reason = typeof check === "object" && check.reason ? check.reason : "请先开启商号名册";
+      return invalid(reason);
+    }
   }
 
   let rawArgv: string[];

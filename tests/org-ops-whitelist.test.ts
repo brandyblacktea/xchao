@@ -61,9 +61,17 @@ describe("T07 组织经营：总会（zh）封闭白名单与纯函数载荷构�
     expect(summary).toContain("在办工程 1 项");
     expect(summary).toContain("生效租约 1 份");
 
-    // 检查五个操作的定义
+    // 检查已注册操作的定义
     const opKeys = zh!.ops.map((o) => o.key);
-    expect(opKeys).toEqual(["inject", "bid", "sell", "lease", "post"]);
+    expect(opKeys).toEqual([
+      "inject",
+      "bid",
+      "sell",
+      "lease",
+      "post",
+      "co_invest",
+      "co_divest",
+    ]);
   });
 
   // ─────────────────────────────────────────────────────────────
