@@ -10,6 +10,7 @@ import { loadNpcPersona } from "@/lib/chat/persona";
 import { takeDirectorNote } from "@/lib/chat/director-note-store";
 import { TONE_TEMPERATURE, loadChatSettings, type ChatSettings } from "@/lib/chat/settings";
 import { readCharacter } from "@/lib/org/load";
+import { loadFiles } from "@/engine-client/dir";
 import {
   buildNpcChatPrompt,
   type NpcChatContext,
@@ -1041,6 +1042,17 @@ async function generateReply(
     }
 
     const persona = await loadNpcPersona(getDb(), profile.saveId, profile.name);
+    let world: Record<string, any> | null = null;
+    if (profile.posts.some((p) => p.org === "总会")) {
+      try {
+        const files = await loadFiles(getDb(), profile.saveId, ["world.json"]);
+        if (files["world.json"]) {
+          world = JSON.parse(files["world.json"].toString("utf8"));
+        }
+      } catch {
+        world = null;
+      }
+    }
     const ctx: NpcChatContext = {
       persona,
       posts: profile.posts,
@@ -1052,6 +1064,7 @@ async function generateReply(
       turn: profile.turn,
       length: settings.length,
       directorNote,
+      world,
     };
     const prompt = buildNpcChatPrompt(ctx);
     const out = await deps.runTask({

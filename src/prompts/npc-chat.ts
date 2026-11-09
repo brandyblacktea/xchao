@@ -80,6 +80,8 @@ export interface NpcChatHistoryItem {
   speaker: string;
 }
 
+import { zonghuiModule } from "@/lib/org-ops/zonghui";
+
 export interface NpcChatContext {
   persona: NpcChatPersona;
   posts: NpcChatPost[];
@@ -96,6 +98,29 @@ export interface NpcChatContext {
   length?: ChatLength;
   /** 本轮可用的一条导演提示（已校验、未使用；SPEC §4.9）。只在 system 注入一次。 */
   directorNote?: string | null;
+  /** 游戏存档世界数据（用于按需派生总会账本等只读信息；SPEC §4.14） */
+  world?: Record<string, any> | null;
+  /** 显式注入的账本摘要（测试或外部提供；非总会成员自动忽略） */
+  orgLedgerSummary?: string | null;
+}
+
+/**
+ * 解析并生成总会只读账本摘要。
+ * 硬约束（SPEC §4.14）：
+ * 1. 只有名册里 org === "总会" 的人物才注入；
+ * 2. 只有总会已开启（world.zh 存在）时才注入；
+ * 3. 总会未开或非总会成员一律不注入（返回 null）。
+ */
+export function resolveZonghuiLedgerSummary(
+  posts: NpcChatPost[],
+  world?: Record<string, any> | null,
+  overrideSummary?: string | null,
+): string | null {
+  const isZonghuiMember = Array.isArray(posts) && posts.some((p) => p.org === "总会");
+  if (!isZonghuiMember) return null;
+  if (overrideSummary !== undefined) return overrideSummary;
+  if (!world || !zonghuiModule.isEnabled(world)) return null;
+  return zonghuiModule.summarize(world);
 }
 
 /** 各权力来源的中文标注。 */
@@ -143,6 +168,11 @@ export function npcChatSystem(ctx: NpcChatContext): string {
       }。`,
     );
   }
+  const zonghuiSummary = resolveZonghuiLedgerSummary(
+    ctx.posts,
+    ctx.world,
+    ctx.orgLedgerSummary,
+  );
   lines.push(
     "铁律：",
     "1. 不得替皇上决定；可以领旨、谏阻、请示或委婉推辞，但不要写成已经执行。",
@@ -155,6 +185,11 @@ export function npcChatSystem(ctx: NpcChatContext): string {
       + "每条回复最多各一处，每处不超过约 30 字。",
     "7. 动作与心理活动都只写本角色自己：不替皇上做动作、不揣写皇上的心思；动作不得宣称已办成任何事；"
       + "心理活动不得出现上文没有的新数字、日期、钱粮、兵力，也不得编造未记载的事实。内容是角色主观，可能与事实不符。",
+    ...(zonghuiSummary
+      ? [
+          "8. 总会经营约束：涉及总会账本时，只引用已发生的事实，不编造数字、不声称已执行任何经营、不替玩家下旨。",
+        ]
+      : []),
     ...DIRECT_INITIATIVE_LINES,
     ...scaleLines(p.scale, p.scaleNote),
     LENGTH_DIRECTIVES[ctx.length ?? "适中"],
@@ -188,6 +223,16 @@ export function npcChatUser(ctx: NpcChatContext): string {
     lines.push("- 现有权限派生没有给出已确认可用的授权；不得自行声称有权办事。");
   } else {
     for (const power of ctx.powers) lines.push(formatNpcPower(power));
+  }
+
+  const zonghuiSummary = resolveZonghuiLedgerSummary(
+    ctx.posts,
+    ctx.world,
+    ctx.orgLedgerSummary,
+  );
+  if (zonghuiSummary) {
+    lines.push("【总会账本（只读）】");
+    lines.push(`- ${zonghuiSummary}`);
   }
 
   const caveats = [...(ctx.unconfigured ?? []), ...(ctx.conflicts ?? [])];
