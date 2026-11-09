@@ -518,13 +518,11 @@ export async function submitEdict(
 ): Promise<SubmitResult> {
   const started = Date.now();
   const argv = [...input.argv];
-  // 原旨仍记入 note（编辑过也要记，否则起居注看不出皇上原话）
-  if (input.note && !argv.includes("--note")) argv.push("--note", input.note);
-
-  // kind 要按真实命令记：`roster`（人事）与 `zh`（总会议资）都不是旨意，
-  // 一律记成 `act` 会让 save.last_kind 偏掉——`sim.py:cmd_undo` 用它判
-  // 「最近一步是不是空旬」。RunOptions 的 kind 只有那六个值，故归入 admin。
   const head = argv[0] ?? "";
+  // 原旨仍记入 note（仅 act 与 open 命令在引擎层支持 --note 选项；其余命令如 zh/roster 不传 --note 给 argv，但 note 仍落起居注）
+  if ((head === "act" || head === "open") && input.note && !argv.includes("--note")) {
+    argv.push("--note", input.note);
+  }
   const kind: EngineKind = head === "open" ? "open" : head === "tick" ? "tick" : head === "act" ? "act" : "admin";
 
   const runOpts = {

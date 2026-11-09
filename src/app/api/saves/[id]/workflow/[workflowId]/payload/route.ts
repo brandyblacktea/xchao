@@ -8,6 +8,7 @@ import { buildExecutablePayload } from "@/lib/workflow/payload";
 import { assertLegacyWorkflowRoute } from "@/lib/workflow/legacy-route-guard";
 import { checkPlan, OpenError, WORLDLY } from "@/ai/open-parse";
 import { loadFiles } from "@/engine-client/dir";
+import { resolveOrgTrialRun } from "@/lib/workflow/org-preview";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -134,13 +135,31 @@ export async function POST(
       }
     }
 
+    let orgTrial: Awaited<ReturnType<typeof resolveOrgTrialRun>> = null;
+    if (Array.isArray(built.actionPayload.argv)) {
+      orgTrial = await resolveOrgTrialRun(id, built.actionPayload.argv, getDb());
+    }
+
+    const previewNotes = [
+      ...(built.preview.notes ?? []),
+      ...(estimate ? ["估价仅供参考，实际由引擎结算时的世界决定"] : []),
+      ...(orgTrial ? orgTrial.notes : []),
+    ];
+    // 去重保留相对顺序
+    const uniqueNotes = Array.from(new Set(previewNotes));
+
     const preview = {
       ...built.preview,
       ...(estimate ? { estimate, estimateVersion } : {}),
-      notes: [
-        ...(built.preview.notes ?? []),
-        ...(estimate ? ["估价仅供参考，实际由引擎结算时的世界决定"] : []),
-      ],
+      ...(orgTrial
+        ? {
+            trialRun: orgTrial.trialRun,
+            undoBlocked: orgTrial.undoBlocked,
+            ...(orgTrial.host ? { host: orgTrial.host } : {}),
+            ...(orgTrial.cosigner ? { cosigner: orgTrial.cosigner } : {}),
+          }
+        : {}),
+      notes: uniqueNotes,
     };
 
     return ok({
@@ -151,6 +170,7 @@ export async function POST(
       actionPayload: built.actionPayload,
       previewPayloadFp,
       ...(estimate ? { estimate, estimateVersion } : {}),
+      ...(orgTrial ? { undoBlocked: orgTrial.undoBlocked, trialRun: orgTrial.trialRun } : {}),
     });
   } catch (err) {
     if (err instanceof WorkflowError) {

@@ -39,9 +39,12 @@ import {
   parseActArgvStrict,
   parseOpenArgvStrict,
   validateEdictArgv,
+  ZH_FIXED_BY,
   type ParsedActArgv,
   type ParsedOpenArgv,
 } from "@/engine-client/argv-whitelist";
+import { findOrgModuleByVerb, getOrgModule } from "@/lib/org-ops/registry";
+import type { OrgModule } from "@/lib/org-ops/types";
 import { PlayerFacingError } from "@/lib/api-error";
 import { changeOpSchema, ChangeValidationError, parseOrThrow } from "@/lib/org/changes/validate";
 import { canonicalJson } from "@/text/canonical-json";
@@ -155,8 +158,13 @@ function incomplete(message: string, missing: string[]): BuildExecutablePayloadR
   return { ok: false, errorCode: "PAYLOAD_INCOMPLETE", message, missing };
 }
 
-function unsupported(type: string): BuildExecutablePayloadResult {
-  return { ok: false, errorCode: "PAYLOAD_UNSUPPORTED", message: PAYLOAD_MESSAGES.supported(type), missing: [] };
+function unsupported(type: string, customMessage?: string): BuildExecutablePayloadResult {
+  return {
+    ok: false,
+    errorCode: "PAYLOAD_UNSUPPORTED",
+    message: customMessage ?? PAYLOAD_MESSAGES.supported(type),
+    missing: [],
+  };
 }
 
 function invalid(message: string): BuildExecutablePayloadResult {
@@ -493,6 +501,31 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
     };
   }
 
+  const headVerb = argv[0];
+  const orgMod = headVerb ? findOrgModuleByVerb(headVerb) : undefined;
+  if (orgMod) {
+    let canonicalArgv = argv;
+    if (orgMod.parseArgvStrict) {
+      try {
+        canonicalArgv = orgMod.parseArgvStrict(argv).canonicalArgv;
+      } catch (err) {
+        const reason = err instanceof PlayerFacingError ? err.message : "命令不在允许的白名单内";
+        return invalid(`可执行命令校验未通过：${reason}`);
+      }
+    }
+    return {
+      ok: true,
+      kind: "edict",
+      actionPayload: { ...base, argv: canonicalArgv },
+      preview: {
+        kind: "edict",
+        argv: canonicalArgv,
+        text: describeOrgArgv(orgMod, canonicalArgv),
+        notes: ["仅供参考，执行时以当时的总会账为准"],
+      },
+    };
+  }
+
   try {
     validateEdictArgv(argv);
   } catch (err) {
@@ -505,6 +538,64 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
     actionPayload: { ...base, argv },
     preview: { kind: "edict", argv, text: `旨意：${argv.join(" ")}` },
   };
+}
+
+/** 格式化组织命令为玩家可读的人话描述（逐项数额）。 */
+export function describeOrgArgv(orgMod: OrgModule, argv: string[]): string {
+  const opKey = argv[1];
+  const opDef = orgMod.ops.find((o) => o.key === opKey);
+  const prefix = `${orgMod.name ?? orgMod.id}·${opDef?.label ?? opKey}`;
+
+  if (orgMod.id === "zonghui") {
+    if (opKey === "inject") {
+      const amt = argv[2] ?? "";
+      return `总会注资：数额 ${amt} 万两`;
+    }
+    if (opKey === "bid") {
+      const name = argv[2] ?? "";
+      const needIndex = argv.indexOf("--need");
+      const need = needIndex >= 0 ? argv[needIndex + 1] : "";
+      const provIndex = argv.indexOf("--prov");
+      const prov = provIndex >= 0 ? argv[provIndex + 1] : "北直隶";
+      const kindIndex = argv.indexOf("--kind");
+      const kind = kindIndex >= 0 ? argv[kindIndex + 1] : "货栈";
+      const open = argv.includes("--open");
+      return `总会竞拍置产：名称 ${name}，竞拍金额 ${need} 万两，所在省份 ${prov}，类别 ${kind}，${open ? "张榜" : "暗标"}`;
+    }
+    if (opKey === "sell") {
+      const pct = argv[2] ?? "";
+      const needIndex = argv.indexOf("--need");
+      const need = needIndex >= 0 ? argv[needIndex + 1] : "";
+      const whoIndex = argv.indexOf("--who");
+      const who = whoIndex >= 0 ? argv[whoIndex + 1] : "外廷合投";
+      return `总会卖股：股数 ${pct}%，价银 ${need} 万两，认购人 ${who}`;
+    }
+    if (opKey === "lease") {
+      const assetId = argv[2] ?? "";
+      const baseIndex = argv.indexOf("--base");
+      const base = baseIndex >= 0 ? argv[baseIndex + 1] : null;
+      const shareIndex = argv.indexOf("--share");
+      const share = shareIndex >= 0 ? argv[shareIndex + 1] : null;
+      const whoIndex = argv.indexOf("--who");
+      const who = whoIndex >= 0 ? argv[whoIndex + 1] : "商行";
+      const turnsIndex = argv.indexOf("--turns");
+      const turns = turnsIndex >= 0 ? argv[turnsIndex + 1] : "36";
+      const parts = [`总会招租：资产 ${assetId}`];
+      if (base !== null) parts.push(`底租 ${base} 万两/年`);
+      if (share !== null) parts.push(`分成 ${share}`);
+      parts.push(`承租方 ${who}`);
+      parts.push(`租期 ${turns} 旬`);
+      return parts.join("，");
+    }
+    if (opKey === "post") {
+      const pipeId = argv[2] ?? "";
+      return `总会在拍张榜：在拍编号 ${pipeId}`;
+    }
+  }
+
+  // 通用组织命令描述
+  const rest = argv.slice(2).filter((x) => x !== "--by" && x !== ZH_FIXED_BY && !x.startsWith("--by"));
+  return `${prefix}${rest.length > 0 ? `：${rest.join(" ")}` : ""}`;
 }
 
 /** 开放旨意提案构建器：纯函数，仅做形状校验、拒绝数值字段与 reject 原语，产出 canonical open argv。 */
@@ -624,6 +715,119 @@ function buildFromOpenProposal(
   };
 }
 
+/** 组织经营提案路径：纯函数，形状校验，产出规范化 argv 与人话展示。 */
+function buildFromOrgProposal(
+  base: Record<string, unknown>,
+  proposal: Record<string, unknown>,
+): BuildExecutablePayloadResult {
+  const rawOrg = proposal.org;
+  if (rawOrg === undefined || rawOrg === null || (typeof rawOrg === "string" && !rawOrg.trim())) {
+    return incomplete("缺少组织标识 org", ["org"]);
+  }
+  if (typeof rawOrg !== "string") {
+    return invalid("组织标识 org 必须为字符串。");
+  }
+  const org = rawOrg.trim();
+  const orgModule = getOrgModule(org);
+  if (!orgModule) {
+    return unsupported(org, `不支持的组织类型 "${org}"`);
+  }
+
+  const rawOp = proposal.op;
+  if (rawOp === undefined || rawOp === null || (typeof rawOp === "string" && !rawOp.trim())) {
+    return incomplete("缺少操作类型 op", ["op"]);
+  }
+  if (typeof rawOp !== "string") {
+    return invalid("操作类型 op 必须为字符串。");
+  }
+  const opKey = rawOp.trim();
+  const opDef = orgModule.ops.find((o) => o.key === opKey);
+  if (!opDef) {
+    return unsupported(opKey, `组织 "${orgModule.name ?? orgModule.id}" 不支持操作 "${opKey}"`);
+  }
+
+  const rawParams = proposal.params;
+  if (rawParams === undefined || rawParams === null) {
+    return incomplete("缺少操作参数 params", ["params"]);
+  }
+  if (!isPlainObject(rawParams)) {
+    return invalid("操作参数 params 必须为纯对象。");
+  }
+  const params = rawParams as Record<string, any>;
+
+  // 封闭参数必填校验
+  const paramList = Array.isArray(opDef.params)
+    ? opDef.params
+    : opDef.params && typeof opDef.params === "object"
+      ? Object.values(opDef.params)
+      : [];
+  const missingParams: string[] = [];
+  for (const p of paramList) {
+    if (p.required) {
+      const val = params[p.name];
+      if (val === undefined || val === null || (typeof val === "string" && !val.trim())) {
+        missingParams.push(p.name);
+      }
+    }
+  }
+  if (missingParams.length > 0) {
+    return incomplete(`缺少必要参数：${missingParams.join("、")}`, missingParams);
+  }
+
+  let rawArgv: string[];
+  try {
+    rawArgv = opDef.buildArgv(params);
+  } catch (err) {
+    const reason = err instanceof PlayerFacingError ? err.message : (err instanceof Error ? err.message : String(err));
+    return invalid(`组织操作构建失败：${reason}`);
+  }
+
+  let canonicalArgv: string[] = rawArgv;
+  if (orgModule.parseArgvStrict) {
+    try {
+      canonicalArgv = orgModule.parseArgvStrict(rawArgv).canonicalArgv;
+    } catch (err) {
+      const reason = err instanceof PlayerFacingError ? err.message : (err instanceof Error ? err.message : String(err));
+      return invalid(`可执行命令校验未通过：${reason}`);
+    }
+  }
+
+  const proposalNote =
+    typeof proposal.note === "string" && proposal.note.trim() ? proposal.note.trim() : null;
+  const existingNote = typeof base.note === "string" && base.note.trim() ? base.note.trim() : null;
+  const note = proposalNote ?? existingNote;
+
+  const merged: Record<string, unknown> = { ...base };
+  delete merged.ops;
+  delete merged.argv;
+  merged.argv = canonicalArgv;
+  merged.note = note;
+  merged.proposal = {
+    kind: "edict_org",
+    org: orgModule.id,
+    op: opDef.key,
+    params,
+    note: proposalNote,
+  };
+  if (merged.summary === undefined || merged.summary === null) {
+    merged.summary = `${orgModule.name ?? orgModule.id}·${opDef.label}`;
+  }
+
+  const text = describeOrgArgv(orgModule, canonicalArgv);
+
+  return {
+    ok: true,
+    kind: "edict",
+    actionPayload: merged,
+    preview: {
+      kind: "edict",
+      argv: canonicalArgv,
+      text,
+      notes: ["仅供参考，执行时以当时的总会账为准"],
+    },
+  };
+}
+
 /** 结构化提案路径：确定性构建 argv（R7 金额单位 + R8 主办人）。 */
 function buildFromProposal(
   base: Record<string, unknown>,
@@ -639,6 +843,9 @@ function buildFromProposal(
   const kind = rawKind.trim();
   if (kind === "edict_open") {
     return buildFromOpenProposal(base, proposal);
+  }
+  if (kind === "edict_org") {
+    return buildFromOrgProposal(base, proposal);
   }
   if (kind !== "edict_act") {
     return unsupported(kind);
