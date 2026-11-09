@@ -1,13 +1,7 @@
 import { randomBytes } from "node:crypto";
 
+import { fail } from "@/lib/api";
 import { ambientSecrets, redactLog } from "@/lib/redact";
-
-function fail(code: number, error: string, status = 200): Response {
-  return Response.json(
-    { ok: false, code, error },
-    { status, headers: { "cache-control": "no-store" } },
-  );
-}
 
 /**
  * 统一的「异常 → 失败信封」出口（SPEC §5.12 / §5.5）。

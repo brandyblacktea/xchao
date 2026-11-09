@@ -9,6 +9,7 @@ import {
   ZH_VALID_KINDS,
   ZH_VALID_PROVS,
 } from "@/engine-client/argv-whitelist";
+import { ZONGHUI_ORG_NAME, ZONGHUI_OP_LABELS } from "./labels";
 import type { OrgModule, OrgOpDefinition } from "./types";
 
 export const ZONGHUI_PROMPT_HINT =
@@ -48,7 +49,7 @@ export function findZonghuiCosigner(world: Record<string, any>): string | null {
 export const zonghuiOps: OrgOpDefinition[] = [
   {
     key: "inject",
-    label: "注资",
+    label: ZONGHUI_OP_LABELS.inject,
     params: [
       {
         name: "amount",
@@ -69,7 +70,7 @@ export const zonghuiOps: OrgOpDefinition[] = [
   },
   {
     key: "bid",
-    label: "竞拍置产",
+    label: ZONGHUI_OP_LABELS.bid,
     params: [
       {
         name: "name",
@@ -120,7 +121,7 @@ export const zonghuiOps: OrgOpDefinition[] = [
   },
   {
     key: "sell",
-    label: "卖股",
+    label: ZONGHUI_OP_LABELS.sell,
     params: [
       {
         name: "pct",
@@ -155,7 +156,7 @@ export const zonghuiOps: OrgOpDefinition[] = [
   },
   {
     key: "lease",
-    label: "招租",
+    label: ZONGHUI_OP_LABELS.lease,
     params: [
       {
         name: "assetId",
@@ -213,7 +214,7 @@ export const zonghuiOps: OrgOpDefinition[] = [
   },
   {
     key: "post",
-    label: "在拍张榜",
+    label: ZONGHUI_OP_LABELS.post,
     params: [
       {
         name: "pipeId",
@@ -253,7 +254,7 @@ export function summarizeZonghui(world: Record<string, any>): string {
 
 export const zonghuiModule: OrgModule = {
   id: "zonghui",
-  name: "总会",
+  name: ZONGHUI_ORG_NAME,
   engineVerb: "zh",
   isEnabled: (world: Record<string, any>) => Boolean(world && world.zh),
   ops: zonghuiOps,

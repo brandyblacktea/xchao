@@ -198,7 +198,11 @@ export function isNoProposalDraft(draft: {
   );
 }
 
-import { findOrgModuleByVerb, getOrgModule, listOrgModules } from "@/lib/org-ops/registry";
+import {
+  findOrgLabelByVerb,
+  getOrgLabelDef,
+  listOrgLabels,
+} from "@/lib/org-ops/labels";
 import type { WorkflowPayloadPreview } from "./client";
 
 export interface OrgPreviewDescription {
@@ -249,31 +253,29 @@ export function describeOrgPreview(
   const orgKey = proposal?.org;
   const opKey = proposal?.op;
   if (orgKey) {
-    const mod = getOrgModule(orgKey);
-    const orgName = mod?.name ?? orgKey;
-    const opDef = opKey ? mod?.ops.find((o) => o.key === opKey) : undefined;
-    const opLabel = opDef?.label ?? opKey ?? "";
+    const orgDef = getOrgLabelDef(orgKey);
+    const orgName = orgDef?.name ?? orgKey;
+    const opLabel = opKey ? (orgDef?.ops[opKey] ?? opKey) : "";
     title = opLabel ? `${orgName}·${opLabel}` : orgName;
   } else if (preview.argv && preview.argv.length >= 2 && preview.argv[0]) {
     const verb = preview.argv[0];
     const opArg = preview.argv[1];
-    const mod = findOrgModuleByVerb(verb);
-    if (mod) {
-      const orgName = mod.name ?? mod.id;
-      const opDef = mod.ops.find((o) => o.key === opArg);
-      const opLabel = opDef?.label ?? opArg;
-      title = `${orgName}·${opLabel}`;
+    const orgDef = findOrgLabelByVerb(verb);
+    if (orgDef) {
+      const orgName = orgDef.name ?? orgDef.id;
+      const opLabel = opArg ? (orgDef.ops[opArg] ?? opArg) : "";
+      title = opLabel ? `${orgName}·${opLabel}` : orgName;
     }
   } else if (preview.text) {
-    for (const mod of listOrgModules()) {
-      const orgName = mod.name ?? mod.id;
-      for (const op of mod.ops) {
+    for (const orgDef of listOrgLabels()) {
+      const orgName = orgDef.name ?? orgDef.id;
+      for (const [_, opLabel] of Object.entries(orgDef.ops)) {
         if (
-          preview.text.startsWith(`${orgName}${op.label}：`) ||
-          preview.text.startsWith(`${orgName}·${op.label}：`) ||
-          preview.text.startsWith(`${orgName}·${op.label}`)
+          preview.text.startsWith(`${orgName}${opLabel}：`) ||
+          preview.text.startsWith(`${orgName}·${opLabel}：`) ||
+          preview.text.startsWith(`${orgName}·${opLabel}`)
         ) {
-          title = `${orgName}·${op.label}`;
+          title = `${orgName}·${opLabel}`;
           break;
         }
       }
@@ -387,10 +389,9 @@ export function formatOrgDraftBadge(draft: {
   const orgKey = proposal?.org;
   const opKey = proposal?.op;
   if (orgKey) {
-    const mod = getOrgModule(orgKey);
-    const orgName = mod?.name ?? orgKey;
-    const opDef = opKey ? mod?.ops.find((o) => o.key === opKey) : undefined;
-    const opLabel = opDef?.label ?? opKey ?? "";
+    const orgDef = getOrgLabelDef(orgKey);
+    const orgName = orgDef?.name ?? orgKey;
+    const opLabel = opKey ? (orgDef?.ops[opKey] ?? opKey) : "";
     return opLabel ? `${orgName}·${opLabel}` : orgName;
   }
   const summary = draft.summary ?? draft.actionPayload?.summary;

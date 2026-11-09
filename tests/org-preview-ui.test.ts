@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
+import fs from "node:fs";
+import path from "node:path";
 import { createElement } from "react";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { OralDecreePanel } from "@/app/court/[saveId]/characters/oral-decree-panel";
 import { idempotencyKey } from "@/lib/api";
-import { registerOrgModuleForTest } from "@/lib/org-ops/registry";
+import { registerOrgLabelForTest } from "@/lib/org-ops/labels";
 import type { WorkflowDraft, WorkflowPayloadPreview } from "@/lib/workflow/client";
 import { clearOralEditBufferMemory } from "@/lib/workflow/edit-buffers";
 import {
@@ -80,6 +82,88 @@ afterEach(() => {
   vi.unstubAllGlobals();
   window.sessionStorage.clear();
   clearOralEditBufferMemory();
+});
+
+describe("架构分层与纯净依赖守卫 (Client Architecture Guard)", () => {
+  it("静态扫描客户端模块可达图，严禁引入服务端/引擎校验与密钥模块", () => {
+    const rootFiles = [
+      path.resolve(process.cwd(), "src/lib/workflow/ui.ts"),
+      path.resolve(process.cwd(), "src/lib/org-ops/labels.ts"),
+    ];
+
+    const forbiddenTokens = [
+      "argv-whitelist",
+      "api-error",
+      "redact",
+      "@/db",
+      "engine-client",
+      "node:",
+    ];
+
+    const visited = new Set<string>();
+    const queue = [...rootFiles];
+
+    const importRegex = /(?:import|export)\s+[\s\S]*?from\s+['"]([^'"]+)['"]/g;
+    const dynamicImportRegex = /import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+
+    while (queue.length > 0) {
+      const currentFile = queue.shift()!;
+      if (visited.has(currentFile)) continue;
+      visited.add(currentFile);
+
+      const content = fs.readFileSync(currentFile, "utf-8");
+      const specifiers: string[] = [];
+
+      for (const match of content.matchAll(importRegex)) {
+        if (match[1]) specifiers.push(match[1]);
+      }
+      for (const match of content.matchAll(dynamicImportRegex)) {
+        if (match[1]) specifiers.push(match[1]);
+      }
+
+      for (const spec of specifiers) {
+        // 1. 检查导入标识符是否直接包含违禁词
+        for (const token of forbiddenTokens) {
+          expect(
+            spec,
+            `模块 ${path.relative(process.cwd(), currentFile)} 引入了违禁模块 "${spec}"（包含违禁关键字 "${token}"）`,
+          ).not.toContain(token);
+        }
+
+        // 2. 解析文件路径继续递归遍历内部依赖
+        let resolvedPath: string | null = null;
+        if (spec.startsWith("@/")) {
+          const relativeSubpath = spec.slice(2);
+          resolvedPath = path.resolve(process.cwd(), "src", relativeSubpath);
+        } else if (spec.startsWith("./") || spec.startsWith("../")) {
+          resolvedPath = path.resolve(path.dirname(currentFile), spec);
+        }
+
+        if (resolvedPath) {
+          const candidatePaths = [
+            resolvedPath,
+            `${resolvedPath}.ts`,
+            `${resolvedPath}.tsx`,
+            path.join(resolvedPath, "index.ts"),
+            path.join(resolvedPath, "index.tsx"),
+          ];
+          const found = candidatePaths.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+          if (found && !visited.has(found)) {
+            // 确保解析出来的路径本身也不含违禁目录
+            for (const token of ["argv-whitelist", "api-error", "redact", "/db/", "engine-client"]) {
+              expect(
+                found,
+                `客户端可达图解析出服务端路径 ${path.relative(process.cwd(), found)}（包含违禁关键字 "${token}"）`,
+              ).not.toContain(token);
+            }
+            queue.push(found);
+          }
+        }
+      }
+    }
+
+    expect(visited.size).toBeGreaterThanOrEqual(2);
+  });
 });
 
 describe("总会经营组织描述纯函数契约 (describeOrgPreview)", () => {
@@ -247,24 +331,11 @@ describe("总会经营组织描述纯函数契约 (describeOrgPreview)", () => {
   });
 
   it("假组织扩展性验证：注册假组织后，纯函数解析出其组织名与操作名，零组件改动", () => {
-    const unregister = registerOrgModuleForTest({
+    const unregister = registerOrgLabelForTest({
       id: "fake_market",
       name: "西市商行",
       engineVerb: "mkt",
-      isEnabled: () => true,
-      summarize: () => "西市商行概览",
-      promptHint: "西市商行物资交易",
-      ops: [
-        {
-          key: "trade",
-          label: "物资交易",
-          params: [{ name: "item", label: "物资", type: "string", required: true }],
-          requiredPosts: ["掌柜"],
-          cosign: false,
-          resolveHost: () => "商行掌柜",
-          buildArgv: (params) => ["mkt", "trade", String(params.item ?? "")],
-        },
-      ],
+      ops: { trade: "物资交易" },
     });
 
     try {
@@ -408,8 +479,8 @@ describe("总会经营口谕草稿卡片交互与界面验证 (OralDecreePanel)"
     expect(notesBox.textContent).toContain("批准后此项不可收回");
   });
 
-  it("试跑拒办：醒目色展示、写明原因与修改提示、确认与批准按钮均禁用", async () => {
-    const previewData: WorkflowPayloadPreview = {
+  it("试跑拒办：醒目色展示、写明原因与修改提示、确认与批准按钮本身均处于 disabled 状态", async () => {
+    const previewDataRefused: WorkflowPayloadPreview = {
       kind: "edict",
       argv: ["zh", "inject", "99999999"],
       text: "总会注资：拨银 99999999 万两入总会账",
@@ -434,7 +505,7 @@ describe("总会经营口谕草稿卡片交互与界面验证 (OralDecreePanel)"
             workflowId: "draft-org-refused",
             revision: 1,
             kind: "edict",
-            preview: previewData,
+            preview: previewDataRefused,
             actionPayload: {
               proposal: {
                 kind: "edict_org",
@@ -475,9 +546,88 @@ describe("总会经营口谕草稿卡片交互与界面验证 (OralDecreePanel)"
     const refusedHint = view.getByTestId("oral-org-refused-hint");
     expect(refusedHint.textContent).toBe("可修改旨意后重提");
 
-    // 确认按钮禁用
+    // 确认按钮本身在 DOM 上必须是 disabled === true
     const confirmBtn = view.getByTestId("oral-confirm-payload-draft-org-refused") as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(true);
+  });
+
+  it("试跑拒办守卫：即便持有确认令牌，若试跑结果被拒则批准按钮本身亦必须是 disabled", async () => {
+    const previewPass: WorkflowPayloadPreview = {
+      kind: "edict",
+      argv: ["zh", "inject", "10"],
+      text: "总会注资：拨银 10 万两入总会账",
+      trialRun: { ok: true, text: "试跑通过", host: "沈知微" },
+      undoBlocked: true,
+      notes: ["预检仅供参考，执行时以当时的总会账为准", "批准后此项不可收回"],
+    };
+
+    const previewFail: WorkflowPayloadPreview = {
+      kind: "edict",
+      argv: ["zh", "inject", "10"],
+      text: "总会注资：拨银 10 万两入总会账",
+      trialRun: { ok: false, rc: 3, text: "国库已空无法注资", host: "沈知微" },
+      undoBlocked: true,
+      notes: ["预检仅供参考，执行时以当时的总会账为准", "批准后此项不可收回"],
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/payload")) {
+        return json({
+          ok: true,
+          code: 0,
+          data: {
+            workflowId: "draft-approve-disabled",
+            revision: 1,
+            kind: "edict",
+            preview: previewPass,
+            actionPayload: { proposal: { kind: "edict_org", org: "zonghui", op: "inject" } },
+            previewPayloadFp: "fp-preview",
+          },
+        });
+      }
+      if (url.endsWith("/confirm")) {
+        return json({
+          ok: true,
+          code: 0,
+          data: {
+            workflowId: "draft-approve-disabled",
+            revision: 1,
+            kind: "edict",
+            preview: previewFail,
+            actionPayload: { proposal: { kind: "edict_org", org: "zonghui", op: "inject" } },
+            previewPayloadFp: "fp-repreview",
+            confirmationToken: "token-init-ok",
+            expiresAt: Date.now() + 600000,
+          },
+        });
+      }
+      return json({ ok: false, code: 1, error: "not found" }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const draft = makeDraft({
+      id: "draft-approve-disabled",
+      title: "注资总会谕",
+      oracleText: "着总会注资十万两。",
+      status: "awaiting_review",
+      revision: 1,
+      proposalKind: "edict_org",
+      proposal: { org: "zonghui", op: "inject" },
+    });
+
+    const view = renderPanel([draft]);
+    // 第一次预览成功
+    fireEvent.click(view.getByTestId("oral-preview-draft-approve-disabled"));
+    await waitFor(() => expect(view.getByTestId("oral-confirm-payload-draft-approve-disabled")).toBeTruthy());
+
+    // 确认回包中试跑被拒
+    fireEvent.click(view.getByTestId("oral-confirm-payload-draft-approve-disabled"));
+    await waitFor(() => expect(view.getByTestId("oral-approve-draft-approve-disabled")).toBeTruthy());
+
+    // 验证试跑拒办时，即便持有确认令牌，批准按钮本身在 DOM 上必须是 disabled === true
+    const approveBtn = view.getByTestId("oral-approve-draft-approve-disabled") as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(true);
   });
 
   it("引擎不可达兜底：显示不可达与未经引擎核对提示，主办人显示兜底", async () => {
@@ -645,24 +795,11 @@ describe("总会经营口谕草稿卡片交互与界面验证 (OralDecreePanel)"
   });
 
   it("假组织（fake org）完整界面渲染：注册假组织，卡片完整渲染其名称、操作与事项", async () => {
-    const unregister = registerOrgModuleForTest({
+    const unregister = registerOrgLabelForTest({
       id: "fake_shipping",
       name: "南洋船行",
       engineVerb: "ship",
-      isEnabled: () => true,
-      summarize: () => "南洋船行概览",
-      promptHint: "南洋船行远洋启航",
-      ops: [
-        {
-          key: "voyage",
-          label: "远洋启航",
-          params: [{ name: "destination", label: "目的地", type: "string", required: true }],
-          requiredPosts: ["船长"],
-          cosign: false,
-          resolveHost: () => "船队总管",
-          buildArgv: (params) => ["ship", "voyage", String(params.destination ?? "")],
-        },
-      ],
+      ops: { voyage: "远洋启航" },
     });
 
     try {
