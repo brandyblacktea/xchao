@@ -3,7 +3,7 @@ import { getDb, type Db } from "@/db";
 import { save, tickRun } from "@/db/schema";
 import { loadFiles, type Tx } from "@/engine-client/dir";
 import { runInSaveTx } from "@/engine-client/run";
-import { parseAutoArgvStrict } from "@/engine-client/argv-whitelist";
+import { AUTO_FIXED_BY, parseAutoArgvStrict } from "@/engine-client/argv-whitelist";
 import { PlayerFacingError } from "@/lib/api-error";
 
 export type AdvanceMode = "off" | "lazy" | "background";
@@ -183,11 +183,19 @@ async function execAutoCommand(
   userId: string,
   argv: string[],
 ): Promise<void> {
+  const isAutoFirstEnable =
+    argv.length === 4 &&
+    argv[0] === "auto" &&
+    argv[1] === "on" &&
+    argv[2] === "--by" &&
+    argv[3] === AUTO_FIXED_BY;
+
   const res = await runInSaveTx(tx, {
     saveId,
     userId,
     kind: "admin",
     argv,
+    orgWritePermission: isAutoFirstEnable ? "auto_first_enable" : undefined,
   });
   if (res.code !== 0 || !res.persisted) {
     let errDetail = res.stderr || res.stdout || "引擎执行命令失败";

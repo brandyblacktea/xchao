@@ -357,6 +357,33 @@ describe("缺陷 2：推进方式保存与落盘持久化（advance-mode persist
       const getView = await getAdvanceModeView(saveId, ownerId, db);
       expect(getView).toEqual(putView);
     });
+
+    it("f) 首次开启自动推进（含 org_ext，旧世界既无 auto 也无 auto_saved，验证带许可首次开启放行）", async () => {
+      const saveId = await createSaveWithWorld("fixture-f-first-enable", "off", (w) => {
+        delete w.auto;
+        delete w.auto_saved;
+      });
+
+      const putView = await db.transaction(async (tx) => {
+        return updateAdvanceModeTx(tx, saveId, ownerId, {
+          mode: "lazy",
+          preset: "每天 1 旬",
+        });
+      });
+
+      expect(putView.mode).toBe("lazy");
+      expect(putView.autoOn).toBe(true);
+      expect(putView.cadence).toBe("day");
+      expect(putView.xunPerTick).toBe(1);
+
+      const files = await loadFiles(db, saveId, ["world.json"]);
+      const w = JSON.parse(files["world.json"]!.toString("utf8"));
+      expect(w.auto).toBeDefined();
+      expect(w.org_ext).toBeDefined();
+
+      const getView = await getAdvanceModeView(saveId, ownerId, db);
+      expect(getView).toEqual(putView);
+    });
   });
 
   describe("2. 事务回滚与防御性守住", () => {
@@ -528,6 +555,12 @@ describe("缺陷 2：推进方式保存与落盘持久化（advance-mode persist
 
           // 5. long ticks
           await runPgFixture("pg-long-ticks", "隔天 1 旬", () => {});
+
+          // 6. first enable with org_ext
+          await runPgFixture("pg-first-enable", "每天 1 旬", (w) => {
+            delete w.auto;
+            delete w.auto_saved;
+          });
         } finally {
           await sql1.end();
           await sql2.end();

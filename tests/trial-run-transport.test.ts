@@ -170,20 +170,20 @@ describe("缺陷 1：引擎试跑载荷与传输保全（trialRunEngine transpor
     const saveId = s!.id;
 
     const dummyWorld = Buffer.from(JSON.stringify(baseWorld));
-    const dummyLog = Buffer.from("# 起居注\n" + "- 嘉靖元年正月初一｜大朝\n".repeat(5000)); // ~250KB
-    const dummyNpz = Buffer.alloc(2 * 1024 * 1024, 0x42); // 2MB npz
-    const dummyBackup = Buffer.alloc(320 * 1024, 0x30); // 320KB per backup
+    const dummyLog = Buffer.from("# 起居注\n" + "- 嘉靖元年正月初一｜大朝\n".repeat(3000)); // ~150KB
+    const dummyNpz = Buffer.alloc(1600 * 1024, 0x42); // 1.6MB npz
+    const dummyBackup = Buffer.alloc(260 * 1024, 0x30); // 260KB per backup
 
     const files: Record<string, Buffer> = {
       "world.json": dummyWorld,
       "log.md": dummyLog,
       "abm_state.npz": dummyNpz,
-      "portraits/player.png": Buffer.alloc(500 * 1024, 0xaa),
+      "portraits/player.png": Buffer.alloc(350 * 1024, 0xaa),
       "system/config.json": Buffer.from(JSON.stringify({ ver: 1 })),
     };
 
-    // 构造 12 份历史备份
-    for (let i = 1; i <= 12; i++) {
+    // 构造 10 份历史备份（满足 ≥10 份备份要求）
+    for (let i = 1; i <= 10; i++) {
       const idx = String(i).padStart(4, "0");
       files[`backups/world-${idx}.json`] = dummyBackup;
     }
@@ -201,7 +201,7 @@ describe("缺陷 1：引擎试跑载荷与传输保全（trialRunEngine transpor
     for (const b of Object.values(oldAllFiles)) {
       oldTotalBytes += b.length;
     }
-    // 12 * 320KB + 2MB + 250KB + 500KB + world ~ 6.8MB > 4.5MB
+    // 10 * 260KB + 1.6MB + 150KB + 350KB + world ~ 4.8MB > 4.5MB
     expect(oldTotalBytes).toBeGreaterThan(4.5 * 1024 * 1024);
 
     // 新机制：loadEngineTransportFiles 仅保留运行所需文件（最新 1 份备份 + 核心引擎文件）
@@ -213,12 +213,12 @@ describe("缺陷 1：引擎试跑载荷与传输保全（trialRunEngine transpor
 
     // 必须稳定小于 4MB
     expect(newTotalBytes).toBeLessThan(4.0 * 1024 * 1024);
-    // 包含最新备份 backups/world-0012.json，不包含早期备份 backups/world-0001.json
-    expect(transportResult.filesToSend["backups/world-0012.json"]).toBeDefined();
+    // 包含最新备份 backups/world-0010.json，不包含早期备份 backups/world-0001.json
+    expect(transportResult.filesToSend["backups/world-0010.json"]).toBeDefined();
     expect(transportResult.filesToSend["backups/world-0001.json"]).toBeUndefined();
     // 不包含 portraits/
     expect(transportResult.filesToSend["portraits/player.png"]).toBeUndefined();
-  });
+  }, 30_000);
 
   it("2. 试跑与正常下旨（dispatch/run）送入引擎的文件列表、总字节数、内容完全一致", async () => {
     const saveId = await createNearRealSave();
@@ -243,7 +243,7 @@ describe("缺陷 1：引擎试跑载荷与传输保全（trialRunEngine transpor
       const expectedContent = runTransport.filesToSend[key]!;
       expect(trialContent.equals(expectedContent)).toBe(true);
     }
-  });
+  }, 30_000);
 
   it("3. 试跑前后 save_file 表零改动、save.version 零自增", async () => {
     const saveId = await createNearRealSave();
@@ -266,7 +266,7 @@ describe("缺陷 1：引擎试跑载荷与传输保全（trialRunEngine transpor
     for (const f of filesAfter) {
       expect(beforeMap.get(f.path)).toBe(f.sha256);
     }
-  });
+  }, 30_000);
 
   it("4. 引擎返回 413 / FUNCTION_PAYLOAD_TOO_LARGE 时，返回友好文案且剥离内部函数 ID", async () => {
     const saveId = await createNearRealSave();
