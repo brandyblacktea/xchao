@@ -96,11 +96,23 @@ export async function resolveOrgTrialRun(
     const opDef = orgMod.ops.find((o) => o.key === opKey);
     const fallbackHost = opDef?.resolveHost(world) ?? null;
     host = fallbackHost;
+    let errDesc = trial.error;
+    if (
+      errDesc.includes("413") ||
+      errDesc.includes("FUNCTION_PAYLOAD_TOO_LARGE") ||
+      errDesc.includes("Request Entity Too Large") ||
+      errDesc.includes("Payload Too Large") ||
+      errDesc.includes("存档过大")
+    ) {
+      errDesc = "存档过大，无法试跑";
+    } else {
+      errDesc = errDesc.replace(/\[?FUNCTION_[A-Z_]+\]?/g, "").trim() || "引擎调用失败";
+    }
     trialRun = {
       ok: false,
       unreachable: true,
       unverified: true,
-      text: `引擎不可达（${trial.error}），未经引擎核对`,
+      text: `引擎不可达（${errDesc}），未经引擎核对`,
       host: fallbackHost,
       cosigner: null,
     };

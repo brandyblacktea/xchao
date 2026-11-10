@@ -21,8 +21,9 @@ import {
   readBackupLink,
 } from "@/lib/org/changes/undo-ledger";
 import { worldDigest, buildReceipt, type ActionReceipt } from "@/lib/org/changes/receipt";
-import { orgWriteBlocked } from "@/lib/org/write-guard";
+import { orgWriteBlocked, type OrgWritePermission } from "@/lib/org/write-guard";
 import { redeliverEngineEvents, type RedeliveryKind } from "@/lib/org/redeliver";
+import { AUTO_FIXED_BY } from "./argv-whitelist";
 
 import { callEngine, type EngineResult } from "./client";
 import {
@@ -36,7 +37,7 @@ import {
   writeDirDelta,
   type Tx,
 } from "./dir";
-import { computeDirDelta, selectEnginePathsForTransport } from "./transport-delta";
+import { computeDirDelta, loadEngineTransportFiles, selectEnginePathsForTransport } from "./transport-delta";
 import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
 
 /**
@@ -74,6 +75,8 @@ export interface RunOptions {
   artifactId?: string;
   /** 触发本次运行的幂等键（用于写入操作台账） */
   idempotencyKey?: string | null;
+  /** 组织写闸门显式许可（仅 advance-mode 首次开启 auto 时传 "auto_first_enable"） */
+  orgWritePermission?: OrgWritePermission;
   /** 仅撤销使用：resolveUndoSource 之后、callEngine 之前，在 save 锁内调用 */
   undoPreflight?: (ctx: UndoPreflightContext) => Promise<void>;
 }
@@ -130,15 +133,12 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
 
     // 2) 轻量元数据发现 + 按需加载（方案 §2.2 / §3.2）
     const isUndo = opts.argv[0] === "undo";
-    const existingEntries = await listDirEntries(tx, opts.saveId);
-    const { pathsToLoad, pathsToSend, latestBackup } = selectEnginePathsForTransport(existingEntries, {
+    const transport = await loadEngineTransportFiles(tx, opts.saveId, {
       kind: opts.kind,
       isUndo,
+      artifactId: opts.artifactId,
     });
-    const loadedFiles = await loadFiles(tx, opts.saveId, pathsToLoad);
-    assertReadOnlyVersionGate(loadedFiles);
-    const binding = readVersionBindingFromDir(loadedFiles);
-    const artifactId = opts.artifactId ?? binding?.artifactId;
+    const { existingEntries, pathsToSend, latestBackup, loadedFiles, artifactId, payload } = transport;
 
     // **引擎 undo 前**先确定它要消费哪份备份、这份备份由哪次落库生成。
     // 此时备份还在库里；调用之后引擎会删掉它。
@@ -155,7 +155,6 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
         sourceVersion: undoSource?.sourceVersion ?? null,
       });
     }
-    const payload = dirToPayload(Object.fromEntries(pathsToSend.map((p) => [p, loadedFiles[p]!])));
     const hasOrgExt = worldHasOrgExt(loadedFiles["world.json"]);
     const redeliveryKind: RedeliveryKind | null = hasOrgExt && ["act", "open", "tick"].includes(opts.argv[0] ?? "")
       ? (opts.argv[0] as RedeliveryKind)
@@ -188,7 +187,18 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
       }
       // `undo` 是唯一的“回退”入口：它把最近一次备份原样恢复（那份备份由受控
       // 流程写入，org_ext/roster 本身一致）。其余引擎写入仍须过只读闸。
-      if (!isUndo && orgWriteBlocked(loadedFiles["world.json"], returnedFiles["world.json"])) {
+      // 组织写闸门：仅当显式传入许可且命令恰好等于 ["auto", "on", "--by", AUTO_FIXED_BY] 时才生效许可
+      const effectiveOrgPermission: OrgWritePermission | undefined =
+        opts.orgWritePermission === "auto_first_enable" &&
+        opts.argv.length === 4 &&
+        opts.argv[0] === "auto" &&
+        opts.argv[1] === "on" &&
+        opts.argv[2] === "--by" &&
+        opts.argv[3] === AUTO_FIXED_BY
+          ? "auto_first_enable"
+          : undefined;
+
+      if (!isUndo && orgWriteBlocked(loadedFiles["world.json"], returnedFiles["world.json"], effectiveOrgPermission)) {
         return { code: 3, stdout: JSON.stringify({ 错误: "组织扩展处于只读阶段，任职/职权变更须通过后续受控流程" }),
           stderr: "", ms: result.ms, version: row.version, persisted: false };
       }

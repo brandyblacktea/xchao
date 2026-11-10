@@ -10,7 +10,8 @@
 
 import { getDb, type Db } from "@/db";
 import { callEngine } from "./client";
-import { dirToPayload, loadDir, type Tx } from "./dir";
+import type { Tx } from "./dir";
+import { loadEngineTransportFiles } from "./transport-delta";
 
 export interface TrialRunSuccess {
   status: "ok";
@@ -31,23 +32,27 @@ export interface TrialRunOptions {
   argv: string[];
   dbOrTx?: Db | Tx;
   timeout?: number;
+  artifactId?: string;
 }
 
 /**
  * 用完全相同的 argv 读存档文件并调引擎试跑一次，丢弃所有写回文件。
+ * 与正常执行（dispatch/runInSaveTx）走同一个装载函数，送入集合完全一致。
  */
 export async function trialRunEngine(options: TrialRunOptions): Promise<TrialRunResult> {
   const db = options.dbOrTx ?? getDb();
   try {
-    const files = await loadDir(db as any, options.saveId);
-    if (!files["world.json"]) {
+    const transport = await loadEngineTransportFiles(db as any, options.saveId, {
+      artifactId: options.artifactId,
+    });
+    if (!transport.loadedFiles["world.json"]) {
       throw new Error(`存档 ${options.saveId} 缺失 world.json，无法进行引擎试跑`);
     }
-    const payload = dirToPayload(files);
     const res = await callEngine({
       argv: options.argv,
-      files: payload,
+      files: transport.payload,
       timeout: options.timeout ?? 15,
+      artifactId: transport.artifactId,
     });
     return {
       status: "ok",
@@ -56,9 +61,17 @@ export async function trialRunEngine(options: TrialRunOptions): Promise<TrialRun
       stderr: res.stderr,
     };
   } catch (err: unknown) {
+    const rawError = err instanceof Error ? err.message : String(err);
+    const isPayloadTooLarge =
+      rawError.includes("413") ||
+      rawError.includes("FUNCTION_PAYLOAD_TOO_LARGE") ||
+      rawError.includes("Request Entity Too Large") ||
+      rawError.includes("Payload Too Large") ||
+      rawError.includes("存档过大");
     return {
       status: "unreachable",
-      error: err instanceof Error ? err.message : String(err),
+      error: isPayloadTooLarge ? "存档过大，无法试跑" : rawError,
     };
   }
 }
+

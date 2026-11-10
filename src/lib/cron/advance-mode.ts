@@ -3,7 +3,7 @@ import { getDb, type Db } from "@/db";
 import { save, tickRun } from "@/db/schema";
 import { loadFiles, type Tx } from "@/engine-client/dir";
 import { runInSaveTx } from "@/engine-client/run";
-import { parseAutoArgvStrict } from "@/engine-client/argv-whitelist";
+import { AUTO_FIXED_BY, parseAutoArgvStrict } from "@/engine-client/argv-whitelist";
 import { PlayerFacingError } from "@/lib/api-error";
 
 export type AdvanceMode = "off" | "lazy" | "background";
@@ -177,81 +177,126 @@ export async function updateAdvanceModeTx(
     }
   }
 
+async function execAutoCommand(
+  tx: Tx,
+  saveId: string,
+  userId: string,
+  argv: string[],
+): Promise<void> {
+  const isAutoFirstEnable =
+    argv.length === 4 &&
+    argv[0] === "auto" &&
+    argv[1] === "on" &&
+    argv[2] === "--by" &&
+    argv[3] === AUTO_FIXED_BY;
+
+  const res = await runInSaveTx(tx, {
+    saveId,
+    userId,
+    kind: "admin",
+    argv,
+    orgWritePermission: isAutoFirstEnable ? "auto_first_enable" : undefined,
+  });
+  if (res.code !== 0 || !res.persisted) {
+    let errDetail = res.stderr || res.stdout || "引擎执行命令失败";
+    try {
+      const parsed = JSON.parse(res.stdout);
+      if (parsed && typeof parsed === "object" && typeof parsed["错误"] === "string") {
+        errDetail = parsed["错误"];
+      }
+    } catch {
+      // ignore
+    }
+    throw new PlayerFacingError(`推进设置保存失败（${argv.join(" ")}）：${errDetail}`);
+  }
+}
+
   // 3) 根据目标模式依次执行引擎命令（所有 auto 命令严格先过 parseAutoArgvStrict 验证并获取 canonicalArgv）
   if (mode === "off") {
     if (isWorldAutoOn) {
       const { canonicalArgv } = parseAutoArgvStrict(["auto", "off"]);
-      await runInSaveTx(tx, {
-        saveId,
-        userId,
-        kind: "admin",
-        argv: canonicalArgv,
-      });
+      await execAutoCommand(tx, saveId, userId, canonicalArgv);
     }
   } else {
     // lazy 或 background
     if (!isWorldAutoOn) {
       const { canonicalArgv } = parseAutoArgvStrict(["auto", "on"]);
-      await runInSaveTx(tx, {
-        saveId,
-        userId,
-        kind: "admin",
-        argv: canonicalArgv,
-      });
+      await execAutoCommand(tx, saveId, userId, canonicalArgv);
     }
 
     // 应用节律预设（若原档是 slots，且显式传了 preset，preset daily 会将 cadence 转为 day）
     if (preset === "每天 3 旬") {
       const cmd1 = parseAutoArgvStrict(["auto", "preset", "daily"]).canonicalArgv;
-      await runInSaveTx(tx, {
-        saveId,
-        userId,
-        kind: "admin",
-        argv: cmd1,
-      });
+      await execAutoCommand(tx, saveId, userId, cmd1);
       const cmd2 = parseAutoArgvStrict(["auto", "set", "xun_per_tick", "3"]).canonicalArgv;
-      await runInSaveTx(tx, {
-        saveId,
-        userId,
-        kind: "admin",
-        argv: cmd2,
-      });
+      await execAutoCommand(tx, saveId, userId, cmd2);
     } else if (preset === "隔天 1 旬") {
       const cmd1 = parseAutoArgvStrict(["auto", "preset", "daily"]).canonicalArgv;
-      await runInSaveTx(tx, {
-        saveId,
-        userId,
-        kind: "admin",
-        argv: cmd1,
-      });
+      await execAutoCommand(tx, saveId, userId, cmd1);
       const cmd2 = parseAutoArgvStrict(["auto", "set", "every_days", "2"]).canonicalArgv;
-      await runInSaveTx(tx, {
-        saveId,
-        userId,
-        kind: "admin",
-        argv: cmd2,
-      });
+      await execAutoCommand(tx, saveId, userId, cmd2);
     } else if (preset === "每天 1 旬" || preset === "daily") {
       const cmd1 = parseAutoArgvStrict(["auto", "preset", "daily"]).canonicalArgv;
-      await runInSaveTx(tx, {
-        saveId,
-        userId,
-        kind: "admin",
-        argv: cmd1,
-      });
+      await execAutoCommand(tx, saveId, userId, cmd1);
     } else if (currentCadence !== "slots") {
       // 默认 "每天 1 旬" 或 "daily"（仅当原档不是 slots 时，默认应用 preset daily）
       const cmd1 = parseAutoArgvStrict(["auto", "preset", "daily"]).canonicalArgv;
-      await runInSaveTx(tx, {
-        saveId,
-        userId,
-        kind: "admin",
-        argv: cmd1,
-      });
+      await execAutoCommand(tx, saveId, userId, cmd1);
     }
   }
 
-  // 4) 同事务写入 save.advance_mode
+  // 4) 全部命令执行完后，在同一事务内重新读取落盘的 world.json，断言其实际状态与请求目标一致
+  const postFiles = await loadFiles(tx, saveId, ["world.json"]);
+  const postWorld = postFiles["world.json"]
+    ? (JSON.parse(postFiles["world.json"].toString("utf8")) as Record<string, any>)
+    : null;
+  if (!postWorld) {
+    throw new PlayerFacingError("推进设置保存失败：无法读取更新后的世界状态");
+  }
+
+  if (mode === "off") {
+    if (postWorld.auto != null) {
+      throw new PlayerFacingError("推进设置保存失败：关闭推进后世界状态中仍存在 auto");
+    }
+  } else {
+    // lazy 或 background
+    if (postWorld.auto == null || typeof postWorld.auto !== "object") {
+      throw new PlayerFacingError("推进设置保存失败：开启推进后世界状态中缺少 auto");
+    }
+    const finalCfg = postWorld.auto.cfg ?? {};
+    if (finalCfg.cadence !== "day") {
+      throw new PlayerFacingError(`推进设置保存失败：节律未更新为 day（当前为 ${finalCfg.cadence}）`);
+    }
+    if (preset === "每天 3 旬") {
+      if (Number(finalCfg.xun_per_tick) !== 3) {
+        throw new PlayerFacingError(`推进设置保存失败：每步旬数未更新为 3（当前为 ${finalCfg.xun_per_tick}）`);
+      }
+      if (Number(finalCfg.every_days) !== 1) {
+        throw new PlayerFacingError(`推进设置保存失败：每步天数未更新为 1（当前为 ${finalCfg.every_days}）`);
+      }
+    } else if (preset === "隔天 1 旬") {
+      if (Number(finalCfg.xun_per_tick) !== 1) {
+        throw new PlayerFacingError(`推进设置保存失败：每步旬数未更新为 1（当前为 ${finalCfg.xun_per_tick}）`);
+      }
+      if (Number(finalCfg.every_days) !== 2) {
+        throw new PlayerFacingError(`推进设置保存失败：每步天数未更新为 2（当前为 ${finalCfg.every_days}）`);
+      }
+    } else if (preset === "每天 1 旬" || preset === "daily") {
+      if (Number(finalCfg.xun_per_tick) !== 1) {
+        throw new PlayerFacingError(`推进设置保存失败：每步旬数未更新为 1（当前为 ${finalCfg.xun_per_tick}）`);
+      }
+      if (Number(finalCfg.every_days) !== 1) {
+        throw new PlayerFacingError(`推进设置保存失败：每步天数未更新为 1（当前为 ${finalCfg.every_days}）`);
+      }
+    } else if (currentCadence !== "slots") {
+      // 默认 preset daily
+      if (Number(finalCfg.xun_per_tick) !== 1 || Number(finalCfg.every_days) !== 1) {
+        throw new PlayerFacingError("推进设置保存失败：节律参数与默认预设不符");
+      }
+    }
+  }
+
+  // 5) 同事务写入 save.advance_mode
   await tx
     .update(save)
     .set({
@@ -260,7 +305,7 @@ export async function updateAdvanceModeTx(
     })
     .where(eq(save.id, saveId));
 
-  // 5) 重新构建更新后的视图
+  // 6) 重新构建更新后的视图（必须来自重读确认后的真实状态）
   const updatedView = await getAdvanceModeView(saveId, userId, tx);
   if (!updatedView) {
     throw new PlayerFacingError("读取更新后存档视图失败");
