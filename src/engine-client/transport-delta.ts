@@ -1,4 +1,8 @@
-import type { DirEntry, DirDelta, DirMap } from "./dir";
+import type { Db } from "@/db";
+import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
+import type { VersionBindingRecord } from "@/lib/versioning/schema";
+import type { EngineFiles } from "./client";
+import { dirToPayload, listDirEntries, loadFiles, type DirEntry, type DirDelta, type DirMap, type Tx } from "./dir";
 import { isNonEnginePath, latestBackupSort } from "./run";
 
 /**
@@ -184,3 +188,66 @@ export function applyDeltaToDir(before: DirMap, delta: DirDelta): DirMap {
   }
   return result;
 }
+
+/**
+ * 传输文件装载结果契约
+ */
+export interface LoadedTransportResult {
+  existingEntries: DirEntry[];
+  pathsToLoad: string[];
+  pathsToSend: string[];
+  latestBackup: SelectTransportResult["latestBackup"];
+  loadedFiles: DirMap;
+  filesToSend: DirMap;
+  payload: EngineFiles;
+  binding: VersionBindingRecord | null;
+  artifactId?: string;
+}
+
+export interface LoadTransportOptions {
+  kind?: string;
+  isUndo?: boolean;
+  artifactId?: string;
+}
+
+/**
+ * 按传输规则从数据库装载要送进引擎的文件集合（方案 §3.2）。
+ * 供 dispatchInSaveTx、runInSaveTx、trialRunEngine 统一共用，保证送入集合 100% 完全一致。
+ */
+export async function loadEngineTransportFiles(
+  dbOrTx: Db | Tx,
+  saveId: string,
+  options?: LoadTransportOptions,
+): Promise<LoadedTransportResult> {
+  const isUndo = options?.isUndo ?? false;
+  const existingEntries = await listDirEntries(dbOrTx, saveId);
+  const { pathsToLoad, pathsToSend, latestBackup } = selectEnginePathsForTransport(existingEntries, {
+    kind: options?.kind,
+    isUndo,
+  });
+  const loadedFiles = await loadFiles(dbOrTx, saveId, pathsToLoad);
+  assertReadOnlyVersionGate(loadedFiles);
+  const binding = readVersionBindingFromDir(loadedFiles);
+  const artifactId = options?.artifactId ?? binding?.artifactId;
+
+  const filesToSend: DirMap = {};
+  for (const p of pathsToSend) {
+    if (loadedFiles[p] !== undefined) {
+      filesToSend[p] = loadedFiles[p]!;
+    }
+  }
+  const payload = dirToPayload(filesToSend);
+
+  return {
+    existingEntries,
+    pathsToLoad,
+    pathsToSend,
+    latestBackup,
+    loadedFiles,
+    filesToSend,
+    payload,
+    binding,
+    artifactId,
+  };
+}
+
