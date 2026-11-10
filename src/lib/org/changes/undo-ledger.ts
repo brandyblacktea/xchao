@@ -63,6 +63,14 @@ export interface ActionRecord {
   eventLogSeq?: number | null;
   /** 本次动作绑定的规则制品标识（T03/T04 审计追踪） */
   artifactId?: string | null;
+  /** 升级/改写前的规则制品标识（旧制品→新制品） */
+  upgradeFromArtifactId?: string | null;
+  /** 升级/改写的制品绑定改写详情（可选审计追踪） */
+  bindingUpgrade?: {
+    fromArtifactId: string;
+    toArtifactId: string;
+    priorDeclaredRef?: string | null;
+  } | null;
 }
 
 /** 备份 → 生成它的那次落库。只增不改；旧路径重复写入保持第一次。 */

@@ -23,6 +23,7 @@ import { readVersionBindingFromDir } from "@/lib/versioning/gate";
 import { getEngineManifest } from "@/lib/versioning/manifest";
 import type { VersionBindingRecord } from "@/lib/versioning/schema";
 import { appendEventLogTx } from "@/ai/edict";
+import { updateActionRecord } from "@/lib/org/changes/undo-ledger";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -352,8 +353,9 @@ export async function POST(
             parsedStdout = JSON.parse(out.stdout);
           } catch {}
 
+          let eventLogSeq: number | undefined;
           if (out.logLine) {
-            await appendEventLogTx(tx, {
+            eventLogSeq = await appendEventLogTx(tx, {
               saveId: id,
               turn: Number(world.turn ?? 0),
               kind: "人事",
@@ -362,6 +364,24 @@ export async function POST(
               res: parsedStdout,
             });
           }
+
+          // ⑥ 写台账：zh co on 走 runInSaveTx 自动 recordAction，
+          // 依据委员会裁决：把绑定改写（旧制品→新制品）与起居注 seq 写进这条 action 的记录里，不要另起一条
+          await updateActionRecord(tx, id, out.version, {
+            ...(oldBinding
+              ? {
+                  upgradeFromArtifactId: oldBinding.artifactId,
+                  bindingUpgrade: {
+                    fromArtifactId: oldBinding.artifactId,
+                    toArtifactId: currentArtifact.artifactId,
+                    priorDeclaredRef: oldBinding.priorDeclaredRef ?? oldBinding.artifactId,
+                  },
+                }
+              : {}),
+            ...(eventLogSeq !== undefined
+              ? { eventLogSeq, eventLogSeqs: [eventLogSeq] }
+              : {}),
+          });
 
           // ⑥ 读取更新后的世界状态返回
           const afterFiles = await loadFiles(tx, id, ["world.json"]);

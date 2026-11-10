@@ -141,6 +141,20 @@ export type BuildExecutablePayloadResult =
       missing: string[];
     };
 
+/**
+ * 可执行载荷构建可选参数。
+ */
+export interface BuildExecutablePayloadOptions {
+  /**
+   * 服务端在存档锁内读到的存档世界状态（world.json）。
+   *
+   * 委员会裁决：世界一律取自服务端在存档锁内读到的存档文件，由服务端调用点显式传入；
+   * 严禁从客户端载荷/params/proposal/base 读取。
+   * 找不到世界时（undefined/null）的处理：不拦截，交由后续引擎试跑与执行时校验。
+   */
+  world?: unknown;
+}
+
 /** 契约 §5 的面向玩家文案（逐字使用，不改写；R7/R8 新增两条同样逐字使用）。 */
 export const PAYLOAD_MESSAGES = {
   MISSING_TARGET: "尚无明确执行对象：请补充对象（人名或机构），系统不会猜测。",
@@ -731,6 +745,7 @@ function buildFromOpenProposal(
 function buildFromOrgProposal(
   base: Record<string, unknown>,
   proposal: Record<string, unknown>,
+  world?: unknown,
 ): BuildExecutablePayloadResult {
   const rawOrg = proposal.org;
   if (rawOrg === undefined || rawOrg === null || (typeof rawOrg === "string" && !rawOrg.trim())) {
@@ -786,15 +801,10 @@ function buildFromOrgProposal(
     return incomplete(`缺少必要参数：${missingParams.join("、")}`, missingParams);
   }
 
-  // 检查 opDef.isEnabled 是否满足（当提供 world 上下文时）
-  const world =
-    (params as any)?._world ??
-    (params as any)?.world ??
-    (proposal as any)?._world ??
-    (proposal as any)?.world ??
-    (base as any)?._world ??
-    (base as any)?.world;
-  if (opDef.isEnabled && world !== undefined) {
+  // 检查 opDef.isEnabled 是否满足：
+  // 委员会裁决：世界一律由服务端在存档锁内读到后显式传入，严禁从客户端载荷/params/proposal/base 读取。
+  // 若未提供 world（undefined/null），不在此拦截，交由后续引擎试跑与执行时校验。
+  if (opDef.isEnabled && world !== undefined && world !== null) {
     const check = opDef.isEnabled(world);
     const ok = typeof check === "boolean" ? check : check.enabled;
     if (!ok) {
@@ -861,6 +871,7 @@ function buildFromOrgProposal(
 function buildFromProposal(
   base: Record<string, unknown>,
   proposal: Record<string, unknown>,
+  world?: unknown,
 ): BuildExecutablePayloadResult {
   const rawKind = proposal.kind;
   if (rawKind === undefined || rawKind === null || (typeof rawKind === "string" && !rawKind.trim())) {
@@ -874,7 +885,7 @@ function buildFromProposal(
     return buildFromOpenProposal(base, proposal);
   }
   if (kind === "edict_org") {
-    return buildFromOrgProposal(base, proposal);
+    return buildFromOrgProposal(base, proposal, world);
   }
   if (kind !== "edict_act") {
     return unsupported(kind);
@@ -1017,6 +1028,7 @@ function buildFromProposal(
 export function buildExecutablePayload(
   actionPayload: unknown,
   overrideProposal?: unknown,
+  options?: BuildExecutablePayloadOptions | unknown,
 ): BuildExecutablePayloadResult {
   if (!isPlainObject(actionPayload)) {
     return invalid("拟办载荷必须为纯对象（非 null、非数组），无法构建可执行载荷。");
@@ -1024,6 +1036,15 @@ export function buildExecutablePayload(
   const base = actionPayload;
   const hasArgvField = base.argv !== undefined && base.argv !== null;
   const hasOpsField = base.ops !== undefined && base.ops !== null;
+
+  let serverWorld: unknown = undefined;
+  if (options !== undefined && options !== null) {
+    if (typeof options === "object" && "world" in (options as Record<string, unknown>)) {
+      serverWorld = (options as Record<string, unknown>).world;
+    } else {
+      serverWorld = options;
+    }
+  }
 
   // R5 复审：调用方**显式传入非 null 提案**时，提案构建优先于已有 argv/ops——
   // 否则「预览→PATCH proposal 落库 argv→玩家改参数再次 PATCH/预览」会因旧 argv 被
@@ -1087,5 +1108,5 @@ export function buildExecutablePayload(
     return invalid("可执行提案必须为纯对象（非 null、非数组），系统不会猜测。");
   }
 
-  return buildFromProposal(base, proposal);
+  return buildFromProposal(base, proposal, serverWorld);
 }

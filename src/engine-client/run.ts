@@ -308,7 +308,7 @@ export async function runInSaveTx(tx: Tx, opts: RunOptions): Promise<RunOutcome>
  * 3. 还有活台账却仍无法定位 → 引擎调用前拒办，绝不执行一笔记不上账的撤销；
  * 4. 完全没有台账的旧档 → 按旧行为放行，不标任何记录。
  */
-async function resolveUndoSource(
+export async function resolveUndoSource(
   tx: Tx,
   saveId: string,
   userId: string,

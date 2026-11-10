@@ -689,7 +689,17 @@ export async function reviewWorkflowDraft(
   if (input.action === "approve") {
     // R5 批准门禁：必须先在服务端构建/校验出可执行载荷，否则 400 且不写快照、不改状态。
     // 不在这里补参、不猜金额/人名；执行器只读已批准的 argv/ops。
-    const built = buildExecutablePayload(row.actionPayload);
+    // 世界一律取自服务端在存档锁内读到的存档文件。
+    const files = await loadFiles(tx, input.saveId, ["world.json"]);
+    let world: any = null;
+    if (files["world.json"]) {
+      try {
+        world = JSON.parse(files["world.json"].toString("utf8"));
+      } catch {
+        world = null;
+      }
+    }
+    const built = buildExecutablePayload(row.actionPayload, undefined, { world });
     if (!built.ok) {
       throw new WorkflowValidationError(built.message, {
         errorCode: built.errorCode,

@@ -23,9 +23,10 @@ vi.mock("@/lib/api", async (original) => ({
 }));
 
 import * as schema from "@/db/schema";
-import { appUser, eventLog, save, saveFile } from "@/db/schema";
-import { loadFiles, writeDir } from "@/engine-client/dir";
-import { readAction } from "@/lib/org/changes/undo-ledger";
+import { appUser, eventLog, governanceWorkflow, save, saveFile } from "@/db/schema";
+import { loadDir, loadFiles, writeDir } from "@/engine-client/dir";
+import { listActions, readAction, recordAction } from "@/lib/org/changes/undo-ledger";
+import { resolveUndoSource } from "@/engine-client/run";
 import { readVersionBindingFromDir } from "@/lib/versioning/gate";
 import { getEngineManifest } from "@/lib/versioning/manifest";
 import type { VersionBindingRecord } from "@/lib/versioning/schema";
@@ -209,39 +210,115 @@ describe("总会投资商号 Z6：白名单解析与组织模块契约", () => {
     expect(divOp!.isEnabled!({ zh: {}, cos: { list: [] } })).toBe(true);
   });
 
-  it("buildExecutablePayload 在缺少 cos 时禁止构建并返回 请先开启商号名册", () => {
-    // 缺少 cos 的世界
+  it("buildExecutablePayload 遵循世界服务端显式传入契约：载荷夹带 world/_world 字段不得影响结果，服务端无 cos 世界时 co_invest/co_divest 不可构建", () => {
     const worldWithoutCos = { zh: { cash: 100 } };
-    const builtNoCos = buildExecutablePayload(
-      { world: worldWithoutCos },
+    const worldWithCos = { zh: { cash: 100 }, cos: { v: 1, list: [] } };
+
+    // 1. 服务端显式传入无 cos 世界时，co_invest 与 co_divest 均不可构建
+    const builtNoCosInvest = buildExecutablePayload(
+      {},
       {
         kind: "edict_org",
         org: "zonghui",
         op: "co_invest",
         params: { coId: "C01", pct: 10 },
       },
+      { world: worldWithoutCos },
     );
-    expect(builtNoCos.ok).toBe(false);
-    if (!builtNoCos.ok) {
-      expect(builtNoCos.message).toContain("请先开启商号名册");
+    expect(builtNoCosInvest.ok).toBe(false);
+    if (!builtNoCosInvest.ok) {
+      expect(builtNoCosInvest.message).toContain("请先开启商号名册");
     }
 
-    // 带有 cos 的世界构建成功
-    const worldWithCos = { zh: { cash: 100 }, cos: { v: 1, list: [] } };
-    const builtWithCos = buildExecutablePayload(
-      { world: worldWithCos },
+    const builtNoCosDivest = buildExecutablePayload(
+      {},
+      {
+        kind: "edict_org",
+        org: "zonghui",
+        op: "co_divest",
+        params: { coId: "C01", pct: 10 },
+      },
+      { world: worldWithoutCos },
+    );
+    expect(builtNoCosDivest.ok).toBe(false);
+    if (!builtNoCosDivest.ok) {
+      expect(builtNoCosDivest.message).toContain("请先开启商号名册");
+    }
+
+    // 2. 客户端载荷夹带伪造 world / _world 字段，不得影响服务端校验结果
+    // 即使客户端在 params/proposal/actionPayload 中伪造了已开启 cos 的世界，只要服务端传入 worldWithoutCos，绝不放行
+    const fakeClientPayloadWithCos = {
+      world: worldWithCos,
+      _world: worldWithCos,
+      proposal: {
+        world: worldWithCos,
+        _world: worldWithCos,
+      },
+    };
+    const builtAttackerBypass = buildExecutablePayload(
+      fakeClientPayloadWithCos,
       {
         kind: "edict_org",
         org: "zonghui",
         op: "co_invest",
-        params: { coId: "C01", pct: 10 },
+        params: {
+          coId: "C01",
+          pct: 10,
+          world: worldWithCos,
+          _world: worldWithCos,
+        },
       },
+      { world: worldWithoutCos },
     );
-    expect(builtWithCos.ok).toBe(true);
-    if (builtWithCos.ok) {
-      expect(builtWithCos.preview.text).toContain("总会投资商号：商号 C01，股数 10%");
-      expect(builtWithCos.preview.text).toContain("预计价银由引擎试跑给出");
+    expect(builtAttackerBypass.ok).toBe(false);
+    if (!builtAttackerBypass.ok) {
+      expect(builtAttackerBypass.message).toContain("请先开启商号名册");
     }
+
+    // 3. 客户端载荷夹带无 cos 的 world / _world，但服务端传入合法开启 cos 的世界，构建成功（不受客户端污染）
+    const fakeClientPayloadNoCos = {
+      world: worldWithoutCos,
+      _world: worldWithoutCos,
+    };
+    const builtClientPollution = buildExecutablePayload(
+      fakeClientPayloadNoCos,
+      {
+        kind: "edict_org",
+        org: "zonghui",
+        op: "co_invest",
+        params: {
+          coId: "C01",
+          pct: 10,
+          world: worldWithoutCos,
+          _world: worldWithoutCos,
+        },
+      },
+      { world: worldWithCos },
+    );
+    expect(builtClientPollution.ok).toBe(true);
+    if (builtClientPollution.ok) {
+      expect(builtClientPollution.preview.text).toContain("总会投资商号：商号 C01，股数 10%");
+      expect(builtClientPollution.preview.text).toContain("预计价银由引擎试跑给出");
+    }
+
+    // 4. 服务端未传入世界（undefined），找不到世界时不在此拦截，交由后续引擎试跑与执行时校验
+    // 即使载荷里夹带无 cos 的世界，也不被静态构建拦截
+    const builtNoServerWorld = buildExecutablePayload(
+      fakeClientPayloadNoCos,
+      {
+        kind: "edict_org",
+        org: "zonghui",
+        op: "co_invest",
+        params: {
+          coId: "C01",
+          pct: 10,
+          world: worldWithoutCos,
+          _world: worldWithoutCos,
+        },
+      },
+      undefined,
+    );
+    expect(builtNoServerWorld.ok).toBe(true);
   });
 
   it("describeOrgArgv 正确格式化投资与撤资人话描述", () => {
@@ -680,6 +757,113 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     const reOpenBody = (await reOpenRes.json()) as any;
     expect(reOpenBody.data.enabled).toBe(true);
     expect(reOpenBody.data.cos.list.length).toBe(10);
+  });
+
+  it("场景八点五：撤销“开启商号”时 resolveUndoSource 能解析出已知的 sourceVersion，含已执行工作流存档撤销正常且台账记录绑定改写", async () => {
+    const oldBinding: VersionBindingRecord = {
+      schemaVersion: "v1",
+      saveId,
+      userId,
+      originKind: "system_init",
+      boundAtSaveVersion: 1,
+      boundAtTurn: 0,
+      priorDeclaredRef: null,
+      artifactId: "v1.2-s0-a2f4c0c",
+      commitSha: "a2f4c0cf1b223963402e66ad599b7730202d6387",
+      pythonTreeDigest: "sha256:ed0490091e9639012deff8775a18e2ad4a0056f34aee8447d8e5b01de7a71d42",
+      tsAdapterId: "ts-org-v1b2-s0",
+      tsAdapterDigest: "sha256:bf134458cfb6e2b27e0fe8630df234e1db5898ac7d3ffa59f4414f46d6cdd033",
+      configDigest: "sha256:2c8ac66cc0117c105f6f32edf9dce3e571669bb3f29b37d019f263a18a9a5c02",
+      boundStateDigest: "sha256:oldstate",
+      signature: "sha256:oldsig",
+    };
+
+    await db.transaction((tx) =>
+      writeDir(tx, saveId, {
+        "world.json": Buffer.from(JSON.stringify(baseWorldWithZh, null, 2), "utf8"),
+        "log.md": Buffer.from("# 嘉靖三十五年\n- 登极\n", "utf8"),
+        "system/version_binding.json": Buffer.from(JSON.stringify(oldBinding, null, 2), "utf8"),
+      }),
+    );
+
+    // 0. 在存档中记录已执行工作流与对应业务台账（版本 1）
+    await db.transaction(async (tx) => {
+      await recordAction(tx, userId, {
+        saveId,
+        versionAfter: 1,
+        actionKind: "edict",
+        idempotencyKey: "wf-exec-1",
+        preDigest: "sha256:init",
+        postDigest: "sha256:post-init",
+        turnBefore: 0,
+        turnAfter: 0,
+        backupPaths: [],
+        artifactId: "v1.2-s0-a2f4c0c",
+      });
+      await tx.insert(governanceWorkflow).values({
+        saveId,
+        userId,
+        sourceType: "chat",
+        title: "已执行的历史治理工作流",
+        oracleText: "户部拨款",
+        actionPayload: { argv: ["act", "--type", "拨款", "--target", "户部", "--amount", "10", "--actor", "徐阶"] },
+        status: "approved",
+        revision: 1,
+        executedVersion: 1,
+      });
+    });
+
+    // 1. 开启商号（版本 1 -> 2）
+    const openRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-undo-open-wf"),
+      idParams(saveId),
+    );
+    expect(openRes.status).toBe(200);
+
+    // 2. 验证台账：绑定改写写进版本 2 的这笔 actionRecord 里，不另起一条
+    const actionAfterOpen = await readAction(db, saveId, 2);
+    expect(actionAfterOpen).not.toBeNull();
+    expect(actionAfterOpen?.actionKind).toBe("admin");
+    expect(actionAfterOpen?.artifactId).toBe("v1.3-z6-210cda4");
+    expect(actionAfterOpen?.upgradeFromArtifactId).toBe("v1.2-s0-a2f4c0c");
+    expect(actionAfterOpen?.bindingUpgrade).toEqual({
+      fromArtifactId: "v1.2-s0-a2f4c0c",
+      toArtifactId: "v1.3-z6-210cda4",
+      priorDeclaredRef: "v1.2-s0-a2f4c0c",
+    });
+    // 检查总台账条数：版本 1 一条，版本 2 一条，绝无另起多余台账行
+    const allActions = await listActions(db, saveId);
+    expect(allActions.map((a) => a.versionAfter).sort()).toEqual([1, 2]);
+
+    // 3. 验证 resolveUndoSource 能够解析出已知的 sourceVersion（即 2）
+    const currentFiles = await loadDir(db, saveId);
+    const [saveRow] = await db.select().from(save).where(eq(save.id, saveId));
+    const resolvedSource = await db.transaction((tx) =>
+      resolveUndoSource(tx, saveId, userId, currentFiles, saveRow!.version),
+    );
+    expect(resolvedSource.sourceVersion).toBe(2);
+    expect(resolvedSource.restorePath).not.toBeNull();
+
+    // 4. 执行撤销（版本 2 -> 3）：
+    // 若 resolveUndoSource 返回 null，由于存在 executedVersion 的工作流，
+    // workflowUndoPreflightTx 将拒绝撤销抛出 UndoExecutedWorkflowUnknownSource (409)；
+    // 解析出已知 sourceVersion 时必须 200 成功撤销。
+    const undoRes = await postUndo(
+      jsonRequest(`http://local/api/saves/${saveId}/undo`, {}, "k-undo-with-wf"),
+      idParams(saveId),
+    );
+    expect(undoRes.status).toBe(200);
+
+    // 5. 验证撤销结果：世界无 cos，绑定保持新制品
+    const filesAfterUndo = await loadFiles(db, saveId, [
+      "world.json",
+      "system/version_binding.json",
+    ]);
+    const worldAfterUndo = JSON.parse(filesAfterUndo["world.json"]!.toString("utf8"));
+    expect(worldAfterUndo.cos).toBeUndefined();
+
+    const bindingAfterUndo = readVersionBindingFromDir(filesAfterUndo);
+    expect(bindingAfterUndo?.artifactId).toBe("v1.3-z6-210cda4");
   });
 
   it("场景九：安全守卫：无 Idempotency-Key 返回 400，跨用户或非法 UUID 返回 404", async () => {
