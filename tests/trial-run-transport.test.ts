@@ -6,6 +6,32 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import postgres from "postgres";
+import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
+
+const pgUrl =
+  process.env.TEST_DATABASE_URL ??
+  process.env.DATABASE_URL ??
+  "postgres://antigravity@127.0.0.1:5432/xchao_check";
+const isLocalPg = pgUrl.includes("127.0.0.1") || pgUrl.includes("localhost");
+
+async function probePg(): Promise<boolean> {
+  if (!isLocalPg) return false;
+  let probeSql: postgres.Sql | null = null;
+  try {
+    probeSql = postgres(pgUrl, { max: 1, connect_timeout: 1 });
+    await probeSql`SELECT 1`;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (probeSql) {
+      await probeSql.end({ timeout: 1 }).catch(() => {});
+    }
+  }
+}
+
+const pgAvailable = await probePg();
 
 const state = vi.hoisted(() => ({
   db: null as any,
@@ -266,4 +292,59 @@ describe("缺陷 1：引擎试跑载荷与传输保全（trialRunEngine transpor
     expect(preview!.trialRun.text).not.toContain("FUNCTION_PAYLOAD_TOO_LARGE");
     expect(preview!.trialRun.text).not.toContain("req_abc123");
   });
+
+  it.skipIf(!pgAvailable)(
+    "5. 在真实 PostgreSQL 数据库下试跑近真实存档，零改动且载荷稳定 < 4MB",
+    async () => {
+      const sql = postgres(pgUrl, { max: 1, prepare: false });
+      const realDb = drizzlePostgres(sql, { schema });
+      try {
+        const [u] = await realDb
+          .insert(appUser)
+          .values({ email: `trial-real-pg-${Date.now()}@test.local` })
+          .returning();
+        const [s] = await realDb
+          .insert(save)
+          .values({
+            userId: u!.id,
+            name: "真实 PG 近真实存档",
+            rulesVersion: "rules-v1",
+            version: 5,
+          })
+          .returning();
+        const saveId = s!.id;
+
+        const files: Record<string, Buffer> = {
+          "world.json": Buffer.from(JSON.stringify(baseWorld)),
+          "log.md": Buffer.from("# 起居注\n" + "- 嘉靖元年正月上旬｜新朝\n".repeat(4000)),
+          "abm_state.npz": Buffer.alloc(2 * 1024 * 1024, 0x42),
+          "portraits/avatar.png": Buffer.alloc(300 * 1024, 0x11),
+        };
+        for (let i = 1; i <= 10; i++) {
+          files[`backups/world-${String(i).padStart(4, "0")}.json`] = Buffer.alloc(300 * 1024, 0x22);
+        }
+        await realDb.transaction((tx) => writeDir(tx, saveId, files));
+
+        const transport = await loadEngineTransportFiles(realDb, saveId);
+        let totalBytes = 0;
+        for (const b of Object.values(transport.filesToSend)) {
+          totalBytes += b.length;
+        }
+        expect(totalBytes).toBeLessThan(4.0 * 1024 * 1024);
+
+        const [beforeSave] = await realDb.select().from(save).where(eq(save.id, saveId)).limit(1);
+        const filesBefore = await realDb.select().from(saveFile).where(eq(saveFile.saveId, saveId));
+
+        const res = await trialRunEngine({ dbOrTx: realDb, saveId, argv: ["auto", "show"] });
+        expect(res.status).toBe("ok");
+
+        const [afterSave] = await realDb.select().from(save).where(eq(save.id, saveId)).limit(1);
+        const filesAfter = await realDb.select().from(saveFile).where(eq(saveFile.saveId, saveId));
+        expect(afterSave!.version).toBe(beforeSave!.version);
+        expect(filesAfter.length).toBe(filesBefore.length);
+      } finally {
+        await sql.end();
+      }
+    },
+  );
 });
