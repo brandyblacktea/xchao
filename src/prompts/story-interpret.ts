@@ -10,10 +10,12 @@ import { speechOnly } from "@/lib/chat/stage-directions";
 import { getOrgModule } from "@/lib/org-ops/registry";
 import { zonghuiModule, ZONGHUI_PROMPT_HINT } from "@/lib/org-ops/zonghui";
 import type { OrgModule } from "@/lib/org-ops/types";
+import { storyInterpretCosSection, type StoryInterpretContext } from "./story-interpret-context";
 
 export interface StoryInterpretInput {
   speechText: string;
   oracleTextOverride?: string | null;
+  context?: StoryInterpretContext;
 }
 
 /** SPEC §2.12 开放旨意四级档位 */
@@ -441,13 +443,25 @@ export function validateOrgEdictProposal(proposal: unknown): {
  * 动态根据登记表生成组织经营（如总会）操作提示词说明，
  * 避免手抄一份导致参数名、必填项与描述漂移。
  */
-export function buildOrgOpsPromptSection(mod: OrgModule = zonghuiModule): string {
+function orgOpsForPrompt(mod: OrgModule, context?: StoryInterpretContext) {
+  const targetMod = getOrgModule(mod.id) ?? mod;
+  return targetMod.ops.filter((op) => {
+    if (!op.isEnabled) return true;
+    const enabled = op.isEnabled(context ?? {});
+    return typeof enabled === "boolean" ? enabled : enabled.enabled;
+  });
+}
+
+export function buildOrgOpsPromptSection(
+  mod: OrgModule = zonghuiModule,
+  context?: StoryInterpretContext,
+): string {
   const targetMod = getOrgModule(mod.id) ?? mod;
   const lines: string[] = [
     `【${targetMod.name ?? targetMod.id}经营（${targetMod.id}）提示】${targetMod.promptHint}`,
     "操作列表与封闭参数表（op 与 params 必须严格遵循以下定义，严禁自造未知字段）：",
   ];
-  for (const op of targetMod.ops) {
+  for (const op of orgOpsForPrompt(targetMod, context)) {
     const paramDefs = Array.isArray(op.params)
       ? op.params
       : Object.values(op.params);
@@ -509,6 +523,7 @@ export const STORY_INTERPRET_SYS =
   "你是X朝翰林院拟旨官（内阁中书舍人）。负责根据皇帝对臣工的口谕或对话台词，提炼治理事项的拟办意图、草案标题与候选指令载荷。必须严格输出且只输出一个合法的 JSON 对象，不输出任何多余字符、解释或 Markdown 代码块标记。";
 
 export function storyInterpretUser(input: StoryInterpretInput): string {
+  const allowedOps = orgOpsForPrompt(zonghuiModule, input.context).map((op) => op.key).join("/");
   const lines: string[] = [
     `【口谕台词（唯一对话事实来源）】${input.speechText}`,
   ];
@@ -516,7 +531,8 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
     lines.push(`【圣意原文/补充说明】${input.oracleTextOverride.trim()}`);
   }
   lines.push(
-    buildOrgOpsPromptSection(),
+    buildOrgOpsPromptSection(zonghuiModule, input.context),
+    storyInterpretCosSection(input.context),
     "【输出格式】严格 JSON 格式：",
     JSON.stringify(
       {
@@ -549,7 +565,7 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
               ],
             },
             org: "组织标识：'zonghui'（仅 edict_org）",
-            op: "操作类型：inject/bid/sell/lease/post 之一（仅 edict_org）",
+            op: `操作类型：${allowedOps} 之一（仅 edict_org）`,
             params: {
               "...": "操作参数对象（仅 edict_org：字段名与类型严格遵循总会经营参数定义；数值只能来自玩家原话，严禁自造；缺项填 null）",
             },
@@ -590,12 +606,12 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
     "   - 金额必须同时给出 amount 与 amount_unit：amount_unit 只能是 '两' 或 '万两'。台词只说「赏银」「拨款」而没带单位、或单位有歧义（如只说「万」）时，amount_unit 填 null，**不得把「赏银」自行推断为万两**；服务端会要求玩家补单位，不猜。",
     "   - actor 只在台词明确点名经办大臣时填姓名；主语是皇帝本人或未点名经办人时一律填 null，不得推断。拨款、查案的 actor 由服务端要求必填；赏赐可以缺省（缺省时由引擎按出处默认，不得自行补人名）。",
     "9. **edict_org 总会经营提案硬约束**：",
-    "   - 操作白名单：op 仅限 inject/bid/sell/lease/post；params 必须为纯对象且字段名严格来自总会操作参数表，严禁出现未知键！",
+    `   - 操作白名单：op 仅限 ${allowedOps}；params 必须为纯对象且字段名严格来自总会操作参数表，严禁出现未知键！`,
     "   - 数值只能来自玩家原话：注资数额、竞拍数额、卖股股数与价银、底租、分成、租期等数值必须且只能来自玩家原话，原话未说明的数额绝对不得推测自造！若缺少必填数值或参数，输出文字草稿并不带 proposal（proposal 填 null）或在 details 中说明缺项。",
     "   - 资产与工程编号只能照抄：资产编号（如 Z01）、在拍编号（如 Q01）必须严格照抄玩家原话或已有上下文出现的值，绝对不得自行编造或猜测。",
     "   - 严禁任何命令行片段：严禁在输出中包含 '--by'、'load'、'rule'、'on/off'、'zh ' 等任何命令行片段（'--by' 服务端会自动固定补全，其他命令绝不开放）。",
     "   - 违铁律与含糊：凭空生银（凭空得银、无本获利）、太仓入总会（违背太仓银绝不入总会铁律）、先分红（总会未年结不可即刻分红）、户部查总会账等违反总会账本铁律之事，或语义含糊（如「把总会好好打理」），一律输出 proposal: null 并在文字草稿中给出可读原因。",
-    "   - 提案边界明确：朝廷拨款/赏赐/查案走 edict_act；从总会银库出的朝廷事务仍属开放旨意另案，本单不改；仅总会内部经营（注资/竞拍置产/卖股/招租/在拍张榜）才走 edict_org。",
+    "   - 提案边界明确：朝廷拨款/赏赐/查案走 edict_act；从总会银库出的朝廷事务仍属开放旨意另案，本单不改；仅登记表列出的总会内部经营才走 edict_org；商号入股/撤资须满足上文商号识别规则，不得混同总会自身卖股 sell。",
   );
   return lines.join("\n");
 }
@@ -629,6 +645,7 @@ export interface StoryInterpretTurn {
 
 export interface SummonStoryInterpretInput {
   mode: "summon";
+  context?: StoryInterpretContext;
   /** 同一 conversation + summonNo 下的已完成消息，按时间顺序 */
   turns: StoryInterpretTurn[];
 }
@@ -651,6 +668,7 @@ function formatSummonTurn(turn: StoryInterpretTurn): string {
 
 /** 整段召见的 user：多轮台词 + 严格输出 schema + fail closed 规则。 */
 export function summonStoryInterpretUser(input: SummonStoryInterpretInput): string {
+  const allowedOps = orgOpsForPrompt(zonghuiModule, input.context).map((op) => op.key).join("/");
   const turns = Array.isArray(input.turns) ? input.turns : [];
   const formatted = turns
     .map((turn) => formatSummonTurn(turn))
@@ -663,7 +681,8 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
     "2. 只有台词里明确出现、且能归入具体交办的内容才可写入；不得把「遵旨」「去办」「知道了」等空泛回应当成交办。",
     "3. 如果没有可辨认的具体交办：输出 `sufficient: false`，`title`/`oracleText` 为空字符串，`actionPayload` 为 null，不创建草稿。不要为了凑一条而虚构事项。",
     "4. 只使用上面这一整段召见的台词；不使用其他召见段、其他会话、会议材料、导演旁白、角色心声或动作。",
-    buildOrgOpsPromptSection(),
+    buildOrgOpsPromptSection(zonghuiModule, input.context),
+    storyInterpretCosSection(input.context),
     "【输出格式】严格 JSON（只有这些键）：",
     JSON.stringify(
       {
@@ -691,7 +710,7 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
               ],
             },
             org: "组织标识：'zonghui'（仅 edict_org）",
-            op: "操作类型：inject/bid/sell/lease/post 之一（仅 edict_org）",
+            op: `操作类型：${allowedOps} 之一（仅 edict_org）`,
             params: {
               "...": "操作参数对象（仅 edict_org：字段名严格见总会经营参数表；数值只能来自玩家原话，严禁自造；缺项填 null）",
             },
@@ -705,7 +724,7 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
     "1. `sufficient` 必须是布尔值；`sufficient=true` 时 `title` 非空且不超过 80 字、`oracleText` 非空且不超过 1000 字、`actionPayload` 必须是对象。",
     "2. `sufficient=false` 时 `actionPayload` 必须是 null；此时服务端不会建草稿，这是正确的 fail closed。",
     "3. 不得补造未出现的金额、人物、机构、日期、职责或事件；台词没写清的单位/参数只填 null，不猜默认值。",
-    "4. 提案 proposal 分流与硬约束：拨款/赏赐/查案仍走原 edict_act；总会经营事项（注资/竞拍置产/卖股/招租/在拍张榜）走 edict_org（op 仅限 inject/bid/sell/lease/post，params 纯对象且不含未知键，数值与资产编号严格来自原话不得自造，缺项或含糊/违铁律输出 proposal: null，不得出现命令行片段）；非拨款/赏赐/查案且非总会经营的朝廷政策走 edict_open（原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story，档位用 小/中/大/极；硬约束：只给原语与档位，不写任何数值、价格、金额字段；spend 的 src 仅限 太仓/内帑/太仓粮，且不要写 amt，数额走拨款）；决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。",
+    `4. 提案 proposal 分流与硬约束：拨款/赏赐/查案仍走原 edict_act；总会经营事项（注资/竞拍置产/卖股/招租/在拍张榜）走 edict_org（op 仅限 ${allowedOps}，params 纯对象且不含未知键，数值与资产编号严格来自原话不得自造，缺项或含糊/违铁律输出 proposal: null，不得出现命令行片段）；商号入股/撤资另外须满足上文商号识别规则；非拨款/赏赐/查案且非总会经营的朝廷政策走 edict_open（原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story，档位用 小/中/大/极；硬约束：只给原语与档位，不写任何数值、价格、金额字段；spend 的 src 仅限 太仓/内帑/太仓粮，且不要写 amt，数额走拨款）；决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。`,
     "5. 建议只是意见，不替皇上决定、不声称已执行、不改任何数值或回合；正式动作仍由服务端校验与审批。",
     "6. 严格输出 JSON 对象；不要输出 Markdown 代码块、解释、注释或额外键。",
   ];

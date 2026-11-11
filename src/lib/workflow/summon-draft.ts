@@ -43,6 +43,7 @@ import {
   WorkflowValidationError,
 } from "@/lib/workflow/draft";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
+import { loadStoryInterpretContext } from "./story-interpret-context";
 
 /**
  * 召见里没有可交办的具体事项（仅有「去办」「遵旨」等应答）。
@@ -259,7 +260,10 @@ export async function createSummonOralDecreeDraft(
   }
 
   // 8. 同步调用一次 story_interpret（整段 transcript 作为台词输入）
-  const prompt = buildStoryInterpretPrompt({ speechText: transcript });
+  const prompt = buildStoryInterpretPrompt({
+    speechText: transcript,
+    context: await loadStoryInterpretContext(db, input.saveId, input.userId),
+  });
   const runner = input.runTask ?? realRunTask;
   let taskRes: TaskOutput;
   try {

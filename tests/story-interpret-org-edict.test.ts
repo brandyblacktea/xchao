@@ -62,7 +62,7 @@ describe("提示词契约：包含 edict_org 总会经营说明与硬约束", ()
     expect(user).toContain("严禁在输出中包含 '--by'、'load'、'rule'、'on/off'");
     expect(user).toContain("违铁律与含糊：凭空生银（凭空得银、无本获利）、太仓入总会");
     expect(user).toContain("一律输出 proposal: null 并在文字草稿中给出可读原因");
-    expect(user).toContain("仅总会内部经营（注资/竞拍置产/卖股/招租/在拍张榜）才走 edict_org");
+    expect(user).toContain("仅登记表列出的总会内部经营才走 edict_org");
   });
 
   it("整段召见提示词同样包含 edict_org 与总会经营硬约束", () => {
