@@ -220,6 +220,21 @@ describe("缺陷 1：引擎试跑载荷与传输保全（trialRunEngine transpor
     expect(transportResult.filesToSend["portraits/player.png"]).toBeUndefined();
   }, 30_000);
 
+  it("试跑发送近期因果日志但排除历史归档", async () => {
+    const saveId = await createNearRealSave();
+    await db.transaction(tx => writeDir(tx, saveId, {
+      "world.json": Buffer.from(JSON.stringify(baseWorld)),
+      "events/cur.jsonl": Buffer.from("近期"),
+      "events/index.json": Buffer.from("{}"),
+      "events/arch-0-30.jsonl": Buffer.from("归档"),
+    }));
+    await trialRunEngine({ dbOrTx: db, saveId, argv: ["status"] });
+    const files = state.capturedCallEngineCalls[0].files;
+    expect(files["events/cur.jsonl"]).toBeDefined();
+    expect(files["events/index.json"]).toBeDefined();
+    expect(files["events/arch-0-30.jsonl"]).toBeUndefined();
+  });
+
   it("2. 试跑与正常下旨（dispatch/run）送入引擎的文件列表、总字节数、内容完全一致", async () => {
     const saveId = await createNearRealSave();
 

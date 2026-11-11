@@ -12,10 +12,18 @@ import { eq, sql } from "drizzle-orm";
  * 的做法——同进程直接调 handler，库用内存 PGlite。
  */
 
-const state = vi.hoisted(() => ({ db: null as unknown, user: null as { id: string } | null, meta: vi.fn() }));
+const state = vi.hoisted(() => ({ db: null as unknown, user: null as { id: string } | null, meta: vi.fn(), sentFiles: [] as string[][] }));
 vi.mock("@/db", () => ({ getDb: () => state.db }));
 vi.mock("@/auth/current-user", () => ({ getCurrentUser: async () => state.user }));
 vi.mock("@/ai/meta", () => ({ fetchEngineMeta: state.meta }));
+
+vi.mock("@/lib/org/changes/settle", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/org/changes/settle")>();
+  return { ...actual, commitNoAdvance: async (input: Parameters<typeof actual.commitNoAdvance>[0]) => {
+    state.sentFiles.push(Object.keys(input.files));
+    return actual.commitNoAdvance(input);
+  } };
+});
 
 import { POST as previewPost } from "@/app/api/saves/[id]/organization/preview/route";
 import { POST as applyPost } from "@/app/api/saves/[id]/organization/apply/route";
@@ -56,6 +64,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   state.meta.mockReset();
+  state.sentFiles = [];
   state.user = { id: owner };
 });
 
@@ -164,6 +173,26 @@ describe("草稿：保存但不生效", () => {
 });
 
 describe("应用（apply）：启用", () => {
+  it("组织变更发送近期因果日志但排除归档，落库后归档原文保留", async () => {
+    await world();
+    const archive = Buffer.from("归档原文");
+    await db.insert(saveFile).values([
+      { saveId: id, path: "events/arch-0-30.jsonl", content: archive, size: archive.length, sha256: "归档" },
+      { saveId: id, path: "events/cur.jsonl", content: Buffer.from("近期"), size: 6, sha256: "近期" },
+      { saveId: id, path: "events/index.json", content: Buffer.from("{}"), size: 2, sha256: "索引" },
+    ]);
+    state.meta.mockResolvedValue({ roster: {}, rosterFacs: {} });
+    const res = await applyPost(req("http://t/api", {
+      ops: [{ op: "enable-org-ext" }], expectedSaveVersion: 1, expectedOrgRevision: null,
+    }, "k-event-archive"), params());
+    expect((await res.json()).ok).toBe(true);
+    expect(state.sentFiles).toHaveLength(1);
+    expect(state.sentFiles[0]).toContain("events/cur.jsonl");
+    expect(state.sentFiles[0]).toContain("events/index.json");
+    expect(state.sentFiles[0]).not.toContain("events/arch-0-30.jsonl");
+    expect((await loadDir(db, id))["events/arch-0-30.jsonl"]).toEqual(archive);
+  });
+
   it("写入 org_ext + 兼容投影，version +1", async () => {
     await world();
     state.meta.mockResolvedValue({ roster: {}, rosterFacs: {} });
