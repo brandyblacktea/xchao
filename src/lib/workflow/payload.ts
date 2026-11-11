@@ -1028,7 +1028,7 @@ function buildFromProposal(
 export function buildExecutablePayload(
   actionPayload: unknown,
   overrideProposal?: unknown,
-  options?: BuildExecutablePayloadOptions | unknown,
+  options?: BuildExecutablePayloadOptions,
 ): BuildExecutablePayloadResult {
   if (!isPlainObject(actionPayload)) {
     return invalid("拟办载荷必须为纯对象（非 null、非数组），无法构建可执行载荷。");
@@ -1037,14 +1037,7 @@ export function buildExecutablePayload(
   const hasArgvField = base.argv !== undefined && base.argv !== null;
   const hasOpsField = base.ops !== undefined && base.ops !== null;
 
-  let serverWorld: unknown = undefined;
-  if (options !== undefined && options !== null) {
-    if (typeof options === "object" && "world" in (options as Record<string, unknown>)) {
-      serverWorld = (options as Record<string, unknown>).world;
-    } else {
-      serverWorld = options;
-    }
-  }
+  const serverWorld = options?.world;
 
   // R5 复审：调用方**显式传入非 null 提案**时，提案构建优先于已有 argv/ops——
   // 否则「预览→PATCH proposal 落库 argv→玩家改参数再次 PATCH/预览」会因旧 argv 被

@@ -481,6 +481,58 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     expect(getBody2.data.list[0].sector).toBeDefined();
   });
 
+  it("场景一点五：旧绑定已带有 priorDeclaredRef（如经过一次升级），开启商号后新绑定的 priorDeclaredRef 等于旧绑定的 artifactId 而非沿用旧 priorDeclaredRef", async () => {
+    const oldBindingWithPriorRef: VersionBindingRecord = {
+      schemaVersion: "v1",
+      saveId,
+      userId,
+      originKind: "explicit_upgrade",
+      boundAtSaveVersion: 1,
+      boundAtTurn: 0,
+      priorDeclaredRef: "v1.0-legacy-origin",
+      artifactId: "v1.2-s0-a2f4c0c",
+      commitSha: "a2f4c0cf1b223963402e66ad599b7730202d6387",
+      pythonTreeDigest: "sha256:ed0490091e9639012deff8775a18e2ad4a0056f34aee8447d8e5b01de7a71d42",
+      tsAdapterId: "ts-org-v1b2-s0",
+      tsAdapterDigest: "sha256:bf134458cfb6e2b27e0fe8630df234e1db5898ac7d3ffa59f4414f46d6cdd033",
+      configDigest: "sha256:2c8ac66cc0117c105f6f32edf9dce3e571669bb3f29b37d019f263a18a9a5c02",
+      boundStateDigest: "sha256:oldstate",
+      signature: "sha256:oldsig",
+    };
+
+    await db.transaction((tx) =>
+      writeDir(tx, saveId, {
+        "world.json": Buffer.from(JSON.stringify(baseWorldWithZh, null, 2), "utf8"),
+        "log.md": Buffer.from("# 嘉靖三十五年\n- 登极\n", "utf8"),
+        "system/version_binding.json": Buffer.from(
+          JSON.stringify(oldBindingWithPriorRef, null, 2),
+          "utf8",
+        ),
+      }),
+    );
+
+    const postRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-open-cos-prior-ref"),
+      idParams(saveId),
+    );
+    expect(postRes.status).toBe(200);
+
+    const files = await loadFiles(db, saveId, ["system/version_binding.json"]);
+    const upgradedBinding = readVersionBindingFromDir(files);
+    expect(upgradedBinding).not.toBeNull();
+    expect(upgradedBinding!.artifactId).toBe("v1.3-z6-210cda4");
+    expect(upgradedBinding!.originKind).toBe("explicit_upgrade");
+    expect(upgradedBinding!.priorDeclaredRef).toBe("v1.2-s0-a2f4c0c");
+    expect(upgradedBinding!.priorDeclaredRef).not.toBe("v1.0-legacy-origin");
+
+    const action = await readAction(db, saveId, 2);
+    expect(action?.bindingUpgrade).toEqual({
+      fromArtifactId: "v1.2-s0-a2f4c0c",
+      toArtifactId: "v1.3-z6-210cda4",
+      priorDeclaredRef: "v1.2-s0-a2f4c0c",
+    });
+  });
+
   it("场景二：无绑定老存档开启商号，成功开启且保持 unbound", async () => {
     // 存档无 system/version_binding.json
     await db.transaction((tx) =>
