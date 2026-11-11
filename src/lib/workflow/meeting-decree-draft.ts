@@ -43,6 +43,7 @@ import {
   WorkflowValidationError,
 } from "@/lib/workflow/draft";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
+import { loadStoryInterpretContext } from "./story-interpret-context";
 
 export interface DuplicateRiskItem {
   id: string;
@@ -349,7 +350,10 @@ export async function createMeetingResolutionDecreeDraft(
 
   // 5. 模型调用（runTask 在行锁之外执行）
   const speechText = `${resolution.title}\n${resolution.body}`.trim();
-  const prompt = buildStoryInterpretPrompt({ speechText });
+  const prompt = buildStoryInterpretPrompt({
+    speechText,
+    context: await loadStoryInterpretContext(db, input.saveId, input.userId),
+  });
   const runner = input.runTask ?? realRunTask;
   let taskRes: TaskOutput;
   try {

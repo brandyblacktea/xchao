@@ -24,6 +24,7 @@ import {
 import { buildExecutablePayload } from "@/lib/workflow/payload";
 import { assertLegacyWorkflowRoute } from "@/lib/workflow/legacy-route-guard";
 import { buildStoryInterpretPrompt } from "@/prompts/story-interpret";
+import { loadStoryInterpretContext } from "./story-interpret-context";
 import { mapPayloadFromModel, ModelInterpretOutputError } from "@/lib/workflow/model-payload";
 export { ModelInterpretOutputError };
 
@@ -296,6 +297,7 @@ export async function createOralDecreeDraft(
   const prompt = buildStoryInterpretPrompt({
     speechText: cleanSpeech,
     oracleTextOverride: input.oracleTextOverride,
+    context: await loadStoryInterpretContext(db, input.saveId, input.userId),
   });
 
   const runner = input.runTask ?? realRunTask;
