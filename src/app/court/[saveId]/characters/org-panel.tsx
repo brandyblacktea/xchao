@@ -4,6 +4,7 @@ import { useCallback, useMemo, useState } from "react";
 
 import { interpretApplyReceipt, type ApplyReceipt } from "@/lib/org/changes/receipt-view";
 import { ReceiptBlock } from "@/lib/org/changes/receipt-block";
+import { CosRoster } from "./cos-roster";
 
 /**
  * 组织管理面板（P1b-2 工单 §9）。
@@ -112,6 +113,31 @@ const PHASE_LABEL: Record<Phase, string> = {
 };
 
 export function OrgPanel(props: OrgPanelProps) {
+  const [page, setPage] = useState<"org" | "cos">("org");
+  const [visitedCos, setVisitedCos] = useState(false);
+
+  return (
+    <div className="mt-8 min-w-0">
+      <nav aria-label="组织面板分页" className="flex flex-wrap gap-2 text-sm">
+        <button type="button" aria-pressed={page === "org"} onClick={() => setPage("org")}
+          className="border border-[var(--color-gold)]/40 px-3 py-2 aria-pressed:bg-[var(--color-gold)]/10">
+          组织与职权
+        </button>
+        <button type="button" aria-pressed={page === "cos"} onClick={() => { setVisitedCos(true); setPage("cos"); }}
+          className="border border-[var(--color-gold)]/40 px-3 py-2 aria-pressed:bg-[var(--color-gold)]/10">
+          商号
+        </button>
+      </nav>
+      {/* 切换分页保留未提交方案，以及商号开启请求的重试键。 */}
+      <div hidden={page !== "org"}><OrganizationPanel {...props} /></div>
+      <div hidden={page !== "cos"}>
+        {visitedCos && <CosRoster key={props.saveId} saveId={props.saveId} active={page === "cos"} />}
+      </div>
+    </div>
+  );
+}
+
+function OrganizationPanel(props: OrgPanelProps) {
   const { saveId, enabled, units, positions, characters, appointments } = props;
 
   const [ops, setOps] = useState<Op[]>([]);
