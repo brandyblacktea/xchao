@@ -24,6 +24,7 @@ import { getEngineManifest } from "@/lib/versioning/manifest";
 import type { VersionBindingRecord } from "@/lib/versioning/schema";
 import { appendEventLogTx } from "@/ai/edict";
 import { updateActionRecord } from "@/lib/org/changes/undo-ledger";
+import { ambientSecrets, redactLog } from "@/lib/redact";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -359,10 +360,11 @@ export async function POST(
 
           if (out.code !== 0 || !out.persisted) {
             console.error(
-              `[zh co on error][saveId=${id}] code=${out.code} persisted=${out.persisted} stderr:`,
-              out.stderr,
-              "stdout:",
-              out.stdout,
+              "[zh co on error]",
+              redactLog(
+                `[saveId=${id}] code=${out.code} persisted=${out.persisted} stderr=${out.stderr} stdout=${out.stdout}`,
+                ambientSecrets(),
+              ),
             );
             throw new PlayerFacingError("开启商号名册失败，请稍后重试");
           }
