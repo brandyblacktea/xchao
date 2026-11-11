@@ -283,52 +283,68 @@ export async function POST(
             throw new Error(`当前基准制品 ${manifest.currentArtifactId} 在清单中不存在`);
           }
 
+          let upgradeFromArtifactId: string | undefined;
+          let bindingUpgrade: {
+            fromArtifactId: string;
+            toArtifactId: string;
+            priorDeclaredRef?: string | null;
+          } | undefined;
+
           if (oldBinding) {
             // 必须在兼容列表内
+            const isCurrent = oldBinding.artifactId === currentArtifact.artifactId;
             const isCompatible =
-              oldBinding.artifactId === currentArtifact.artifactId ||
-              currentArtifact.compatibleFrom?.includes(oldBinding.artifactId);
+              isCurrent ||
+              Boolean(currentArtifact.compatibleFrom?.includes(oldBinding.artifactId));
 
             if (!isCompatible) {
               throw new PlayerFacingError("需要规则版本升级");
             }
 
-            // 改写 system/version_binding.json 为新制品
-            const priorDeclaredRef =
-              oldBinding.priorDeclaredRef ?? oldBinding.artifactId;
-            const worldBytes = loadedFiles["world.json"] as Buffer;
-            const npzBytes = loadedFiles["abm_state.npz"] as Buffer | undefined;
-            const boundStateDigest = computeBoundStateDigest(worldBytes, npzBytes);
+            // 绑定已是当前制品时跳过改写，只有绑定在 compatibleFrom 内、且不是当前制品时才改写为 explicit_upgrade
+            if (!isCurrent) {
+              const priorDeclaredRef = oldBinding.artifactId;
+              const worldBytes = loadedFiles["world.json"] as Buffer;
+              const npzBytes = loadedFiles["abm_state.npz"] as Buffer | undefined;
+              const boundStateDigest = computeBoundStateDigest(worldBytes, npzBytes);
 
-            const newBinding: VersionBindingRecord = {
-              schemaVersion: "v1",
-              saveId: id,
-              userId: auth.user.id,
-              originKind: "explicit_upgrade",
-              boundAtSaveVersion: saveRow.version,
-              boundAtTurn: Number(world.turn ?? 0),
-              priorDeclaredRef,
-              artifactId: currentArtifact.artifactId,
-              commitSha: currentArtifact.commitSha,
-              pythonTreeDigest: currentArtifact.pythonTreeDigest,
-              tsAdapterId: currentArtifact.tsAdapter.id,
-              tsAdapterDigest: currentArtifact.tsAdapter.digest,
-              configDigest: currentArtifact.configDigest,
-              boundStateDigest,
-              dataFormatVersions: currentArtifact.dataFormatVersions,
-              rngSpec: currentArtifact.rngSpec,
-            };
-            newBinding.signature = computeBindingSignature(newBinding);
+              const newBinding: VersionBindingRecord = {
+                schemaVersion: "v1",
+                saveId: id,
+                userId: auth.user.id,
+                originKind: "explicit_upgrade",
+                boundAtSaveVersion: saveRow.version,
+                boundAtTurn: Number(world.turn ?? 0),
+                priorDeclaredRef,
+                artifactId: currentArtifact.artifactId,
+                commitSha: currentArtifact.commitSha,
+                pythonTreeDigest: currentArtifact.pythonTreeDigest,
+                tsAdapterId: currentArtifact.tsAdapter.id,
+                tsAdapterDigest: currentArtifact.tsAdapter.digest,
+                configDigest: currentArtifact.configDigest,
+                boundStateDigest,
+                dataFormatVersions: currentArtifact.dataFormatVersions,
+                rngSpec: currentArtifact.rngSpec,
+              };
+              newBinding.signature = computeBindingSignature(newBinding);
 
-            await writeDirDelta(tx, id, {
-              upserts: {
-                "system/version_binding.json": Buffer.from(
-                  JSON.stringify(newBinding, null, 2),
-                  "utf8",
-                ),
-              },
-              deletes: [],
-            });
+              await writeDirDelta(tx, id, {
+                upserts: {
+                  "system/version_binding.json": Buffer.from(
+                    JSON.stringify(newBinding, null, 2),
+                    "utf8",
+                  ),
+                },
+                deletes: [],
+              });
+
+              upgradeFromArtifactId = oldBinding.artifactId;
+              bindingUpgrade = {
+                fromArtifactId: oldBinding.artifactId,
+                toArtifactId: currentArtifact.artifactId,
+                priorDeclaredRef,
+              };
+            }
           }
 
           // ④ 用新制品执行 zh co on --by 圣裁（网页开启商号）
@@ -342,9 +358,13 @@ export async function POST(
           });
 
           if (out.code !== 0 || !out.persisted) {
-            throw new PlayerFacingError(
-              `开启商号失败：${out.stderr || out.stdout || "引擎执行错误"}`,
+            console.error(
+              `[zh co on error][saveId=${id}] code=${out.code} persisted=${out.persisted} stderr:`,
+              out.stderr,
+              "stdout:",
+              out.stdout,
             );
+            throw new PlayerFacingError("开启商号名册失败，请稍后重试");
           }
 
           // ⑤ 追加起居注事件 event_log
@@ -358,7 +378,7 @@ export async function POST(
             eventLogSeq = await appendEventLogTx(tx, {
               saveId: id,
               turn: Number(world.turn ?? 0),
-              kind: "人事",
+              kind: "行政",
               line: out.logLine,
               edictText: "圣裁（网页开启商号）",
               res: parsedStdout,
@@ -368,14 +388,10 @@ export async function POST(
           // ⑥ 写台账：zh co on 走 runInSaveTx 自动 recordAction，
           // 依据委员会裁决：把绑定改写（旧制品→新制品）与起居注 seq 写进这条 action 的记录里，不要另起一条
           await updateActionRecord(tx, id, out.version, {
-            ...(oldBinding
+            ...(bindingUpgrade
               ? {
-                  upgradeFromArtifactId: oldBinding.artifactId,
-                  bindingUpgrade: {
-                    fromArtifactId: oldBinding.artifactId,
-                    toArtifactId: currentArtifact.artifactId,
-                    priorDeclaredRef: oldBinding.priorDeclaredRef ?? oldBinding.artifactId,
-                  },
+                  upgradeFromArtifactId,
+                  bindingUpgrade,
                 }
               : {}),
             ...(eventLogSeq !== undefined

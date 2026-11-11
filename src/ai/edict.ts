@@ -695,7 +695,7 @@ export function kindOfArgv(argv: string[]): string {
     return "旨意";
   }
   if (head === "roster") return "人事";
-  if (head === "zh") return "人事";
+  if (head === "zh") return "行政";
   if (head === "tick") return "空旬";
   if (head === "policy" || head === "balance" || head === "abm" || head === "open") return "参数";
   return "旨意";

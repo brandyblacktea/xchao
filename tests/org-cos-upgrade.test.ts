@@ -249,10 +249,10 @@ describe("总会投资商号 Z6：白名单解析与组织模块契约", () => {
     // 即使客户端在 params/proposal/actionPayload 中伪造了已开启 cos 的世界，只要服务端传入 worldWithoutCos，绝不放行
     const fakeClientPayloadWithCos = {
       world: worldWithCos,
-      _world: worldWithCos,
+      _world: { cos: {} },
       proposal: {
         world: worldWithCos,
-        _world: worldWithCos,
+        _world: { cos: {} },
       },
     };
     const builtAttackerBypass = buildExecutablePayload(
@@ -265,8 +265,9 @@ describe("总会投资商号 Z6：白名单解析与组织模块契约", () => {
           coId: "C01",
           pct: 10,
           world: worldWithCos,
-          _world: worldWithCos,
+          _world: { cos: {} },
         },
+        _world: { cos: {} },
       },
       { world: worldWithoutCos },
     );
@@ -465,6 +466,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     const logRows = await db.select().from(eventLog).where(eq(eventLog.saveId, saveId));
     expect(logRows.length).toBe(1);
     expect(logRows[0]?.line).toContain("商号名册入档");
+    expect(logRows[0]?.kind).toBe("行政");
 
     // 5. 再次 GET 查询：返回已开启数据，且剔除 hist
     const getRes2 = await getCos(getRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`), idParams(saveId));
@@ -656,7 +658,8 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     expect(postRes.status).toBe(400);
     const postBody = (await postRes.json()) as any;
     expect(postBody.ok).toBe(false);
-    expect(postBody.error).toContain("开启商号失败");
+    expect(postBody.error).toBe("开启商号名册失败，请稍后重试");
+    expect(postBody.error).not.toContain("Traceback");
 
     // 验证绑定未被修改（事务回滚保护）
     const files = await loadFiles(db, saveId, ["system/version_binding.json", "world.json"]);
@@ -730,14 +733,36 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     );
     expect(openRes.status).toBe(200);
 
-    // 2. 执行 undo（版本 2 -> 3）
+    const filesAfterOpen = await loadFiles(db, saveId, ["system/version_binding.json"]);
+    const bindingAfterOpen = readVersionBindingFromDir(filesAfterOpen);
+    expect(bindingAfterOpen?.artifactId).toBe("v1.3-z6-210cda4");
+    expect(bindingAfterOpen?.originKind).toBe("explicit_upgrade");
+    expect(bindingAfterOpen?.boundAtSaveVersion).toBe(1);
+    expect(bindingAfterOpen?.priorDeclaredRef).toBe("v1.2-s0-a2f4c0c");
+
+    // 2. 撤销前：断言 resolveUndoSource 能够解析出已知的 sourceVersion（即 2）
+    const filesBeforeUndo = await loadDir(db, saveId);
+    const [saveRowBeforeUndo] = await db.select().from(save).where(eq(save.id, saveId));
+    const resolvedBeforeUndo = await db.transaction((tx) =>
+      resolveUndoSource(tx, saveId, userId, filesBeforeUndo, saveRowBeforeUndo!.version),
+    );
+    expect(resolvedBeforeUndo.sourceVersion).toBe(2);
+    expect(resolvedBeforeUndo.restorePath).not.toBeNull();
+
+    // 3. 执行 undo（版本 2 -> 3）
     const undoRes = await postUndo(
       jsonRequest(`http://local/api/saves/${saveId}/undo`, {}, "k-undo-action"),
       idParams(saveId),
     );
     expect(undoRes.status).toBe(200);
 
-    // 3. 验证撤销后世界回到无 cos 状态，但绑定保持新制品
+    // 断言：开启那一步的台账行已被标记为已还原（voided: true，voidedByVersion: 3）
+    const openActionAfterUndo = await readAction(db, saveId, 2);
+    expect(openActionAfterUndo).not.toBeNull();
+    expect(openActionAfterUndo?.voided).toBe(true);
+    expect(openActionAfterUndo?.voidedByVersion).toBe(3);
+
+    // 4. 验证撤销后世界回到无 cos 状态，但绑定保持新制品
     const filesAfterUndo = await loadFiles(db, saveId, [
       "world.json",
       "system/version_binding.json",
@@ -747,8 +772,10 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
 
     const bindingAfterUndo = readVersionBindingFromDir(filesAfterUndo);
     expect(bindingAfterUndo?.artifactId).toBe("v1.3-z6-210cda4"); // 绑定保持新制品！
+    expect(bindingAfterUndo?.originKind).toBe("explicit_upgrade");
+    expect(bindingAfterUndo?.boundAtSaveVersion).toBe(1);
 
-    // 4. 在无 cos 但绑定新制品的世界下，调用开启商号或下旨正常执行
+    // 5. 在无 cos 但绑定新制品的世界下，调用开启商号（撤销后再开启，版本 3 -> 4）
     const reOpenRes = await postCos(
       jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-undo-reopen"),
       idParams(saveId),
@@ -757,9 +784,23 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     const reOpenBody = (await reOpenRes.json()) as any;
     expect(reOpenBody.data.enabled).toBe(true);
     expect(reOpenBody.data.cos.list.length).toBe(10);
+
+    // 断言：「撤销后再开启」时绑定已是当前制品，跳过改写，没有被再写一次（originKind、boundAtSaveVersion 不变）
+    const filesAfterReopen = await loadFiles(db, saveId, ["system/version_binding.json"]);
+    const bindingAfterReopen = readVersionBindingFromDir(filesAfterReopen);
+    expect(bindingAfterReopen?.artifactId).toBe("v1.3-z6-210cda4");
+    expect(bindingAfterReopen?.originKind).toBe("explicit_upgrade");
+    expect(bindingAfterReopen?.boundAtSaveVersion).toBe(1); // 不变！未被改写为 3
+    expect(bindingAfterReopen?.priorDeclaredRef).toBe("v1.2-s0-a2f4c0c");
+
+    // 台账中版本 4 的记录因未发生绑定改写，无 bindingUpgrade
+    const actionAfterReopen = await readAction(db, saveId, 4);
+    expect(actionAfterReopen).not.toBeNull();
+    expect(actionAfterReopen?.upgradeFromArtifactId).toBeUndefined();
+    expect(actionAfterReopen?.bindingUpgrade).toBeUndefined();
   });
 
-  it("场景八点五：撤销“开启商号”时 resolveUndoSource 能解析出已知的 sourceVersion，含已执行工作流存档撤销正常且台账记录绑定改写", async () => {
+  it("场景八点五：存档里有一条已执行的工作流时，撤销「开启商号」仍能成功", async () => {
     const oldBinding: VersionBindingRecord = {
       schemaVersion: "v1",
       saveId,
@@ -853,8 +894,10 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
       idParams(saveId),
     );
     expect(undoRes.status).toBe(200);
+    const undoBody = (await undoRes.json()) as any;
+    expect(undoBody.ok).toBe(true);
 
-    // 5. 验证撤销结果：世界无 cos，绑定保持新制品
+    // 5. 验证撤销结果：世界无 cos，绑定保持新制品，且已执行工作流不受影响
     const filesAfterUndo = await loadFiles(db, saveId, [
       "world.json",
       "system/version_binding.json",
@@ -864,6 +907,12 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
 
     const bindingAfterUndo = readVersionBindingFromDir(filesAfterUndo);
     expect(bindingAfterUndo?.artifactId).toBe("v1.3-z6-210cda4");
+
+    const [wfAfter] = await db
+      .select()
+      .from(governanceWorkflow)
+      .where(eq(governanceWorkflow.saveId, saveId));
+    expect(wfAfter?.executedVersion).toBe(1);
   });
 
   it("场景九：安全守卫：无 Idempotency-Key 返回 400，跨用户或非法 UUID 返回 404", async () => {
