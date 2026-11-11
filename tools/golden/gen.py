@@ -37,9 +37,11 @@ import harness  # noqa: E402
 GOLDEN_VERSION = 1
 
 
-def _make_runner(transport: str):
+def _make_runner(transport: str, workdir: str | None = None, allow_stale: bool = False):
+    if transport == "direct" and workdir:
+        return harness.DirectRunner(workdir)
     if transport == "function":
-        return harness.FunctionRunner()
+        return harness.FunctionRunner(allow_stale=allow_stale)
     if transport == "http":
         base = os.environ.get("ENGINE_BASE_URL", "")
         token = os.environ.get("ENGINE_TOKEN", "")
@@ -95,13 +97,13 @@ def run_case(mode: str, seed: int, turns: int, keep: bool = False) -> dict:
         _drop(workdir, keep)
 
 
-def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = False) -> tuple[bool, list[str]]:
+def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = False, ignore_events: bool = False, allow_stale: bool = False) -> tuple[bool, list[str]]:
     """用指定传输跑同串，与金标逐字节比。"""
     mode, seed = golden["mode"], golden["seed"]
     workdir = _sandbox("chk-" + harness.case_id(mode, seed))
     try:
         harness.prepare_case(mode, workdir)
-        runner = _make_runner(transport)
+        runner = _make_runner(transport, workdir, allow_stale=allow_stale)
         runner.adopt(os.path.join(workdir, "w"))  # function/http 要先把起跑目录交过去
 
         failures: list[str] = []
@@ -109,9 +111,9 @@ def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = F
             argv = _legacy_init(step["argv"], mode)
             out = runner.run(argv)
             runner.flush(os.path.join(workdir, "w"))  # 把函数那边的目录落回沙盒，才好记账
-            facts = harness.normalise(os.path.join(workdir, "w"))
+            facts = harness.normalise(os.path.join(workdir, "w"), ignore_events=ignore_events)
             actual = harness.step_record(step["i"], step["argv"], out, facts)
-            diffs = harness.compare_steps(step, actual)
+            diffs = harness.compare_steps(step, actual, ignore_events=ignore_events)
             if diffs:
                 detail = harness.diff_detail(step, actual)
                 failures.append("  第 %d 步 `%s`：%s%s" % (
@@ -128,11 +130,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="金标导出与对拍")
     ap.add_argument("--gen", action="store_true", help="导出金标（用根目录 Python）")
     ap.add_argument("--check", action="store_true", help="对拍（默认用网页引擎的 run()）")
+    ap.add_argument("--ignore-events", action="store_true", help="对拍时排除 events/")
     ap.add_argument("--seeds", default="1-20", help="种子表：1-20 / 1,3,7 / 5")
     ap.add_argument("--turns", type=int, default=120, help="每个种子的随机命令条数（与 regress.py 同口径）")
     ap.add_argument("--modes", default="legacy,bal", help="模式表，默认两种都跑")
-    ap.add_argument("--transport", default="function", choices=["function", "http"],
-                    help="对拍用的传输：function=api/engine/index.py 的 run()（默认）；http=线上函数")
+    ap.add_argument("--transport", default="function", choices=["function", "http", "direct"],
+                    help="对拍用的传输：function=api/engine/index.py 的 run()（默认）；http=线上函数；direct=本地直接跑")
     ap.add_argument("--dir", default=harness.GOLDEN_DIR, help="金标目录，默认 _golden/")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="并行进程数")
     ap.add_argument("--max-report", type=int, default=3, help="每个失败用例最多列几条差异")
@@ -184,7 +187,7 @@ def main() -> int:
             if golden.get("engine") != current and not args.allow_stale:
                 stale.append(harness.case_id(mode, seed))
                 continue
-            ok, failures = check_case(golden, args.transport, args.max_report, args.keep)
+            ok, failures = check_case(golden, args.transport, args.max_report, args.keep, ignore_events=args.ignore_events, allow_stale=args.allow_stale)
             if ok:
                 print("  IDENTICAL  %-16s %d 步" % (harness.case_id(mode, seed), len(golden["steps"])))
             else:

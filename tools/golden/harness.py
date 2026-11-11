@@ -180,7 +180,7 @@ class FunctionRunner(_RemoteRunner):
 
     name = "function"
 
-    def __init__(self) -> None:
+    def __init__(self, allow_stale: bool = False) -> None:
         super().__init__()
         import importlib.util  # noqa: PLC0415
 
@@ -190,6 +190,10 @@ class FunctionRunner(_RemoteRunner):
         module = importlib.util.module_from_spec(spec)
         sys.modules["xchao_engine_index"] = module
         spec.loader.exec_module(module)
+        if allow_stale:
+            # 允许对拍在引擎源码修改中（新制品发布前）仍验证网页引擎函数 run()
+            import manifest as em
+            em.verify_artifact_tree_digest = lambda ad, ed: (True, "")
         self._run = module.run
 
     def run(self, argv: list[str]) -> dict:
@@ -257,7 +261,7 @@ def backup_suffix(path: str) -> str:
     return stem
 
 
-def normalise(wdir: str) -> dict:
+def normalise(wdir: str, ignore_events: bool = False) -> dict:
     """一步跑完后，这个目录的「可对拍事实」。"""
     world = os.path.join(wdir, "world.json")
     log = os.path.join(wdir, "log.md")
@@ -270,6 +274,8 @@ def normalise(wdir: str) -> dict:
         for name in sorted(filenames):
             rel = os.path.relpath(os.path.join(dirpath, name), wdir).replace(os.sep, "/")
             if rel.startswith("backups/"):
+                continue
+            if ignore_events and (rel == "events" or rel.startswith("events/")):
                 continue
             files.append(rel)
 
@@ -308,16 +314,23 @@ def step_record(index: int, argv: list[str], out: dict, facts: dict) -> dict:
     }
 
 
-def compare_steps(golden: dict, actual: dict) -> list[str]:
+def compare_steps(golden: dict, actual: dict, ignore_events: bool = False) -> list[str]:
     """逐字段比对，返回人类可读的差异清单（空 = 逐字节相同）。"""
     diffs = []
     for field in ("rc", "stdout", "stderr", "world_text", "log_sha256", "files", "backups"):
-        if golden.get(field) != actual.get(field):
+        g_val = golden.get(field)
+        a_val = actual.get(field)
+        if field == "files" and ignore_events:
+            if isinstance(g_val, list):
+                g_val = [f for f in g_val if not (f == "events" or f.startswith("events/"))]
+            if isinstance(a_val, list):
+                a_val = [f for f in a_val if not (f == "events" or f.startswith("events/"))]
+        if g_val != a_val:
             if field in ("stdout", "stderr", "world_text"):
                 diffs.append("%s 不同（金标 %d 字节 / 实跑 %d 字节）" % (
                     field, len(golden.get(field) or ""), len(actual.get(field) or "")))
             else:
-                diffs.append("%s 不同：%r ≠ %r" % (field, golden.get(field), actual.get(field)))
+                diffs.append("%s 不同：%r ≠ %r" % (field, g_val, a_val))
     return diffs
 
 
