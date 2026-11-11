@@ -806,6 +806,56 @@ describe("T07 组织经营：总会（edict_org）试跑、确认与真实引擎
     }
   });
 
+  // 8.5 请求体里塞 _world:{cos:{}} 也不能绕过商号开启前置门禁
+  it("工作流 payload 路由：存档未开启商号时，请求体夹带 _world: { cos: {} } 也不能绕过 isEnabled 门禁", async () => {
+    // 存档当前 world.json 仅有 zh，没有 cos
+    const files = await loadFiles(db, fix.saveA, ["world.json"]);
+    const w = JSON.parse(files["world.json"]!.toString("utf8"));
+    expect(w.cos).toBeUndefined();
+
+    // 创建一个包含 co_invest 意图的草稿
+    const [wf] = await db
+      .insert(governanceWorkflow)
+      .values({
+        saveId: fix.saveA,
+        userId: fix.userA,
+        sourceType: "chat",
+        sourceMessageId: fix.msgA,
+        title: "投资商号",
+        oracleText: "总会投资商号 C01",
+        actionPayload: {},
+        status: "draft",
+        revision: 1,
+      })
+      .returning();
+
+    // 客户端试图在请求体与提案里注入伪造的 _world: { cos: {} }
+    const rBypass = await postPayload(
+      plainPostRequest(`http://local/api/saves/${fix.saveA}/workflow/${wf!.id}/payload`, {
+        expectedRevision: 1,
+        _world: { cos: { list: [{ id: "C01" }] } },
+        proposal: {
+          kind: "edict_org",
+          org: "zonghui",
+          op: "co_invest",
+          params: {
+            coId: "C01",
+            pct: 10,
+            _world: { cos: {} },
+          },
+          _world: { cos: {} },
+        },
+      }),
+      idParams(fix.saveA, wf!.id),
+    );
+
+    // 服务端必须读取真实的存档世界并拒绝，返回 400 与 "请先开启商号名册"
+    expect(rBypass.status).toBe(400);
+    const bBypass = (await rBypass.json()) as any;
+    expect(bBypass.ok).toBe(false);
+    expect(bBypass.error).toContain("请先开启商号名册");
+  });
+
   // 9. 真实 PostgreSQL 多连接与事务验证
   describe("真实 PostgreSQL 连接与事务验证", () => {
     it.skipIf(!pgAvailable)("在真实 PG 15 中端到端执行总会注资口谕", async () => {

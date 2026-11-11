@@ -102,10 +102,17 @@ export async function POST(
     if (!isReplay) {
       const draft = await getWorkflowDraft(getDb(), id, auth.user.id, workflowId);
       if (draft) {
-        const built = buildExecutablePayload(draft.actionPayload);
+        const files = await loadFiles(getDb(), id, ["world.json"]);
+        let world: any = {};
+        if (files["world.json"]) {
+          try {
+            world = JSON.parse(files["world.json"].toString("utf8"));
+          } catch {
+            world = {};
+          }
+        }
+        const built = buildExecutablePayload(draft.actionPayload, undefined, { world });
         if (built.ok && Array.isArray(built.actionPayload.argv) && built.actionPayload.argv[0] === "open") {
-          const files = await loadFiles(getDb(), id, ["world.json"]);
-          const world = files["world.json"] ? JSON.parse(files["world.json"].toString("utf8")) : {};
           const planRaw =
             (built.actionPayload.proposal as any)?.plan ??
             (built.actionPayload.argv[2] ? JSON.parse(built.actionPayload.argv[2]) : null);

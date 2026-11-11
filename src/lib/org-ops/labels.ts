@@ -22,6 +22,8 @@ export const ZONGHUI_OP_LABELS = {
   sell: "卖股",
   lease: "招租",
   post: "在拍张榜",
+  co_invest: "投资商号",
+  co_divest: "撤资",
 } as const;
 
 export const STATIC_ORG_LABELS: Record<string, OrgLabelDef> = {

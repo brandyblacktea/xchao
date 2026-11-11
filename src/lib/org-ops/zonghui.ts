@@ -233,6 +233,70 @@ export const zonghuiOps: OrgOpDefinition[] = [
       String(params.pipeId),
     ],
   },
+  {
+    key: "co_invest",
+    label: ZONGHUI_OP_LABELS.co_invest,
+    params: [
+      {
+        name: "coId",
+        label: "商号编号",
+        type: "string",
+        required: true,
+        description: "商号编号（如 C01）",
+      },
+      {
+        name: "pct",
+        label: "投资股数",
+        type: "number",
+        required: true,
+        description: "投资股数（%，1–49）",
+      },
+    ],
+    requiredPosts: ["CIO"],
+    cosign: true,
+    resolveHost: (world) => findRosterHolder(world, { fen: "CIO" }),
+    buildArgv: (params) => [
+      "zh",
+      "co",
+      "invest",
+      String(params.coId),
+      String(params.pct),
+    ],
+    isEnabled: (world: Record<string, any>) =>
+      world && world.cos ? true : { enabled: false, reason: "请先开启商号名册" },
+  },
+  {
+    key: "co_divest",
+    label: ZONGHUI_OP_LABELS.co_divest,
+    params: [
+      {
+        name: "coId",
+        label: "商号编号",
+        type: "string",
+        required: true,
+        description: "商号编号（如 C01）",
+      },
+      {
+        name: "pct",
+        label: "撤资股数",
+        type: "number",
+        required: true,
+        description: "撤资股数（%，0.1–100）",
+      },
+    ],
+    requiredPosts: ["CIO"],
+    cosign: false,
+    resolveHost: (world) => findRosterHolder(world, { fen: "CIO" }),
+    buildArgv: (params) => [
+      "zh",
+      "co",
+      "divest",
+      String(params.coId),
+      String(params.pct),
+    ],
+    isEnabled: (world: Record<string, any>) =>
+      world && world.cos ? true : { enabled: false, reason: "请先开启商号名册" },
+  },
 ];
 
 /**
@@ -249,7 +313,15 @@ export function summarizeZonghui(world: Record<string, any>): string {
   const pipeCount = Array.isArray(z.pipe) ? z.pipe.length : 0;
   const leaseCount = Array.isArray(z.leases) ? z.leases.length : 0;
 
-  return `总会账本摘要：银库 ${cash} 万两，储备金 ${reserve} 万两，持有资产 ${assetsCount} 处，在办工程 ${pipeCount} 项，生效租约 ${leaseCount} 份。`;
+  let cosSummary = "";
+  if (world.cos && Array.isArray(world.cos.list)) {
+    const alive = world.cos.list.filter((c: any) => c && c.status === "在营").length;
+    const dead = world.cos.list.filter((c: any) => c && c.status === "倒闭").length;
+    const stakesCount = Array.isArray(z.stakes) ? z.stakes.length : 0;
+    cosSummary = ` 商号：在营 ${alive} 家、倒闭 ${dead} 家，总会参股 ${stakesCount} 家。`;
+  }
+
+  return `总会账本摘要：银库 ${cash} 万两，储备金 ${reserve} 万两，持有资产 ${assetsCount} 处，在办工程 ${pipeCount} 项，生效租约 ${leaseCount} 份。${cosSummary}`;
 }
 
 export const zonghuiModule: OrgModule = {

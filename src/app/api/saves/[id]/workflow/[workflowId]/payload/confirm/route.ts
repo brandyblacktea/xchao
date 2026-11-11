@@ -93,8 +93,18 @@ export async function POST(
       });
     }
 
-    // 与预览接口完全相同的只读构建（同一行、同一 body.proposal）。
-    const built = buildExecutablePayload(row.actionPayload, body.proposal);
+    const files = await loadFiles(getDb(), id, ["world.json"]);
+    let world: any = null;
+    if (files["world.json"]) {
+      try {
+        world = JSON.parse(files["world.json"].toString("utf8"));
+      } catch {
+        world = null;
+      }
+    }
+
+    // 与预览接口完全相同的只读构建（同一行、同一 body.proposal，服务端世界传入）。
+    const built = buildExecutablePayload(row.actionPayload, body.proposal, { world });
     if (!built.ok) {
       return fail(2, built.message, 400, {
         errorCode: built.errorCode,
@@ -123,8 +133,7 @@ export async function POST(
     let estimateVersion: number | undefined = undefined;
 
     if (Array.isArray(built.actionPayload.argv) && built.actionPayload.argv[0] === "open") {
-      const files = await loadFiles(getDb(), id, ["world.json"]);
-      const world = files["world.json"] ? JSON.parse(files["world.json"].toString("utf8")) : {};
+      const openWorld = world ?? {};
       estimateVersion = saveRow.version;
 
       const planRaw =
@@ -133,7 +142,7 @@ export async function POST(
       const edictText = row.oracleText || (typeof built.actionPayload.note === "string" ? built.actionPayload.note : "");
 
       try {
-        const rawEstimate = await checkPlan(edictText, planRaw, world);
+        const rawEstimate = await checkPlan(edictText, planRaw, world ?? {});
         const isExtreme = Array.isArray(planRaw?.ops) && planRaw.ops.some((o: any) => o?.tier === "极");
         const isShiwai = WORLDLY.some((x) => edictText.includes(x) || (planRaw?.title || "").includes(x));
         estimate = {

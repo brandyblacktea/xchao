@@ -19,6 +19,7 @@ export interface OrgOpDefinition {
   cosign: boolean;
   resolveHost: (world: Record<string, any>, params?: Record<string, any>) => string | null;
   buildArgv: (params: Record<string, any>) => string[];
+  isEnabled?: (world: Record<string, any>) => boolean | { enabled: boolean; reason?: string };
 }
 
 export interface OrgModule {
