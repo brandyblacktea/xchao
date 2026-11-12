@@ -1,0 +1,15 @@
+{
+  "master": {
+    "commands": 121,
+    "turn": 120,
+    "seconds": 27.126178847000006
+  },
+  "PR": {
+    "commands": 121,
+    "turn": 120,
+    "seconds": 26.60844001099997,
+    "cur_bytes": 38986,
+    "index_bytes": 10489,
+    "archive_bytes": 141438
+  }
+}

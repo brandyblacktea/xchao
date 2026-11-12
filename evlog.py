@@ -631,7 +631,7 @@ def fmt_act(a):
     return " ".join(parts)
 
 
-def begin(st, w=None, is_init=False):
+def begin(st, w=None, is_init=False, prev_events=None):
     """开启一笔新事务（在内存中准备锚表与事务号，直到 Store.save 才落盘）。"""
     global _TX
     ev_dir = _ev_dir_of(st)
@@ -640,6 +640,7 @@ def begin(st, w=None, is_init=False):
             _TX = {
                 "ev_dir": ev_dir,
                 "is_init": True,
+                "prev_events": os.path.basename(prev_events) if prev_events else None,
                 "tx_seq": 1,
                 "tx_id": "T000001",
                 "root_anchor": "T000001.1",
@@ -799,6 +800,9 @@ def commit_save(st, old_bytes, new_w, backup=True):
                     "voided": False,
                 }],
             }
+            # 来源随这笔 init 的 pre 一起保留；撤销封存的新局不能充当重开前的旧局。
+            if _TX and _TX.get("prev_events"):
+                idx["recent"][0]["prev_events"] = _TX["prev_events"]
             _save_index(ev_dir, idx)
             _TX = None
             return
@@ -916,7 +920,7 @@ def _void_from(ev_dir, idx, found_idx):
 def record_undo(st):
     """在 cmd_undo 恢复备份后调用：按当前 world.json 的 sha256 前 16 位作废事务并逆序回滚锚表。
     当被恢复世界哈希等于当前 init 事务的 pre 时，把当前 events/ 挪成 prev-<下一个序号>/，
-    最近一份 prev-N/ 挪回 events/，再照常作废。
+    将该 init 事务记载的重开前来源挪回 events/，再照常作废。
     """
     global _TX
     _TX = None
@@ -935,16 +939,16 @@ def record_undo(st):
         if init_entry is not None and init_entry.get("pre") == h and h != "":
             if found_idx is not None:
                 _void_from(ev_dir, idx, found_idx)
-            seqs = _prev_seqs(ev_dir)
-            if seqs:
-                latest_prev = seqs[-1]
-                next_seq = latest_prev + 1
+            source = init_entry.get("prev_events")
+            if source:
+                seqs = _prev_seqs(ev_dir)
+                next_seq = (seqs[-1] + 1) if seqs else 1
                 entries = [name for name in os.listdir(ev_dir) if not name.startswith("prev-")]
                 new_prev_dir = os.path.join(ev_dir, "prev-%d" % next_seq)
                 os.makedirs(new_prev_dir, exist_ok=True)
                 for name in entries:
                     shutil.move(os.path.join(ev_dir, name), os.path.join(new_prev_dir, name))
-                old_prev_dir = os.path.join(ev_dir, "prev-%d" % latest_prev)
+                old_prev_dir = os.path.join(ev_dir, source)
                 for name in os.listdir(old_prev_dir):
                     shutil.move(os.path.join(old_prev_dir, name), os.path.join(ev_dir, name))
                 os.rmdir(old_prev_dir)

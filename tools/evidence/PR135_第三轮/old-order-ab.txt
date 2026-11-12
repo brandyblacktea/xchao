@@ -1,0 +1,29 @@
+DIFF #38 zou --confirm E10 : ['rc', 'stdout', 'files', 'world', 'log', 'inbox', 'backups']
+  old (rc=0): "骰": [
+  "主判:d20=18",
+  "随机事件:d100=4"
+ ],
+ "主项": [
+  "E11"
+ ],
+ "开放": {
+  "代价": 15.0,
+  "收益": 2.0,
+  "折": 1.0,
+  "DC构成": {
+   "开放旨意": 12,
+   "档位": 0,
+   "伤派系": 0,
+   "重复": 0
+  },
+  "实付": 15.0,
+  "一次性": {},
+  "方式": "施行"
+ }
+}
+  new (rc=3): {"错误": "「奏·整顿驿递」已在办，不必重颁"}
+DIFF #39 undo : ['files', 'world', 'log', 'inbox', 'backups']
+DIFF #40 undo : ['files', 'world', 'log', 'inbox', 'backups']
+DIFF #41 undo : ['files', 'world', 'log', 'inbox', 'backups']
+DIFF #42 act --type 查案 --target E01 --actor 温若兰 : ['files', 'world', 'log', 'inbox', 'backups']
+FAILED: 5 steps had differences

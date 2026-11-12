@@ -195,9 +195,21 @@ class FunctionRunner(_RemoteRunner):
             import manifest as em
             em.verify_artifact_tree_digest = lambda ad, ed: (True, "")
         self._run = module.run
+        self._module = module
 
     def run(self, argv: list[str]) -> dict:
-        return self._accept(self._run({"argv": argv, "files": self._files}))
+        # 只在本地测试函数入口补传这一项；生产白名单和故障注入变量均不放宽。
+        from unittest.mock import patch
+        original_env = self._module._engine_env
+
+        def strict_env(artifact_dir=None):
+            env = original_env(artifact_dir)
+            if os.environ.get("XCHAO_EVLOG_STRICT") == "1":
+                env["XCHAO_EVLOG_STRICT"] = "1"
+            return env
+
+        with patch.object(self._module, "_engine_env", strict_env):
+            return self._accept(self._run({"argv": argv, "files": self._files}))
 
 
 class HttpRunner(_RemoteRunner):

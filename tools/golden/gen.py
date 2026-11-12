@@ -24,6 +24,7 @@ sha256；对拍时若指纹不符会明确报「金标过期」，而不是悄�
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import shutil
 import sys
@@ -124,9 +125,9 @@ def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = F
                 if len(failures) >= max_report:
                     break
         if ignore_events:
-            err_jsonl = os.path.join(workdir, "w", "events", "errors.jsonl")
-            if os.path.exists(err_jsonl):
-                failures.append("  events/errors.jsonl 存在（严格对拍不允许报错）")
+            err_files = glob.glob(os.path.join(workdir, "w", "events", "**", "errors.jsonl"), recursive=True)
+            if err_files:
+                failures.append("  events/errors.jsonl 存在（含封存局，严格对拍不允许报错）")
         return (not failures), failures
     finally:
         _drop(workdir, keep)

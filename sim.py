@@ -1088,10 +1088,10 @@ def cmd_init(st, a):
     if not a.force and os.path.exists(st.path):
         print("world.json 已存在；确需重置请加 --force"); sys.exit(1)
     if os.path.exists(st.path): st.backup()
-    ev_mod().archive_prev_events_on_force_init(st)
+    prev_events = ev_mod().archive_prev_events_on_force_init(st)
     w = INIT()
     if getattr(a, "legacy", False): w.pop("bal")  # 旧规则新局（与 P4 前逐字节一致）
-    ev_mod().begin(st, w, is_init=True)
+    ev_mod().begin(st, w, is_init=True, prev_events=prev_events)
     st.save(w, backup=False)
     if os.path.exists(st.npz): os.remove(st.npz)  # 重置后 ABM 关闭；旧 npz 已随备份保存，undo 可复原
     with open(st.log, "w", encoding="utf-8") as f: f.write(LOG_HEADER)

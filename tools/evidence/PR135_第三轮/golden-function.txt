@@ -1,0 +1,44 @@
+
+对拍：传输=function，40 个用例
+  IDENTICAL  legacy-s1        150 步
+  IDENTICAL  legacy-s2        150 步
+  IDENTICAL  legacy-s3        150 步
+  IDENTICAL  legacy-s4        150 步
+  IDENTICAL  legacy-s5        150 步
+  IDENTICAL  legacy-s6        150 步
+  IDENTICAL  legacy-s7        150 步
+  IDENTICAL  legacy-s8        150 步
+  IDENTICAL  legacy-s9        150 步
+  IDENTICAL  legacy-s10       150 步
+  IDENTICAL  legacy-s11       150 步
+  IDENTICAL  legacy-s12       150 步
+  IDENTICAL  legacy-s13       150 步
+  IDENTICAL  legacy-s14       150 步
+  IDENTICAL  legacy-s15       150 步
+  IDENTICAL  legacy-s16       150 步
+  IDENTICAL  legacy-s17       150 步
+  IDENTICAL  legacy-s18       150 步
+  IDENTICAL  legacy-s19       150 步
+  IDENTICAL  legacy-s20       150 步
+  IDENTICAL  bal-s1           150 步
+  IDENTICAL  bal-s2           150 步
+  IDENTICAL  bal-s3           150 步
+  IDENTICAL  bal-s4           150 步
+  IDENTICAL  bal-s5           150 步
+  IDENTICAL  bal-s6           150 步
+  IDENTICAL  bal-s7           150 步
+  IDENTICAL  bal-s8           150 步
+  IDENTICAL  bal-s9           150 步
+  IDENTICAL  bal-s10          150 步
+  IDENTICAL  bal-s11          150 步
+  IDENTICAL  bal-s12          150 步
+  IDENTICAL  bal-s13          150 步
+  IDENTICAL  bal-s14          150 步
+  IDENTICAL  bal-s15          150 步
+  IDENTICAL  bal-s16          150 步
+  IDENTICAL  bal-s17          150 步
+  IDENTICAL  bal-s18          150 步
+  IDENTICAL  bal-s19          150 步
+  IDENTICAL  bal-s20          150 步
+
+全部 IDENTICAL：40/40 个用例逐字节相同，耗时 671.0s

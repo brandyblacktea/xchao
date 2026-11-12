@@ -1,0 +1,217 @@
+  ✓ function 真实引擎子进程收到 STRICT=1：['1']
+  ✓ function 测试适配不放行故障注入变量
+  ✓ function 真实引擎 init 成功且 stderr 为空
+  ✓ function 无意外 errors.jsonl
+
+--- 检查 2：可复现（同串命令在两个沙盒各跑一遍，events/ 逐字节相同） ---
+  ✓ 两个沙盒生成的 events 文件清单一致: ['cur.jsonl', 'index.json', 'prev-2/cur.jsonl', 'prev-2/index.json']
+  ✓ events/ 下所有文件内容逐字节完全相同
+  ✓ 检查 2 沙盒 1：断言所有局 events/errors.jsonl 不存在
+  ✓ 检查 2 沙盒 2：断言所有局 events/errors.jsonl 不存在
+
+--- 检查 3：残差（120 回合含 act/undo，开/关 ABM 各一次，residual 为 0） ---
+  ✓ 120 回合跑完 residual 记录为 0 (实际: 0)
+  ✓ 检查 3：断言所有局 events/errors.jsonl 不存在
+
+--- 检查 4：追溯（抽 200 个增减，沿 cause ≤ 50 步到达根源） ---
+  ✓ 抽样 200 个增减全部在 ≤50 步内追溯到根源 (成功: 200/200)
+  ✓ 检查 4：断言所有局 events/errors.jsonl 不存在
+
+--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---
+  ✓ 分支【不赈】推进至第 6 旬 (turn=6)
+  ✓ 分支【不赈】找到本支独有 cmd 步: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠
+  [首条浙江民心] 不赈 T000004.3 settle [65, 64] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 不赈 [(0, 'init', [None, 65]), (1, 'settle', [65, 64]), (4, 'random', [64, 67]), (5, 'settle', [67, 66])]
+  ✓ 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+  ✓ 分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚
+  ✓ 检查 5 分支【不赈】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【不赈】完整通过条件（含否定条件）
+  ✓ 分支【赈粮】推进至第 6 旬 (turn=6)
+  ✓ 分支【赈粮】找到本支独有 cmd 步: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠
+  [首条浙江民心] 赈粮 T000004.3 settle [69, 68] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 赈粮 [(0, 'init', [None, 65]), (0, 'edict', [65, 69]), (1, 'settle', [69, 68]), (3, 'settle', [68, 67]), (4, 'random', [67, 70])]
+  ✓ 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+  ✓ 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【赈粮】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【赈粮】完整通过条件（含否定条件）
+  ✓ 分支【减税】推进至第 6 旬 (turn=6)
+  ✓ 分支【减税】找到本支独有 cmd 步: policy --set 蠲免:浙江=0.5
+  [首条浙江民心] 减税 T000004.3 settle [65, 68] cause=['T000001.1', 'T000004.2', 'T000003.2']
+  [六旬浙江民心轨迹] 减税 [(0, 'init', [None, 65]), (0, 'settle', [65, 68]), (1, 'settle', [68, 69]), (3, 'settle', [69, 68]), (4, 'random', [68, 71]), (5, 'settle', [71, 70])]
+  ✓ 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+  ✓ 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【减税】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【减税】完整通过条件（含否定条件）
+  ✓ 三支追到的本支 cmd 互不相同（非共用）: {'不赈': ('T000003.1', 'act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠'), '赈粮': ('T000003.1', 'act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠'), '减税': ('T000003.1', 'policy --set 蠲免:浙江=0.5')}
+  [检查 5 第 6 旬浙江民心] 不赈=66, 赈粮=70, 减税=70
+
+--- 检查 6：撤销（actx2+undo, 开关+undo, 多事务同备份+undo, 连撤11次, 跨 init --force 撤销） ---
+  ✓ 连做 act, act, undo: 第二个事务被作废，首个事务未作废
+  ✓ 撤销后锚点正确恢复到第一次 act 之后的状态
+  ✓ 开关开了又关后撤销：作废正确的一条，bal 锚点恢复为开启时的锚
+  ✓ 多事务共享一份备份时撤销：匹配点及之后的所有未作废事务均被作废 (tx_a=True, tx_b=True)
+  ✓ 连撤 11 次超过备份上限未崩溃
+  ✓ 检查 6 主沙盒（常规撤销）：断言所有局 events/errors.jsonl 不存在
+  ✓ 跨 init --force 撤销前：旧局新立项锚 active.E06=T000002.3
+  ✓ init --force 后生成 events/prev-1/
+  ✓ undo 跨 init --force 后：当前 events/ 挪成 prev-2/，最近一份 prev-1/ 挪回 events/
+  ✓ prev-2/ 中被撤销的 init 事务 T000001 已照常标为 voided
+  ✓ 挪回 events/ 后旧局锚表完整恢复
+  ✓ 跨 init --force 撤销后下一道 act 的 settle 前因指向旧局锚 (T000002.3 in ['T000002.3', 'T000003.2', 'T000001.1'])
+  ✓ 检查 6 跨 init --force 沙盒：断言所有局 events/errors.jsonl 不存在
+  ✓ 检查 6 子项（点名预期 void_unknown 用例）：未知备份哈希回退时记录 void_unknown 并写入 events/errors.jsonl
+  ✓ 连续重开命令成功：init --legacy
+  ✓ 连续重开命令成功：act --type 拨款 --target 旧局工程甲 --amount 5 --actor 顾惜珠
+  ✓ 连续重开命令成功：init --force --legacy
+  ✓ 连续重开命令成功：act --type 拨款 --target 中局工程乙 --amount 7 --actor 秦惊鸿
+  ✓ 连续重开命令成功：init --force --legacy
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销第二次重开：world 逐字节恢复
+  ✓ 撤销第二次重开：锚表完整恢复
+  ✓ 撤销第二次重开：全部有效日志恢复
+  ✓ 撤销第二次重开：下一道 act 成功
+  ✓ 撤销第二次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✓ 撤销第二次重开：探针及所有封存局无 errors.jsonl
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销中局 act：world 逐字节恢复
+  ✓ 撤销中局 act：锚表完整恢复
+  ✓ 撤销中局 act：全部有效日志恢复
+  ✓ 撤销中局 act：下一道 act 成功
+  ✓ 撤销中局 act：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✓ 撤销中局 act：探针及所有封存局无 errors.jsonl
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销第一次重开：world 逐字节恢复
+  ✓ 撤销第一次重开：锚表完整恢复
+  ✓ 撤销第一次重开：全部有效日志恢复
+  ✓ 撤销第一次重开：下一道 act 成功
+  ✓ 撤销第一次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✓ 撤销第一次重开：探针及所有封存局无 errors.jsonl
+  ✓ 两次已撤销重开的审计均保留且 init 已作废
+  ✓ 连续重开全部局目录无意外 errors.jsonl
+
+--- 检查 7：轮转（推 100 回合，cur 只含近 30 旬，归档首尾正确，拼接与无轮转全量逐行一致） ---
+  ✓ 触发轮转并生成 arch-*.jsonl 文件 (生成: 10 个)
+  ✓ cur.jsonl 仅保留近 30 旬 (min_turn=14, max_turn=43, 跨度=29)
+  ✓ 轮转后归档拼接行数与未轮转全量行数一致 (175 == 175)
+  ✓ 轮转归档拼接内容与未轮转记录逐行相同
+  ✓ 检查 7 轮转沙盒：断言所有局 events/errors.jsonl 不存在
+  ✓ 检查 7 未轮转沙盒：断言所有局 events/errors.jsonl 不存在
+
+--- 检查 8：baseline（v1.3 旧存档首次在新代码下写盘） ---
+  ✓ 旧档首次写盘首条记录为 baseline (k=baseline, id=T000001.1)
+  ✓ baseline 备注为「截至升级时的状态」
+  ✓ world.json 与旧代码输出逐字节完全相同
+  ✓ 检查 8：断言所有局 events/errors.jsonl 不存在
+
+--- 检查 9：出错不拖垮（非 STRICT 模式注入写盘异常，命令输出不变、stderr 为空、错误只进 errors.jsonl） ---
+  ✓ 注入 evlog 写盘失败时，引擎子进程命令仍然成功完成 (rc=0)
+  ✓ evlog 异常不向 stderr 输出任何内容 (stderr='')
+  ✓ 生成了 events/errors.jsonl
+  ✓ errors.jsonl 包含 evlog_error 记录: ['evlog_error']
+
+--- 检查 10：起居注一致性（解析 log.md 的「键 旧→新」，在 events 校验一致） ---
+  ✓ 起居注与 events/ 记录核对一致 (不符条数: 0)
+  ✓ 检查 10：断言所有局 events/errors.jsonl 不存在
+
+=====================================================================
+运行变异验证（必须全部变红）
+=====================================================================
+
+[变异 1] 移除 abm_writeback 的 'abm' 步骤作用域 -> 检查 3 残差
+
+--- 检查 3：残差（120 回合含 act/undo，开/关 ABM 各一次，residual 为 0） ---
+  ✗ 120 回合跑完 residual 记录为 0 (实际: 43)
+    [FAILURE DETAILS] Condition failed for: 120 回合跑完 residual 记录为 0 (实际: 43)
+  ✓ 检查 3：断言所有局 events/errors.jsonl 不存在
+  变异 1 结果: 【变红 ✗ 预期】残差检查捕获到未归集变更
+
+[变异 2a] 移除注入锚 abm.inj.<省> -> 检查 5 断链检查（赈粮支必须变红）
+
+--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---
+  ✓ 分支【不赈】推进至第 6 旬 (turn=6)
+  ✓ 分支【不赈】找到本支独有 cmd 步: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠
+  [首条浙江民心] 不赈 T000004.3 settle [65, 64] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 不赈 [(0, 'init', [None, 65]), (1, 'settle', [65, 64]), (4, 'random', [64, 67]), (5, 'settle', [67, 66])]
+  ✓ 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+  ✓ 分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚
+  ✓ 检查 5 分支【不赈】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【不赈】完整通过条件（含否定条件）
+  ✓ 分支【赈粮】推进至第 6 旬 (turn=6)
+  ✓ 分支【赈粮】找到本支独有 cmd 步: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠
+  [首条浙江民心] 赈粮 T000004.3 settle [69, 68] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 赈粮 [(0, 'init', [None, 65]), (0, 'edict', [65, 69]), (1, 'settle', [69, 68]), (3, 'settle', [68, 67]), (4, 'random', [67, 70])]
+  ✗ 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+  ✗ 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【赈粮】：断言所有局 events/errors.jsonl 不存在
+  ✗ 分支【赈粮】完整通过条件（含否定条件）
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】完整通过条件（含否定条件）
+  ✓ 分支【减税】推进至第 6 旬 (turn=6)
+  ✓ 分支【减税】找到本支独有 cmd 步: policy --set 蠲免:浙江=0.5
+  [首条浙江民心] 减税 T000004.3 settle [65, 68] cause=['T000001.1', 'T000004.2', 'T000003.2']
+  [六旬浙江民心轨迹] 减税 [(0, 'init', [None, 65]), (0, 'settle', [65, 68]), (1, 'settle', [68, 69]), (3, 'settle', [69, 68]), (4, 'random', [68, 71]), (5, 'settle', [71, 70])]
+  ✓ 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+  ✓ 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【减税】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【减税】完整通过条件（含否定条件）
+  ✓ 三支追到的本支 cmd 互不相同（非共用）: {'不赈': ('T000003.1', 'act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠'), '赈粮': ('T000003.1', 'act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠'), '减税': ('T000003.1', 'policy --set 蠲免:浙江=0.5')}
+  [检查 5 第 6 旬浙江民心] 不赈=66, 赈粮=70, 减税=70
+  变异 2a 结果: 【变红 ✗ 预期】去注入锚后【赈粮】支变红 (branch_pass={'不赈': True, '赈粮': False, '减税': True})
+
+[变异 2b] 移除政令锚 abm.pol.<键> -> 检查 5 断链检查（减税支必须变红）
+
+--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---
+  ✓ 分支【不赈】推进至第 6 旬 (turn=6)
+  ✓ 分支【不赈】找到本支独有 cmd 步: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠
+  [首条浙江民心] 不赈 T000004.3 settle [65, 64] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 不赈 [(0, 'init', [None, 65]), (1, 'settle', [65, 64]), (4, 'random', [64, 67]), (5, 'settle', [67, 66])]
+  ✓ 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+  ✓ 分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚
+  ✓ 检查 5 分支【不赈】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【不赈】完整通过条件（含否定条件）
+  ✓ 分支【赈粮】推进至第 6 旬 (turn=6)
+  ✓ 分支【赈粮】找到本支独有 cmd 步: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠
+  [首条浙江民心] 赈粮 T000004.3 settle [69, 68] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 赈粮 [(0, 'init', [None, 65]), (0, 'edict', [65, 69]), (1, 'settle', [69, 68]), (3, 'settle', [68, 67]), (4, 'random', [67, 70])]
+  ✓ 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+  ✓ 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【赈粮】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【赈粮】完整通过条件（含否定条件）
+  ✓ 分支【减税】推进至第 6 旬 (turn=6)
+  ✓ 分支【减税】找到本支独有 cmd 步: policy --set 蠲免:浙江=0.5
+  [首条浙江民心] 减税 T000004.3 settle [65, 68] cause=['T000001.1', 'T000004.2']
+  [六旬浙江民心轨迹] 减税 [(0, 'init', [None, 65]), (0, 'settle', [65, 68]), (1, 'settle', [68, 69]), (3, 'settle', [69, 68]), (4, 'random', [68, 71]), (5, 'settle', [71, 70])]
+  ✗ 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+    [FAILURE DETAILS] Condition failed for: 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+  ✗ 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+    [FAILURE DETAILS] Condition failed for: 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【减税】：断言所有局 events/errors.jsonl 不存在
+  ✗ 分支【减税】完整通过条件（含否定条件）
+    [FAILURE DETAILS] Condition failed for: 分支【减税】完整通过条件（含否定条件）
+  ✓ 三支追到的本支 cmd 互不相同（非共用）: {'不赈': ('T000003.1', 'act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠'), '赈粮': ('T000003.1', 'act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠'), '减税': ('T000003.1', 'policy --set 蠲免:浙江=0.5')}
+  [检查 5 第 6 旬浙江民心] 不赈=66, 赈粮=70, 减税=70
+  变异 2b 结果: 【变红 ✗ 预期】去政令锚后【减税】支变红 (branch_pass={'不赈': True, '赈粮': True, '减税': False})
+
+[变异 3] undo 作废时只作废找到的那一条 -> 检查 6 撤销
+
+--- 检查 6：撤销（actx2+undo, 开关+undo, 多事务同备份+undo, 连撤11次, 跨 init --force 撤销） ---
+  ✓ 连做 act, act, undo: 第二个事务被作废，首个事务未作废
+  ✓ 撤销后锚点正确恢复到第一次 act 之后的状态
+  ✓ 开关开了又关后撤销：作废正确的一条，bal 锚点恢复为开启时的锚
+  ✗ 多事务共享一份备份时撤销：匹配点及之后的所有未作废事务均被作废 (tx_a=True, tx_b=False)
+    [FAILURE DETAILS] Condition failed for: 多事务共享一份备份时撤销：匹配点及之后的所有未作废事务均被作废 (tx_a=True, tx_b=False)
+  ✓ 连撤 11 次超过备份上限未崩溃
+  ✓ 检查 6 主沙盒（常规撤销）：断言所有局 events/errors.jsonl 不存在
+  ✓ 跨 init --force 撤销前：旧局新立项锚 active.E06=T000002.3
+  ✓ init --force 后生成 events/prev-1/
+  ✓ undo 跨 init --force 后：当前 events/ 挪成 prev-2/，最近一份 prev-1/ 挪回 events/
+  ✓ prev-2/ 中被撤销的 init 事务 T000001 已照常标为 voided
+  ✓ 挪回 events/ 后旧局锚表完整恢复
+  ✓ 跨 init --force 撤销后下一道 act 的 settle 前因指向旧局锚 (T000002.3 in ['T000002.3', 'T000003.2', 'T000001.1'])
+  ✓ 检查 6 跨 init --force 沙盒：断言所有局 events/errors.jsonl 不存在
+  ✓ 检查 6 子项（点名预期 void_unknown 用例）：未知备份哈希回退时记录 void_unknown 并写入 events/errors.jsonl
+  变异 3 结果: 【变红 ✗ 预期】撤销检查捕获到后续事务未作废
+
+=====================================================================
+全部 10 项检查均通过（除检查 9 外全程 XCHAO_EVLOG_STRICT=1 且无 errors.jsonl），全部变异验证变红！

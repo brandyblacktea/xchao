@@ -49,10 +49,10 @@ def run_cli(d: str, *args, env: dict | None = None, strict: bool = True) -> subp
 
 
 def assert_no_errors_jsonl(d: str, label: str) -> bool:
-    err_path = os.path.join(d, "events", "errors.jsonl")
-    absent = not os.path.exists(err_path)
-    chk(absent, "%s：断言 events/errors.jsonl 不存在" % label)
-    if not absent:
+    err_paths = glob.glob(os.path.join(d, "events", "**", "errors.jsonl"), recursive=True)
+    absent = not err_paths
+    chk(absent, "%s：断言所有局 events/errors.jsonl 不存在" % label)
+    for err_path in err_paths:
         with open(err_path, encoding="utf-8") as f:
             print("    errors.jsonl 内容：\n    " + f.read().strip().replace("\n", "\n    "))
     return absent
@@ -61,6 +61,88 @@ def assert_no_errors_jsonl(d: str, label: str) -> bool:
 def setup_sandbox() -> str:
     d = tempfile.mkdtemp(prefix="j2_check_")
     return d
+
+
+def check_function_strict_env():
+    """拦截真实引擎子进程的环境后照常执行，不能只看父进程变量。"""
+    from unittest.mock import patch
+    sys.path.insert(0, os.path.join(DEV, "tools", "golden"))
+    import harness
+    runner = harness.FunctionRunner(allow_stale=True)
+    original_run = subprocess.run
+    seen = []
+
+    def spy(*args, **kwargs):
+        if "env" in kwargs:
+            seen.append(dict(kwargs["env"]))
+        return original_run(*args, **kwargs)
+
+    with patch.dict(os.environ, XCHAO_EVLOG_STRICT="1", XCHAO_EVLOG_FAIL_WRITE="1"):
+        with patch.object(subprocess, "run", spy):
+            out = runner.run(["init", "--legacy"])
+    chk(bool(seen) and all(e.get("XCHAO_EVLOG_STRICT") == "1" for e in seen),
+        "function 真实引擎子进程收到 STRICT=1：%r" % [e.get("XCHAO_EVLOG_STRICT") for e in seen])
+    chk(bool(seen) and all("XCHAO_EVLOG_FAIL_WRITE" not in e for e in seen),
+        "function 测试适配不放行故障注入变量")
+    chk(out["rc"] == 0 and out["stderr"] == "", "function 真实引擎 init 成功且 stderr 为空")
+    chk(not any(p.endswith("errors.jsonl") for p in runner._files), "function 无意外 errors.jsonl")
+
+
+def check_repeated_init_undo():
+    """两层重开逐层撤销；另从各层副本验证下一道 act，避免扰动待撤销链。"""
+    d = setup_sandbox()
+    try:
+        def command(*args):
+            out = run_cli(d, *args)
+            chk(out.returncode == 0 and not out.stderr, "连续重开命令成功：%s" % " ".join(args))
+
+        def snapshot():
+            return (open(os.path.join(d, "world.json"), "rb").read(),
+                    json.load(open(os.path.join(d, "events", "index.json")))["anchors"],
+                    evlog.read_steps(d, include_voided=False))
+
+        def verify(expected, label):
+            actual = snapshot()
+            chk(actual[0] == expected[0], label + "：world 逐字节恢复")
+            chk(actual[1] == expected[1], label + "：锚表完整恢复")
+            chk(actual[2] == expected[2], label + "：全部有效日志恢复")
+            probe = setup_sandbox()
+            try:
+                shutil.copytree(d, probe, dirs_exist_ok=True)
+                out = run_cli(probe, "act", "--type", "拨款", "--target", "探针工程", "--amount", "5", "--actor", "顾惜珠")
+                chk(out.returncode == 0 and not out.stderr, label + "：下一道 act 成功")
+                steps = evlog.read_steps(probe, include_voided=False)
+                last_tx = steps[-1]["tx"]
+                settles = [s for s in steps if s["tx"] == last_tx and s["k"] == "settle"]
+                root = expected[2][0]["id"]
+                chk(bool(settles) and set(expected[1].values()) | {root} <= set(settles[0]["cause"]),
+                    label + "：下一道 act 的 settle 含恢复层全部锚及根锚")
+                chk(not glob.glob(os.path.join(probe, "events", "**", "errors.jsonl"), recursive=True),
+                    label + "：探针及所有封存局无 errors.jsonl")
+            finally:
+                shutil.rmtree(probe)
+
+        command("init", "--legacy")
+        command("act", "--type", "拨款", "--target", "旧局工程甲", "--amount", "5", "--actor", "顾惜珠")
+        old = snapshot()
+        command("init", "--force", "--legacy")
+        middle_init = snapshot()
+        command("act", "--type", "拨款", "--target", "中局工程乙", "--amount", "7", "--actor", "秦惊鸿")
+        middle = snapshot()
+        command("init", "--force", "--legacy")
+        command("undo")
+        verify(middle, "撤销第二次重开")
+        command("undo")
+        verify(middle_init, "撤销中局 act")
+        command("undo")
+        verify(old, "撤销第一次重开")
+        archived = glob.glob(os.path.join(d, "events", "prev-*", "index.json"))
+        chk(len(archived) == 2 and all(json.load(open(p))["recent"][0]["voided"] for p in archived),
+            "两次已撤销重开的审计均保留且 init 已作废")
+        chk(not glob.glob(os.path.join(d, "events", "**", "errors.jsonl"), recursive=True),
+            "连续重开全部局目录无意外 errors.jsonl")
+    finally:
+        shutil.rmtree(d)
 
 
 # =====================================================================
@@ -345,14 +427,19 @@ def check_5_broken_chain() -> dict[str, bool]:
                             queue.append((cid, depth + 1))
                 return anc
 
-            # 收集该支中所有修改 prov.浙江.min 的结算/ABM步（含首道 act 当旬结算与后续各旬结算）及其全部前因集合
+            # 只核对第一条相关民心变化，后续旬的前因不能掩盖首条断链。
             zj_min_steps = [
                 s for s in steps
                 if s["tx"] >= own_tx and s["k"] in ("settle", "abm") and "prov.浙江.min" in (s.get("d") or {})
             ]
-            all_ancestors: set[str] = set()
-            for s in zj_min_steps:
-                all_ancestors |= get_ancestors(s["id"])
+            all_ancestors = get_ancestors(zj_min_steps[0]["id"]) if zj_min_steps else set()
+            if zj_min_steps:
+                first = zj_min_steps[0]
+                print("  [首条浙江民心] %s %s %s %r cause=%r" % (
+                    b_name, first["id"], first["k"], first["d"]["prov.浙江.min"], first.get("cause")))
+            print("  [六旬浙江民心轨迹] %s %r" % (b_name, [
+                (s["turn"], s["k"], s["d"]["prov.浙江.min"]) for s in steps
+                if "prov.浙江.min" in (s.get("d") or {})]))
 
             traced_own_cmd = own_cmd["id"] in all_ancestors
             has_inj_anchor = bool(inj_anchor_steps) and bool(all_ancestors & inj_anchor_steps)
@@ -391,6 +478,7 @@ def check_5_broken_chain() -> dict[str, bool]:
 
             no_err = assert_no_errors_jsonl(b_dir, "检查 5 分支【%s】" % b_name)
             branch_pass[b_name] = b_ok and no_err
+            chk(branch_pass[b_name], "分支【%s】完整通过条件（含否定条件）" % b_name)
 
         # 确认三支追到的 cmd 各自不同（非共用）
         distinct_notes = len({v[1] for v in own_cmds.values()}) == 3
@@ -763,11 +851,13 @@ def main():
 
     if not args.skip_regress:
         check_1_byte_identical()
+    check_function_strict_env()
     check_2_reproducibility()
     check_3_residual()
     check_4_traceability()
     check_5_broken_chain()
     check_6_undo()
+    check_repeated_init_undo()
     check_7_rotation()
     check_8_baseline()
     check_9_fault_isolation()

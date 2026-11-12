@@ -1,0 +1,1 @@
+commands=150 act=97 nonzero_exit=60 final_turn=28 backups=9 log_lines=32 -> IDENTICAL（有意差异 S1·非法类别报错多列赏赐 6 条）

@@ -1,0 +1,263 @@
+
+[删除 STRICT 子进程传递] rc=1
+  ✗ function 真实引擎子进程收到 STRICT=1：[None]
+    [FAILURE DETAILS] Condition failed for: function 真实引擎子进程收到 STRICT=1：[None]
+  ✓ function 测试适配不放行故障注入变量
+  ✓ function 真实引擎 init 成功且 stderr 为空
+  ✓ function 无意外 errors.jsonl
+
+【符合预期】删除 STRICT 子进程传递
+
+[恢复取最大 prev] rc=1
+  ✓ 连续重开命令成功：init --legacy
+  ✓ 连续重开命令成功：act --type 拨款 --target 旧局工程甲 --amount 5 --actor 顾惜珠
+  ✓ 连续重开命令成功：init --force --legacy
+  ✓ 连续重开命令成功：act --type 拨款 --target 中局工程乙 --amount 7 --actor 秦惊鸿
+  ✓ 连续重开命令成功：init --force --legacy
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销第二次重开：world 逐字节恢复
+  ✓ 撤销第二次重开：锚表完整恢复
+  ✓ 撤销第二次重开：全部有效日志恢复
+  ✓ 撤销第二次重开：下一道 act 成功
+  ✓ 撤销第二次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✓ 撤销第二次重开：探针及所有封存局无 errors.jsonl
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销中局 act：world 逐字节恢复
+  ✓ 撤销中局 act：锚表完整恢复
+  ✓ 撤销中局 act：全部有效日志恢复
+  ✓ 撤销中局 act：下一道 act 成功
+  ✓ 撤销中局 act：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✓ 撤销中局 act：探针及所有封存局无 errors.jsonl
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销第一次重开：world 逐字节恢复
+  ✗ 撤销第一次重开：锚表完整恢复
+    [FAILURE DETAILS] Condition failed for: 撤销第一次重开：锚表完整恢复
+  ✗ 撤销第一次重开：全部有效日志恢复
+    [FAILURE DETAILS] Condition failed for: 撤销第一次重开：全部有效日志恢复
+  ✓ 撤销第一次重开：下一道 act 成功
+  ✗ 撤销第一次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+    [FAILURE DETAILS] Condition failed for: 撤销第一次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✓ 撤销第一次重开：探针及所有封存局无 errors.jsonl
+  ✗ 两次已撤销重开的审计均保留且 init 已作废
+    [FAILURE DETAILS] Condition failed for: 两次已撤销重开的审计均保留且 init 已作废
+  ✓ 连续重开全部局目录无意外 errors.jsonl
+
+【符合预期】恢复取最大 prev
+
+[删除 init 恢复来源传递] rc=1
+  ✓ 连续重开命令成功：init --legacy
+  ✓ 连续重开命令成功：act --type 拨款 --target 旧局工程甲 --amount 5 --actor 顾惜珠
+  ✓ 连续重开命令成功：init --force --legacy
+  ✓ 连续重开命令成功：act --type 拨款 --target 中局工程乙 --amount 7 --actor 秦惊鸿
+  ✓ 连续重开命令成功：init --force --legacy
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销第二次重开：world 逐字节恢复
+  ✗ 撤销第二次重开：锚表完整恢复
+    [FAILURE DETAILS] Condition failed for: 撤销第二次重开：锚表完整恢复
+  ✗ 撤销第二次重开：全部有效日志恢复
+    [FAILURE DETAILS] Condition failed for: 撤销第二次重开：全部有效日志恢复
+  ✓ 撤销第二次重开：下一道 act 成功
+  ✗ 撤销第二次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+    [FAILURE DETAILS] Condition failed for: 撤销第二次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✓ 撤销第二次重开：探针及所有封存局无 errors.jsonl
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销中局 act：world 逐字节恢复
+  ✗ 撤销中局 act：锚表完整恢复
+    [FAILURE DETAILS] Condition failed for: 撤销中局 act：锚表完整恢复
+  ✗ 撤销中局 act：全部有效日志恢复
+    [FAILURE DETAILS] Condition failed for: 撤销中局 act：全部有效日志恢复
+  ✓ 撤销中局 act：下一道 act 成功
+  ✓ 撤销中局 act：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✗ 撤销中局 act：探针及所有封存局无 errors.jsonl
+    [FAILURE DETAILS] Condition failed for: 撤销中局 act：探针及所有封存局无 errors.jsonl
+  ✓ 连续重开命令成功：undo
+  ✓ 撤销第一次重开：world 逐字节恢复
+  ✗ 撤销第一次重开：锚表完整恢复
+    [FAILURE DETAILS] Condition failed for: 撤销第一次重开：锚表完整恢复
+  ✗ 撤销第一次重开：全部有效日志恢复
+    [FAILURE DETAILS] Condition failed for: 撤销第一次重开：全部有效日志恢复
+  ✓ 撤销第一次重开：下一道 act 成功
+  ✗ 撤销第一次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+    [FAILURE DETAILS] Condition failed for: 撤销第一次重开：下一道 act 的 settle 含恢复层全部锚及根锚
+  ✗ 撤销第一次重开：探针及所有封存局无 errors.jsonl
+    [FAILURE DETAILS] Condition failed for: 撤销第一次重开：探针及所有封存局无 errors.jsonl
+  ✗ 两次已撤销重开的审计均保留且 init 已作废
+    [FAILURE DETAILS] Condition failed for: 两次已撤销重开的审计均保留且 init 已作废
+  ✗ 连续重开全部局目录无意外 errors.jsonl
+    [FAILURE DETAILS] Condition failed for: 连续重开全部局目录无意外 errors.jsonl
+
+【符合预期】删除 init 恢复来源传递
+
+[删除最初两旬 settle 的注入与政令前因] rc=1
+
+--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---
+  ✓ 分支【不赈】推进至第 6 旬 (turn=6)
+  ✓ 分支【不赈】找到本支独有 cmd 步: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠
+  [首条浙江民心] 不赈 T000004.3 settle [65, 64] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 不赈 [(0, 'init', [None, 65]), (1, 'settle', [65, 64]), (4, 'random', [64, 67]), (5, 'settle', [67, 66])]
+  ✓ 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+  ✓ 分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚
+  ✓ 检查 5 分支【不赈】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【不赈】完整通过条件（含否定条件）
+  ✓ 分支【赈粮】推进至第 6 旬 (turn=6)
+  ✓ 分支【赈粮】找到本支独有 cmd 步: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠
+  [首条浙江民心] 赈粮 T000004.3 settle [69, 68] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 赈粮 [(0, 'init', [None, 65]), (0, 'edict', [65, 69]), (1, 'settle', [69, 68]), (3, 'settle', [68, 67]), (4, 'random', [67, 70])]
+  ✗ 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+  ✗ 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【赈粮】：断言所有局 events/errors.jsonl 不存在
+  ✗ 分支【赈粮】完整通过条件（含否定条件）
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】完整通过条件（含否定条件）
+  ✓ 分支【减税】推进至第 6 旬 (turn=6)
+  ✓ 分支【减税】找到本支独有 cmd 步: policy --set 蠲免:浙江=0.5
+  [首条浙江民心] 减税 T000004.3 settle [65, 68] cause=['T000001.1', 'T000004.2']
+  [六旬浙江民心轨迹] 减税 [(0, 'init', [None, 65]), (0, 'settle', [65, 68]), (1, 'settle', [68, 69]), (3, 'settle', [69, 68]), (4, 'random', [68, 71]), (5, 'settle', [71, 70])]
+  ✗ 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+    [FAILURE DETAILS] Condition failed for: 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+  ✗ 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+    [FAILURE DETAILS] Condition failed for: 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【减税】：断言所有局 events/errors.jsonl 不存在
+  ✗ 分支【减税】完整通过条件（含否定条件）
+    [FAILURE DETAILS] Condition failed for: 分支【减税】完整通过条件（含否定条件）
+  ✓ 三支追到的本支 cmd 互不相同（非共用）: {'不赈': ('T000003.1', 'act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠'), '赈粮': ('T000003.1', 'act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠'), '减税': ('T000003.1', 'policy --set 蠲免:浙江=0.5')}
+  [检查 5 第 6 旬浙江民心] 不赈=66, 赈粮=70, 减税=70
+
+【符合预期】删除最初两旬 settle 的注入与政令前因
+
+[首条民心断链而后续有独立前因的负例] rc=1
+
+--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---
+  ✓ 分支【不赈】推进至第 6 旬 (turn=6)
+  ✓ 分支【不赈】找到本支独有 cmd 步: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠
+  [首条浙江民心] 不赈 T000004.3 settle [65, 64] cause=['T000001.1']
+  [六旬浙江民心轨迹] 不赈 [(0, 'init', [None, 65]), (1, 'settle', [65, 64]), (4, 'random', [64, 67]), (5, 'settle', [67, 66])]
+  ✗ 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+    [FAILURE DETAILS] Condition failed for: 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+  ✓ 分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚
+  ✓ 检查 5 分支【不赈】：断言所有局 events/errors.jsonl 不存在
+  ✗ 分支【不赈】完整通过条件（含否定条件）
+    [FAILURE DETAILS] Condition failed for: 分支【不赈】完整通过条件（含否定条件）
+  ✓ 分支【赈粮】推进至第 6 旬 (turn=6)
+  ✓ 分支【赈粮】找到本支独有 cmd 步: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠
+  [首条浙江民心] 赈粮 T000004.3 settle [69, 68] cause=['T000001.1']
+  [六旬浙江民心轨迹] 赈粮 [(0, 'init', [None, 65]), (0, 'edict', [65, 69]), (1, 'settle', [69, 68]), (3, 'settle', [68, 67]), (4, 'random', [67, 70])]
+  ✗ 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+  ✗ 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【赈粮】：断言所有局 events/errors.jsonl 不存在
+  ✗ 分支【赈粮】完整通过条件（含否定条件）
+    [FAILURE DETAILS] Condition failed for: 分支【赈粮】完整通过条件（含否定条件）
+  ✓ 分支【减税】推进至第 6 旬 (turn=6)
+  ✓ 分支【减税】找到本支独有 cmd 步: policy --set 蠲免:浙江=0.5
+  [首条浙江民心] 减税 T000004.3 settle [65, 68] cause=['T000001.1']
+  [六旬浙江民心轨迹] 减税 [(0, 'init', [None, 65]), (0, 'settle', [65, 68]), (1, 'settle', [68, 69]), (3, 'settle', [69, 68]), (4, 'random', [68, 71]), (5, 'settle', [71, 70])]
+  ✗ 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+    [FAILURE DETAILS] Condition failed for: 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+  ✗ 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+    [FAILURE DETAILS] Condition failed for: 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【减税】：断言所有局 events/errors.jsonl 不存在
+  ✗ 分支【减税】完整通过条件（含否定条件）
+    [FAILURE DETAILS] Condition failed for: 分支【减税】完整通过条件（含否定条件）
+  ✓ 三支追到的本支 cmd 互不相同（非共用）: {'不赈': ('T000003.1', 'act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠'), '赈粮': ('T000003.1', 'act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠'), '减税': ('T000003.1', 'policy --set 蠲免:浙江=0.5')}
+  [检查 5 第 6 旬浙江民心] 不赈=66, 赈粮=70, 减税=70
+
+【符合预期】首条民心断链而后续有独立前因的负例
+
+[删除首条限制恢复六旬并集会漏过断链] rc=0
+
+--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---
+  ✓ 分支【不赈】推进至第 6 旬 (turn=6)
+  ✓ 分支【不赈】找到本支独有 cmd 步: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠
+  [首条浙江民心] 不赈 T000004.3 settle [65, 64] cause=['T000001.1']
+  [六旬浙江民心轨迹] 不赈 [(0, 'init', [None, 65]), (1, 'settle', [65, 64]), (4, 'random', [64, 67]), (5, 'settle', [67, 66])]
+  ✓ 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+  ✓ 分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚
+  ✓ 检查 5 分支【不赈】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【不赈】完整通过条件（含否定条件）
+  ✓ 分支【赈粮】推进至第 6 旬 (turn=6)
+  ✓ 分支【赈粮】找到本支独有 cmd 步: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠
+  [首条浙江民心] 赈粮 T000004.3 settle [69, 68] cause=['T000001.1']
+  [六旬浙江民心轨迹] 赈粮 [(0, 'init', [None, 65]), (0, 'edict', [65, 69]), (1, 'settle', [69, 68]), (3, 'settle', [68, 67]), (4, 'random', [67, 70])]
+  ✓ 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+  ✓ 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【赈粮】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【赈粮】完整通过条件（含否定条件）
+  ✓ 分支【减税】推进至第 6 旬 (turn=6)
+  ✓ 分支【减税】找到本支独有 cmd 步: policy --set 蠲免:浙江=0.5
+  [首条浙江民心] 减税 T000004.3 settle [65, 68] cause=['T000001.1']
+  [六旬浙江民心轨迹] 减税 [(0, 'init', [None, 65]), (0, 'settle', [65, 68]), (1, 'settle', [68, 69]), (3, 'settle', [69, 68]), (4, 'random', [68, 71]), (5, 'settle', [71, 70])]
+  ✓ 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+  ✓ 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【减税】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【减税】完整通过条件（含否定条件）
+  ✓ 三支追到的本支 cmd 互不相同（非共用）: {'不赈': ('T000003.1', 'act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠'), '赈粮': ('T000003.1', 'act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠'), '减税': ('T000003.1', 'policy --set 蠲免:浙江=0.5')}
+  [检查 5 第 6 旬浙江民心] 不赈=66, 赈粮=70, 减税=70
+
+【符合预期】删除首条限制恢复六旬并集会漏过断链
+
+[完整分支否定条件负例] rc=1
+
+--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---
+  ✓ 分支【不赈】推进至第 6 旬 (turn=6)
+  ✓ 分支【不赈】找到本支独有 cmd 步: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠
+  [首条浙江民心] 不赈 T000004.3 settle [65, 64] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 不赈 [(0, 'init', [None, 65]), (1, 'settle', [65, 64]), (4, 'random', [64, 67]), (5, 'settle', [67, 66])]
+  ✓ 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+  ✓ 分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚
+  ✓ 检查 5 分支【不赈】：断言所有局 events/errors.jsonl 不存在
+  ✗ 分支【不赈】完整通过条件（含否定条件）
+    [FAILURE DETAILS] Condition failed for: 分支【不赈】完整通过条件（含否定条件）
+  ✓ 分支【赈粮】推进至第 6 旬 (turn=6)
+  ✓ 分支【赈粮】找到本支独有 cmd 步: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠
+  [首条浙江民心] 赈粮 T000004.3 settle [69, 68] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 赈粮 [(0, 'init', [None, 65]), (0, 'edict', [65, 69]), (1, 'settle', [69, 68]), (3, 'settle', [68, 67]), (4, 'random', [67, 70])]
+  ✓ 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+  ✓ 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【赈粮】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【赈粮】完整通过条件（含否定条件）
+  ✓ 分支【减税】推进至第 6 旬 (turn=6)
+  ✓ 分支【减税】找到本支独有 cmd 步: policy --set 蠲免:浙江=0.5
+  [首条浙江民心] 减税 T000004.3 settle [65, 68] cause=['T000001.1', 'T000004.2', 'T000003.2']
+  [六旬浙江民心轨迹] 减税 [(0, 'init', [None, 65]), (0, 'settle', [65, 68]), (1, 'settle', [68, 69]), (3, 'settle', [69, 68]), (4, 'random', [68, 71]), (5, 'settle', [71, 70])]
+  ✓ 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+  ✓ 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【减税】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【减税】完整通过条件（含否定条件）
+  ✓ 三支追到的本支 cmd 互不相同（非共用）: {'不赈': ('T000003.1', 'act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠'), '赈粮': ('T000003.1', 'act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠'), '减税': ('T000003.1', 'policy --set 蠲免:浙江=0.5')}
+  [检查 5 第 6 旬浙江民心] 不赈=66, 赈粮=70, 减税=70
+
+【符合预期】完整分支否定条件负例
+
+[删除完整分支失败闸后负例被漏过] rc=0
+
+--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---
+  ✓ 分支【不赈】推进至第 6 旬 (turn=6)
+  ✓ 分支【不赈】找到本支独有 cmd 步: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠
+  [首条浙江民心] 不赈 T000004.3 settle [65, 64] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 不赈 [(0, 'init', [None, 65]), (1, 'settle', [65, 64]), (4, 'random', [64, 67]), (5, 'settle', [67, 66])]
+  ✓ 分支【不赈】浙江民心增减前因追到本支 cmd (T000003.1: act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠)
+  ✓ 分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚
+  ✓ 检查 5 分支【不赈】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【赈粮】推进至第 6 旬 (turn=6)
+  ✓ 分支【赈粮】找到本支独有 cmd 步: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠
+  [首条浙江民心] 赈粮 T000004.3 settle [69, 68] cause=['T000003.3', 'T000004.2', 'T000001.1']
+  [六旬浙江民心轨迹] 赈粮 [(0, 'init', [None, 65]), (0, 'edict', [65, 69]), (1, 'settle', [69, 68]), (3, 'settle', [68, 67]), (4, 'random', [67, 70])]
+  ✓ 分支【赈粮】浙江民心增减前因追到本支 cmd (T000003.1: act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠)
+  ✓ 分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【赈粮】：断言所有局 events/errors.jsonl 不存在
+  ✓ 分支【减税】推进至第 6 旬 (turn=6)
+  ✓ 分支【减税】找到本支独有 cmd 步: policy --set 蠲免:浙江=0.5
+  [首条浙江民心] 减税 T000004.3 settle [65, 68] cause=['T000001.1', 'T000004.2', 'T000003.2']
+  [六旬浙江民心轨迹] 减税 [(0, 'init', [None, 65]), (0, 'settle', [65, 68]), (1, 'settle', [68, 69]), (3, 'settle', [69, 68]), (4, 'random', [68, 71]), (5, 'settle', [71, 70])]
+  ✓ 分支【减税】浙江民心增减前因追到本支 cmd (T000003.1: policy --set 蠲免:浙江=0.5)
+  ✓ 分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (['T000003.2'])
+  ✓ 检查 5 分支【减税】：断言所有局 events/errors.jsonl 不存在
+  ✓ 三支追到的本支 cmd 互不相同（非共用）: {'不赈': ('T000003.1', 'act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠'), '赈粮': ('T000003.1', 'act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠'), '减税': ('T000003.1', 'policy --set 蠲免:浙江=0.5')}
+  [检查 5 第 6 旬浙江民心] 不赈=66, 赈粮=70, 减税=70
+
+【符合预期】删除完整分支失败闸后负例被漏过
+
+返修负例与变异：8/8 符合预期

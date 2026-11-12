@@ -145,8 +145,8 @@ def main():
             if nfail > 5 and a.mode != "default": break
             if a.mode == "default": tally.update(bad); first = first if first is not None else i
     if a.ignore_events:
-        err_jsonl = os.path.join(BOX, "new", "w", "events", "errors.jsonl")
-        if os.path.exists(err_jsonl):
+        err_jsonl = glob.glob(os.path.join(BOX, "new", "w", "events", "**", "errors.jsonl"), recursive=True)
+        if err_jsonl:
             nfail += 1
             print("DIFF: new/w/events/errors.jsonl 存在！")
     w = outs["old"][3]["world"] or b""
