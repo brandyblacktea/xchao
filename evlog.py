@@ -4,7 +4,7 @@
 硬约束：
 1. 不做任何随机数调用，不改动 world 键值或键序，不影响结算结果。
 2. 日志记录中不含任何墙钟时间（可重现：同输入必出逐字节相同日志）。
-3. 内部异常一律捕获并写入 events/errors.jsonl + stderr，绝不中断主命令（STRICT 模式除外）。
+3. 内部异常一律捕获并写入 events/errors.jsonl，绝不中断主命令（STRICT 模式除外）。
 """
 import copy
 import glob
@@ -75,10 +75,6 @@ def _handle_error(ev_dir, where, exc):
             rec = {"k": "evlog_error", "where": where, "err": "%s: %s" % (type(exc).__name__, exc)}
             with open(err_path, "a", encoding="utf-8") as f:
                 f.write(_dumps_line(rec) + "\n")
-    except Exception:
-        pass
-    try:
-        sys.stderr.write("evlog_error(%s): %s\n" % (where, exc))
     except Exception:
         pass
 
@@ -734,8 +730,18 @@ def step(w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=Non
     return _StepScope(w, k, who=who, seed=seed, dice=dice, cause=cause, note=note, rk=rk)
 
 
+def _prev_seqs(ev_dir):
+    if not os.path.isdir(ev_dir):
+        return []
+    seqs = []
+    for name in os.listdir(ev_dir):
+        if name.startswith("prev-") and name[5:].isdigit() and os.path.isdir(os.path.join(ev_dir, name)):
+            seqs.append(int(name[5:]))
+    return sorted(seqs)
+
+
 def archive_prev_events_on_force_init(st):
-    """init --force 时若 events/ 已存在，将其移入 events/prev-<序号>/（不删历史）。"""
+    """init --force 时若 events/ 已存在，将其移入 events/prev-<下一个序号>/（不删历史）。"""
     ev_dir = _ev_dir_of(st)
     try:
         if not os.path.isdir(ev_dir):
@@ -743,10 +749,9 @@ def archive_prev_events_on_force_init(st):
         entries = [name for name in os.listdir(ev_dir) if not name.startswith("prev-")]
         if not entries:
             return None
-        seq = 1
-        while os.path.exists(os.path.join(ev_dir, "prev-%d" % seq)):
-            seq += 1
-        prev_dir = os.path.join(ev_dir, "prev-%d" % seq)
+        seqs = _prev_seqs(ev_dir)
+        next_seq = (seqs[-1] + 1) if seqs else 1
+        prev_dir = os.path.join(ev_dir, "prev-%d" % next_seq)
         os.makedirs(prev_dir, exist_ok=True)
         for name in entries:
             shutil.move(os.path.join(ev_dir, name), os.path.join(prev_dir, name))
@@ -756,8 +761,9 @@ def archive_prev_events_on_force_init(st):
         return None
 
 
-def commit_save(st, old_bytes, new_w):
-    """在 Store.save 写完 world.json 后调用：核对残差、写 cur.jsonl、做滚动归档、更新 index.json。"""
+def commit_save(st, old_bytes, new_w, backup=True):
+    """在 Store.save 写完 world.json 后调用：核对残差、写 cur.jsonl、做滚动归档、更新 index.json。
+    backup 为 Store.save 本次是否留了备份；未留备份的事务在 recent 中记 nobk，撤销匹配时跳过。"""
     global _TX
     ev_dir = _ev_dir_of(st)
     try:
@@ -844,12 +850,16 @@ def commit_save(st, old_bytes, new_w):
 
         pre_hash = hashlib.sha256(old_bytes).hexdigest()[:16] if old_bytes else ""
         recent = list(_TX["recent"])
-        recent.append({
+        entry = {
             "tx": _TX["tx_id"],
             "pre": pre_hash,
             "prev_anchors": prev_anchors,
             "voided": False,
-        })
+        }
+        if not backup:
+            # 本事务写盘时未留备份：undo 拷回的备份不可能是它的写前快照，匹配时跳过
+            entry["nobk"] = True
+        recent.append(entry)
         if len(recent) > MAX_RECENT:
             recent = recent[-MAX_RECENT:]
 
@@ -866,8 +876,48 @@ def commit_save(st, old_bytes, new_w):
         _TX = None
 
 
+def _find_void_match(recent, h):
+    """找最近一条 pre == h 且未作废的事务的下标。
+    优先取写盘时留过备份的事务（无 nobk）：未留备份的事务其写前快照不在 backups/ 里，
+    与它同 pre 的较早事务才是这份备份的主人；都没有时退回取最近一条同 pre 的事务。"""
+    fallback = None
+    for i in range(len(recent) - 1, -1, -1):
+        r = recent[i]
+        if r.get("voided") or r.get("pre") != h:
+            continue
+        if not r.get("nobk"):
+            return i
+        if fallback is None:
+            fallback = i
+    return fallback
+
+
+def _void_from(ev_dir, idx, found_idx):
+    recent = idx.get("recent") or []
+    to_void = [entry for entry in recent[found_idx:] if not entry.get("voided")]
+    anchors = dict(idx.get("anchors") or {})
+    for entry in reversed(to_void):
+        for ak, old_val in (entry.get("prev_anchors") or {}).items():
+            if old_val is None:
+                anchors.pop(ak, None)
+            else:
+                anchors[ak] = old_val
+
+    void_records = []
+    for entry in to_void:
+        entry["voided"] = True
+        void_records.append({"void": entry["tx"], "by": "undo"})
+
+    _append_cur(ev_dir, void_records)
+    idx["anchors"] = anchors
+    _save_index(ev_dir, idx)
+
+
 def record_undo(st):
-    """在 cmd_undo 恢复备份后调用：按当前 world.json 的 sha256 前 16 位作废事务并逆序回滚锚表。"""
+    """在 cmd_undo 恢复备份后调用：按当前 world.json 的 sha256 前 16 位作废事务并逆序回滚锚表。
+    当被恢复世界哈希等于当前 init 事务的 pre 时，把当前 events/ 挪成 prev-<下一个序号>/，
+    最近一份 prev-N/ 挪回 events/，再照常作废。
+    """
     global _TX
     _TX = None
     ev_dir = _ev_dir_of(st)
@@ -879,11 +929,32 @@ def record_undo(st):
             h = hashlib.sha256(f.read()).hexdigest()[:16]
 
         recent = idx.get("recent") or []
-        found_idx = None
-        for i in range(len(recent) - 1, -1, -1):
-            if not recent[i].get("voided") and recent[i].get("pre") == h:
-                found_idx = i
-                break
+        found_idx = _find_void_match(recent, h)
+
+        init_entry = next((r for r in recent if r.get("tx") == "T000001" and not r.get("voided")), None)
+        if init_entry is not None and init_entry.get("pre") == h and h != "":
+            if found_idx is not None:
+                _void_from(ev_dir, idx, found_idx)
+            seqs = _prev_seqs(ev_dir)
+            if seqs:
+                latest_prev = seqs[-1]
+                next_seq = latest_prev + 1
+                entries = [name for name in os.listdir(ev_dir) if not name.startswith("prev-")]
+                new_prev_dir = os.path.join(ev_dir, "prev-%d" % next_seq)
+                os.makedirs(new_prev_dir, exist_ok=True)
+                for name in entries:
+                    shutil.move(os.path.join(ev_dir, name), os.path.join(new_prev_dir, name))
+                old_prev_dir = os.path.join(ev_dir, "prev-%d" % latest_prev)
+                for name in os.listdir(old_prev_dir):
+                    shutil.move(os.path.join(old_prev_dir, name), os.path.join(ev_dir, name))
+                os.rmdir(old_prev_dir)
+                restored_idx = _load_index(ev_dir)
+                if restored_idx is not None:
+                    r_recent = restored_idx.get("recent") or []
+                    r_found = _find_void_match(r_recent, h)
+                    if r_found is not None:
+                        _void_from(ev_dir, restored_idx, r_found)
+            return
 
         if found_idx is None:
             _append_cur(ev_dir, [{"void_unknown": h}])
@@ -893,24 +964,7 @@ def record_undo(st):
                 f.write(_dumps_line({"k": "evlog_error", "where": "undo", "err": "void_unknown:" + h}) + "\n")
             return
 
-        # 把找到的那条事务及其后所有未作废事务标为 voided，并逆序用 prev_anchors 恢复锚表
-        to_void = [entry for entry in recent[found_idx:] if not entry.get("voided")]
-        anchors = dict(idx.get("anchors") or {})
-        for entry in reversed(to_void):
-            for ak, old_val in (entry.get("prev_anchors") or {}).items():
-                if old_val is None:
-                    anchors.pop(ak, None)
-                else:
-                    anchors[ak] = old_val
-
-        void_records = []
-        for entry in to_void:
-            entry["voided"] = True
-            void_records.append({"void": entry["tx"], "by": "undo"})
-
-        _append_cur(ev_dir, void_records)
-        idx["anchors"] = anchors
-        _save_index(ev_dir, idx)
+        _void_from(ev_dir, idx, found_idx)
     except Exception as exc:
         _handle_error(ev_dir, "record_undo", exc)
 

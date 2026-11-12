@@ -111,7 +111,10 @@ def main():
         if a.mode == "legacy":
             for f in ("world.json", "log.md"): shutil.copy2(os.path.join(DEV, "ref", "live_" + f), os.path.join(d, "w", f))
         else:
-            subprocess.run([sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json"), "init"], cwd=d, capture_output=True, check=True)
+            init_env = dict(os.environ, PYTHONHASHSEED="0")
+            if side == "new" and a.ignore_events:
+                init_env["XCHAO_EVLOG_STRICT"] = "1"
+            subprocess.run([sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json"), "init"], cwd=d, capture_output=True, check=True, env=init_env)
     cmds = gen_cmds(a.turns, a.seed)
     nfail = 0; nact = 0; nerr = 0
     import collections; tally = collections.Counter(); first = None
@@ -122,6 +125,8 @@ def main():
             cc = c + ["--legacy"] if (a.mode == "legacy" and side == "new" and c[:1] == ["init"]) else c
             argv = [sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json")] + cc
             env = dict(os.environ, PYTHONHASHSEED="0")
+            if side == "new" and a.ignore_events:
+                env["XCHAO_EVLOG_STRICT"] = "1"
             p = subprocess.run(argv, cwd=d, capture_output=True, env=env)
             outs[side] = (p.returncode, p.stdout, p.stderr, snapshot(d, ignore_events=a.ignore_events))
         o, n = outs["old"], outs["new"]
@@ -139,6 +144,11 @@ def main():
                 print(" old:", (o[1] + o[2])[-400:].decode(errors="replace")); print(" new:", (n[1] + n[2])[-400:].decode(errors="replace"))
             if nfail > 5 and a.mode != "default": break
             if a.mode == "default": tally.update(bad); first = first if first is not None else i
+    if a.ignore_events:
+        err_jsonl = os.path.join(BOX, "new", "w", "events", "errors.jsonl")
+        if os.path.exists(err_jsonl):
+            nfail += 1
+            print("DIFF: new/w/events/errors.jsonl 存在！")
     w = outs["old"][3]["world"] or b""
     import json; turn = json.loads(w)["turn"] if w else None
     print("commands=%d act=%d nonzero_exit=%d final_turn=%s backups=%d log_lines=%d -> %s" % (

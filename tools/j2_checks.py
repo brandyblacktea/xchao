@@ -11,9 +11,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 DEV = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, DEV)
+
+# 子进程统一 TZ=Asia/Shanghai；本进程内直接调 sim.Store.save 产生的备份文件名也按本地时间命名，
+# 时区不一致会使备份排序错位（撤销取到错的备份），故本进程时区与子进程保持一致
+os.environ["TZ"] = "Asia/Shanghai"
+time.tzset()
 
 import evlog
 import sim
@@ -29,13 +35,27 @@ def chk(cond: bool, msg: str):
         print("    [FAILURE DETAILS] Condition failed for: %s" % msg)
 
 
-def run_cli(d: str, *args, env: dict | None = None) -> subprocess.CompletedProcess:
+def run_cli(d: str, *args, env: dict | None = None, strict: bool = True) -> subprocess.CompletedProcess:
     world_path = os.path.join(d, "world.json")
     cmd = [sys.executable, os.path.join(DEV, "sim.py"), "--world", world_path] + list(args)
     proc_env = dict(os.environ, PYTHONHASHSEED="0", TZ="Asia/Shanghai")
+    if strict:
+        proc_env["XCHAO_EVLOG_STRICT"] = "1"
+    else:
+        proc_env.pop("XCHAO_EVLOG_STRICT", None)
     if env:
         proc_env.update(env)
     return subprocess.run(cmd, cwd=d, capture_output=True, text=True, env=proc_env)
+
+
+def assert_no_errors_jsonl(d: str, label: str) -> bool:
+    err_path = os.path.join(d, "events", "errors.jsonl")
+    absent = not os.path.exists(err_path)
+    chk(absent, "%s：断言 events/errors.jsonl 不存在" % label)
+    if not absent:
+        with open(err_path, encoding="utf-8") as f:
+            print("    errors.jsonl 内容：\n    " + f.read().strip().replace("\n", "\n    "))
+    return absent
 
 
 def setup_sandbox() -> str:
@@ -44,10 +64,10 @@ def setup_sandbox() -> str:
 
 
 # =====================================================================
-# 检查 1：逐字节不变（regress 与 golden）
+# 检查 1：逐字节不变（regress 与 golden，均开启 XCHAO_EVLOG_STRICT=1 并断言无 errors.jsonl）
 # =====================================================================
 def check_1_byte_identical():
-    print("\n--- 检查 1：逐字节不变 ---")
+    print("\n--- 检查 1：逐字节不变（全程 XCHAO_EVLOG_STRICT=1） ---")
     # regress.py legacy seeds 1..3, bal seeds 1..3
     for mode in ("legacy", "bal"):
         for seed in (1, 2, 3):
@@ -55,19 +75,19 @@ def check_1_byte_identical():
                 sys.executable, os.path.join(DEV, "tools", "regress.py"),
                 "--mode", mode, "--ignore-events", "--seed", str(seed), "--turns", "120"
             ]
-            env = dict(os.environ, XCHAO_ALLOW_ANY_DIR="1", PYTHONHASHSEED="0")
+            env = dict(os.environ, XCHAO_ALLOW_ANY_DIR="1", PYTHONHASHSEED="0", XCHAO_EVLOG_STRICT="1")
             proc = subprocess.run(cmd, cwd=DEV, capture_output=True, text=True, env=env)
             chk(proc.returncode == 0 and "IDENTICAL" in proc.stdout,
-                "regress.py --mode %s --seed %d (120 回合) IDENTICAL" % (mode, seed))
+                "regress.py --mode %s --seed %d (120 回合, STRICT=1, 无 errors.jsonl) IDENTICAL" % (mode, seed))
 
-    # golden 40 例对拍 (direct & function)
+    # golden 40 例对拍 (function)
     cmd = [
         sys.executable, os.path.join(DEV, "tools", "golden", "gen.py"),
         "--check", "--ignore-events", "--allow-stale", "--seeds", "1-20"
     ]
-    proc = subprocess.run(cmd, cwd=DEV, capture_output=True, text=True, env=dict(os.environ, PYTHONHASHSEED="0"))
+    proc = subprocess.run(cmd, cwd=DEV, capture_output=True, text=True, env=dict(os.environ, PYTHONHASHSEED="0", XCHAO_EVLOG_STRICT="1"))
     chk(proc.returncode == 0 and "全部 IDENTICAL：40/40" in proc.stdout,
-        "golden 40/40 例 --check --ignore-events 全绿")
+        "golden 40/40 例 --check --ignore-events (STRICT=1, 无 errors.jsonl) 全绿")
 
 
 # =====================================================================
@@ -109,6 +129,8 @@ def check_2_reproducibility():
                 diff_file = fn
                 break
         chk(identical, "events/ 下所有文件内容逐字节完全相同" + ("" if identical else " (不同: %s)" % diff_file))
+        assert_no_errors_jsonl(boxes[0], "检查 2 沙盒 1")
+        assert_no_errors_jsonl(boxes[1], "检查 2 沙盒 2")
     finally:
         for b in boxes:
             shutil.rmtree(b, ignore_errors=True)
@@ -127,7 +149,6 @@ def check_3_residual(mutation_drop_abm_scope=False):
     d = setup_sandbox()
     try:
         run_cli(d, "init", "--legacy")
-        # 挑选 act, undo, abm on, abm off
         abm_on_done = False
         abm_off_done = False
         step_count = 0
@@ -147,7 +168,8 @@ def check_3_residual(mutation_drop_abm_scope=False):
         steps = evlog.read_steps(d, include_voided=True)
         residuals = [s for s in steps if s.get("k") == "residual"]
         chk(len(residuals) == 0, "120 回合跑完 residual 记录为 0 (实际: %d)" % len(residuals))
-        return len(residuals) == 0
+        no_err = assert_no_errors_jsonl(d, "检查 3")
+        return len(residuals) == 0 and no_err
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -171,7 +193,6 @@ def check_4_traceability():
         steps = evlog.read_steps(d, include_voided=True)
         step_map = {s["id"]: s for s in steps}
 
-        # 收集所有有增减的步骤和具体路径
         all_deltas = []
         for s in steps:
             for p in (s.get("d") or {}):
@@ -196,7 +217,6 @@ def check_4_traceability():
                 cause_ids = curr.get("cause") or []
                 if not cause_ids:
                     break
-                # 沿第一条前因追溯
                 next_id = cause_ids[0]
                 if next_id in visited:
                     break
@@ -207,20 +227,22 @@ def check_4_traceability():
 
         chk(success_count == len(sample) and len(sample) > 0,
             "抽样 %d 个增减全部在 ≤50 步内追溯到根源 (成功: %d/%d)" % (len(sample), success_count, len(sample)))
+        assert_no_errors_jsonl(d, "检查 4")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
 # =====================================================================
-# 检查 5：断链检查（江南灾荒 / 浙江）
+# 检查 5：断链检查（江南灾荒 / 浙江，不赈 / 赈粮 / 减税 三支）
 # =====================================================================
-def check_5_broken_chain(mutation_drop_inj_anchor=False):
+def check_5_broken_chain() -> dict[str, bool]:
     print("\n--- 检查 5：断链检查（浙江灾荒，不赈 / 赈粮 / 减税 三支） ---")
     base_dir = setup_sandbox()
+    branch_dirs: dict[str, str] = {}
     try:
         run_cli(base_dir, "init", "--legacy")
         run_cli(base_dir, "abm", "on")
-        # 强制立灾旗：flags.zai.浙江 = 3
+        # 在共同起点给浙江挂灾旗 flags.zai.浙江 = 3（并同步到起点快照）
         w_path = os.path.join(base_dir, "world.json")
         with open(w_path, encoding="utf-8") as f:
             w = json.load(f)
@@ -229,65 +251,154 @@ def check_5_broken_chain(mutation_drop_inj_anchor=False):
             f.write(sim.dumps_world(w))
 
         branches = ["不赈", "赈粮", "减税"]
-        branch_dirs = {}
         for b_name in branches:
             b_dir = setup_sandbox()
             shutil.copytree(base_dir, b_dir, dirs_exist_ok=True)
             branch_dirs[b_name] = b_dir
 
-        # 分支 1：不赈（下一道旨给别省：拨款新工程）
-        run_cli(branch_dirs["不赈"], "act", "--type", "拨款", "--target", "宣府烽堠", "--amount", "5", "--actor", "顾惜珠")
-        # 分支 2：赈粮（act --type 赈灾 --target 浙江 --grain 20）
-        run_cli(branch_dirs["赈粮"], "act", "--type", "赈灾", "--target", "浙江", "--grain", "20", "--actor", "顾惜珠")
-        # 分支 3：减税（最接近减税的旨意/政令：减免税赋/折粮）
-        # 引擎已有的五类旨意为拨款/查案/出兵/任免/赈灾；减税在 ABM 下可用 赈灾（银两蠲免），
-        # 拨银赈济浙江，注入浙江市场。
-        run_cli(branch_dirs["减税"], "act", "--type", "赈灾", "--target", "浙江", "--amount", "20", "--actor", "顾惜珠")
+        # 三支各自执行自己的首道命令：
+        # 1) 不赈：别省下旨（拨款宣府烽堠）
+        # 2) 赈粮：act --type 赈灾 --target 浙江 --grain 20
+        # 3) 减税：policy --set 蠲免:浙江=0.5
+        branch_specs = {
+            "不赈": {
+                "cmd_args": ("act", "--type", "拨款", "--target", "宣府烽堠", "--amount", "5", "--actor", "顾惜珠"),
+                "expected_note": "act --type 拨款 --target 宣府烽堠 --amount 5 --actor 顾惜珠",
+                "follow_turns": 5,  # 首道 act 已推 1 旬，再推 5 旬即达第 6 旬
+            },
+            "赈粮": {
+                "cmd_args": ("act", "--type", "赈灾", "--target", "浙江", "--grain", "20", "--actor", "顾惜珠"),
+                "expected_note": "act --type 赈灾 --target 浙江 --grain 20 --actor 顾惜珠",
+                "follow_turns": 5,  # 首道 act 已推 1 旬，再推 5 旬即达第 6 旬
+            },
+            "减税": {
+                "cmd_args": ("policy", "--set", "蠲免:浙江=0.5"),
+                "expected_note": "policy --set 蠲免:浙江=0.5",
+                "follow_turns": 6,  # policy 不推旬，再推 6 旬即达第 6 旬
+            },
+        }
 
-        # 各推 6 旬（通过 6 次空拨或查案推进回合）
-        all_reached = True
-        for b_name, b_dir in branch_dirs.items():
-            for _ in range(6):
+        turn6_min: dict[str, int] = {}
+        branch_pass: dict[str, bool] = {}
+        own_cmds: dict[str, tuple[str, str]] = {}
+
+        for b_name in branches:
+            b_dir = branch_dirs[b_name]
+            spec = branch_specs[b_name]
+            run_cli(b_dir, *spec["cmd_args"])
+            for _ in range(spec["follow_turns"]):
                 run_cli(b_dir, "act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "秦惊鸿")
+
+            w_end = json.load(open(os.path.join(b_dir, "world.json"), encoding="utf-8"))
+            chk(w_end["turn"] == 6, "分支【%s】推进至第 6 旬 (turn=%d)" % (b_name, w_end["turn"]))
+            turn6_min[b_name] = w_end["prov"]["浙江"]["min"]
 
             steps = evlog.read_steps(b_dir, include_voided=True)
             step_map = {s["id"]: s for s in steps}
-            # 找到首道操作旨意对应的 cmd 步
-            first_cmd_id = None
-            for s in steps:
-                if s["k"] == "cmd" and ("赈灾" in (s.get("note") or "") or "宣府烽堠" in (s.get("note") or "")):
-                    first_cmd_id = s["id"]
-                    break
 
-            def trace_to_cmd(sid, target_id, visited=None):
-                if visited is None:
-                    visited = set()
-                if sid == target_id:
-                    return True
-                visited.add(sid)
-                stp_node = step_map.get(sid)
-                if not stp_node:
-                    return False
-                for cid in stp_node.get("cause") or []:
-                    if cid not in visited and trace_to_cmd(cid, target_id, visited):
-                        return True
-                return False
+            # 找到该支自己的首道 cmd 步（严格按该支独有的 note 匹配）
+            own_cmd = next(
+                (s for s in steps if s["k"] == "cmd" and s.get("note") == spec["expected_note"]),
+                None,
+            )
+            chk(own_cmd is not None, "分支【%s】找到本支独有 cmd 步: %s" % (b_name, spec["expected_note"]))
+            if own_cmd is None:
+                branch_pass[b_name] = False
+                continue
 
-            # 寻找在推进过程中（首道旨之后的各旬结算中）与浙江 min 相关的增减步
-            traced_to_cmd = False
-            for s in steps:
-                if s["id"] == first_cmd_id or s["tx"] == first_cmd_id.split(".")[0]:
-                    continue
-                delta_d = s.get("d") or {}
-                if any("prov.浙江.min" in p for p in delta_d):
-                    if trace_to_cmd(s["id"], first_cmd_id):
-                        traced_to_cmd = True
-                        break
+            own_cmds[b_name] = (own_cmd["id"], own_cmd.get("note") or "")
+            own_tx = own_cmd["tx"]
 
-            chk(traced_to_cmd, "分支【%s】后续结算浙江民心增减成功沿因果链追溯至第一道旨 (cmd_id: %s)" % (b_name, first_cmd_id))
-            all_reached &= traced_to_cmd
+            # 收集该支首道事务（own_tx）中所建的 abm.inj.浙江 与 abm.pol.蠲免:浙江 锚步 id（k='edict'）
+            inj_anchor_steps = {
+                s["id"] for s in steps
+                if s["tx"] == own_tx and s["k"] == "edict"
+                and any(k == "abm.inj.浙江" or k.startswith("abm.inj.浙江.") for k in (s.get("d") or {}))
+            }
+            pol_anchor_steps = {
+                s["id"] for s in steps
+                if s["tx"] == own_tx and s["k"] == "edict"
+                and any(k == "abm.pol.蠲免:浙江" or k.startswith("abm.pol.蠲免:浙江.") for k in (s.get("d") or {}))
+            }
+            any_inj_steps = {
+                s["id"] for s in steps
+                if any(k == "abm.inj.浙江" or k.startswith("abm.inj.浙江.") for k in (s.get("d") or {}))
+            }
+            any_pol_steps = {
+                s["id"] for s in steps
+                if any(k == "abm.pol.蠲免:浙江" or k.startswith("abm.pol.蠲免:浙江.") for k in (s.get("d") or {}))
+            }
 
-        return all_reached
+            def get_ancestors(start_id: str) -> set[str]:
+                anc = set()
+                queue = [(start_id, 0)]
+                while queue:
+                    curr_id, depth = queue.pop(0)
+                    if depth >= 50:
+                        continue
+                    node = step_map.get(curr_id)
+                    if not node:
+                        continue
+                    for cid in node.get("cause") or []:
+                        if cid not in anc:
+                            anc.add(cid)
+                            queue.append((cid, depth + 1))
+                return anc
+
+            # 收集该支中所有修改 prov.浙江.min 的结算/ABM步（含首道 act 当旬结算与后续各旬结算）及其全部前因集合
+            zj_min_steps = [
+                s for s in steps
+                if s["tx"] >= own_tx and s["k"] in ("settle", "abm") and "prov.浙江.min" in (s.get("d") or {})
+            ]
+            all_ancestors: set[str] = set()
+            for s in zj_min_steps:
+                all_ancestors |= get_ancestors(s["id"])
+
+            traced_own_cmd = own_cmd["id"] in all_ancestors
+            has_inj_anchor = bool(inj_anchor_steps) and bool(all_ancestors & inj_anchor_steps)
+            has_pol_anchor = bool(pol_anchor_steps) and bool(all_ancestors & pol_anchor_steps)
+            has_any_zj_anchor = bool(all_ancestors & (any_inj_steps | any_pol_steps))
+
+            if b_name == "不赈":
+                b_ok = (
+                    len(zj_min_steps) > 0
+                    and traced_own_cmd
+                    and not has_any_zj_anchor
+                    and not any_inj_steps
+                    and not any_pol_steps
+                )
+                chk(traced_own_cmd, "分支【不赈】浙江民心增减前因追到本支 cmd (%s: %s)" % (own_cmd["id"], own_cmd.get("note")))
+                chk(not has_any_zj_anchor,
+                    "分支【不赈】浙江民心增减前因不含 abm.inj.浙江 或 abm.pol.蠲免:浙江 锚")
+            elif b_name == "赈粮":
+                b_ok = (
+                    len(zj_min_steps) > 0
+                    and traced_own_cmd
+                    and has_inj_anchor
+                    and not has_pol_anchor
+                )
+                chk(traced_own_cmd, "分支【赈粮】浙江民心增减前因追到本支 cmd (%s: %s)" % (own_cmd["id"], own_cmd.get("note")))
+                chk(has_inj_anchor, "分支【赈粮】浙江民心增减前因含本支所建 abm.inj.浙江 锚 (%r)" % sorted(inj_anchor_steps))
+            else:  # 减税
+                b_ok = (
+                    len(zj_min_steps) > 0
+                    and traced_own_cmd
+                    and has_pol_anchor
+                    and not has_inj_anchor
+                )
+                chk(traced_own_cmd, "分支【减税】浙江民心增减前因追到本支 cmd (%s: %s)" % (own_cmd["id"], own_cmd.get("note")))
+                chk(has_pol_anchor, "分支【减税】浙江民心增减前因含本支所建 abm.pol.蠲免:浙江 锚 (%r)" % sorted(pol_anchor_steps))
+
+            no_err = assert_no_errors_jsonl(b_dir, "检查 5 分支【%s】" % b_name)
+            branch_pass[b_name] = b_ok and no_err
+
+        # 确认三支追到的 cmd 各自不同（非共用）
+        distinct_notes = len({v[1] for v in own_cmds.values()}) == 3
+        chk(distinct_notes, "三支追到的本支 cmd 互不相同（非共用）: %r" % own_cmds)
+        print("  [检查 5 第 6 旬浙江民心] 不赈=%s, 赈粮=%s, 减税=%s" % (
+            turn6_min.get("不赈"), turn6_min.get("赈粮"), turn6_min.get("减税"),
+        ))
+        return branch_pass
     finally:
         shutil.rmtree(base_dir, ignore_errors=True)
         for b_dir in branch_dirs.values():
@@ -295,21 +406,21 @@ def check_5_broken_chain(mutation_drop_inj_anchor=False):
 
 
 # =====================================================================
-# 检查 6：撤销
+# 检查 6：撤销（含跨 init --force 撤销与单点名 void_unknown 用例）
 # =====================================================================
 def check_6_undo(mutation_single_void=False):
-    print("\n--- 检查 6：撤销（actx2+undo, 开关+undo, 多事务同备份+undo, 连撤11次） ---")
+    print("\n--- 检查 6：撤销（actx2+undo, 开关+undo, 多事务同备份+undo, 连撤11次, 跨 init --force 撤销） ---")
     d = setup_sandbox()
+    d_force = setup_sandbox()
+    d_unk = setup_sandbox()
     try:
         run_cli(d, "init", "--legacy")
         # 1. act, act, undo
-        r1 = run_cli(d, "act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠")
+        run_cli(d, "act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠")
         idx_after_act1 = json.load(open(os.path.join(d, "events", "index.json")))
         anchors_after_act1 = dict(idx_after_act1["anchors"])
 
-        r2 = run_cli(d, "act", "--type", "拨款", "--target", "E05", "--amount", "10", "--actor", "秦惊鸿")
-        idx_after_act2 = json.load(open(os.path.join(d, "events", "index.json")))
-
+        run_cli(d, "act", "--type", "拨款", "--target", "E05", "--amount", "10", "--actor", "秦惊鸿")
         run_cli(d, "undo")
         idx_after_undo = json.load(open(os.path.join(d, "events", "index.json")))
         recent_undo = idx_after_undo["recent"]
@@ -330,12 +441,9 @@ def check_6_undo(mutation_single_void=False):
         chk(idx_after_undo_bal["anchors"].get("bal") == anchors_on.get("bal"),
             "开关开了又关后撤销：作废正确的一条，bal 锚点恢复为开启时的锚")
 
-        # 3. 多事务共享一份备份（如手动无备份保存或多步操作后 undo）
-        # 在一个备份前提下执行两个操作，undo 还原到备份点时应作废这两个事务
-        # 测试在进行下一轮 act 时连续两次保存
-        w_curr = sim.Store(os.path.join(d, "world.json")).load()
+        # 3. 多事务共享一份备份（backup=True 后再 backup=False 存一次，然后 undo）
         st = sim.Store(os.path.join(d, "world.json"))
-        # 备份一次，随后不备份存一次
+        w_curr = st.load()
         st.save(w_curr, backup=True)
         tx_a = json.load(open(os.path.join(d, "events", "index.json")))["recent"][-1]["tx"]
         w_curr["minxin"] = 49
@@ -352,9 +460,63 @@ def check_6_undo(mutation_single_void=False):
         for _ in range(11):
             run_cli(d, "undo")
         chk(True, "连撤 11 次超过备份上限未崩溃")
-        return rec_map.get(tx_a) is True and rec_map.get(tx_b) is True
+        no_err_main = assert_no_errors_jsonl(d, "检查 6 主沙盒（常规撤销）")
+
+        # 5. 跨 init --force 的 undo：
+        #    旧局立新项产生旧局锚 -> init --force（events 挪入 prev-1/）-> undo（当前 events 挪入 prev-2/，prev-1/ 挪回 events/）
+        #    -> 再跑下一道 act，断言无 errors.jsonl 且下一道 act 的 settle 前因指向旧局锚
+        run_cli(d_force, "init", "--legacy")
+        run_cli(d_force, "act", "--type", "拨款", "--target", "宣府烽堠", "--amount", "5", "--need", "50", "--actor", "顾惜珠")
+        old_idx = json.load(open(os.path.join(d_force, "events", "index.json"), encoding="utf-8"))
+        old_anchors = dict(old_idx["anchors"])
+        old_e06_anchor = old_anchors.get("active.E06")
+        chk(old_e06_anchor == "T000002.3", "跨 init --force 撤销前：旧局新立项锚 active.E06=%s" % old_e06_anchor)
+
+        run_cli(d_force, "init", "--force", "--legacy")
+        chk(os.path.isdir(os.path.join(d_force, "events", "prev-1")), "init --force 后生成 events/prev-1/")
+
+        run_cli(d_force, "undo")
+        prev2_idx_path = os.path.join(d_force, "events", "prev-2", "index.json")
+        chk(os.path.exists(prev2_idx_path) and not os.path.exists(os.path.join(d_force, "events", "prev-1")),
+            "undo 跨 init --force 后：当前 events/ 挪成 prev-2/，最近一份 prev-1/ 挪回 events/")
+        prev2_idx = json.load(open(prev2_idx_path, encoding="utf-8"))
+        chk(prev2_idx["recent"][0]["tx"] == "T000001" and prev2_idx["recent"][0]["voided"] is True,
+            "prev-2/ 中被撤销的 init 事务 T000001 已照常标为 voided")
+        restored_idx = json.load(open(os.path.join(d_force, "events", "index.json"), encoding="utf-8"))
+        chk(restored_idx["anchors"] == old_anchors, "挪回 events/ 后旧局锚表完整恢复")
+
+        run_cli(d_force, "act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "秦惊鸿")
+        steps_after = evlog.read_steps(d_force, include_voided=False)
+        last_settle = [s for s in steps_after if s["tx"] == "T000003" and s["k"] == "settle"]
+        has_old_anchor_in_settle = bool(last_settle) and (old_e06_anchor in (last_settle[0].get("cause") or []))
+        chk(has_old_anchor_in_settle,
+            "跨 init --force 撤销后下一道 act 的 settle 前因指向旧局锚 (%s in %r)" % (
+                old_e06_anchor, last_settle[0].get("cause") if last_settle else []))
+        no_err_force = assert_no_errors_jsonl(d_force, "检查 6 跨 init --force 沙盒")
+
+        # 6. 单点名预期 void_unknown 用例：当备份文件哈希不在 recent 中时，写入 void_unknown 与 errors.jsonl
+        run_cli(d_unk, "init", "--legacy")
+        run_cli(d_unk, "act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠")
+        bks = sorted(glob.glob(os.path.join(d_unk, "backups", "world-*.json")))
+        with open(bks[-1], "a", encoding="utf-8") as f:
+            f.write("\n")  # 改动备份字节使 sha256 不在 recent 中
+        run_cli(d_unk, "undo")
+        unk_lines = evlog.read_all_lines(d_unk)
+        unk_err_file = os.path.join(d_unk, "events", "errors.jsonl")
+        chk(any("void_unknown" in r for r in unk_lines) and os.path.exists(unk_err_file),
+            "检查 6 子项（点名预期 void_unknown 用例）：未知备份哈希回退时记录 void_unknown 并写入 events/errors.jsonl")
+
+        return (
+            rec_map.get(tx_a) is True
+            and rec_map.get(tx_b) is True
+            and no_err_main
+            and no_err_force
+            and has_old_anchor_in_settle
+        )
     finally:
         shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(d_force, ignore_errors=True)
+        shutil.rmtree(d_unk, ignore_errors=True)
 
 
 # =====================================================================
@@ -368,13 +530,11 @@ def check_7_rotation():
         run_cli(d_rot, "init", "--legacy")
         run_cli(d_norot, "init", "--legacy")
 
-        # 为对比，norot 设置 DISABLE_ROTATE
         sys.path.insert(0, os.path.join(DEV, "tools"))
         os.environ["XCHAO_ALLOW_ANY_DIR"] = "1"
         import regress
         cmds = regress.gen_cmds(100, 99)
 
-        # 跑 100 回合
         for c in cmds:
             if c and c[0] == "act":
                 run_cli(d_rot, *c)
@@ -384,7 +544,6 @@ def check_7_rotation():
         arch_files = evlog.arch_files(ev_rot)
         chk(len(arch_files) > 0, "触发轮转并生成 arch-*.jsonl 文件 (生成: %d 个)" % len(arch_files))
 
-        # 验证 cur.jsonl 仅含最近 30 旬
         cur_path = os.path.join(ev_rot, "cur.jsonl")
         cur_lines = [json.loads(l) for l in open(cur_path, encoding="utf-8") if l.strip()]
         cur_turns = [r["turn"] for r in cur_lines if "turn" in r]
@@ -393,7 +552,6 @@ def check_7_rotation():
         chk(max_turn - min_turn <= evlog.ROTATE_TURNS + 5,
             "cur.jsonl 仅保留近 30 旬 (min_turn=%d, max_turn=%d, 跨度=%d)" % (min_turn, max_turn, max_turn - min_turn))
 
-        # 拼接验证
         all_rot_lines = evlog.read_all_lines(d_rot)
         norot_cur = os.path.join(d_norot, "events", "cur.jsonl")
         all_norot_lines = [json.loads(l) for l in open(norot_cur, encoding="utf-8") if l.strip()]
@@ -402,6 +560,8 @@ def check_7_rotation():
             "轮转后归档拼接行数与未轮转全量行数一致 (%d == %d)" % (len(all_rot_lines), len(all_norot_lines)))
         same = all(r1 == r2 for r1, r2 in zip(all_rot_lines, all_norot_lines))
         chk(same, "轮转归档拼接内容与未轮转记录逐行相同")
+        assert_no_errors_jsonl(d_rot, "检查 7 轮转沙盒")
+        assert_no_errors_jsonl(d_norot, "检查 7 未轮转沙盒")
     finally:
         shutil.rmtree(d_rot, ignore_errors=True)
         shutil.rmtree(d_norot, ignore_errors=True)
@@ -415,16 +575,13 @@ def check_8_baseline():
     d_new = setup_sandbox()
     d_ref = setup_sandbox()
     try:
-        # 使用 ref/live_world.json 作为旧存档
         shutil.copy2(os.path.join(DEV, "ref", "live_world.json"), os.path.join(d_new, "world.json"))
         shutil.copy2(os.path.join(DEV, "ref", "live_log.md"), os.path.join(d_new, "log.md"))
 
         shutil.copy2(os.path.join(DEV, "ref", "live_world.json"), os.path.join(d_ref, "world.json"))
         shutil.copy2(os.path.join(DEV, "ref", "live_log.md"), os.path.join(d_ref, "log.md"))
 
-        # 新代码跑 act
         run_cli(d_new, "act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠", "--seed", "1")
-        # 旧代码（sim_ref.py）跑 act
         cmd_ref = [
             sys.executable, os.path.join(DEV, "ref", "sim_ref.py"),
             "--world", os.path.join(d_ref, "world.json"),
@@ -432,34 +589,33 @@ def check_8_baseline():
         ]
         subprocess.run(cmd_ref, cwd=d_ref, capture_output=True, text=True, env=dict(os.environ, PYTHONHASHSEED="0"))
 
-        # 验证首条为 baseline
         steps = evlog.read_steps(d_new, include_voided=True)
         chk(len(steps) > 0 and steps[0]["k"] == "baseline",
             "旧档首次写盘首条记录为 baseline (k=%s, id=%s)" % (steps[0]["k"], steps[0]["id"]))
         chk(steps[0].get("note") == "截至升级时的状态", "baseline 备注为「截至升级时的状态」")
 
-        # 验证 world.json 逐字节相同
         w_new = open(os.path.join(d_new, "world.json"), "rb").read()
         w_ref = open(os.path.join(d_ref, "world.json"), "rb").read()
         chk(w_new == w_ref, "world.json 与旧代码输出逐字节完全相同")
+        assert_no_errors_jsonl(d_new, "检查 8")
     finally:
         shutil.rmtree(d_new, ignore_errors=True)
         shutil.rmtree(d_ref, ignore_errors=True)
 
 
 # =====================================================================
-# 检查 9：出错不拖垮
+# 检查 9：出错不拖垮（唯一不设 XCHAO_EVLOG_STRICT=1 的检查）
 # =====================================================================
 def check_9_fault_isolation():
-    print("\n--- 检查 9：出错不拖垮（注入写盘异常，命令输出不变，errors.jsonl 有记录） ---")
+    print("\n--- 检查 9：出错不拖垮（非 STRICT 模式注入写盘异常，命令输出不变、stderr 为空、错误只进 errors.jsonl） ---")
     d = setup_sandbox()
     try:
-        run_cli(d, "init", "--legacy")
-        # 触发一次写故障
+        run_cli(d, "init", "--legacy", strict=False)
         proc = run_cli(d, "act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠",
-                       env={"XCHAO_EVLOG_FAIL_WRITE": "1"})
+                       env={"XCHAO_EVLOG_FAIL_WRITE": "1"}, strict=False)
 
         chk(proc.returncode == 0, "注入 evlog 写盘失败时，引擎子进程命令仍然成功完成 (rc=0)")
+        chk(proc.stderr == "", "evlog 异常不向 stderr 输出任何内容 (stderr=%r)" % proc.stderr)
         err_file = os.path.join(d, "events", "errors.jsonl")
         chk(os.path.exists(err_file), "生成了 events/errors.jsonl")
         err_lines = [json.loads(l) for l in open(err_file, encoding="utf-8") if l.strip()]
@@ -490,16 +646,17 @@ def check_10_annals_consistency():
         if mismatches:
             for m in mismatches[:5]:
                 print("    [MISMATCH]", m)
+        assert_no_errors_jsonl(d, "检查 10")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
 # =====================================================================
-# 三项变异验证
+# 变异验证
 # =====================================================================
 def run_mutations():
     print("\n=====================================================================")
-    print("运行三项变异验证（必须变红）")
+    print("运行变异验证（必须全部变红）")
     print("=====================================================================")
     global ok_all
     saved_ok = ok_all
@@ -510,7 +667,6 @@ def run_mutations():
     orig_sim = open(sim_path, encoding="utf-8").read()
 
     mut_ok = True
-    # 将 settle 里的 with ev_mod().step(w, "abm", ...) 替换为直接调用
     target_abm = '        with ev_mod().step(w, "abm", who="系统", dice=dice, cause=st_ev.cause,\n                           note=("ABM 主因：" + "；".join(ab["why"])) if ab.get("why") else None):\n            abm_writeback(w, ab, notes)'
     mut_abm = '        abm_writeback(w, ab, notes)'
     if target_abm in orig_sim:
@@ -525,28 +681,53 @@ def run_mutations():
             with open(sim_path, "w", encoding="utf-8") as f:
                 f.write(orig_sim)
     else:
-        print("  [WARN] 找不到 target_abm 代码片段，尝试模式替换")
+        print("  [WARN] 找不到 target_abm 代码片段")
+        mut_ok = False
 
-    # 变异 2：settle 前因里去掉注入锚 -> 检查 5 变红
-    print("\n[变异 2] settle 前因中移除 abm.inj.* 锚点 -> 检查 5 断链检查")
+    # 变异 2a：去掉注入锚 abm.inj.<省> -> 检查 5 赈粮支变红
+    print("\n[变异 2a] 移除注入锚 abm.inj.<省> -> 检查 5 断链检查（赈粮支必须变红）")
     evlog_path = os.path.join(DEV, "evlog.py")
     orig_evlog = open(evlog_path, encoding="utf-8").read()
 
-    target_cause = 'elif self.k in ("settle", "abm", "forced"):\n                    c = list(_TX["anchors"].values())'
-    mut_cause = 'elif self.k in ("settle", "abm", "forced"):\n                    c = [v for k, v in _TX["anchors"].items() if not k.startswith("abm.inj.")]'
-    if target_cause in orig_evlog:
+    target_inj = '    "abm.inj.<省>",\n'
+    if target_inj in orig_evlog:
         with open(evlog_path, "w", encoding="utf-8") as f:
-            f.write(orig_evlog.replace(target_cause, mut_cause))
+            f.write(orig_evlog.replace(target_inj, ""))
         try:
-            bc_pass = check_5_broken_chain()
-            chk_m2 = not bc_pass
-            mut_ok &= chk_m2
-            print("  变异 2 结果: " + ("【变红 ✗ 预期】断链检查捕获到前因缺失" if chk_m2 else "【未变红 错误】断链未捕获"))
+            bc_res = check_5_broken_chain()
+            chk_m2a = (not bc_res.get("赈粮", True)) and bc_res.get("不赈", False) and bc_res.get("减税", False)
+            mut_ok &= chk_m2a
+            print("  变异 2a 结果: " + (
+                "【变红 ✗ 预期】去注入锚后【赈粮】支变红 (branch_pass=%r)" % bc_res
+                if chk_m2a else "【未按预期变红 错误】branch_pass=%r" % bc_res
+            ))
         finally:
             with open(evlog_path, "w", encoding="utf-8") as f:
                 f.write(orig_evlog)
     else:
-        print("  [WARN] 找不到 target_cause 代码片段")
+        print("  [WARN] 找不到 target_inj 代码片段")
+        mut_ok = False
+
+    # 变异 2b：去掉政令锚 abm.pol.<键> -> 检查 5 减税支变红
+    print("\n[变异 2b] 移除政令锚 abm.pol.<键> -> 检查 5 断链检查（减税支必须变红）")
+    target_pol = '    "abm.pol.<键>",\n'
+    if target_pol in orig_evlog:
+        with open(evlog_path, "w", encoding="utf-8") as f:
+            f.write(orig_evlog.replace(target_pol, ""))
+        try:
+            bc_res = check_5_broken_chain()
+            chk_m2b = (not bc_res.get("减税", True)) and bc_res.get("不赈", False) and bc_res.get("赈粮", False)
+            mut_ok &= chk_m2b
+            print("  变异 2b 结果: " + (
+                "【变红 ✗ 预期】去政令锚后【减税】支变红 (branch_pass=%r)" % bc_res
+                if chk_m2b else "【未按预期变红 错误】branch_pass=%r" % bc_res
+            ))
+        finally:
+            with open(evlog_path, "w", encoding="utf-8") as f:
+                f.write(orig_evlog)
+    else:
+        print("  [WARN] 找不到 target_pol 代码片段")
+        mut_ok = False
 
     # 变异 3：作废时把「及其后所有事务」改成「只作废这一条」 -> 检查 6 变红
     print("\n[变异 3] undo 作废时只作废找到的那一条 -> 检查 6 撤销")
@@ -565,6 +746,8 @@ def run_mutations():
                 f.write(orig_evlog)
     else:
         print("  [WARN] 找不到 target_undo 代码片段")
+        mut_ok = False
+
     ok_all = saved_ok
     return mut_ok
 
@@ -572,12 +755,11 @@ def run_mutations():
 def main():
     ap = argparse.ArgumentParser(description="J2 因果日志检查套件")
     ap.add_argument("--skip-regress", action="store_true", help="跳过较长的 regress 检查")
-    ap.add_argument("--only-mutations", action="store_true", help="只跑三项变异验证")
+    ap.add_argument("--only-mutations", action="store_true", help="只跑变异验证")
     args = ap.parse_args()
 
     if args.only_mutations:
-        run_mutations()
-        return 0
+        return 0 if run_mutations() else 1
 
     if not args.skip_regress:
         check_1_byte_identical()
@@ -595,7 +777,7 @@ def main():
 
     print("\n=====================================================================")
     if ok_all and mut_ok:
-        print("全部 10 项检查均通过，三项变异验证全部变红！")
+        print("全部 10 项检查均通过（除检查 9 外全程 XCHAO_EVLOG_STRICT=1 且无 errors.jsonl），全部变异验证变红！")
         return 0
     else:
         print("存在失败的检查项或变异验证！(checks=%s, mutations=%s)" % (ok_all, mut_ok))

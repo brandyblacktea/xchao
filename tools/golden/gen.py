@@ -101,6 +101,8 @@ def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = F
     """用指定传输跑同串，与金标逐字节比。"""
     mode, seed = golden["mode"], golden["seed"]
     workdir = _sandbox("chk-" + harness.case_id(mode, seed))
+    if ignore_events:
+        os.environ["XCHAO_EVLOG_STRICT"] = "1"
     try:
         harness.prepare_case(mode, workdir)
         runner = _make_runner(transport, workdir, allow_stale=allow_stale)
@@ -121,6 +123,10 @@ def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = F
                     ("\n" + detail) if detail else ""))
                 if len(failures) >= max_report:
                     break
+        if ignore_events:
+            err_jsonl = os.path.join(workdir, "w", "events", "errors.jsonl")
+            if os.path.exists(err_jsonl):
+                failures.append("  events/errors.jsonl 存在（严格对拍不允许报错）")
         return (not failures), failures
     finally:
         _drop(workdir, keep)

@@ -284,7 +284,7 @@ class Store:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(dumps_world(w))
         os.replace(tmp, self.path)
-        ev_mod().commit_save(self, old_bytes, w)
+        ev_mod().commit_save(self, old_bytes, w, backup=backup)
     def append_log(self, line):
         new = not os.path.exists(self.log)
         with open(self.log, "a", encoding="utf-8") as f:
@@ -1158,11 +1158,13 @@ def cmd_open(st, a):
         return
     w = st.load(); om = open_mod(); S = sys.modules[__name__]
     if w.get("auto"): auto_mod().lock(st, w); w = st.load()
+    ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="open --veto " + str(a.veto) if a.veto else "open")
+    if w.get("auto"):
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="便宜行事"):
+            auto_mod().pre_advance(S, w)
     if a.veto:  # 罢议：销去廷议，不推进回合（undo 可复原）
-        if w.get("auto"): auto_mod().pre_advance(S, w)
         e = ev_by_id(w, a.veto)
         if not e or e.get("src") != "open" or e.get("k") != "decide": print(json.dumps({"错误": "无此待圣裁廷议：%s" % a.veto}, ensure_ascii=False)); sys.exit(3)
-        ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="open --veto " + str(a.veto))
         with ev_mod().step(w, "edict", who="皇上", cause=[c_id], note="罢议 " + e["id"]):
             w["active"].remove(e)
             if not e.get("sw"): eff(w, "dang", 1)  # 世外票拟被驳：程序不加减（不判准驳）
@@ -1186,19 +1188,17 @@ def cmd_open(st, a):
         print(json.dumps({"错误": str(ex)}, ensure_ascii=False)); sys.exit(3)
     except ValueError:
         print(json.dumps({"错误": "--plan 不是合法 JSON"}, ensure_ascii=False)); sys.exit(3)
-    ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="open")
-    if w.get("auto"):
-        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="便宜行事"):
-            auto_mod().pre_advance(S, w)
     before = flatten(w)
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
+    if mode == "confirm":
+        with ev_mod().step(w, "edict", who=P["actor"], cause=[c_id], note="开放·confirm"):
+            w["active"].remove(e)
     seed = "%s|%d|开放|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], mode, om.cache_key(edict or a.plan or a.confirm), P["actor"])
     dice = Dice(seed); notes = []; start_date = w["date"]
     if w.get("auto"):
         with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="便宜行事"):
             auto_mod().run_duties(S, w, notes, a.seed if a.seed is not None else w["seed"])
     with ev_mod().step(w, "edict", who=P["actor"], seed=seed, dice=dice, cause=[c_id], note="开放·" + mode):
-        if mode == "confirm": w["active"].remove(e)
         if mode == "tingyi": j, wei, e2, ids, summ = om.open_tingyi(S, w, a, dice, notes, P, pr, edict)
         elif mode == "piaoni": j, wei, e2, ids, summ = om.open_piaoni(S, w, a, dice, notes, P, pr, edict)
         else: j, wei, e2, ids, summ = om.settle_open(S, w, a, dice, notes, P, pr, extra)
