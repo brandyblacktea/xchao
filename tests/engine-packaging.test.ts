@@ -90,6 +90,7 @@ const REQUIRED_FILES = [
   "openedict.py",
   "opennorm.py",
   "play.py",
+  "evlog.py",
 ];
 
 describe("vercel.json 只配置一个 Python 函数", () => {
@@ -140,10 +141,10 @@ describe("vercel.json 的 includeFiles", () => {
     }
   });
 
-  it("ARTIFACT_PYTHON_FILES 中的 12 个规则制品文件全部被 api/engine/index.py 的 includeFiles 真实匹配 (R6/R8)", () => {
+  it("ARTIFACT_PYTHON_FILES 中的 13 个规则制品文件全部被 api/engine/index.py 的 includeFiles 真实匹配 (R6/R8)", () => {
     const pattern = getVercelIncludePattern(ENGINE_ENTRY);
     const artifactFiles = getArtifactPythonFiles();
-    expect(artifactFiles.length).toBe(12);
+    expect(artifactFiles.length).toBe(13);
 
     for (const rel of artifactFiles) {
       expect(minimatch(rel, pattern), `规则制品文件 ${rel} 未被 api/engine/index.py 的 includeFiles 匹配`).toBe(true);
@@ -268,11 +269,11 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
     expect(m.artifacts[m.currentArtifactId]).toBeDefined();
   }, 30000);
 
-  it("清单中 currentArtifactId 所列 12 个 Python 文件全部存在且 SHA-256 逐一吻合", () => {
+  it("清单中 currentArtifactId 所列 13 个 Python 文件全部存在且 SHA-256 逐一吻合", () => {
     const m = loadEngineManifest();
     const art = m.artifacts[m.currentArtifactId]!;
     const files = Object.keys(art.pythonFiles).sort();
-    expect(files.length).toBe(12);
+    expect(files.length).toBe(13);
 
     for (const rel of files) {
       const full = path.join(ROOT, rel);
@@ -283,10 +284,10 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
     }
   }, 30000);
 
-  it("pythonTreeDigest 严格等于 12 个 Python 文件的排序树摘要", () => {
+  it("pythonTreeDigest 严格等于 13 个 Python 文件的排序树摘要", () => {
     const m = loadEngineManifest();
     const art = m.artifacts[m.currentArtifactId]!;
-    const computed = computePythonTreeDigest(ROOT);
+    const computed = computePythonTreeDigest(ROOT, Object.keys(art.pythonFiles));
     expect(computed).toBe(art.pythonTreeDigest);
   }, 30000);
 
@@ -412,7 +413,7 @@ describe("engine_manifest.json 全量制品打包完整性与运行守卫", { ti
           ).toBe(false);
         }
 
-        // 制品内全部 12 个 Python 模块文件均被打包包含且未被排除
+        // 制品内全部 Python 模块文件均被打包包含且未被排除
         for (const rel of Object.keys(art.pythonFiles)) {
           const fileRelToRoot = art.executionPath === "." ? rel : path.join(art.executionPath, rel);
           expect(
@@ -428,14 +429,15 @@ describe("engine_manifest.json 全量制品打包完整性与运行守卫", { ti
 
       it(`制品 ${aid} 的 pythonTreeDigest 经实算严格等于清单值`, () => {
         const artDir = art.executionPath === "." ? ROOT : path.resolve(ROOT, art.executionPath);
-        const computed = computePythonTreeDigest(artDir);
+        const computed = computePythonTreeDigest(artDir, Object.keys(art.pythonFiles));
         expect(computed).toBe(art.pythonTreeDigest);
       });
 
-      it(`制品 ${aid} 的 12 个 Python 文件全部存在且 SHA-256 逐一吻合`, () => {
+      it(`制品 ${aid} 的清单 Python 文件全部存在且 SHA-256 逐一吻合`, () => {
         const artDir = art.executionPath === "." ? ROOT : path.resolve(ROOT, art.executionPath);
         const files = Object.keys(art.pythonFiles).sort();
-        expect(files.length).toBe(12);
+        const expectedCount = aid === m.currentArtifactId ? 13 : 12;
+        expect(files.length).toBe(expectedCount);
 
         for (const rel of files) {
           const full = path.join(artDir, rel);

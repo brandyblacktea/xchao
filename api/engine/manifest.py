@@ -11,11 +11,12 @@ import os
 import re
 import sys
 
-# 规则制品包含的 12 个关键 Python 文件列表
+# 规则制品包含的 13 个关键 Python 文件列表（当前制品含 evlog.py，历史兼容制品通过各自清单 pythonFiles 校验）
 ARTIFACT_PYTHON_FILES = (
     "api/org/authority_change.py",
     "api/org/dispatch.py",
     "auto.py",
+    "evlog.py",
     "openedict.py",
     "opennorm.py",
     "play.py",
@@ -131,9 +132,9 @@ def get_artifact(artifact_id: str | None = None, manifest: dict | None = None) -
     return m.get("artifacts", {}).get(aid)
 
 
-def compute_python_tree_digest(artifact_dir: str) -> str:
-    """计算指定制品目录下 12 个 Python 文件的规范化 SHA-256 树摘要。"""
-    sorted_files = sorted(ARTIFACT_PYTHON_FILES)
+def compute_python_tree_digest(artifact_dir: str, python_files=None) -> str:
+    """计算指定制品目录下 Python 文件集合的规范化 SHA-256 树摘要。"""
+    sorted_files = sorted(python_files if python_files is not None else ARTIFACT_PYTHON_FILES)
     lines = []
     for rel in sorted_files:
         full = os.path.join(artifact_dir, *rel.split("/"))
@@ -147,14 +148,15 @@ def compute_python_tree_digest(artifact_dir: str) -> str:
     return "sha256:%s" % (tree_hash,)
 
 
-# 进程级树摘要缓存：(artifact_dir, stat_tuple) -> tree_digest
+# 进程级树摘要缓存：(artifact_dir, sorted_files_tuple, stat_tuple) -> tree_digest
 _TREE_DIGEST_CACHE: dict[tuple, str] = {}
 
 
-def get_artifact_file_stat_signature(artifact_dir: str) -> tuple:
-    """获取 12 个关键文件的 (rel, mtime_ns, size) 元组签名，用于极速缓存判定。"""
+def get_artifact_file_stat_signature(artifact_dir: str, python_files=None) -> tuple:
+    """获取关键文件的 (rel, mtime_ns, size) 元组签名，用于极速缓存判定。"""
+    sorted_files = sorted(python_files if python_files is not None else ARTIFACT_PYTHON_FILES)
     sig = []
-    for rel in sorted(ARTIFACT_PYTHON_FILES):
+    for rel in sorted_files:
         full = os.path.join(artifact_dir, *rel.split("/"))
         try:
             st = os.stat(full)
@@ -165,22 +167,23 @@ def get_artifact_file_stat_signature(artifact_dir: str) -> tuple:
     return tuple(sig)
 
 
-def get_or_compute_python_tree_digest(artifact_dir: str) -> str:
-    """按进程缓存获取或计算制品目录的规范化树摘要（键为目录 + 12文件mtime/size）。"""
-    sig = get_artifact_file_stat_signature(artifact_dir)
-    cache_key = (artifact_dir, sig)
+def get_or_compute_python_tree_digest(artifact_dir: str, python_files=None) -> str:
+    """按进程缓存获取或计算制品目录的规范化树摘要（键为目录 + 文件列表 + mtime/size）。"""
+    sorted_files = tuple(sorted(python_files if python_files is not None else ARTIFACT_PYTHON_FILES))
+    sig = get_artifact_file_stat_signature(artifact_dir, sorted_files)
+    cache_key = (artifact_dir, sorted_files, sig)
     cached = _TREE_DIGEST_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    digest = compute_python_tree_digest(artifact_dir)
+    digest = compute_python_tree_digest(artifact_dir, sorted_files)
     _TREE_DIGEST_CACHE[cache_key] = digest
     return digest
 
 
-def verify_artifact_tree_digest(artifact_dir: str, expected_digest: str) -> tuple[bool, str]:
+def verify_artifact_tree_digest(artifact_dir: str, expected_digest: str, python_files=None) -> tuple[bool, str]:
     """核对实际文件摘要（按进程缓存，有改动立即重新实算，Fail-Closed）。"""
     try:
-        actual = get_or_compute_python_tree_digest(artifact_dir)
+        actual = get_or_compute_python_tree_digest(artifact_dir, python_files)
         if actual != expected_digest:
             return False, "Python 树摘要不匹配：期望 %s，实际计算 %s" % (expected_digest, actual)
         return True, actual

@@ -351,7 +351,8 @@ def run(payload: dict) -> dict:
         }
 
     # 执行前真实核对实际文件摘要（设计 §3.2 第 3 步，按进程缓存）：实算 <artifactDir> 树摘要 == 清单摘要
-    ok, err_msg = engine_manifest.verify_artifact_tree_digest(artifact_dir, manifest_tree_digest)
+    art_py_files = sorted((art.get("pythonFiles") or {}).keys()) or None
+    ok, err_msg = engine_manifest.verify_artifact_tree_digest(artifact_dir, manifest_tree_digest, art_py_files)
     if not ok:
         return {
             "code": 1,
@@ -468,7 +469,7 @@ def diag() -> dict:
         numpy_version, numpy_dir, numpy_bytes = "ERR:%r" % (exc,), None, 0
 
     engines = ["sim.py", "socsim.py", "auto.py", "shangci.py", "xiangbing.py",
-               "qi.py", "zonghui.py", "openedict.py", "opennorm.py", "play.py"]
+               "qi.py", "zonghui.py", "openedict.py", "opennorm.py", "play.py", "evlog.py"]
     # play.py 必须在这个清单里、也必须进 vercel.json 的 includeFiles（W3 补）：
     # `text_op` 直接 import 它，`openedict._amt` 也会 import 它取 normalize。
     # 少了它，开放旨意一拆到带数额的 spend 就整条报 ModuleNotFoundError，
@@ -483,7 +484,8 @@ def diag() -> dict:
         for aid, art_def in m.get("artifacts", {}).items():
             exec_path = art_def.get("executionPath", ".")
             adir = APP_DIR if exec_path == "." else (exec_path if os.path.isabs(exec_path) else os.path.join(APP_DIR, exec_path))
-            tree_ok, _ = engine_manifest.verify_artifact_tree_digest(adir, art_def.get("pythonTreeDigest", ""))
+            art_py_files = sorted((art_def.get("pythonFiles") or {}).keys()) or None
+            tree_ok, _ = engine_manifest.verify_artifact_tree_digest(adir, art_def.get("pythonTreeDigest", ""), art_py_files)
             artifacts_checked[aid] = {
                 "valid": tree_ok,
                 "pythonTreeDigest": art_def.get("pythonTreeDigest"),

@@ -14,7 +14,7 @@ import os
 import shutil
 import sys
 
-# ---------------- 锚前缀表（0-3 可直接在此表追加前缀） ----------------
+# ---------------- 锚前缀表（0-3 全模块覆盖） ----------------
 ANCHOR_PREFIXES = [
     "active.<id>",
     "flags.zai.<省>",
@@ -23,6 +23,26 @@ ANCHOR_PREFIXES = [
     "abm.inj.<省>",
     "abm.pol.<键>",
     "bal",
+    "xiang.prov.<省>",
+    "xiang.units.<省>",
+    "xiang.cfg",
+    "qi.items.<id>",
+    "qi.cfg",
+    "zh.pipe.<id>",
+    "zh.leases.<id>",
+    "zh.stakes.<co>",
+    "zh.assets.<id>",
+    "zh.rule",
+    "zh",
+    "cos.list.<id>",
+    "shang",
+    "auto.cfg",
+    "auto.duty_q",
+    "auto.queue",
+    "auto.hui.<id>",
+    "roster.<name>",
+    "posts.<name>",
+    "org_ext",
 ]
 
 # ---------------- 随机事件内外生查表 ----------------
@@ -91,10 +111,25 @@ class Snap(dict):
         self._lists = {}
 
 
-def _is_id_list(path, lst):
-    if path == "active":
-        return True
-    return bool(lst) and all(isinstance(x, dict) and "id" in x for x in lst)
+_LIST_KEY_FIELDS = {
+    "active": "id",
+    "qi.items": "id",
+    "zh.pipe": "id",
+    "zh.leases": "id",
+    "zh.assets": "id",
+    "zh.stakes": "co",
+    "cos.list": "id",
+    "roster": "name",
+}
+
+
+def _list_key_field(path, lst):
+    kf = _LIST_KEY_FIELDS.get(path)
+    if kf and (not lst or all(isinstance(x, dict) and kf in x for x in lst)):
+        return kf
+    if lst and all(isinstance(x, dict) and "id" in x for x in lst):
+        return "id"
+    return None
 
 
 def _eq_val(a, b):
@@ -117,10 +152,11 @@ def _walk_snap(obj, prefix, out, lists_out=None, skip_root_meta=False):
             p = "%s.%s" % (prefix, k) if prefix else str(k)
             _walk_snap(v, p, out, lists_out=lists_out, skip_root_meta=skip_root_meta)
     elif isinstance(obj, list):
-        if _is_id_list(prefix, obj):
+        kf = _list_key_field(prefix, obj)
+        if kf is not None:
             for item in obj:
-                if isinstance(item, dict) and "id" in item:
-                    eid = str(item["id"])
+                if isinstance(item, dict) and kf in item:
+                    eid = str(item[kf])
                     _walk_snap(item, "%s.%s" % (prefix, eid), out, lists_out=lists_out, skip_root_meta=skip_root_meta)
         else:
             if lists_out is not None:
@@ -448,7 +484,7 @@ def rotate_if_needed(ev_dir, current_turn=None):
 
 # ---------------- 步作用域与事务状态 ----------------
 class _StepScope:
-    def __init__(self, w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None):
+    def __init__(self, w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None, always_emit=False):
         self.w = w
         self.k = k
         self.who = who or "系统"
@@ -457,6 +493,7 @@ class _StepScope:
         self.explicit_cause = list(cause) if cause is not None else None
         self.note = note
         self.rk = rk
+        self.always_emit = always_emit
         self.id = None
         self.tx = None
         self.seq = None
@@ -469,6 +506,7 @@ class _StepScope:
         self.after_snap = None
         self._dice_start = 0
         self._pre_anchors = {}
+        self._emitted_count = 0
 
     def set_rk(self, ev_name_or_code):
         if not ev_name_or_code or ev_name_or_code in ("无", "无事"):
@@ -476,29 +514,147 @@ class _StepScope:
         else:
             self.rk = RANDOM_RK_TABLE.get(ev_name_or_code, "unknown")
 
+    def _compute_cause(self):
+        if _TX is None:
+            return []
+        if self.explicit_cause is not None:
+            return _dedup_list(self.explicit_cause)
+        if self.k in ("cmd", "init", "baseline", "random", "zou", "tick"):
+            return []
+        if self.k == "duty":
+            c = []
+            for ak in ("auto.queue", "auto.duty_q"):
+                if _TX["anchors"].get(ak):
+                    c.append(_TX["anchors"][ak])
+            if _TX.get("cmd_id"):
+                c.append(_TX["cmd_id"])
+            elif _TX.get("root_anchor"):
+                c.append(_TX["root_anchor"])
+            return _dedup_list(c)
+        if self.k == "edict":
+            c = []
+            if _TX.get("cmd_id"):
+                c.append(_TX["cmd_id"])
+            elif _TX.get("root_anchor"):
+                c.append(_TX["root_anchor"])
+            return _dedup_list(c)
+        if self.k == "xiang":
+            c = [v for ak, v in _TX["anchors"].items() if ak == "xiang" or ak.startswith("xiang.")]
+            if _TX.get("root_anchor"):
+                c.append(_TX["root_anchor"])
+            return _dedup_list(c)
+        if self.k == "zh":
+            c = [v for ak, v in _TX["anchors"].items() if ak == "zh" or ak.startswith(("zh.", "cos."))]
+            if _TX.get("root_anchor"):
+                c.append(_TX["root_anchor"])
+            return _dedup_list(c)
+        if self.k == "qi":
+            c = [v for ak, v in _TX["anchors"].items() if ak == "qi" or ak.startswith("qi.")]
+            if _TX.get("root_anchor"):
+                c.append(_TX["root_anchor"])
+            return _dedup_list(c)
+        if self.k == "open":
+            open_eids = {
+                "active.%s" % e["id"]
+                for e in (self.w.get("active") or [])
+                if isinstance(e, dict) and e.get("src") == "open" and e.get("id")
+            }
+            c = [v for ak, v in _TX["anchors"].items() if ak in open_eids]
+            if _TX.get("root_anchor"):
+                c.append(_TX["root_anchor"])
+            return _dedup_list(c)
+        if self.k in ("settle", "abm", "forced"):
+            c = list(_TX["anchors"].values())
+            if _TX.get("root_anchor"):
+                c.append(_TX["root_anchor"])
+            return _dedup_list(c)
+        return []
+
+    def _emit(self, cur_snap, seg_d, seg_dice, force_empty=False):
+        if not seg_d and not force_empty:
+            return None
+        seq = len(_TX["steps"]) + 1
+        tx_id = _TX["tx_id"]
+        stp_id = "%s.%d" % (tx_id, seq)
+
+        seg_cause = list(self.cause)
+        if self.k == "close" and self.explicit_cause is None:
+            c = []
+            for path in seg_d:
+                ak = match_anchor_prefix(path)
+                if ak and ak.startswith("active.") and ak in self._pre_anchors:
+                    c.append(self._pre_anchors[ak])
+            if _TX.get("settle_id") and not c:
+                c.append(_TX["settle_id"])
+            if _TX.get("cmd_id"):
+                c.append(_TX["cmd_id"])
+            if not c and _TX.get("root_anchor"):
+                c.append(_TX["root_anchor"])
+            seg_cause = _dedup_list(c)
+
+        seg_rk = self.rk
+        if self.k == "random" and not seg_rk:
+            seg_rk = "unknown"
+
+        rec_obj = _StepScope(
+            self.w, self.k, who=self.who, seed=self.seed, dice=None,
+            cause=seg_cause, note=self.note, rk=seg_rk, always_emit=self.always_emit,
+        )
+        rec_obj.seq = seq
+        rec_obj.tx = tx_id
+        rec_obj.id = stp_id
+        rec_obj.turn = self.turn
+        rec_obj.date = self.date
+        rec_obj.d = seg_d
+        rec_obj.dice = seg_dice
+        rec_obj.cause = seg_cause
+        rec_obj.after_snap = cur_snap
+
+        _update_anchors_for_step(_TX["anchors"], seg_d, cur_snap, stp_id)
+        _TX["steps"].append(rec_obj)
+        if self.k in ("cmd", "tick", "duty", "zou") and self.always_emit:
+            _TX["cmd_id"] = stp_id
+        elif self.k == "cmd" and self.explicit_cause == []:
+            _TX["cmd_id"] = stp_id
+        elif self.k == "settle":
+            _TX["settle_id"] = stp_id
+
+        self.id = stp_id
+        self.seq = seq
+        self.tx = tx_id
+        self.d = seg_d
+        self.after_snap = cur_snap
+        self._emitted_count += 1
+        return rec_obj
+
+    def _pause_for_child(self):
+        if _TX is None or self.before_snap is None:
+            return
+        cur_snap = snap(self.w)
+        seg_d = delta(self.before_snap, cur_snap)
+        seg_dice = list(self.dice_obj.log[self._dice_start:]) if self.dice_obj is not None else []
+        force_empty = (self.always_emit or self.k in ("cmd", "init", "baseline")) and self._emitted_count == 0
+        self._emit(cur_snap, seg_d, seg_dice, force_empty=force_empty)
+        if self.dice_obj is not None:
+            self._dice_start = len(self.dice_obj.log)
+
+    def _resume_from_child(self):
+        if _TX is None:
+            return
+        self.before_snap = snap(self.w)
+        self._dice_start = len(self.dice_obj.log) if self.dice_obj is not None else 0
+        self._pre_anchors = dict(_TX["anchors"])
+
     def __enter__(self):
         global _TX
         try:
             if _TX is not None:
+                stack = _TX.setdefault("scope_stack", [])
+                if stack:
+                    stack[-1]._pause_for_child()
                 self._pre_anchors = dict(_TX["anchors"])
-                if self.explicit_cause is not None:
-                    self.cause = _dedup_list(self.explicit_cause)
-                elif self.k in ("cmd", "init", "baseline", "random"):
-                    self.cause = []
-                elif self.k == "edict":
-                    c = []
-                    if _TX.get("cmd_id"):
-                        c.append(_TX["cmd_id"])
-                    elif _TX.get("root_anchor"):
-                        c.append(_TX["root_anchor"])
-                    self.cause = _dedup_list(c)
-                elif self.k in ("settle", "abm", "forced"):
-                    c = list(_TX["anchors"].values())
-                    if _TX.get("root_anchor"):
-                        c.append(_TX["root_anchor"])
-                    self.cause = _dedup_list(c)
-                else:
-                    self.cause = []
+                self.cause = self._compute_cause()
+                stack.append(self)
             self.turn = self.w.get("turn", 0) if isinstance(self.w, dict) else 0
             self.date = self.w.get("date", "") if isinstance(self.w, dict) else ""
             self.before_snap = snap(self.w)
@@ -515,43 +671,16 @@ class _StepScope:
         try:
             if _TX is None:
                 return False
+            stack = _TX.get("scope_stack")
+            if stack and stack[-1] is self:
+                stack.pop()
             self.after_snap = snap(self.w)
-            self.d = delta(self.before_snap, self.after_snap)
-            if self.dice_obj is not None:
-                self.dice = list(self.dice_obj.log[self._dice_start:])
-            else:
-                self.dice = []
-
-            if not self.d and self.k not in ("cmd", "init", "baseline"):
-                return False
-
-            self.seq = len(_TX["steps"]) + 1
-            self.tx = _TX["tx_id"]
-            self.id = "%s.%d" % (self.tx, self.seq)
-
-            if self.k == "close" and self.explicit_cause is None:
-                c = []
-                for path in self.d:
-                    ak = match_anchor_prefix(path)
-                    if ak and ak.startswith("active.") and ak in self._pre_anchors:
-                        c.append(self._pre_anchors[ak])
-                if _TX.get("settle_id") and not c:
-                    c.append(_TX["settle_id"])
-                if _TX.get("cmd_id"):
-                    c.append(_TX["cmd_id"])
-                if not c and _TX.get("root_anchor"):
-                    c.append(_TX["root_anchor"])
-                self.cause = _dedup_list(c)
-
-            if self.k == "random" and not self.rk:
-                self.rk = "unknown"
-
-            _update_anchors_for_step(_TX["anchors"], self.d, self.after_snap, self.id)
-            _TX["steps"].append(self)
-            if self.k == "cmd":
-                _TX["cmd_id"] = self.id
-            elif self.k == "settle":
-                _TX["settle_id"] = self.id
+            seg_d = delta(self.before_snap, self.after_snap)
+            seg_dice = list(self.dice_obj.log[self._dice_start:]) if self.dice_obj is not None else []
+            force_empty = (self.always_emit or self.k in ("cmd", "init", "baseline")) and self._emitted_count == 0
+            self._emit(self.after_snap, seg_d, seg_dice, force_empty=force_empty)
+            if stack:
+                stack[-1]._resume_from_child()
         except Exception as exc:
             _handle_error(_TX["ev_dir"] if _TX else None, "step_exit", exc)
         return False
@@ -654,6 +783,7 @@ def begin(st, w=None, is_init=False, prev_events=None):
                 "recent": [],
                 "pending_baseline": None,
                 "steps": [],
+                "scope_stack": [],
                 "cmd_id": None,
                 "settle_id": None,
             }
@@ -674,6 +804,7 @@ def begin(st, w=None, is_init=False, prev_events=None):
                 "recent": list(idx.get("recent") or []),
                 "pending_baseline": None,
                 "steps": [],
+                "scope_stack": [],
                 "cmd_id": None,
                 "settle_id": None,
             }
@@ -709,6 +840,7 @@ def begin(st, w=None, is_init=False, prev_events=None):
                 "recent": [],
                 "pending_baseline": baseline_rec,
                 "steps": [],
+                "scope_stack": [],
                 "cmd_id": None,
                 "settle_id": None,
             }
@@ -717,14 +849,20 @@ def begin(st, w=None, is_init=False, prev_events=None):
         _handle_error(ev_dir, "begin", exc)
 
 
-def cmd_step(w, who="皇上", note=None):
-    """登记本事务的根步 k='cmd'（d 为空但必须落盘），返回其步 id。"""
+def abort():
+    """取消当前未落盘的事务（用于验证无变更后放弃写盘的分支）。"""
+    global _TX
+    _TX = None
+
+
+def cmd_step(w, who="皇上", note=None, k="cmd"):
+    """登记本事务（或本旬）的根步（默认 k='cmd'，d 为空也必须落盘），返回其步 id。"""
     global _TX
     if _TX is None:
         return None
     try:
         cmd_note = note if note is not None else (" ".join(_LAST_ARGV) if _LAST_ARGV else "")
-        with step(w, "cmd", who=who, cause=[], note=cmd_note) as stp:
+        with step(w, k, who=who, cause=[], note=cmd_note, always_emit=True) as stp:
             pass
         return stp.id
     except Exception as exc:
@@ -732,8 +870,8 @@ def cmd_step(w, who="皇上", note=None):
         return None
 
 
-def step(w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None):
-    return _StepScope(w, k, who=who, seed=seed, dice=dice, cause=cause, note=note, rk=rk)
+def step(w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None, always_emit=False):
+    return _StepScope(w, k, who=who, seed=seed, dice=dice, cause=cause, note=note, rk=rk, always_emit=always_emit)
 
 
 def _prev_seqs(ev_dir):
@@ -1044,6 +1182,10 @@ def flat_key_to_path(flat_key):
     if flat_key in _FLAT_STATIC_MAP:
         return _FLAT_STATIC_MAP[flat_key]
     for pv in _PROVS:
+        if flat_key == pv + "乡兵练成":
+            return "xiang.units.%s.ready" % pv
+        if flat_key == pv + "乡兵":
+            return "xiang.units.%s.total" % pv
         if flat_key.startswith(pv):
             suf = flat_key[len(pv):]
             if suf in _PROV_SUFFIX:
@@ -1073,9 +1215,41 @@ def _parse_scalar(s):
         return s
 
 
+def _apply_xiang_leaf_delta(units_state, leaf_d):
+    for p, (_, nv) in leaf_d.items():
+        if not p.startswith("xiang.units."):
+            continue
+        parts = p[len("xiang.units."):].split(".")
+        if len(parts) != 3 or not parts[1].isdigit():
+            continue
+        pv, idx, field = parts[0], int(parts[1]), parts[2]
+        if nv is None:
+            pv_map = units_state.get(pv)
+            if pv_map and idx in pv_map:
+                pv_map[idx].pop(field, None)
+                if not pv_map[idx]:
+                    pv_map.pop(idx, None)
+                if not pv_map:
+                    units_state.pop(pv, None)
+        else:
+            units_state.setdefault(pv, {}).setdefault(idx, {})[field] = nv
+
+
+def _xiang_prov_totals(units_state, pv):
+    pv_map = units_state.get(pv)
+    if not pv_map:
+        return None, None
+    batches = [b for b in pv_map.values() if b]
+    if not batches:
+        return None, None
+    tot = round(sum(float(b.get("n", 0)) for b in batches) + 1e-9, 2)
+    rdy = round(sum(float(b.get("n", 0)) for b in batches if float(b.get("left", 0)) <= 0) + 1e-9, 2)
+    return tot, rdy
+
+
 def verify_log_against_events(st_or_dir):
-    """设计卡 2.6 / 实施卡 §4.10：解析 log.md 里 act 行的「键 旧→新」片段，
-    在同旬对应事务的 events/ 记录里核对路径与前后值一致。
+    """设计卡 2.6 / 实施卡 §4.10：解析 log.md 里 act / open / tick（空旬）行的「键 旧→新」片段，
+    在同旬对应事务/步组的 events/ 记录里核对路径与前后值一致（含 [省]乡兵、[省]乡兵练成）。
     返回不一致详情列表（空列表表示全部一致）。
     """
     base = st_or_dir if isinstance(st_or_dir, str) else st_or_dir.dir
@@ -1086,14 +1260,14 @@ def verify_log_against_events(st_or_dir):
     with open(log_path, encoding="utf-8") as f:
         log_lines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
 
-    # 收集所有 act 行（含已撤销行，按出现次序与 events 中含 cmd: act 的事务一一对应）
+    # 收集所有推进旬行（act / open：>=4 段；tick 空旬：3 段；均含｜事件：）
     act_log_entries = []
     for ln in log_lines:
         if not ln.startswith("- R") or "｜事件：" not in ln:
             continue
         left, _ = ln.split("｜事件：", 1)
         segs = left.split("｜")
-        if len(segs) < 4:
+        if len(segs) < 3:
             continue
         head = segs[0]  # "- R1 嘉靖元年正月上旬"
         head_parts = head[3:].split(" ", 1)
@@ -1102,26 +1276,60 @@ def verify_log_against_events(st_or_dir):
         chg_str = segs[-1].strip()
         act_log_entries.append((r_turn - 1, start_date, chg_str, ln))
 
-    all_steps = read_steps(base, include_voided=True)
-    # 按 tx 分组，筛出属于 act/open 推进旬的事务（按出现先后）
+    raw_lines = read_all_lines(base)
+    units_state = {}
+    active_tx_starts = []
+    step_pre_units = {}
+    step_post_units = {}
     tx_order = []
     tx_steps = {}
-    for stp in all_steps:
-        tx = stp["tx"]
-        if tx not in tx_steps:
-            tx_order.append(tx)
-            tx_steps[tx] = []
-        tx_steps[tx].append(stp)
 
+    for obj in raw_lines:
+        if "void" in obj:
+            vtx = obj["void"]
+            for i, (atx, snap_u) in enumerate(active_tx_starts):
+                if atx == vtx:
+                    units_state = copy.deepcopy(snap_u)
+                    del active_tx_starts[i:]
+                    break
+            continue
+        if "id" in obj and "k" in obj:
+            tx = obj["tx"]
+            if tx not in tx_steps:
+                tx_order.append(tx)
+                tx_steps[tx] = []
+            if not active_tx_starts or active_tx_starts[-1][0] != tx:
+                active_tx_starts.append((tx, copy.deepcopy(units_state)))
+            sid = obj["id"]
+            step_pre_units[sid] = copy.deepcopy(units_state)
+            leaf_d = _expand_leaf_delta(obj.get("d") or {})
+            _apply_xiang_leaf_delta(units_state, leaf_d)
+            step_post_units[sid] = copy.deepcopy(units_state)
+            tx_steps[tx].append(obj)
+
+    # 按每旬推进拆组（兼容 _advance xun_per_tick > 1 的多旬合在同一事务内）
     act_txs = []
     for tx in tx_order:
         stps = tx_steps[tx]
-        if any(s["k"] == "settle" for s in stps):
-            act_txs.append((tx, stps))
+        if not any(s["k"] == "settle" for s in stps):
+            continue
+        groups = []
+        cur = []
+        for s in stps:
+            if s["k"] in ("cmd", "tick") and cur:
+                groups.append(cur)
+                cur = [s]
+            else:
+                cur.append(s)
+        if cur:
+            groups.append(cur)
+        for g in groups:
+            if any(s["k"] == "settle" for s in g):
+                act_txs.append((tx, g))
 
     mismatches = []
     if len(act_log_entries) != len(act_txs):
-        mismatches.append("act 行数(%d) 与含 settle 的事务数(%d) 不一致" % (len(act_log_entries), len(act_txs)))
+        mismatches.append("推进日志行数(%d) 与含 settle 的步组数(%d) 不一致" % (len(act_log_entries), len(act_txs)))
         return mismatches
 
     for (exp_turn, exp_date, chg_str, raw_ln), (tx, stps) in zip(act_log_entries, act_txs):
@@ -1131,7 +1339,7 @@ def verify_log_against_events(st_or_dir):
         if not chg_str:
             continue
 
-        # 合成该事务内所有步的叶级变化 [首步 old, 末步 new]
+        # 合成该推进旬所有步的叶级变化 [首步 old, 末步 new]
         tx_composed = {}
         for s in stps:
             leaf_d = _expand_leaf_delta(s.get("d") or {})
@@ -1140,6 +1348,17 @@ def verify_log_against_events(st_or_dir):
                     tx_composed[p] = [ov, nv]
                 else:
                     tx_composed[p][1] = nv
+
+        # 合成 [省]乡兵 与 [省]乡兵练成 的旬前后合计数
+        u_pre = step_pre_units.get(stps[0]["id"], {})
+        u_post = step_post_units.get(stps[-1]["id"], {})
+        for pv in _PROVS:
+            t0, r0 = _xiang_prov_totals(u_pre, pv)
+            t1, r1_ = _xiang_prov_totals(u_post, pv)
+            if not _eq_val(t0, t1):
+                tx_composed["xiang.units.%s.total" % pv] = [t0, t1]
+            if not _eq_val(r0, r1_):
+                tx_composed["xiang.units.%s.ready" % pv] = [r0, r1_]
 
         for item in chg_str.split("；"):
             item = item.strip()

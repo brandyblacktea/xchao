@@ -651,7 +651,9 @@ def settle(w, dice, notes):
         mil = troops * 10 / 36.0
         eff(w, "tc", r1(inc - mil))
         w["acc"]["inc"] = r1(w["acc"]["inc"] + inc); w["acc"]["mil"] = r1(w["acc"]["mil"] + mil)
-        if w.get("xiang"): mil += xiang_mod().tick(sys.modules[__name__], w, notes)  # 乡兵饷/逃散/练兵/慑倭（存档有乡兵才走）
+        if w.get("xiang"):
+            with ev_mod().step(w, "xiang", who="系统"):
+                mil += xiang_mod().tick(sys.modules[__name__], w, notes)  # 乡兵饷/逃散/练兵/慑倭（存档有乡兵才走）
         for n, p in w["prov"].items():
             if ab is not None and n in ab["dmin"]:  # ABM 省：民心由 ABM 给增量（已封顶），停用向 55 回归
                 p["min"] = clamp(p["min"] + ab["dmin"][n]); continue
@@ -705,9 +707,15 @@ def settle(w, dice, notes):
                     else:
                         if e.get("fund"): w["acc"]["loss"] = r1(w["acc"]["loss"] + e["fund"])
                         notes.append("%s %s 逾期两月，工程搁置，已拨%.1f万两付诸东流" % (e["id"], e["t"], e.get("fund", 0)))
-        if w.get("zh"): zh_mod().tick(sys.modules[__name__], w, dice, notes)  # 总会每旬结算（无 zh 键则不导入）
-        if w.get("qi"): qi_mod().tick(sys.modules[__name__], w, notes)  # 期约账：将到期/逾期/呈御前（无 qi 键则不导入）
-        if any(e.get("src") == "open" for e in w["active"]): open_mod().tick(sys.modules[__name__], w, notes)  # 开放事项/政令（无则不导入）
+        if w.get("zh"):
+            with ev_mod().step(w, "zh", who="系统", dice=dice):
+                zh_mod().tick(sys.modules[__name__], w, dice, notes)  # 总会每旬结算（无 zh 键则不导入）
+        if w.get("qi"):
+            with ev_mod().step(w, "qi", who="系统"):
+                qi_mod().tick(sys.modules[__name__], w, notes)  # 期约账：将到期/逾期/呈御前（无 qi 键则不导入）
+        if any(e.get("src") == "open" for e in w["active"]):
+            with ev_mod().step(w, "open", who="系统"):
+                open_mod().tick(sys.modules[__name__], w, notes)  # 开放事项/政令（无则不导入）
     if ab is not None:
         with ev_mod().step(w, "abm", who="系统", dice=dice, cause=st_ev.cause,
                            note=("ABM 主因：" + "；".join(ab["why"])) if ab.get("why") else None):

@@ -366,20 +366,24 @@ def _spent(A, t):
 def run_duties(sim, w, notes, seedbase):
     """推进开头：按序结算排队的便宜行事（每旬至多 duty_per_xun 条；各用自己的骰子）。"""
     A = w["auto"]; C = A["cfg"]; done = []
+    ev = sim.ev_mod()
     for i, q in enumerate(list(A["queue"])[:int(C["duty_per_xun"])]):
-        A["queue"].remove(q)
-        if w["tc"] < C["duty_tc_floor"]:
-            notes.append("便宜行事停办：太仓%.1f万两低于%g万两（%s %s）" % (w["tc"], C["duty_tc_floor"], q["who"], q["type"])); continue
-        argv = ["act", "--type", q["type"], "--actor", q["who"], "--src", "太仓"] + sum(([f, str(q[k])] for f, k in (("--target", "target"), ("--amount", "amount"), ("--grain", "grain"), ("--need", "need")) if q.get(k) is not None), [])
-        ns = sim.build_parser().parse_args(argv)
-        dice = sim.Dice("%s|%d|duty|%d" % (seedbase, w["turn"], i)); dn = []
-        try:
-            j, wei, e = sim.HANDLERS[q["type"]](w, ns, dice, dn)
-        except SystemExit as ex:
-            notes.append("便宜行事未行：%s %s（%s）" % (q["who"], q["type"], ex.code)); continue
-        notes.append("便宜行事（先办后奏）：%s %s %s %s万两 d20=%d 合%d vs DC%d %s%s" % (q["who"], q["type"], q.get("target") or "", q.get("amount") or 0,
-                     j["d20"], j["合计"], j["DC"], j["结果"], ("；" + "；".join(dn)) if dn else ""))
-        done.append(q)
+        seed = "%s|%d|duty|%d" % (seedbase, w["turn"], i)
+        with ev.step(w, "duty", who=q["who"], seed=seed, note="便宜行事：" + q["type"]) as d_ev:
+            A["queue"].remove(q)
+            if w["tc"] < C["duty_tc_floor"]:
+                notes.append("便宜行事停办：太仓%.1f万两低于%g万两（%s %s）" % (w["tc"], C["duty_tc_floor"], q["who"], q["type"])); continue
+            argv = ["act", "--type", q["type"], "--actor", q["who"], "--src", "太仓"] + sum(([f, str(q[k])] for f, k in (("--target", "target"), ("--amount", "amount"), ("--grain", "grain"), ("--need", "need")) if q.get(k) is not None), [])
+            ns = sim.build_parser().parse_args(argv)
+            dice = sim.Dice(seed); dn = []
+            d_ev.dice_obj = dice
+            try:
+                j, wei, e = sim.HANDLERS[q["type"]](w, ns, dice, dn)
+            except SystemExit as ex:
+                notes.append("便宜行事未行：%s %s（%s）" % (q["who"], q["type"], ex.code)); continue
+            notes.append("便宜行事（先办后奏）：%s %s %s %s万两 d20=%d 合%d vs DC%d %s%s" % (q["who"], q["type"], q.get("target") or "", q.get("amount") or 0,
+                         j["d20"], j["合计"], j["DC"], j["结果"], ("；" + "；".join(dn)) if dn else ""))
+            done.append(q)
     return done
 
 def cmd_duty(sim, st, a):
@@ -404,13 +408,15 @@ def cmd_duty(sim, st, a):
     if amt > C["duty_item"]: _fail("便宜行事每条不超过%g万两（本条%g）；超出请上奏" % (C["duty_item"], amt))
     if gr > C["duty_grain_item"]: _fail("便宜行事每条粮不超过%g万石" % C["duty_grain_item"])
     if w["tc"] < C["duty_tc_floor"]: _fail("太仓%.1f万两低于%g万两，便宜行事停办；请上奏" % (w["tc"], C["duty_tc_floor"]))
-    s = _spent(A, w["turn"]); xk = "%d·%s" % (w["turn"], post)
-    if s["xun"].get(xk, 0) + amt > C["duty_xun_org"]: _fail("%s本旬便宜行事已%g万两，再加%g超每旬每衙门%g万两" % (post, s["xun"].get(xk, 0), amt, C["duty_xun_org"]))
-    if s["all"] + amt > C["duty_month"]: _fail("全朝本月便宜行事已%g万两，再加%g超%g万两" % (s["all"], amt, C["duty_month"]))
-    if len(A["queue"]) >= C["duty_per_xun"]: _fail("本旬便宜行事已排%d条（上限%d）" % (len(A["queue"]), C["duty_per_xun"]))
-    q = {"who": who, "post": post, "type": typ, "target": tgt, "amount": amt or None, "grain": gr or None, "t": w["turn"], "text": a.text or ""}
-    if typ == "拨款": q["need"] = None
-    A["queue"].append(q); s["xun"][xk] = s["xun"].get(xk, 0) + amt; s["all"] = s["all"] + amt
+    ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who=who, note="duty " + typ, k="duty")
+    with ev.step(w, "edict", who=who, cause=[c_id], note="便宜行事排队：" + typ):
+        s = _spent(A, w["turn"]); xk = "%d·%s" % (w["turn"], post)
+        if s["xun"].get(xk, 0) + amt > C["duty_xun_org"]: _fail("%s本旬便宜行事已%g万两，再加%g超每旬每衙门%g万两" % (post, s["xun"].get(xk, 0), amt, C["duty_xun_org"]))
+        if s["all"] + amt > C["duty_month"]: _fail("全朝本月便宜行事已%g万两，再加%g超%g万两" % (s["all"], amt, C["duty_month"]))
+        if len(A["queue"]) >= C["duty_per_xun"]: _fail("本旬便宜行事已排%d条（上限%d）" % (len(A["queue"]), C["duty_per_xun"]))
+        q = {"who": who, "post": post, "type": typ, "target": tgt, "amount": amt or None, "grain": gr or None, "t": w["turn"], "text": a.text or ""}
+        if typ == "拨款": q["need"] = None
+        A["queue"].append(q); s["xun"][xk] = s["xun"].get(xk, 0) + amt; s["all"] = s["all"] + amt
     st.save(w); st.append_log("- R%d %s｜便宜行事排队：%s（%s）%s %s %s万两%s（下一次推进时结算，先办后奏）" % (w["turn"], w["date"], who, post, typ, tgt or "", amt, ("，粮%g万石" % gr) if gr else ""))
     unlock()
     print(json.dumps({"回合": w["turn"], "便宜行事": q, "本月已用": s["all"], "排队": len(A["queue"])}, ensure_ascii=False, indent=1))
@@ -514,14 +520,21 @@ def cmd_zou(sim, st, a):
     w = st.load()
     if not w.get("auto"): _fail("自动推进未开（sim.py auto on --by …）")
     lock(st, w); w = st.load(); R = sim.roster_map(w)
+    ev = sim.ev_mod()
     if a.confirm or a.veto:  # 皇上准驳（play「准 E12」「驳 E12」本地走这里）
         e = _ev_zou(sim, w, a.confirm or a.veto)
         if a.veto:
-            w["active"].remove(e); w["auto"]["last_kind"] = "zou_veto"; st.save(w)
+            ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="zou --veto " + e["id"], k="cmd")
+            with ev.step(w, "edict", who="皇上", cause=[c_id], note="驳奏 " + e["id"]):
+                w["active"].remove(e); w["auto"]["last_kind"] = "zou_veto"
+            st.save(w)
             st.append_log("- R%d %s｜驳奏 %s %s（%s 所奏；不推进）" % (w["turn"], w["date"], e["id"], e["t"], e["by"])); unlock()
             print("已驳：%s %s（不推进回合，undo 可复原）" % (e["id"], e["t"])); return
         if not e.get("plan"):
-            w["active"].remove(e); w["auto"]["last_kind"] = "zou_ok"; st.save(w)
+            ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="zou --confirm " + e["id"], k="cmd")
+            with ev.step(w, "edict", who="皇上", cause=[c_id], note="准奏 " + e["id"]):
+                w["active"].remove(e); w["auto"]["last_kind"] = "zou_ok"
+            st.save(w)
             st.append_log("- R%d %s｜准奏 %s %s（无拟办命令，记准；不推进）" % (w["turn"], w["date"], e["id"], e["t"])); unlock()
             print("已准：%s %s（奏中无拟办命令，只记准；不推进回合）" % (e["id"], e["t"])); return
         argv = shlex.split(e["plan"]); unlock()
@@ -538,7 +551,9 @@ def cmd_zou(sim, st, a):
     if a.plan:
         _trial(sim, st, a.plan); plan = a.plan
         w = st.load()
-    how, e = zou_gate(sim, w, who, a.text.strip(), plan, kind=a.kind)
+    ev.begin(st, w); c_id = ev.cmd_step(w, who=who, note="zou", k="zou")
+    with ev.step(w, "edict", who=who, cause=[c_id], note="上奏"):
+        how, e = zou_gate(sim, w, who, a.text.strip(), plan, kind=a.kind)
     eid = e.get("id"); st.save(w)
     if how == "新立": st.append_log("- R%d %s｜上奏 %s %s（%s%s）→ 待内阁票拟" % (w["turn"], w["date"], eid, e["t"], who, "；附拟办命令" if plan else ""))
     elif how == "并入": st.append_log("- R%d %s｜上奏并入 %s %s（%s 同类合并）" % (w["turn"], w["date"], eid, e["t"], who))
@@ -560,7 +575,9 @@ def cmd_piao(sim, st, a):
     lock(st, w); w = st.load(); e = _ev_zou(sim, w, a.eid); R = sim.roster_map(w)
     if a.who not in R or R[a.who][0] not in w["auto"]["cfg"]["piao_posts"]: _fail("票拟须由 %s 为之" % "/".join(w["auto"]["cfg"]["piao_posts"]))
     if e.get("stage") != "待票拟": _fail("%s 现为「%s」，不在待票拟" % (e["id"], e.get("stage")))
-    e["piao"] = {"who": a.who, "text": a.text[:200], "t": w["turn"]}; e["stage"] = "待批红"; e["t0"] = w["turn"]
+    ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who=a.who, note="piao " + e["id"], k="cmd")
+    with ev.step(w, "edict", who=a.who, cause=[c_id], note="票拟 " + e["id"]):
+        e["piao"] = {"who": a.who, "text": a.text[:200], "t": w["turn"]}; e["stage"] = "待批红"; e["t0"] = w["turn"]
     st.save(w); st.append_log("- R%d %s｜票拟 %s：%s（%s）" % (w["turn"], w["date"], e["id"], a.text[:60], a.who)); unlock()
     print("已票拟：%s（待司礼监批红）" % e["id"])
 def cmd_pihong(sim, st, a):
@@ -569,10 +586,12 @@ def cmd_pihong(sim, st, a):
     lock(st, w); w = st.load(); e = _ev_zou(sim, w, a.eid)
     if a.who != sim.wei_name(w): _fail("批红须由司礼监掌印（%s）为之" % sim.wei_name(w))
     if e.get("stage") != "待批红": _fail("%s 现为「%s」，须先票拟" % (e["id"], e.get("stage")))
-    e["pihong"] = {"who": a.who, "text": a.text[:200], "t": w["turn"]}
-    if a.text.strip().startswith("留中"):
-        e["stage"] = "留中"; e["lz"] = w["turn"]; msg = "留中（%d旬后自动呈御前）" % w["auto"]["cfg"]["liuzhong_turns"]
-    else: zou_present(sim, w, e, "批红"); msg = "呈御前，待皇上准驳"
+    ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who=a.who, note="pihong " + e["id"], k="cmd")
+    with ev.step(w, "edict", who=a.who, cause=[c_id], note="批红 " + e["id"]):
+        e["pihong"] = {"who": a.who, "text": a.text[:200], "t": w["turn"]}
+        if a.text.strip().startswith("留中"):
+            e["stage"] = "留中"; e["lz"] = w["turn"]; msg = "留中（%d旬后自动呈御前）" % w["auto"]["cfg"]["liuzhong_turns"]
+        else: zou_present(sim, w, e, "批红"); msg = "呈御前，待皇上准驳"
     st.save(w); st.append_log("- R%d %s｜批红 %s：%s（%s）→ %s" % (w["turn"], w["date"], e["id"], a.text[:60], a.who, msg)); unlock()
     print("已批红：%s，%s" % (e["id"], msg))
 
@@ -589,7 +608,11 @@ def cmd_reply(sim, st, a):
         write_raw(st, a.to, {"id": rid, "t": w["turn"], "date": w["date"], "lvl": 1, "kind": "转办", "to": a.to, "co": [], "cc": [],
                              "text": "%s 转办 %s：%s" % (a.who, a.id, rec["text"]), "refs": [a.id], "wake": True})
         if has_bot(sim, w, a.to):  # 转办：叫接办者（入顺延，下一次 dispatch/tick 按上限叫）
-            lock(st, w); w = st.load(); w["auto"]["defer"].append({"to": a.to, "lvl": 1, "id": rid, "kind": "转办"}); st.save(w, backup=False); unlock()
+            lock(st, w); w = st.load()
+            ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who=a.who, note="reply 转办 " + a.id, k="cmd")
+            with ev.step(w, "edict", who=a.who, cause=[c_id], note="转办 " + a.id):
+                w["auto"]["defer"].append({"to": a.to, "lvl": 1, "id": rid, "kind": "转办"})
+            st.save(w, backup=False); unlock()
     print("已回报：%s %s %s" % (a.id, a.do, a.who))
 def write_raw(st, name, rec):
     d = _ibdir(st); os.makedirs(d, exist_ok=True)
@@ -620,18 +643,22 @@ def cmd_hui(sim, st, a):
     w = st.load()
     if not w.get("auto"): _fail("自动推进未开")
     R = sim.roster_map(w); C = w["auto"]["cfg"]; d = os.path.join(st.dir, "huishang"); os.makedirs(d, exist_ok=True)
+    ev = sim.ev_mod()
     if a.op == "open":
         if a.who not in R: _fail("名册无 %s" % a.who)
         co = [x for x in (a.co or "").replace("，", ",").split(",") if x]
         if any(x not in R for x in co): _fail("协办须为名册中人")
         if 1 + len(co) > C["hui_max"]: _fail("会商最多%d人（含主办）" % C["hui_max"])
-        lock(st, w); w = st.load(); A = w["auto"]; hid = "H%02d" % A["hn"]; A["hn"] += 1
-        A["hui"][hid] = {"lead": a.who, "co": co, "t0": w["turn"], "ref": a.ref or "", "open": 1}
-        lvl = max([o.get("lvl", 0) for o in _recs_by_id(st, a.who, a.ref)] or [0])
-        for i, c in enumerate(co):
-            write_raw(st, c, {"id": "会·%s·%s" % (hid, c), "t": w["turn"], "date": w["date"], "lvl": 2 if lvl >= 2 else 0, "kind": "会商", "to": c, "co": [], "cc": [],
-                              "text": "%s 开会商 %s（%s）：请 hui say %s 写意见" % (a.who, hid, a.ref or "", hid), "refs": [a.ref] if a.ref else [], "wake": False})
-            if lvl >= 2 and i == 0: A["defer"].append({"to": c, "lvl": 2, "id": hid, "kind": "hui"})  # 有急：只叫第一位协办
+        lock(st, w); w = st.load()
+        ev.begin(st, w); c_id = ev.cmd_step(w, who=a.who, note="hui open", k="cmd")
+        with ev.step(w, "edict", who=a.who, cause=[c_id], note="会商开"):
+            A = w["auto"]; hid = "H%02d" % A["hn"]; A["hn"] += 1
+            A["hui"][hid] = {"lead": a.who, "co": co, "t0": w["turn"], "ref": a.ref or "", "open": 1}
+            lvl = max([o.get("lvl", 0) for o in _recs_by_id(st, a.who, a.ref)] or [0])
+            for i, c in enumerate(co):
+                write_raw(st, c, {"id": "会·%s·%s" % (hid, c), "t": w["turn"], "date": w["date"], "lvl": 2 if lvl >= 2 else 0, "kind": "会商", "to": c, "co": [], "cc": [],
+                                  "text": "%s 开会商 %s（%s）：请 hui say %s 写意见" % (a.who, hid, a.ref or "", hid), "refs": [a.ref] if a.ref else [], "wake": False})
+                if lvl >= 2 and i == 0: A["defer"].append({"to": c, "lvl": 2, "id": hid, "kind": "hui"})  # 有急：只叫第一位协办
         st.save(w); st.append_log("- R%d %s｜会商 %s 开：%s 主办，%s 协办（%s）" % (w["turn"], w["date"], hid, a.who, "、".join(co) or "无", a.ref or "")); unlock()
     else:
         h = w["auto"]["hui"].get(a.ref or "")
@@ -640,7 +667,11 @@ def cmd_hui(sim, st, a):
         if a.who not in [h["lead"]] + h["co"]: _fail("%s 不在会商 %s 之列" % (a.who, a.ref))
         if a.op == "close":
             if a.who != h["lead"]: _fail("会商须由主办结")
-            lock(st, w); w = st.load(); w["auto"]["hui"][a.ref]["open"] = 0; st.save(w)
+            lock(st, w); w = st.load()
+            ev.begin(st, w); c_id = ev.cmd_step(w, who=a.who, note="hui close " + str(a.ref), k="cmd")
+            with ev.step(w, "edict", who=a.who, cause=[c_id], note="会商结 " + str(a.ref)):
+                w["auto"]["hui"][a.ref]["open"] = 0
+            st.save(w)
             st.append_log("- R%d %s｜会商 %s 结：%s" % (w["turn"], w["date"], a.ref, (a.text or "")[:80])); unlock()
     hid = a.ref if a.op != "open" else hid
     with open(os.path.join(d, "%s.jsonl" % hid), "a", encoding="utf-8") as f:
@@ -715,7 +746,9 @@ def cmd_tick(sim, st, a):
     la = A.get("last_adv") or {}
     bye, logn = _by_edict(st, w, C) if C["skip_if_edict"] else (None, 0)
     if C["skip_if_edict"] and (la.get("date") == slot and la.get("kind") in ("act", "open") or bye):
-        wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], slot, 1); A["defer"] = defer
+        ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who="系统", note="tick " + str(slot), k="tick")
+        with ev.step(w, "edict", who="系统", cause=[c_id], note="本日已由旨意推进"):
+            wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], slot, 1); A["defer"] = defer
         st.save(w, backup=False)
         res = {"旬": w["date"], "待圣裁": sim.pending(w), "注": []}
         A["last_kind_view"] = "tick"
@@ -773,7 +806,9 @@ def _tick_slots(sim, st, w, a):
     la = A.get("last_adv") or {}
     bye, logn = _by_edict(st, w, C) if C["skip_if_edict"] else (None, 0)
     if C["skip_if_edict"] and (la.get("kind") in ("act", "open") and last_at and (la.get("at") or "") > last_at or bye):
-        wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, 1); A["defer"] = defer
+        ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who="系统", note="tick " + str(slot), k="tick")
+        with ev.step(w, "edict", who="系统", cause=[c_id], note="本槽已由旨意推进"):
+            wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, 1); A["defer"] = defer
         st.save(w, backup=False)
         out = "本槽已奉旨推进（上次 tick 后有旨，第%d回合%s），不再空推。\n唤醒谁: %s" % (w["turn"], "：" + bye if bye else "", "、".join(wake) if wake else "无")
         _tick_log(st, dict({"slot": slot, "r": "已由旨意推进", "turn": w["turn"], "wake": wake, "at": now(), "out": out}, **({"log_n": logn, "by": bye} if bye else {})))
@@ -806,24 +841,41 @@ def _advance(sim, st, w, a, slot, day):
     n = int(C["xun_per_tick"]); allrecs = []; reports = []
     before0 = sim.flatten(w); hold = C.get("deadline_mode", "xun") == "ticks"
     if w.get("abm"): sim._ABM["S"] = sim.abm_mod().load(st.npz, w)
+    ev = sim.ev_mod(); ev.begin(st, w); tick_id = None
     for k in range(n):
         seedbase = w["seed"]
-        dice = sim.Dice("%s|%d|tick|%s|%d" % (w["seed"], w["turn"], slot, k)); notes = []; start = w["date"]; before = sim.flatten(w)
+        seed = "%s|%d|tick|%s|%d" % (w["seed"], w["turn"], slot, k)
+        dice = sim.Dice(seed); notes = []; start = w["date"]; before = sim.flatten(w)
+        tick_id = ev.cmd_step(w, who="系统", note="tick " + str(slot), k="tick")
         run_duties(sim, w, notes, seedbase)
-        sim.close_events(w, notes)
-        keep = _dl_hold(w) if hold and k else None
+        with ev.step(w, "close", who="系统", seed=seed, dice=dice):
+            sim.close_events(w, notes)
+        if hold and k:
+            with ev.step(w, "edict", who="系统", cause=[tick_id], note="tick 期限暂搁"):
+                keep = _dl_hold(w)
+        else:
+            keep = None
         led = sim.settle(w, dice, notes)
-        if keep: _dl_put(w, keep)
-        ev = sim.random_event(w, dice, notes)
-        forced = sim.forced_events(w, dice, notes)
+        if keep:
+            with ev.step(w, "edict", who="系统", cause=[tick_id], note="tick 期限恢复"):
+                _dl_put(w, keep)
+        with ev.step(w, "random", who="系统", seed=seed, dice=dice) as rnd_ev:
+            ev_r = sim.random_event(w, dice, notes)
+            rnd_ev.set_rk(ev_r.get("事件"))
+        with ev.step(w, "forced", who="系统", seed=seed, dice=dice):
+            forced = sim.forced_events(w, dice, notes)
         w["turn"] += 1; w["date"], _ = sim.date_of(w["turn"])
-        month = sim.month_report(w, sim.date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
-        sim.recompute_minxin(w)
+        with ev.step(w, "settle", who="系统", seed=seed, note="月账"):
+            month = sim.month_report(w, sim.date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
+        ev.fold_last(w, lambda: sim.recompute_minxin(w))
         res = {"回合": w["turn"], "旬": start, "下旬": w["date"], "旨": "空旬", "账": led, "变化": sim.diff(before, sim.flatten(w)),
-               "随机事件": ev, "必发": forced, "注": notes, "待圣裁": sim.pending(w), "骰": dice.log}
+               "随机事件": ev_r, "必发": forced, "注": notes, "待圣裁": sim.pending(w), "骰": dice.log}
         if month: res["月账"] = month
-        allrecs += post_advance(sim, st, w, res, "tick"); reports.append(res)
-    wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, n); A["defer"] = defer
+        with ev.step(w, "edict", who="系统", cause=[tick_id], note="自动推进"):
+            allrecs += post_advance(sim, st, w, res, "tick")
+        reports.append(res)
+    with ev.step(w, "edict", who="系统", cause=[tick_id] if tick_id else None, note="叫醒统计"):
+        wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, n); A["defer"] = defer
     st.save(w, abm_state=sim._ABM.get("S") if w.get("abm") else None)
     for res in reports:
         chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
@@ -840,9 +892,12 @@ def cmd_dispatch(sim, st, a):
     if not w.get("auto"): _fail("自动推进未开（sim.py auto on --by …），未派单")
     lock(st, w); w = st.load(); A = w["auto"]; C = A["cfg"]; day = today()
     n0 = len(A["defer"])
-    wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, 1, per_run=int(C.get("dispatch_per_run", 2)))
-    A["defer"] = defer
+    ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who="系统", note="dispatch " + str(a.slot or ""), k="cmd")
+    with ev.step(w, "edict", who="系统", cause=[c_id], note="派单叫醒"):
+        wake, defer = pick_wakes(sim, w, [(d["to"], d["lvl"], d["id"], d["kind"]) for d in A["defer"]], day, 1, per_run=int(C.get("dispatch_per_run", 2)))
+        A["defer"] = defer
     if wake: st.save(w, backup=False)
+    else: ev.abort()
     out = "派单（不推进；第%d回合 %s）：待叫 %d 件，本次叫 %d 人，顺延 %d 件；今日已叫 %d/%d 人\n唤醒谁: %s" % (
         w["turn"], w["date"], n0, len(wake), len(defer), len(A["woke"].get(day, {}).get("n", [])), C["wake_per_day"], "、".join(wake) if wake else "无")
     _tick_log(st, {"slot": "%s %s" % (day, a.slot or ""), "r": "派单", "turn": w["turn"], "wake": wake, "at": now()}); unlock(); print(out)
@@ -921,16 +976,22 @@ def cmd_auto(sim, st, a):
         print(json.dumps({"自动推进": "开", "参数": {k: dict({"值": A["cfg"].get(k, CFG_SPEC[k][0]), "说明": CFG_SPEC[k][3]}, **({} if k in A["cfg"] else {"注": "存档未设，取初值"})) for k in CFG_SPEC}, "路由": A["route"],
                           "排队": A["queue"], "顺延": A["defer"], "上奏顺延": A.get("zq", []), "上次推进": A["last_adv"], "改动": A["cfg_log"][-10:]}, ensure_ascii=False, indent=1)); return
     by = _need_by(a)
+    ev = sim.ev_mod()
     if op == "on":
         if w.get("auto"): _fail("自动推进已开")
         lock(st, w); w = st.load()
-        w["auto"] = w.pop("auto_saved", None) or new_auto()
-        for k, v in CFG_SPEC.items(): w["auto"]["cfg"].setdefault(k, copy.deepcopy(v[0]))
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="auto on", k="cmd")
+        with ev.step(w, "edict", who="皇上", cause=[c_id], note="开启自动推进"):
+            w["auto"] = w.pop("auto_saved", None) or new_auto()
+            for k, v in CFG_SPEC.items(): w["auto"]["cfg"].setdefault(k, copy.deepcopy(v[0]))
         msg = "自动推进开（每%s天推%d旬，%s；叫醒每旬≤%d、每天≤%d）" % (w["auto"]["cfg"]["every_days"], w["auto"]["cfg"]["xun_per_tick"], w["auto"]["cfg"]["time"],
                                                        w["auto"]["cfg"]["wake_per_xun"], w["auto"]["cfg"]["wake_per_day"])
     elif op == "off":
         if not w.get("auto"): _fail("自动推进本未开")
-        lock(st, w); w = st.load(); w["auto_saved"] = w.pop("auto"); msg = "自动推进关（设定存于 auto_saved，auto on 复原）"
+        lock(st, w); w = st.load()
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="auto off", k="cmd")
+        with ev.step(w, "edict", who="皇上", cause=[c_id], note="关闭自动推进"):
+            w["auto_saved"] = w.pop("auto"); msg = "自动推进关（设定存于 auto_saved，auto on 复原）"
     elif op == "set":
         if not w.get("auto"): _fail("自动推进未开")
         if len(a.args) != 2: _fail("用法：auto set 键 值 --by \"出处\"")
@@ -938,8 +999,11 @@ def cmd_auto(sim, st, a):
         if k not in CFG_SPEC: _fail("无此参数：%s（可用：%s）" % (k, "、".join(CFG_SPEC)))
         x = _parse_val(k, v)
         if k == "wake_per_xun" and x > w["auto"]["cfg"]["wake_per_day"]: pass
-        lock(st, w); w = st.load(); A = w["auto"]; old = A["cfg"].get(k, CFG_SPEC[k][0]); A["cfg"][k] = x
-        A["cfg_log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": by, "at": now()})
+        lock(st, w); w = st.load()
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="auto set " + k, k="cmd")
+        with ev.step(w, "edict", who="皇上", cause=[c_id], note="自动推进参数 " + k):
+            A = w["auto"]; old = A["cfg"].get(k, CFG_SPEC[k][0]); A["cfg"][k] = x
+            A["cfg_log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": by, "at": now()})
         msg = "自动推进参数 %s：%s → %s" % (k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False))
     elif op == "preset":
         if not w.get("auto"): _fail("自动推进未开")
@@ -948,28 +1012,34 @@ def cmd_auto(sim, st, a):
         if len(a.args) == 2:
             if a.args[0] != "tri": _fail("只有 tri 可另带推进槽")
             P["tick_slots"] = _parse_val("tick_slots", a.args[1])
-        lock(st, w); w = st.load(); A = w["auto"]; ch = []
-        for k, x in P.items():
-            old = A["cfg"].get(k, CFG_SPEC[k][0])
-            if old == x and k in A["cfg"]: continue
-            A["cfg"][k] = x; ch.append("%s %s→%s" % (k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False)))
-            A["cfg_log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": by, "at": now(), "preset": a.args[0]})
+        lock(st, w); w = st.load()
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="auto preset " + a.args[0], k="cmd")
+        with ev.step(w, "edict", who="皇上", cause=[c_id], note="自动推进预设 " + a.args[0]):
+            A = w["auto"]; ch = []
+            for k, x in P.items():
+                old = A["cfg"].get(k, CFG_SPEC[k][0])
+                if old == x and k in A["cfg"]: continue
+                A["cfg"][k] = x; ch.append("%s %s→%s" % (k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False)))
+                A["cfg_log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": by, "at": now(), "preset": a.args[0]})
         msg = "自动推进预设 %s：%s" % (a.args[0], "；".join(ch) or "无改动（已是此预设）")
     elif op == "route":
         if not w.get("auto"): _fail("自动推进未开")
         if len(a.args) != 2 or a.args[0] != "set": _fail("用法：auto route set 类 [--lead 衙门] [--co 甲,乙] [--lvl 0-3] [--up 0-3] --by …")
-        kd = a.args[1]; lock(st, w); w = st.load(); A = w["auto"]; old = copy.deepcopy(A["route"].get(kd))
-        rt = A["route"].setdefault(kd, {"lead": "司礼监", "co": [], "lvl": 0})
-        if a.lead: rt["lead"] = a.lead
-        if a.co is not None: rt["co"] = [x for x in a.co.replace("，", ",").split(",") if x]
-        for f in ("lvl", "up"):
-            v = getattr(a, f)
-            if v is not None:
-                if v not in (0, 1, 2, 3): _fail("级须为 0–3")
-                rt[f] = v
-        for s in [rt["lead"]] + rt["co"]:
-            if not s.startswith("@") and resolve(sim, w, s) is None and s not in ("内阁", "总会", "淑妃"): _fail("找不到职掌「%s」对应之人（写衙门/职掌，不写人名之外的字）" % s)
-        A["cfg_log"].append({"t": w["turn"], "k": "route:" + kd, "old": old, "new": copy.deepcopy(rt), "by": by, "at": now()})
+        kd = a.args[1]; lock(st, w); w = st.load()
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="auto route set " + kd, k="cmd")
+        with ev.step(w, "edict", who="皇上", cause=[c_id], note="事件路由 " + kd):
+            A = w["auto"]; old = copy.deepcopy(A["route"].get(kd))
+            rt = A["route"].setdefault(kd, {"lead": "司礼监", "co": [], "lvl": 0})
+            if a.lead: rt["lead"] = a.lead
+            if a.co is not None: rt["co"] = [x for x in a.co.replace("，", ",").split(",") if x]
+            for f in ("lvl", "up"):
+                v = getattr(a, f)
+                if v is not None:
+                    if v not in (0, 1, 2, 3): _fail("级须为 0–3")
+                    rt[f] = v
+            for s in [rt["lead"]] + rt["co"]:
+                if not s.startswith("@") and resolve(sim, w, s) is None and s not in ("内阁", "总会", "淑妃"): _fail("找不到职掌「%s」对应之人（写衙门/职掌，不写人名之外的字）" % s)
+            A["cfg_log"].append({"t": w["turn"], "k": "route:" + kd, "old": old, "new": copy.deepcopy(rt), "by": by, "at": now()})
         msg = "事件路由 %s：%s → %s" % (kd, json.dumps(old, ensure_ascii=False), json.dumps(rt, ensure_ascii=False))
     else: _fail("auto 子命令：show|on|off|set|preset|route")
     st.save(w); st.append_log("- R%d %s｜%s（据：%s）" % (w["turn"], w["date"], msg, by)); unlock()

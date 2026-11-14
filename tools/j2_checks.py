@@ -243,8 +243,36 @@ def check_2_reproducibility():
 # =====================================================================
 # 检查 3：残差为 0
 # =====================================================================
+def _trace_all_steps_to_root(steps: list[dict], max_hops: int = 50) -> tuple[bool, list[str]]:
+    """检查给定步列表中的每一步（尤其是全部非空步骤）能否沿 cause 在 max_hops 步内追溯到根步骤。"""
+    root_kinds = {"cmd", "tick", "duty", "zou", "init", "baseline", "random"}
+    step_map = {s["id"]: s for s in steps}
+    failed: list[str] = []
+    for s in steps:
+        queue = [(s["id"], 0)]
+        seen = {s["id"]}
+        reached = False
+        while queue:
+            cid, hops = queue.pop(0)
+            node = step_map.get(cid)
+            if not node:
+                continue
+            if node["k"] in root_kinds:
+                reached = True
+                break
+            if hops >= max_hops:
+                continue
+            for pid in node.get("cause") or []:
+                if pid not in seen:
+                    seen.add(pid)
+                    queue.append((pid, hops + 1))
+        if not reached:
+            failed.append("%s(k=%s,cause=%r)" % (s["id"], s["k"], s.get("cause")))
+    return len(failed) == 0, failed
+
+
 def check_3_residual(mutation_drop_abm_scope=False):
-    print("\n--- 检查 3：残差（120 回合含 act/undo，开/关 ABM 各一次 + 连续数组变长场景，residual 为 0） ---")
+    print("\n--- 检查 3：残差（120 回合 + 非 id 数组变长 + 全模块综合语料，residual 为 0 且全步 ≤50 步溯源） ---")
     sys.path.insert(0, os.path.join(DEV, "tools"))
     os.environ["XCHAO_ALLOW_ANY_DIR"] = "1"
     import regress
@@ -253,6 +281,7 @@ def check_3_residual(mutation_drop_abm_scope=False):
 
     d = setup_sandbox()
     d_list_cases = []
+    d_full = setup_sandbox()
     try:
         run_cli(d, "init", "--legacy")
         abm_on_done = False
@@ -319,11 +348,134 @@ def check_3_residual(mutation_drop_abm_scope=False):
             c_no_err = assert_no_errors_jsonl(dc, "检查 3（%s）" % label)
             all_ok &= cmd_ok and (len(c_res) == 0) and c_no_err
 
+        # 全模块综合语料：auto/open/policy/shang/xiang/qi/zh/roster
+        full_env = {"XCHAO_PI": "/bin/false", "XCHAO_NOW": "2026-01-01T19:00:00"}
+        full_cmd_ok = True
+
+        def run_f(*args):
+            nonlocal full_cmd_ok
+            out = run_cli(d_full, *args, env=full_env)
+            if out.returncode != 0 or out.stderr:
+                full_cmd_ok = False
+                print("    [FULL CORPUS ERR] %s rc=%d stderr=%r stdout=%s" % (
+                    " ".join(args), out.returncode, out.stderr, out.stdout[-300:]))
+            return out
+
+        def read_w():
+            return json.load(open(os.path.join(d_full, "world.json"), encoding="utf-8"))
+
+        run_f("init")
+        # roster: init / add / replace / remove
+        run_f("roster", "init", "--by", "建档")
+        run_f("roster", "add", "沈嘉禾", "--post", "编修", "--fac", "内阁", "--org", "朝廷", "--by", "添员")
+        run_f("roster", "replace", "沈嘉禾", "林栖梧", "--by", "更替")
+        run_f("roster", "remove", "林栖梧", "--by", "裁撤")
+        # abm + policy: set / 走一旬 / clear
+        run_f("abm", "on")
+        run_f("policy", "--set", "蠲免:浙江=0.2", "--turns", "3")
+        run_f("act", "--type", "拨款", "--target", "E04", "--amount", "2", "--actor", "顾惜珠")
+        run_f("policy", "--clear", "蠲免:浙江")
+        run_f("abm", "off")
+        # shang: 只记账(advance=0) 与 推进(advance=1)
+        run_f("shang", "set", "advance", "0", "--by", "试只记账")
+        run_f("act", "--type", "赏赐", "--target", "顾惜珠", "--amount", "2")
+        run_f("shang", "set", "advance", "1", "--by", "复归推进")
+        run_f("act", "--type", "赏赐", "--target", "秦惊鸿", "--amount", "2")
+        # open: plan (do & tingyi) / confirm / veto
+        run_f("open", "--plan", json.dumps(X.EX["开海"], ensure_ascii=False), "--note", "开海")
+        run_f("open", "--plan", json.dumps(X.EX["迁都"], ensure_ascii=False), "--note", "迁都廷议")
+        tingyi1 = next(e["id"] for e in reversed(read_w()["active"]) if e.get("src") == "open" and e.get("k") == "decide")
+        run_f("open", "--confirm", tingyi1)
+        tingyi_plan2 = copy.deepcopy(X.EX["迁都"])
+        tingyi_plan2["title"] = "另议新制"
+        tingyi_plan2["ops"][0]["name"] = "改建新政"
+        tingyi_plan2["ops"][1]["name"] = "新政令"
+        run_f("open", "--plan", json.dumps(tingyi_plan2, ensure_ascii=False), "--note", "再议新制")
+        tingyi2 = next(e["id"] for e in reversed(read_w()["active"]) if e.get("src") == "open" and e.get("k") == "decide")
+        run_f("open", "--veto", tingyi2)
+        # zh: on / rule set / inject / bid / co on / co invest / co divest
+        run_f("zh", "on", "--by", "设总会")
+        run_f("zh", "rule", "set", "split", "0.4,0.4,0.2", "--by", "定三分")
+        run_f("zh", "inject", "50", "--by", "内帑注资")
+        run_f("zh", "bid", "崇文货栈", "--need", "3", "--prov", "北直隶", "--open", "--turns", "2", "--by", "竞拍")
+        run_f("zh", "co", "on", "--by", "启商号名册")
+        run_f("zh", "co", "invest", "C01", "5", "--by", "入股")
+        run_f("zh", "co", "divest", "C01", "2", "--by", "减持")
+        # qi: set / add / extend
+        run_f("qi", "set", "qi_notice", "1", "--by", "定预告")
+        run_f("qi", "add", "--who", "顾惜珠", "--what", "核江南赋税", "--due", "2旬", "--by", "户部领约")
+        run_f("qi", "add", "--who", "秦惊鸿", "--what", "巡宣大边备", "--due", "2旬", "--by", "兵部领约")
+        run_f("qi", "extend", "C02", "--due", "6旬", "--by", "准展期")
+        # xiang: set / 募兵
+        run_f("xiang", "set", "train_xun", "2", "--by", "速练")
+        run_f("act", "--type", "募乡兵", "--target", "浙江", "--troops", "2")
+        # auto: on / set / route set / duty / tick / zou / piao / pihong / confirm / veto / hui / dispatch
+        run_f("auto", "on", "--by", "开自动推进")
+        run_f("auto", "set", "skip_if_edict", "0", "--by", "允许空推")
+        run_f("auto", "route", "set", "灾", "--lvl", "1", "--by", "改路由")
+        run_f("duty", "--who", "顾惜珠", "--type", "赈灾", "--target", "浙江", "--amount", "2")
+        run_f("tick", "--slot", "2026-01-02")
+        run_f("tick", "--slot", "2026-01-03")
+        # 至此 xiang 已练成、zh bid 已入产、qi C01 已到期/逾期 -> 招租、交差、遣散
+        assets = read_w()["zh"]["assets"]
+        chk(len(assets) > 0, "全模块语料：zh bid 到期生成资产 (%d 处)" % len(assets))
+        if assets:
+            run_f("zh", "lease", assets[0]["id"], "--who", "顺昌行", "--base", "0.4", "--share", "0.1", "--turns", "3", "--by", "招租")
+        run_f("qi", "done", "C01", "--who", "顾惜珠", "--text", "已核妥交差")
+        run_f("xiang", "disband", "浙江", "1", "--by", "减半遣散")
+        # 上奏 + 票拟 + 批红 + 准奏（含拟办）
+        run_f("zou", "--who", "温若兰", "--text", "奏拨宣府军资", "--kind", "边饷",
+              "--plan", "act --type 拨款 --target 宣府边垣 --amount 2 --actor 温若兰")
+        zou1 = next(e["id"] for e in reversed(read_w()["active"]) if e.get("src") == "zou")
+        run_f("piao", zou1, "--who", "沈清漪", "--text", "拟如所奏")
+        run_f("pihong", zou1, "--who", "魏芷凝", "--text", "照拟行")
+        run_f("zou", "--confirm", zou1)
+        # 上奏 + 票拟 + 批红 + 驳奏
+        run_f("zou", "--who", "温若兰", "--text", "奏增募北直乡兵", "--kind", "乡兵")
+        zou2 = next(e["id"] for e in reversed(read_w()["active"]) if e.get("src") == "zou")
+        run_f("piao", zou2, "--who", "沈清漪", "--text", "拟议")
+        run_f("dispatch", "--slot", "早")
+        run_f("pihong", zou2, "--who", "魏芷凝", "--text", "呈御前")
+        run_f("zou", "--veto", zou2)
+        # 会商 open / say / close
+        run_f("hui", "open", "--who", "顾惜珠", "--co", "秦惊鸿", "--text", "议江南赋税")
+        run_f("hui", "say", "H01", "--who", "秦惊鸿", "--text", "可筹十万两")
+        run_f("hui", "close", "H01", "--who", "顾惜珠", "--text", "定议报闻")
+        # 切换三槽预设（xun_per_tick=3）推过第 36 旬，覆盖 zh/cos 年结 tick，最后关闭 zh 与 auto
+        run_f("auto", "preset", "tri", "--by", "改三旬一推")
+        run_f("auto", "set", "skip_if_edict", "0", "--by", "允许续推")
+        slot_day = 1
+        slots_cycle = ("早", "12:00", "19:00")
+        slot_i = 0
+        while read_w()["turn"] < 36 and slot_i < 30:
+            d_obj = __import__("datetime").date(2026, 2, 1) + __import__("datetime").timedelta(days=slot_day)
+            sl_str = "%s@%s" % (d_obj.isoformat(), slots_cycle[slot_i % 3])
+            run_f("tick", "--slot", sl_str)
+            slot_i += 1
+            if slot_i % 3 == 0:
+                slot_day += 1
+        chk(read_w()["turn"] >= 36, "全模块语料推进越过第 36 旬覆盖年结 (turn=%d)" % read_w()["turn"])
+        run_f("zh", "off", "--by", "撤总会")
+        run_f("auto", "off", "--by", "停自动推进")
+
+        f_steps = evlog.read_steps(d_full, include_voided=True)
+        f_res = [s for s in f_steps if s.get("k") == "residual"]
+        f_trace_ok, f_trace_fail = _trace_all_steps_to_root(f_steps, max_hops=50)
+        f_no_err = assert_no_errors_jsonl(d_full, "检查 3（全模块综合语料）")
+        chk(full_cmd_ok, "全模块综合语料：全部命令正常执行且无 stderr")
+        chk(len(f_res) == 0, "全模块综合语料：residual 记录为 0 (实际: %d)" % len(f_res))
+        if f_res:
+            for rs in f_res[:3]:
+                print("    [FULL RESIDUAL]", rs.get("id"), rs.get("note"), list((rs.get("d") or {}).keys())[:8])
+        chk(f_trace_ok, "全模块综合语料：全部 %d 步均可在 ≤50 步内追溯至根 (未追到: %r)" % (len(f_steps), f_trace_fail[:5]))
+
+        all_ok &= (len(assets) > 0) and (read_w()["turn"] >= 36) and full_cmd_ok and (len(f_res) == 0) and f_trace_ok and f_no_err
         return all_ok
     finally:
         shutil.rmtree(d, ignore_errors=True)
         for dc in d_list_cases:
             shutil.rmtree(dc, ignore_errors=True)
+        shutil.rmtree(d_full, ignore_errors=True)
 
 
 # =====================================================================
@@ -354,26 +506,26 @@ def check_4_traceability():
         rng = random.Random(12345)
         sample = rng.sample(all_deltas, min(200, len(all_deltas)))
 
-        root_kinds = {"cmd", "init", "baseline", "random"}
+        root_kinds = {"cmd", "tick", "duty", "zou", "init", "baseline", "random"}
         success_count = 0
         for stp, path in sample:
-            curr = stp
-            hops = 0
+            queue = [(stp["id"], 0)]
+            visited = {stp["id"]}
             reached_root = False
-            visited = set()
-            while curr and hops < 50:
+            while queue:
+                cid, hops = queue.pop(0)
+                curr = step_map.get(cid)
+                if not curr:
+                    continue
                 if curr["k"] in root_kinds:
                     reached_root = True
                     break
-                visited.add(curr["id"])
-                cause_ids = curr.get("cause") or []
-                if not cause_ids:
-                    break
-                next_id = cause_ids[0]
-                if next_id in visited:
-                    break
-                curr = step_map.get(next_id)
-                hops += 1
+                if hops >= 50:
+                    continue
+                for next_id in curr.get("cause") or []:
+                    if next_id not in visited:
+                        visited.add(next_id)
+                        queue.append((next_id, hops + 1))
             if reached_root:
                 success_count += 1
 
@@ -873,27 +1025,80 @@ def check_9_fault_isolation():
 # =====================================================================
 # 检查 10：起居注一致性
 # =====================================================================
-def check_10_annals_consistency():
-    print("\n--- 检查 10：起居注一致性（解析 log.md 的「键 旧→新」，在 events 校验一致） ---")
+def check_10_annals_consistency() -> bool:
+    print("\n--- 检查 10：起居注一致性（解析 regress + act/open/tick 含乡兵 log.md 的「键 旧→新」，在 events 校验一致） ---")
+    sys.path.insert(0, os.path.join(DEV, "tools"))
+    os.environ["XCHAO_ALLOW_ANY_DIR"] = "1"
+    import regress
+    import o1_checks_data as X
+
     d = setup_sandbox()
+    d_ext = setup_sandbox()
     try:
         run_cli(d, "init", "--legacy")
-        sys.path.insert(0, os.path.join(DEV, "tools"))
-        os.environ["XCHAO_ALLOW_ANY_DIR"] = "1"
-        import regress
         cmds = regress.gen_cmds(100, 15)
         for c in cmds:
             if c and c[0] in ("act", "undo"):
                 run_cli(d, *c)
 
         mismatches = evlog.verify_log_against_events(d)
-        chk(len(mismatches) == 0, "起居注与 events/ 记录核对一致 (不符条数: %d)" % len(mismatches))
+        chk(len(mismatches) == 0, "regress 100 回合起居注与 events/ 记录核对一致 (不符条数: %d)" % len(mismatches))
         if mismatches:
             for m in mismatches[:5]:
                 print("    [MISMATCH]", m)
-        assert_no_errors_jsonl(d, "检查 10")
+        no_err1 = assert_no_errors_jsonl(d, "检查 10 regress")
+
+        # 扩展语料：覆盖 act / open --plan / tick 空旬 + 浙江乡兵与浙江乡兵练成均出现在起居注前6变动中
+        ext_env = {"XCHAO_PI": "/bin/false", "XCHAO_NOW": "2026-01-01T19:00:00"}
+        ext_ok = True
+        ext_cmds = [
+            ("init",),
+            ("open", "--plan", json.dumps(X.EX["开海"], ensure_ascii=False), "--note", "开海"),
+            ("auto", "on", "--by", "开自动推进"),
+            ("auto", "set", "skip_if_edict", "0", "--by", "允许空推"),
+        ]
+        # 先推 24 旬使北直/浙江/其余诸省民心自然回归 55，后续变动前6项稳定包含 浙江乡兵 与 浙江乡兵练成
+        for di in range(2, 26):
+            ext_cmds.append(("tick", "--slot", "2026-01-%02d" % di))
+        ext_cmds.extend([
+            ("xiang", "set", "train_xun", "2", "--by", "速练"),
+            ("act", "--type", "募乡兵", "--target", "浙江", "--troops", "2"),
+            ("tick", "--slot", "2026-01-26"),
+            ("act", "--type", "募乡兵", "--target", "浙江", "--troops", "1"),
+        ])
+        for args in ext_cmds:
+            r = run_cli(d_ext, *args, env=ext_env)
+            if r.returncode != 0 or r.stderr:
+                ext_ok = False
+                print("    [CHECK 10 EXT ERR] %s rc=%d stderr=%r" % (" ".join(args), r.returncode, r.stderr))
+
+        log_text = open(os.path.join(d_ext, "log.md"), encoding="utf-8").read()
+        has_open_line = "｜开放施行 " in log_text
+        has_tick_line = "｜空旬（槽 " in log_text
+        has_xiang_line = ("浙江乡兵 2.0→3.0" in log_text) and ("浙江乡兵练成 0.0→2.0" in log_text)
+        chk(has_open_line and has_tick_line and has_xiang_line,
+            "扩展语料 log.md 均实际包含 open(%s)、tick 空旬(%s)、浙江乡兵/练成(%s)" % (has_open_line, has_tick_line, has_xiang_line))
+
+        mismatches_ext = evlog.verify_log_against_events(d_ext)
+        chk(len(mismatches_ext) == 0, "扩展语料（act/open/tick+乡兵）起居注与 events/ 核对一致 (不符条数: %d)" % len(mismatches_ext))
+        if mismatches_ext:
+            for m in mismatches_ext[:5]:
+                print("    [MISMATCH EXT]", m)
+        no_err2 = assert_no_errors_jsonl(d_ext, "检查 10 扩展语料")
+
+        return (
+            len(mismatches) == 0
+            and no_err1
+            and ext_ok
+            and has_open_line
+            and has_tick_line
+            and has_xiang_line
+            and len(mismatches_ext) == 0
+            and no_err2
+        )
     finally:
         shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(d_ext, ignore_errors=True)
 
 
 # =====================================================================
@@ -1090,6 +1295,56 @@ def run_mutations():
                 f.write(orig_evlog)
     else:
         print("  [WARN] 找不到 target_expand 代码片段")
+        mut_ok = False
+
+    # 变异 7：去掉 auto._advance 的步骤作用域 -> 检查 3 全模块综合语料变红
+    print("\n[变异 7] 移除 auto._advance 的 '自动推进' 步骤作用域 -> 检查 3 残差")
+    auto_path = os.path.join(DEV, "auto.py")
+    orig_auto = open(auto_path, encoding="utf-8").read()
+    target_auto = (
+        '        with ev.step(w, "edict", who="系统", cause=[tick_id], note="自动推进"):\n'
+        '            allrecs += post_advance(sim, st, w, res, "tick")'
+    )
+    mut_auto = '        allrecs += post_advance(sim, st, w, res, "tick")'
+    if target_auto in orig_auto:
+        with open(auto_path, "w", encoding="utf-8") as f:
+            f.write(orig_auto.replace(target_auto, mut_auto))
+        try:
+            res_pass_auto = check_3_residual()
+            chk_m7 = not res_pass_auto
+            mut_ok &= chk_m7
+            print("  变异 7 结果: " + ("【变红 ✗ 预期】检查 3 捕获到 auto._advance 遗漏作用域的 residual" if chk_m7 else "【未变红 错误】auto._advance 遗漏作用域未捕获"))
+        finally:
+            with open(auto_path, "w", encoding="utf-8") as f:
+                f.write(orig_auto)
+    else:
+        print("  [WARN] 找不到 target_auto 代码片段")
+        mut_ok = False
+
+    # 变异 8：移除 evlog.py 中的 [省]乡兵 / [省]乡兵练成 映射 -> 检查 10 起居注一致性变红
+    print("\n[变异 8] 移除 evlog.py 中的 [省]乡兵 / [省]乡兵练成 映射 -> 检查 10 起居注一致性")
+    target_xiang_map = (
+        '        if flat_key == pv + "乡兵练成":\n'
+        '            return "xiang.units.%s.ready" % pv\n'
+        '        if flat_key == pv + "乡兵":\n'
+        '            return "xiang.units.%s.total" % pv\n'
+    )
+    if target_xiang_map in orig_evlog:
+        import importlib  # noqa: PLC0415
+        with open(evlog_path, "w", encoding="utf-8") as f:
+            f.write(orig_evlog.replace(target_xiang_map, ""))
+        try:
+            importlib.reload(evlog)
+            c10_pass = check_10_annals_consistency()
+            chk_m8 = not c10_pass
+            mut_ok &= chk_m8
+            print("  变异 8 结果: " + ("【变红 ✗ 预期】检查 10 捕获到乡兵起居注字段映射缺失" if chk_m8 else "【未变红 错误】乡兵起居注字段映射缺失未捕获"))
+        finally:
+            with open(evlog_path, "w", encoding="utf-8") as f:
+                f.write(orig_evlog)
+            importlib.reload(evlog)
+    else:
+        print("  [WARN] 找不到 target_xiang_map 代码片段")
         mut_ok = False
 
     ok_all = saved_ok

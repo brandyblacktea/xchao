@@ -14,12 +14,13 @@ import type {
 } from "./schema";
 
 /**
- * 规则制品包含的 12 个关键 Python 文件列表。
+ * 规则制品包含的 13 个关键 Python 文件列表（当前制品含 evlog.py，历史兼容制品通过各自清单 pythonFiles 校验）。
  */
 export const ARTIFACT_PYTHON_FILES = [
   "api/org/authority_change.py",
   "api/org/dispatch.py",
   "auto.py",
+  "evlog.py",
   "openedict.py",
   "opennorm.py",
   "play.py",
@@ -32,14 +33,17 @@ export const ARTIFACT_PYTHON_FILES = [
 ] as const;
 
 /**
- * 计算制品目录下 12 个 Python 文件的规范化 SHA-256 树摘要。
+ * 计算制品目录下指定 Python 文件集合（默认 ARTIFACT_PYTHON_FILES）的规范化 SHA-256 树摘要。
  *
  * 排序：按相对路径字符串升序排序；
  * 每行格式：`<relpath>:<sha256>\n`；
  * 最终输出：`sha256:<hex>`。
  */
-export function computePythonTreeDigest(artifactDir: string): string {
-  const sortedFiles = [...ARTIFACT_PYTHON_FILES].sort();
+export function computePythonTreeDigest(
+  artifactDir: string,
+  pythonFiles: readonly string[] = ARTIFACT_PYTHON_FILES,
+): string {
+  const sortedFiles = [...pythonFiles].sort();
   const lines: string[] = [];
 
   for (const relPath of sortedFiles) {
@@ -133,9 +137,10 @@ export function getEngineArtifact(
 export function verifyArtifactTreeDigest(
   artifactDir: string,
   expectedDigest: string,
+  pythonFiles: readonly string[] = ARTIFACT_PYTHON_FILES,
 ): { ok: boolean; actualDigest: string; reason?: string } {
   try {
-    const actualDigest = computePythonTreeDigest(artifactDir);
+    const actualDigest = computePythonTreeDigest(artifactDir, pythonFiles);
     if (actualDigest !== expectedDigest) {
       return {
         ok: false,

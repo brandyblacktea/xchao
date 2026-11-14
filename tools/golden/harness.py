@@ -193,7 +193,7 @@ class FunctionRunner(_RemoteRunner):
         if allow_stale:
             # 允许对拍在引擎源码修改中（新制品发布前）仍验证网页引擎函数 run()
             import manifest as em
-            em.verify_artifact_tree_digest = lambda ad, ed: (True, "")
+            em.verify_artifact_tree_digest = lambda ad, ed, *_args: (True, "")
         self._run = module.run
         self._module = module
 
