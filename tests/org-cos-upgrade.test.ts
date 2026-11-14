@@ -385,7 +385,8 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     saveId = s!.id;
   });
 
-  it("场景一：绑定旧制品 v1.2-s0-a2f4c0c 升级为 v1.3-z6-210cda4 并成功开启商号", async () => {
+  it("场景一：绑定旧制品 v1.2-s0-a2f4c0c 升级为当前制品并成功开启商号", async () => {
+    const targetArtifactId = getEngineManifest().currentArtifactId;
     const oldBinding: VersionBindingRecord = {
       schemaVersion: "v1",
       saveId,
@@ -444,7 +445,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     ]);
     const upgradedBinding = readVersionBindingFromDir(files);
     expect(upgradedBinding).not.toBeNull();
-    expect(upgradedBinding!.artifactId).toBe("v1.3-z6-210cda4");
+    expect(upgradedBinding!.artifactId).toBe(targetArtifactId);
     expect(upgradedBinding!.originKind).toBe("explicit_upgrade");
     expect(upgradedBinding!.priorDeclaredRef).toBe("v1.2-s0-a2f4c0c");
     expect(upgradedBinding!.boundAtSaveVersion).toBe(1);
@@ -472,7 +473,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     const getRes2 = await getCos(getRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`), idParams(saveId));
     const getBody2 = (await getRes2.json()) as any;
     expect(getBody2.data.enabled).toBe(true);
-    expect(getBody2.data.boundArtifactId).toBe("v1.3-z6-210cda4");
+    expect(getBody2.data.boundArtifactId).toBe(targetArtifactId);
     expect(getBody2.data.list.length).toBe(10);
     // 剔除 hist 内部历史字段
     expect(getBody2.data.list[0].hist).toBeUndefined();
@@ -482,6 +483,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
   });
 
   it("场景一点五：旧绑定已带有 priorDeclaredRef（如经过一次升级），开启商号后新绑定的 priorDeclaredRef 等于旧绑定的 artifactId 而非沿用旧 priorDeclaredRef", async () => {
+    const targetArtifactId = getEngineManifest().currentArtifactId;
     const oldBindingWithPriorRef: VersionBindingRecord = {
       schemaVersion: "v1",
       saveId,
@@ -520,7 +522,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     const files = await loadFiles(db, saveId, ["system/version_binding.json"]);
     const upgradedBinding = readVersionBindingFromDir(files);
     expect(upgradedBinding).not.toBeNull();
-    expect(upgradedBinding!.artifactId).toBe("v1.3-z6-210cda4");
+    expect(upgradedBinding!.artifactId).toBe(targetArtifactId);
     expect(upgradedBinding!.originKind).toBe("explicit_upgrade");
     expect(upgradedBinding!.priorDeclaredRef).toBe("v1.2-s0-a2f4c0c");
     expect(upgradedBinding!.priorDeclaredRef).not.toBe("v1.0-legacy-origin");
@@ -528,8 +530,62 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     const action = await readAction(db, saveId, 2);
     expect(action?.bindingUpgrade).toEqual({
       fromArtifactId: "v1.2-s0-a2f4c0c",
-      toArtifactId: "v1.3-z6-210cda4",
+      toArtifactId: targetArtifactId,
       priorDeclaredRef: "v1.2-s0-a2f4c0c",
+    });
+  });
+
+  it("场景一点六：绑定上一代制品 v1.3-z6-210cda4 兼容升级为当前 v1.4 制品并成功开启商号", async () => {
+    const manifest = getEngineManifest();
+    const targetArtifactId = manifest.currentArtifactId;
+    const v13Art = manifest.artifacts["v1.3-z6-210cda4"]!;
+    const v13Binding: VersionBindingRecord = {
+      schemaVersion: "v1",
+      saveId,
+      userId,
+      originKind: "system_init",
+      boundAtSaveVersion: 1,
+      boundAtTurn: 0,
+      priorDeclaredRef: null,
+      artifactId: "v1.3-z6-210cda4",
+      commitSha: v13Art.commitSha,
+      pythonTreeDigest: v13Art.pythonTreeDigest,
+      tsAdapterId: v13Art.tsAdapter.id,
+      tsAdapterDigest: v13Art.tsAdapter.digest,
+      configDigest: v13Art.configDigest,
+      boundStateDigest: "sha256:oldstate",
+      signature: "sha256:oldsig",
+    };
+
+    await db.transaction((tx) =>
+      writeDir(tx, saveId, {
+        "world.json": Buffer.from(JSON.stringify(baseWorldWithZh, null, 2), "utf8"),
+        "log.md": Buffer.from("# 嘉靖三十五年\n- 登极\n", "utf8"),
+        "system/version_binding.json": Buffer.from(JSON.stringify(v13Binding, null, 2), "utf8"),
+      }),
+    );
+
+    const postRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-open-cos-v13-upgrade"),
+      idParams(saveId),
+    );
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as any;
+    expect(postBody.ok).toBe(true);
+    expect(postBody.data.enabled).toBe(true);
+
+    const files = await loadFiles(db, saveId, ["system/version_binding.json"]);
+    const upgradedBinding = readVersionBindingFromDir(files);
+    expect(upgradedBinding).not.toBeNull();
+    expect(upgradedBinding!.artifactId).toBe(targetArtifactId);
+    expect(upgradedBinding!.originKind).toBe("explicit_upgrade");
+    expect(upgradedBinding!.priorDeclaredRef).toBe("v1.3-z6-210cda4");
+
+    const action = await readAction(db, saveId, 2);
+    expect(action?.bindingUpgrade).toEqual({
+      fromArtifactId: "v1.3-z6-210cda4",
+      toArtifactId: targetArtifactId,
+      priorDeclaredRef: "v1.3-z6-210cda4",
     });
   });
 
@@ -779,6 +835,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     );
 
     // 1. 开启商号（版本 1 -> 2）
+    const targetArtifactId = getEngineManifest().currentArtifactId;
     const openRes = await postCos(
       jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-undo-open"),
       idParams(saveId),
@@ -787,7 +844,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
 
     const filesAfterOpen = await loadFiles(db, saveId, ["system/version_binding.json"]);
     const bindingAfterOpen = readVersionBindingFromDir(filesAfterOpen);
-    expect(bindingAfterOpen?.artifactId).toBe("v1.3-z6-210cda4");
+    expect(bindingAfterOpen?.artifactId).toBe(targetArtifactId);
     expect(bindingAfterOpen?.originKind).toBe("explicit_upgrade");
     expect(bindingAfterOpen?.boundAtSaveVersion).toBe(1);
     expect(bindingAfterOpen?.priorDeclaredRef).toBe("v1.2-s0-a2f4c0c");
@@ -823,7 +880,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     expect(worldAfterUndo.cos).toBeUndefined(); // cos 已被撤销
 
     const bindingAfterUndo = readVersionBindingFromDir(filesAfterUndo);
-    expect(bindingAfterUndo?.artifactId).toBe("v1.3-z6-210cda4"); // 绑定保持新制品！
+    expect(bindingAfterUndo?.artifactId).toBe(targetArtifactId); // 绑定保持新制品！
     expect(bindingAfterUndo?.originKind).toBe("explicit_upgrade");
     expect(bindingAfterUndo?.boundAtSaveVersion).toBe(1);
 
@@ -840,7 +897,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     // 断言：「撤销后再开启」时绑定已是当前制品，跳过改写，没有被再写一次（originKind、boundAtSaveVersion 不变）
     const filesAfterReopen = await loadFiles(db, saveId, ["system/version_binding.json"]);
     const bindingAfterReopen = readVersionBindingFromDir(filesAfterReopen);
-    expect(bindingAfterReopen?.artifactId).toBe("v1.3-z6-210cda4");
+    expect(bindingAfterReopen?.artifactId).toBe(targetArtifactId);
     expect(bindingAfterReopen?.originKind).toBe("explicit_upgrade");
     expect(bindingAfterReopen?.boundAtSaveVersion).toBe(1); // 不变！未被改写为 3
     expect(bindingAfterReopen?.priorDeclaredRef).toBe("v1.2-s0-a2f4c0c");
@@ -907,6 +964,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     });
 
     // 1. 开启商号（版本 1 -> 2）
+    const targetArtifactId = getEngineManifest().currentArtifactId;
     const openRes = await postCos(
       jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-undo-open-wf"),
       idParams(saveId),
@@ -917,11 +975,11 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     const actionAfterOpen = await readAction(db, saveId, 2);
     expect(actionAfterOpen).not.toBeNull();
     expect(actionAfterOpen?.actionKind).toBe("admin");
-    expect(actionAfterOpen?.artifactId).toBe("v1.3-z6-210cda4");
+    expect(actionAfterOpen?.artifactId).toBe(targetArtifactId);
     expect(actionAfterOpen?.upgradeFromArtifactId).toBe("v1.2-s0-a2f4c0c");
     expect(actionAfterOpen?.bindingUpgrade).toEqual({
       fromArtifactId: "v1.2-s0-a2f4c0c",
-      toArtifactId: "v1.3-z6-210cda4",
+      toArtifactId: targetArtifactId,
       priorDeclaredRef: "v1.2-s0-a2f4c0c",
     });
     // 检查总台账条数：版本 1 一条，版本 2 一条，绝无另起多余台账行
@@ -958,7 +1016,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     expect(worldAfterUndo.cos).toBeUndefined();
 
     const bindingAfterUndo = readVersionBindingFromDir(filesAfterUndo);
-    expect(bindingAfterUndo?.artifactId).toBe("v1.3-z6-210cda4");
+    expect(bindingAfterUndo?.artifactId).toBe(targetArtifactId);
 
     const [wfAfter] = await db
       .select()
@@ -1075,9 +1133,10 @@ describe("真 PostgreSQL 15 多连接与并发事务验证", () => {
         expect(savedSave?.version).toBe("2");
 
         // 验证 binding 升级为新制品
+        const targetArtifactId = getEngineManifest().currentArtifactId;
         const files = await loadFiles(realDb, realSaveId, ["system/version_binding.json"]);
         const binding = readVersionBindingFromDir(files);
-        expect(binding?.artifactId).toBe("v1.3-z6-210cda4");
+        expect(binding?.artifactId).toBe(targetArtifactId);
         expect(binding?.originKind).toBe("explicit_upgrade");
         expect(binding?.priorDeclaredRef).toBe("v1.2-s0-a2f4c0c");
 
@@ -1089,7 +1148,7 @@ describe("真 PostgreSQL 15 多连接与并发事务验证", () => {
         expect(getRes.status).toBe(200);
         const getBody = (await getRes.json()) as any;
         expect(getBody.data.enabled).toBe(true);
-        expect(getBody.data.boundArtifactId).toBe("v1.3-z6-210cda4");
+        expect(getBody.data.boundArtifactId).toBe(targetArtifactId);
         expect(getBody.data.list.length).toBe(10);
       } finally {
         state.db = originalDb;

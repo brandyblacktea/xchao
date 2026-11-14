@@ -147,15 +147,18 @@ def book(sim, st, a):
     w = st.load(); am = sim.auto_mod() if w.get("auto") else None
     if am: am.lock(st, w); w = st.load()
     if not a.actor: a.actor = default_actor(sim, w, a.src)
+    ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note=ev.fmt_act(a))
     before = sim.flatten(w); notes = []
-    j, wei, e = settle(sim, w, a, notes)
-    sim.recompute_minxin(w)
+    with ev.step(w, "edict", who=a.actor.split("/")[0], cause=[c_id], note="赏赐·只记账"):
+        j, wei, e = settle(sim, w, a, notes)
+    ev.fold_last(w, lambda: sim.recompute_minxin(w))
     res = {"回合": w["turn"], "旬": w["date"], "下旬": w["date"], "推进": False, "只记账": True, "旨": "赏赐·" + e["t"], "主办": a.actor,
            "判定": dict(j, DC构成="赏赐·只记账"), "魏芷凝": wei, "变化": sim.diff(before, sim.flatten(w)), "注": notes, "唤醒": [], "待圣裁": sim.pending(w)}
     if a.note: res["原旨"] = a.note
     if am:
-        A = w["auto"]; A["last_kind"] = "shang"
-        if cfg(w, "book_skip"): A["last_adv"] = {"date": am.today(), "turn": w["turn"], "at": am.now(), "kind": "act", "book": "赏赐"}
+        with ev.step(w, "edict", who="系统", cause=[c_id], note="赏赐·只记账"):
+            A = w["auto"]; A["last_kind"] = "shang"
+            if cfg(w, "book_skip"): A["last_adv"] = {"date": am.today(), "turn": w["turn"], "at": am.now(), "kind": "act", "book": "赏赐"}
     st.save(w)
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
     st.append_log("- R%d %s｜赏赐 %s %s万两（%s，%s）｜只记账·不推进｜%s%s" % (
@@ -196,9 +199,12 @@ def cmd_shang(sim, st, a):
         if isinstance(spec[0], int) and x == int(x): x = int(x)
     am = sim.auto_mod() if w.get("auto") else None
     if am: am.lock(st, w)
-    w = st.load(); S = w.setdefault("shang", new_shang()); old = cfg(w, k); S["cfg"][k] = x
-    S["log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": a.by.strip()})
-    if am: w["auto"]["last_kind"] = "shang_set"  # 不推进；undo 可收回（不当作空旬）
+    w = st.load()
+    ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="shang set " + k)
+    with ev.step(w, "edict", who="皇上", cause=[c_id], note="赏赐参数 " + k):
+        S = w.setdefault("shang", new_shang()); old = cfg(w, k); S["cfg"][k] = x
+        S["log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": a.by.strip()})
+        if am: w["auto"]["last_kind"] = "shang_set"  # 不推进；undo 可收回（不当作空旬）
     st.save(w)
     st.append_log("- R%d %s｜赏赐参数 %s：%s → %s｜据 %s" % (w["turn"], w["date"], k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False), a.by.strip()))
     if am: am.unlock()

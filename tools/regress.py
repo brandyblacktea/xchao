@@ -79,9 +79,11 @@ def gen_cmds(n, seed):
     return C
 
 SHANG_NEW, SHANG_OLD = "/查案/赏赐/募乡兵\"}".encode(), "/查案\"}".encode(); NINT = [0]  # S1/X1：只此一处有意差异（非法类别报错多列 赏赐/募乡兵），单列不计
-def snapshot(d):
+def snapshot(d, ignore_events=False):
     wd = os.path.join(d, "w")
     files = sorted(os.path.relpath(p, wd) for p in glob.glob(os.path.join(wd, "**"), recursive=True) if os.path.isfile(p))
+    if ignore_events:
+        files = [f for f in files if not (f == "events" or f.startswith("events/"))]
     files_norm = [f if not f.startswith("backups/") else "backups/*" + f[-11:] for f in files]
     rd = lambda p: open(os.path.join(wd, p), "rb").read() if os.path.exists(os.path.join(wd, p)) else None
     bks = []
@@ -93,7 +95,9 @@ def snapshot(d):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--turns", type=int, default=120); ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--keep", action="store_true"); ap.add_argument("--mode", choices=["legacy", "bal", "default"], default="legacy"); a = ap.parse_args()
+    ap.add_argument("--keep", action="store_true"); ap.add_argument("--mode", choices=["legacy", "bal", "default"], default="legacy")
+    ap.add_argument("--ignore-events", action="store_true", help="比对目录清单与文件内容排除 events/")
+    a = ap.parse_args()
     shutil.rmtree(BOX, ignore_errors=True)
     ref = os.path.join(DEV, "ref", "sim_p4c.py" if a.mode == "bal" else "sim_ref.py")   # default：旧版 vs 新版默认（记录有意的行为差异）
     for side, src in (("old", ref), ("new", os.path.join(DEV, "sim.py"))):
@@ -101,11 +105,16 @@ def main():
         shutil.copy2(src, os.path.join(d, "sim.py"))
         so = os.path.join(DEV, "socsim.py") if side == "new" else os.path.join(DEV, "ref", "socsim_p4c.py")
         if os.path.exists(so) and (side == "new" or a.mode == "bal"): shutil.copy2(so, os.path.join(d, "socsim.py"))
+        ev_src = os.path.join(DEV, "evlog.py")
+        if os.path.exists(ev_src) and side == "new": shutil.copy2(ev_src, os.path.join(d, "evlog.py"))
         if a.mode == "default": os.makedirs(os.path.join(d, "w"), exist_ok=True)
         if a.mode == "legacy":
             for f in ("world.json", "log.md"): shutil.copy2(os.path.join(DEV, "ref", "live_" + f), os.path.join(d, "w", f))
         else:
-            subprocess.run([sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json"), "init"], cwd=d, capture_output=True, check=True)
+            init_env = dict(os.environ, PYTHONHASHSEED="0")
+            if side == "new" and a.ignore_events:
+                init_env["XCHAO_EVLOG_STRICT"] = "1"
+            subprocess.run([sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json"), "init"], cwd=d, capture_output=True, check=True, env=init_env)
     cmds = gen_cmds(a.turns, a.seed)
     nfail = 0; nact = 0; nerr = 0
     import collections; tally = collections.Counter(); first = None
@@ -116,8 +125,10 @@ def main():
             cc = c + ["--legacy"] if (a.mode == "legacy" and side == "new" and c[:1] == ["init"]) else c
             argv = [sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json")] + cc
             env = dict(os.environ, PYTHONHASHSEED="0")
+            if side == "new" and a.ignore_events:
+                env["XCHAO_EVLOG_STRICT"] = "1"
             p = subprocess.run(argv, cwd=d, capture_output=True, env=env)
-            outs[side] = (p.returncode, p.stdout, p.stderr, snapshot(d))
+            outs[side] = (p.returncode, p.stdout, p.stderr, snapshot(d, ignore_events=a.ignore_events))
         o, n = outs["old"], outs["new"]
         if n[0] == 2 and SHANG_NEW in n[1] and n[1].replace(SHANG_NEW, SHANG_OLD) == o[1]:  # 有意差异（S1 赏赐）：非法类别报错列出的类别多一个「赏赐」
             n = (n[0], n[1].replace(SHANG_NEW, SHANG_OLD)) + n[2:]; NINT[0] += 1
@@ -133,6 +144,11 @@ def main():
                 print(" old:", (o[1] + o[2])[-400:].decode(errors="replace")); print(" new:", (n[1] + n[2])[-400:].decode(errors="replace"))
             if nfail > 5 and a.mode != "default": break
             if a.mode == "default": tally.update(bad); first = first if first is not None else i
+    if a.ignore_events:
+        err_jsonl = glob.glob(os.path.join(BOX, "new", "w", "events", "**", "errors.jsonl"), recursive=True)
+        if err_jsonl:
+            nfail += 1
+            print("DIFF: new/w/events/errors.jsonl 存在！")
     w = outs["old"][3]["world"] or b""
     import json; turn = json.loads(w)["turn"] if w else None
     print("commands=%d act=%d nonzero_exit=%d final_turn=%s backups=%d log_lines=%d -> %s" % (

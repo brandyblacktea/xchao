@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import gzip
 import hmac
 import io
@@ -477,11 +478,16 @@ def op_settle(payload: dict) -> dict:
                 pending.append((tw.get("field"), tw.get("value")))
             if pending:
                 w2 = st.load()
-                for field, value in pending:
-                    try:
-                        write_substantive_field(w2, field, value)
-                    except AuthorityChangeError as exc:
-                        return {"code": 3, "stderr": str(exc), "files": None}
+                ev = engine.ev_mod()
+                ev.begin(st, w2)
+                c_id = ev.cmd_step(w2, who="皇上", note="org settle")
+                with ev.step(w2, "edict", who="皇上", cause=[c_id], note="职权变更写盘"):
+                    for field, value in pending:
+                        try:
+                            write_substantive_field(w2, field, value)
+                        except AuthorityChangeError as exc:
+                            ev.abort()
+                            return {"code": 3, "stderr": str(exc), "files": None}
                 st.save(w2, backup=False)
         return {
             "code": 0,
@@ -523,11 +529,18 @@ def op_commit_no_advance(payload: dict) -> dict:
         before = st.load()
         if int(world.get("turn", -1)) != int(before.get("turn", -2)):
             return {"code": 3, "stderr": "微调/启用不得推进回合", "files": None}
-        # TS 侧写职权时可能只建了半个 auto；落库前补全，避免下一次结算 KeyError。
-        if isinstance(world.get("auto"), dict):
-            _ensure_auto(world)
+        ev = engine.ev_mod()
+        ev.begin(st, before)
+        c_id = ev.cmd_step(before, who="皇上", note="org commit")
+        work_w = copy.deepcopy(before)
+        with ev.step(work_w, "edict", who="皇上", cause=[c_id], note="微调/启用"):
+            # TS 侧写职权时可能只建了半个 auto；落库前补全，避免下一次结算 KeyError。
+            if isinstance(world.get("auto"), dict):
+                _ensure_auto(world)
+            work_w.clear()
+            work_w.update(world)
         st.backup()
-        st.save(world, backup=False)
+        st.save(work_w, backup=False)
         st.append_log(log_line)
         return {
             "code": 0,

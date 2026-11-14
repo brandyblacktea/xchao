@@ -277,12 +277,14 @@ class Store:
             return (parts[0], b)
         return sorted(glob.glob(os.path.join(self.bk, "world-*.json")), key=key)
     def save(self, w, backup=True, abm_state=None):
+        old_bytes = open(self.path, "rb").read() if os.path.exists(self.path) else None
         if backup: self.backup()
         if abm_state is not None: abm_mod().save(abm_state, self.npz)  # 先写 npz、后写 world，二者同属一份快照
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(dumps_world(w))
         os.replace(tmp, self.path)
+        ev_mod().commit_save(self, old_bytes, w, backup=backup)
     def append_log(self, line):
         new = not os.path.exists(self.log)
         with open(self.log, "a", encoding="utf-8") as f:
@@ -630,84 +632,97 @@ def close_events(w, notes):
             w["active"].remove(e)
 
 def settle(w, dice, notes):
-    _, month = date_of(w["turn"])
-    ab = abm_step(w, notes) if w.get("abm") else None  # ABM 开启时：先跑一旬社会模拟，得各省完纳系数与民心增量
-    if w.get("bal"):  # P4 平衡规则（opt-in）：民心对税入更敏感（55→1.0，30→0.75，0→0.45），危机有痛感
-        cf = lambda n: ab["coef"][n] if ab is not None and n in ab["coef"] else (0.45 + w["prov"][n]["min"] / 100.0)
-        inc = sum(p["tax"] * cf(n) for n, p in w["prov"].items() if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
-        if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * cf("浙江") / 36.0
-    elif ab is None:
-        inc = sum(p["tax"] * (0.7 + p["min"] / 200.0) for n, p in w["prov"].items()
-                  if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
-        if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * (0.7 + w["prov"]["浙江"]["min"] / 200.0) / 36.0
-    else:
-        cf = lambda n: ab["coef"][n] if n in ab["coef"] else (0.7 + w["prov"][n]["min"] / 200.0)
-        inc = sum(p["tax"] * cf(n) for n, p in w["prov"].items() if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
-        if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * cf("浙江") / 36.0
-    ar = w["army"]; troops = ar["jingying"] + ar["xuanda"] + ar["jizhen"] + ar["newarmy"]
-    mil = troops * 10 / 36.0
-    eff(w, "tc", r1(inc - mil))
-    w["acc"]["inc"] = r1(w["acc"]["inc"] + inc); w["acc"]["mil"] = r1(w["acc"]["mil"] + mil)
-    if w.get("xiang"): mil += xiang_mod().tick(sys.modules[__name__], w, notes)  # 乡兵饷/逃散/练兵/慑倭（存档有乡兵才走）
-    for n, p in w["prov"].items():
-        if ab is not None and n in ab["dmin"]:  # ABM 省：民心由 ABM 给增量（已封顶），停用向 55 回归
-            p["min"] = clamp(p["min"] + ab["dmin"][n]); continue
-        if p["min"] > 55: p["min"] -= 1
-        elif p["min"] < 55: p["min"] += 1
-    if w["dang"] > 50: eff(w, "dang", -1)
-    # 时代漂移：嘉靖初北虏渐强，倭寇渐起
-    if w["turn"] % 2 == 1 and not (w.get("bal") and w["beilu"] >= 70): eff(w, "beilu", 1)  # 平衡规则：北虏 ≥70 不再自行漂移
-    if w["turn"] % 3 == 2: eff(w, "wokou", 1)
-    # 旗标
-    fl = w["flags"]
-    for pv in list(fl.get("zai", {})):
-        fl["zai"][pv] -= 1
-        if fl["zai"][pv] <= 0:
-            if ab is not None and pv in ab["dmin"]: del fl["zai"][pv]; continue  # ABM 省：灾荒只在 ABM 里减产，不再扣 8
-            eff(w, "min:" + pv, -8); del fl["zai"][pv]; notes.append(pv + "灾荒未赈，民心再挫")
-    if fl.get("raid"):
-        fl["raid"] -= 1
-        if fl["raid"] <= 0:
-            eff(w, "min:宣大", -5); fl.pop("raid"); notes.append("北虏扰边未应，宣大民心 −5")
-    if fl.get("wo"):
-        fl["wo"] -= 1
-        if fl["wo"] <= 0: fl.pop("wo")
-    # 在办事项
-    nreb = 0
-    for e in list(w["active"]):
-        if e.get("k") == "rebel" and w.get("bal"):
-            nreb += 1; rebel_tick(w, e, ab, notes, nreb); continue
-        if e.get("k") == "rebel":
-            nreb += 1
-            if nreb <= 2 and ab is not None and e.get("src") == "ABM":  # ABM 起事：本三省的民心已在 ABM 里算，只扣其余诸省
-                for n in w["prov"]:
-                    if n not in ab["dmin"]: eff(w, "min:" + n, -2)
-            elif nreb <= 2: eff(w, "minxin", -2)
-            e["s"] = clamp(e["s"] + 5); continue
-        e["p"] = e.get("p", 0) + e.get("r", 0)
-        e["due"] = e.get("due", 0) - 1
-        if e["due"] < 0 and e["p"] < 100:
-            if e["due"] <= -6 and e["k"] == "decide" and w.get("bal"):  # P4：待圣裁久悬两月，自行了结（党争、被涉派系坐大）
-                w["active"].remove(e); eff(w, "dang", 3)
-                if e.get("hits"): eff(w, "fac:" + e["hits"], 3)
-                notes.append("%s %s 圣意久悬，不了了之（党争+3）" % (e["id"], e["t"])); continue
-            if e["k"] in ("case", "decide") and e["due"] % 3 == 0: eff(w, "dang", 1)
-            if e["due"] == -1: notes.append("%s %s 逾期" % (e["id"], e["t"]))
-            if e["due"] <= -6 and e["k"] in ("case", "project"):
-                w["active"].remove(e)
-                if e["k"] == "case":
-                    eff(w, "dang", 3)
+    with ev_mod().step(w, "settle", who="系统", dice=dice) as st_ev:
+        _, month = date_of(w["turn"])
+        ab = abm_step(w, notes) if w.get("abm") else None  # ABM 开启时：先跑一旬社会模拟，得各省完纳系数与民心增量
+        if w.get("bal"):  # P4 平衡规则（opt-in）：民心对税入更敏感（55→1.0，30→0.75，0→0.45），危机有痛感
+            cf = lambda n: ab["coef"][n] if ab is not None and n in ab["coef"] else (0.45 + w["prov"][n]["min"] / 100.0)
+            inc = sum(p["tax"] * cf(n) for n, p in w["prov"].items() if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
+            if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * cf("浙江") / 36.0
+        elif ab is None:
+            inc = sum(p["tax"] * (0.7 + p["min"] / 200.0) for n, p in w["prov"].items()
+                      if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
+            if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * (0.7 + w["prov"]["浙江"]["min"] / 200.0) / 36.0
+        else:
+            cf = lambda n: ab["coef"][n] if n in ab["coef"] else (0.7 + w["prov"][n]["min"] / 200.0)
+            inc = sum(p["tax"] * cf(n) for n, p in w["prov"].items() if not (n == "浙江" and w["flags"].get("wo"))) / 36.0
+            if w["flags"].get("wo"): inc += w["prov"]["浙江"]["tax"] * 0.9 * cf("浙江") / 36.0
+        ar = w["army"]; troops = ar["jingying"] + ar["xuanda"] + ar["jizhen"] + ar["newarmy"]
+        mil = troops * 10 / 36.0
+        eff(w, "tc", r1(inc - mil))
+        w["acc"]["inc"] = r1(w["acc"]["inc"] + inc); w["acc"]["mil"] = r1(w["acc"]["mil"] + mil)
+        if w.get("xiang"):
+            with ev_mod().step(w, "xiang", who="系统"):
+                mil += xiang_mod().tick(sys.modules[__name__], w, notes)  # 乡兵饷/逃散/练兵/慑倭（存档有乡兵才走）
+        for n, p in w["prov"].items():
+            if ab is not None and n in ab["dmin"]:  # ABM 省：民心由 ABM 给增量（已封顶），停用向 55 回归
+                p["min"] = clamp(p["min"] + ab["dmin"][n]); continue
+            if p["min"] > 55: p["min"] -= 1
+            elif p["min"] < 55: p["min"] += 1
+        if w["dang"] > 50: eff(w, "dang", -1)
+        # 时代漂移：嘉靖初北虏渐强，倭寇渐起
+        if w["turn"] % 2 == 1 and not (w.get("bal") and w["beilu"] >= 70): eff(w, "beilu", 1)  # 平衡规则：北虏 ≥70 不再自行漂移
+        if w["turn"] % 3 == 2: eff(w, "wokou", 1)
+        # 旗标
+        fl = w["flags"]
+        for pv in list(fl.get("zai", {})):
+            fl["zai"][pv] -= 1
+            if fl["zai"][pv] <= 0:
+                if ab is not None and pv in ab["dmin"]: del fl["zai"][pv]; continue  # ABM 省：灾荒只在 ABM 里减产，不再扣 8
+                eff(w, "min:" + pv, -8); del fl["zai"][pv]; notes.append(pv + "灾荒未赈，民心再挫")
+        if fl.get("raid"):
+            fl["raid"] -= 1
+            if fl["raid"] <= 0:
+                eff(w, "min:宣大", -5); fl.pop("raid"); notes.append("北虏扰边未应，宣大民心 −5")
+        if fl.get("wo"):
+            fl["wo"] -= 1
+            if fl["wo"] <= 0: fl.pop("wo")
+        # 在办事项
+        nreb = 0
+        for e in list(w["active"]):
+            if e.get("k") == "rebel" and w.get("bal"):
+                nreb += 1; rebel_tick(w, e, ab, notes, nreb); continue
+            if e.get("k") == "rebel":
+                nreb += 1
+                if nreb <= 2 and ab is not None and e.get("src") == "ABM":  # ABM 起事：本三省的民心已在 ABM 里算，只扣其余诸省
+                    for n in w["prov"]:
+                        if n not in ab["dmin"]: eff(w, "min:" + n, -2)
+                elif nreb <= 2: eff(w, "minxin", -2)
+                e["s"] = clamp(e["s"] + 5); continue
+            e["p"] = e.get("p", 0) + e.get("r", 0)
+            e["due"] = e.get("due", 0) - 1
+            if e["due"] < 0 and e["p"] < 100:
+                if e["due"] <= -6 and e["k"] == "decide" and w.get("bal"):  # P4：待圣裁久悬两月，自行了结（党争、被涉派系坐大）
+                    w["active"].remove(e); eff(w, "dang", 3)
                     if e.get("hits"): eff(w, "fac:" + e["hits"], 3)
-                    notes.append("%s %s 久悬不决，不了了之" % (e["id"], e["t"]))
-                else:
-                    if e.get("fund"): w["acc"]["loss"] = r1(w["acc"]["loss"] + e["fund"])
-                    notes.append("%s %s 逾期两月，工程搁置，已拨%.1f万两付诸东流" % (e["id"], e["t"], e.get("fund", 0)))
-    if w.get("zh"): zh_mod().tick(sys.modules[__name__], w, dice, notes)  # 总会每旬结算（无 zh 键则不导入）
-    if w.get("qi"): qi_mod().tick(sys.modules[__name__], w, notes)  # 期约账：将到期/逾期/呈御前（无 qi 键则不导入）
-    if any(e.get("src") == "open" for e in w["active"]): open_mod().tick(sys.modules[__name__], w, notes)  # 开放事项/政令（无则不导入）
-    if ab is not None: abm_writeback(w, ab, notes)  # ABM：人口外流、民变立案/加势
-    close_events(w, notes)
-    recompute_minxin(w)
+                    notes.append("%s %s 圣意久悬，不了了之（党争+3）" % (e["id"], e["t"])); continue
+                if e["k"] in ("case", "decide") and e["due"] % 3 == 0: eff(w, "dang", 1)
+                if e["due"] == -1: notes.append("%s %s 逾期" % (e["id"], e["t"]))
+                if e["due"] <= -6 and e["k"] in ("case", "project"):
+                    w["active"].remove(e)
+                    if e["k"] == "case":
+                        eff(w, "dang", 3)
+                        if e.get("hits"): eff(w, "fac:" + e["hits"], 3)
+                        notes.append("%s %s 久悬不决，不了了之" % (e["id"], e["t"]))
+                    else:
+                        if e.get("fund"): w["acc"]["loss"] = r1(w["acc"]["loss"] + e["fund"])
+                        notes.append("%s %s 逾期两月，工程搁置，已拨%.1f万两付诸东流" % (e["id"], e["t"], e.get("fund", 0)))
+        if w.get("zh"):
+            with ev_mod().step(w, "zh", who="系统", dice=dice):
+                zh_mod().tick(sys.modules[__name__], w, dice, notes)  # 总会每旬结算（无 zh 键则不导入）
+        if w.get("qi"):
+            with ev_mod().step(w, "qi", who="系统"):
+                qi_mod().tick(sys.modules[__name__], w, notes)  # 期约账：将到期/逾期/呈御前（无 qi 键则不导入）
+        if any(e.get("src") == "open" for e in w["active"]):
+            with ev_mod().step(w, "open", who="系统"):
+                open_mod().tick(sys.modules[__name__], w, notes)  # 开放事项/政令（无则不导入）
+    if ab is not None:
+        with ev_mod().step(w, "abm", who="系统", dice=dice, cause=st_ev.cause,
+                           note=("ABM 主因：" + "；".join(ab["why"])) if ab.get("why") else None):
+            abm_writeback(w, ab, notes)  # ABM：人口外流、民变立案/加势
+    with ev_mod().step(w, "close", who="系统", dice=dice):
+        close_events(w, notes)
+    ev_mod().fold_last(w, lambda: recompute_minxin(w))
     return {"税入": r1(inc), "军费": r1(mil)}
 
 def rebel_tick(w, e, ab, notes, rank):
@@ -840,6 +855,11 @@ def pending(w):
 # ---------------- 社会模拟层（ABM）钩子：关闭时一概不走 ----------------
 _ABM = {}  # 本进程内：{"mod": socsim 模块, "S": 户级状态}
 
+def ev_mod():
+    if HERE not in sys.path: sys.path.insert(0, HERE)
+    import evlog  # 因果事件日志（J2）
+    return evlog
+
 def open_mod():
     if HERE not in sys.path: sys.path.insert(0, HERE)
     import openedict  # 惰性导入：只有开放旨意/开放事项才用
@@ -906,13 +926,17 @@ def cmd_abm(st, a):
     w = st.load()
     if a.state == "on":
         if w.get("abm"): print("ABM 已开启（%d 户）" % w["abm"]["n"]); return
-        m = abm_mod(); S = m.init(w, n=a.n)
+        ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="abm on")
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="ABM 开启"):
+            m = abm_mod(); S = m.init(w, n=a.n)
         st.save(w, abm_state=S)
         st.append_log("- R%d %s｜社会模拟（ABM）开启：%s %d 户" % (w["turn"], w["date"], "、".join(w["abm"]["provs"]), w["abm"]["n"]))
         print("ABM 已开启：%s，%d 代表户（abm_state.npz %d 字节）" % ("、".join(w["abm"]["provs"]), w["abm"]["n"], os.path.getsize(st.npz)))
     else:
         if not w.get("abm"): print("ABM 未开启"); return
-        w.pop("abm"); w.pop("soc", None)
+        ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="abm off")
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="ABM 关闭"):
+            w.pop("abm"); w.pop("soc", None)
         st.save(w)  # 备份里已带 npz，undo 可复原
         if os.path.exists(st.npz): os.remove(st.npz)
         st.append_log("- R%d %s｜社会模拟（ABM）关闭" % (w["turn"], w["date"]))
@@ -964,23 +988,36 @@ def cmd_act(st, a):
     w = st.load(); before = flatten(w)
     if a.type == "赏赐" and not shang_mod().cfg(w, "advance"): return shang_mod().book(sys.modules[__name__], st, a)  # 只记账：不推进旬
     if not a.actor: a.actor = shang_mod().default_actor(sys.modules[__name__], w, a.src) if a.type == "赏赐" else xiang_mod().default_actor(sys.modules[__name__], w)  # 赏赐：缺省由管该库者经办；募乡兵：兵部
-    if w.get("auto"): auto_mod().lock(st, w); w = st.load(); auto_mod().pre_advance(sys.modules[__name__], w); before = flatten(w)  # 自动推进：读档→存档持锁
+    if w.get("auto"): auto_mod().lock(st, w); w = st.load()
+    ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note=ev_mod().fmt_act(a))
+    if w.get("auto"):
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="便宜行事"):
+            auto_mod().pre_advance(sys.modules[__name__], w)
+        before = flatten(w)  # 自动推进：读档→存档持锁
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
     if w.get("zh") and getattr(a, "src", None) == "总会": zh_mod().gate(w, a)
     if w.get("zh") and a.type == "查案": zh_mod().audit_gate(w, a)  # 户部不共管总会账，只合投账可互查
     seed = "%s|%d|%s|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], a.type, a.target, a.amount, a.actor)
     dice = Dice(seed); notes = []
     start_date = w["date"]
-    if w.get("auto"): auto_mod().run_duties(sys.modules[__name__], w, notes, a.seed if a.seed is not None else w["seed"])  # 便宜行事排队者先结算（各用己骰）
-    j, wei, e = HANDLERS[a.type](w, a, dice, notes)
-    close_events(w, notes)
+    if w.get("auto"):
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="便宜行事"):
+            auto_mod().run_duties(sys.modules[__name__], w, notes, a.seed if a.seed is not None else w["seed"])  # 便宜行事排队者先结算（各用己骰）
+    with ev_mod().step(w, "edict", who=a.actor.split("/")[0], seed=seed, dice=dice, cause=[c_id], note="%s·%s" % (a.type, a.target or "")):
+        j, wei, e = HANDLERS[a.type](w, a, dice, notes)
+    with ev_mod().step(w, "close", who="系统", seed=seed, dice=dice):
+        close_events(w, notes)
     led = settle(w, dice, notes)
-    ev = random_event(w, dice, notes)
-    forced = forced_events(w, dice, notes)
+    with ev_mod().step(w, "random", who="系统", seed=seed, dice=dice) as rnd_ev:
+        ev = random_event(w, dice, notes)
+        rnd_ev.set_rk(ev.get("事件"))
+    with ev_mod().step(w, "forced", who="系统", seed=seed, dice=dice):
+        forced = forced_events(w, dice, notes)
     w["turn"] += 1
     w["date"], _ = date_of(w["turn"])
-    month = month_report(w, date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
-    recompute_minxin(w)
+    with ev_mod().step(w, "settle", who="系统", seed=seed, note="月账"):
+        month = month_report(w, date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
+    ev_mod().fold_last(w, lambda: recompute_minxin(w))
     after = flatten(w)
     wake = [a.actor.split("/")[0]]
     if wei.get("唤醒"): wake.append(wei_name(w))
@@ -990,7 +1027,11 @@ def cmd_act(st, a):
            "骰": dice.log}
     if a.note: res["原旨"] = a.note
     if month: res["月账"] = month
-    recs = auto_mod().post_advance(sys.modules[__name__], st, w, res, "act") if w.get("auto") else None
+    if w.get("auto"):
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="自动推进"):
+            recs = auto_mod().post_advance(sys.modules[__name__], st, w, res, "act")
+    else:
+        recs = None
     st.save(w, abm_state=_ABM.get("S") if w.get("abm") else None)
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
     st.append_log("- R%d %s｜%s %s %s（%s）｜%s%s｜%s｜事件：%s%s" % (
@@ -1016,9 +1057,14 @@ def print_text(r):
 
 def cmd_event(st, a):
     w = st.load(); before = flatten(w)
-    n = w.setdefault("evn", 0) + 1; w["evn"] = n
-    dice = Dice("%s|%d|event|%d" % (a.seed if a.seed is not None else w["seed"], w["turn"], n))
-    ev = random_event(w, dice, []); recompute_minxin(w)
+    ev_mod().begin(st, w); ev_mod().cmd_step(w, who="皇上", note="event")
+    seed = "%s|%d|event|%d" % (a.seed if a.seed is not None else w["seed"], w["turn"], w.get("evn", 0) + 1)
+    with ev_mod().step(w, "random", who="系统", seed=seed) as rnd_ev:
+        n = w.setdefault("evn", 0) + 1; w["evn"] = n
+        dice = Dice("%s|%d|event|%d" % (a.seed if a.seed is not None else w["seed"], w["turn"], n))
+        rnd_ev.dice_obj = dice
+        ev = random_event(w, dice, []); recompute_minxin(w)
+        rnd_ev.set_rk(ev.get("事件"))
     res = {"回合": w["turn"], "旬": w["date"], "随机事件": ev, "变化": diff(before, flatten(w)), "骰": dice.log}
     st.save(w)
     st.append_log("- R%d %s｜加掷事件 d100=%d %s｜%s" % (w["turn"], w["date"], ev["d100"], ev["事件"], ev.get("后果", "")))
@@ -1041,6 +1087,7 @@ def cmd_undo(st, a):
     if os.path.exists(f[:-5] + ".npz"): shutil.copy2(f[:-5] + ".npz", st.npz); os.remove(f[:-5] + ".npz")
     w = st.load()
     if not w.get("abm") and os.path.exists(st.npz): os.remove(st.npz)  # 退回到 ABM 开启之前：不留孤儿 npz（关闭时此文件本不存在）
+    ev_mod().record_undo(st)
     st.append_log("- ↩ 撤销：第%d回合 → 回到第%d回合（%s）" % (cur["turn"], w["turn"], w["date"]))
     if cur.get("auto"): auto_mod().void_after(st, w["turn"]); auto_mod().unlock()
     print("已回退到第%d回合（%s），余备份%d份" % (w["turn"], w["date"], len(files) - 1))
@@ -1049,8 +1096,10 @@ def cmd_init(st, a):
     if not a.force and os.path.exists(st.path):
         print("world.json 已存在；确需重置请加 --force"); sys.exit(1)
     if os.path.exists(st.path): st.backup()
+    prev_events = ev_mod().archive_prev_events_on_force_init(st)
     w = INIT()
     if getattr(a, "legacy", False): w.pop("bal")  # 旧规则新局（与 P4 前逐字节一致）
+    ev_mod().begin(st, w, is_init=True, prev_events=prev_events)
     st.save(w, backup=False)
     if os.path.exists(st.npz): os.remove(st.npz)  # 重置后 ABM 关闭；旧 npz 已随备份保存，undo 可复原
     with open(st.log, "w", encoding="utf-8") as f: f.write(LOG_HEADER)
@@ -1078,16 +1127,21 @@ def cmd_policy(st, a):
         if not lo <= v <= hi: raise SystemExit("%s 取值须在 %g–%g" % (d["name"], lo, hi))
         t = a.turns if a.turns is not None else d["turns"]
         if t == 0 or t < -1: raise SystemExit("--turns 须为正数或 -1（直到取消）")
-        pol[key] = {"k": d["key"], "p": pv, "v": v, "t": t, "n": pol.get(key, {}).get("n", 0)}  # 改数值不重复一次性效果（如优免再减半）
+        ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="policy --set " + str(a.set))
+        with ev_mod().step(w, "edict", who="皇上", cause=[c_id], note="政令：" + key):
+            pol[key] = {"k": d["key"], "p": pv, "v": v, "t": t, "n": pol.get(key, {}).get("n", 0)}  # 改数值不重复一次性效果（如优免再减半）
+            if not pol: w["abm"].pop("pol")
         msg = "颁行%s：%s v=%g，%s（下一次结算起效）" % (d["name"], pv, v, "%d旬" % t if t > 0 else "直到取消")
     elif a.clear:
         _, _, key = parse_key(a.clear)
         if key not in pol: raise SystemExit("未行此政令：" + key)
-        pol.pop(key); msg = "罢%s" % key
+        ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="policy --clear " + str(a.clear))
+        with ev_mod().step(w, "edict", who="皇上", cause=[c_id], note="罢" + key):
+            pol.pop(key); msg = "罢%s" % key
+            if not pol: w["abm"].pop("pol")
     else:
         print(json.dumps({"政令": pol, "可用": {e["name"]: {"省": e["provs"], "取值": e["rng"], "默认旬": e["turns"], "说明": e["doc"]}
                                                 for e in EDICTS if e["cat"] == "政令"}}, ensure_ascii=False, indent=1)); return
-    if not pol: w["abm"].pop("pol")
     st.save(w)  # 不动 npz；备份里带 npz，undo 一并复原
     st.append_log("- R%d %s｜政令：%s" % (w["turn"], w["date"], msg))
     print(json.dumps({"回合": w["turn"], "政令": msg, "在行": w["abm"].get("pol", {})}, ensure_ascii=False, indent=1))
@@ -1098,19 +1152,30 @@ def cmd_open(st, a):
         w = st.load()
         if a.state == "off":
             if w.get("open_off"): print("开放旨意已关"); return
-            w["open_off"] = 1; st.save(w); st.append_log("- R%d %s｜开放旨意关闭" % (w["turn"], w["date"])); print("开放旨意已关闭（undo 可复原）")
+            ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="open off")
+            with ev_mod().step(w, "edict", who="皇上", cause=[c_id], note="开放旨意关闭"):
+                w["open_off"] = 1
+            st.save(w); st.append_log("- R%d %s｜开放旨意关闭" % (w["turn"], w["date"])); print("开放旨意已关闭（undo 可复原）")
         elif w.get("open_off"):
-            w.pop("open_off"); st.save(w); st.append_log("- R%d %s｜开放旨意开启" % (w["turn"], w["date"])); print("开放旨意已开启（undo 可复原）")
+            ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="open on")
+            with ev_mod().step(w, "edict", who="皇上", cause=[c_id], note="开放旨意开启"):
+                w.pop("open_off")
+            st.save(w); st.append_log("- R%d %s｜开放旨意开启" % (w["turn"], w["date"])); print("开放旨意已开启（undo 可复原）")
         else:
             st.append_log("- R%d %s｜开放旨意开启（默认开，存档未改）" % (w["turn"], w["date"])); print("开放旨意已开（默认）")
         return
     w = st.load(); om = open_mod(); S = sys.modules[__name__]
-    if w.get("auto"): auto_mod().lock(st, w); w = st.load(); auto_mod().pre_advance(S, w)
+    if w.get("auto"): auto_mod().lock(st, w); w = st.load()
+    ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="open --veto " + str(a.veto) if a.veto else "open")
+    if w.get("auto"):
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="便宜行事"):
+            auto_mod().pre_advance(S, w)
     if a.veto:  # 罢议：销去廷议，不推进回合（undo 可复原）
         e = ev_by_id(w, a.veto)
         if not e or e.get("src") != "open" or e.get("k") != "decide": print(json.dumps({"错误": "无此待圣裁廷议：%s" % a.veto}, ensure_ascii=False)); sys.exit(3)
-        w["active"].remove(e)
-        if not e.get("sw"): eff(w, "dang", 1)  # 世外票拟被驳：程序不加减（不判准驳）
+        with ev_mod().step(w, "edict", who="皇上", cause=[c_id], note="罢议 " + e["id"]):
+            w["active"].remove(e)
+            if not e.get("sw"): eff(w, "dang", 1)  # 世外票拟被驳：程序不加减（不判准驳）
         st.save(w)
         st.append_log("- R%d %s｜罢议 %s %s" % (w["turn"], w["date"], e["id"], e["t"]))
         print("已罢议：%s %s（%s不推进回合，undo 可复原）" % (e["id"], e["t"], "" if e.get("sw") else "党争+1；")); return
@@ -1133,21 +1198,31 @@ def cmd_open(st, a):
         print(json.dumps({"错误": "--plan 不是合法 JSON"}, ensure_ascii=False)); sys.exit(3)
     before = flatten(w)
     if w.get("abm"): _ABM["S"] = abm_mod().load(st.npz, w)
-    if mode == "confirm": w["active"].remove(e)
+    if mode == "confirm":
+        with ev_mod().step(w, "edict", who=P["actor"], cause=[c_id], note="开放·confirm"):
+            w["active"].remove(e)
     seed = "%s|%d|开放|%s|%s|%s" % (a.seed if a.seed is not None else w["seed"], w["turn"], mode, om.cache_key(edict or a.plan or a.confirm), P["actor"])
     dice = Dice(seed); notes = []; start_date = w["date"]
-    if w.get("auto"): auto_mod().run_duties(S, w, notes, a.seed if a.seed is not None else w["seed"])
-    if mode == "tingyi": j, wei, e2, ids, summ = om.open_tingyi(S, w, a, dice, notes, P, pr, edict)
-    elif mode == "piaoni": j, wei, e2, ids, summ = om.open_piaoni(S, w, a, dice, notes, P, pr, edict)
-    else: j, wei, e2, ids, summ = om.settle_open(S, w, a, dice, notes, P, pr, extra)
-    close_events(w, notes)
+    if w.get("auto"):
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="便宜行事"):
+            auto_mod().run_duties(S, w, notes, a.seed if a.seed is not None else w["seed"])
+    with ev_mod().step(w, "edict", who=P["actor"], seed=seed, dice=dice, cause=[c_id], note="开放·" + mode):
+        if mode == "tingyi": j, wei, e2, ids, summ = om.open_tingyi(S, w, a, dice, notes, P, pr, edict)
+        elif mode == "piaoni": j, wei, e2, ids, summ = om.open_piaoni(S, w, a, dice, notes, P, pr, edict)
+        else: j, wei, e2, ids, summ = om.settle_open(S, w, a, dice, notes, P, pr, extra)
+    with ev_mod().step(w, "close", who="系统", seed=seed, dice=dice):
+        close_events(w, notes)
     led = settle(w, dice, notes)
-    ev = random_event(w, dice, notes)
-    forced = forced_events(w, dice, notes)
+    with ev_mod().step(w, "random", who="系统", seed=seed, dice=dice) as rnd_ev:
+        ev = random_event(w, dice, notes)
+        rnd_ev.set_rk(ev.get("事件"))
+    with ev_mod().step(w, "forced", who="系统", seed=seed, dice=dice):
+        forced = forced_events(w, dice, notes)
     w["turn"] += 1
     w["date"], _ = date_of(w["turn"])
-    month = month_report(w, date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
-    recompute_minxin(w)
+    with ev_mod().step(w, "settle", who="系统", seed=seed, note="月账"):
+        month = month_report(w, date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
+    ev_mod().fold_last(w, lambda: recompute_minxin(w))
     after = flatten(w)
     wake = [P["actor"]] + ([wei_name(w)] if wei.get("唤醒") else [])
     res = {"回合": w["turn"], "旬": start_date, "下旬": w["date"], "旨": "开放·%s" % e2["t"], "主办": P["actor"], "判定": j, "魏芷凝": wei,
@@ -1160,7 +1235,11 @@ def cmd_open(st, a):
         res["状态"] = "待票拟"; res["唤醒"] = [n for n in (next((k for k, v in roster_map(w).items() if v[0] == "首辅·内阁"), None), wei_name(w)) if n]
     if edict: res["原旨"] = edict
     if month: res["月账"] = month
-    recs = auto_mod().post_advance(S, st, w, res, "open") if w.get("auto") else None
+    if w.get("auto"):
+        with ev_mod().step(w, "edict", who="系统", cause=[c_id], note="自动推进"):
+            recs = auto_mod().post_advance(S, st, w, res, "open")
+    else:
+        recs = None
     st.save(w, abm_state=_ABM.get("S") if w.get("abm") else None)
     chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
     if mode == "piaoni":
@@ -1178,8 +1257,10 @@ def cmd_balance(st, a):
     """P4 平衡规则开关（新局默认开；off 回到旧规则，逐字节同 P4 前）：民心敏感税入、叛乱生灭与势极后果、查案经费、待圣裁久悬了结、丰年不复利、北虏≥70 不漂移。"""
     w = st.load()
     if (a.state == "on") == bool(w.get("bal")): print("平衡规则已%s" % ("开" if w.get("bal") else "关")); return
-    if a.state == "on": w["bal"] = 1
-    else: w.pop("bal")
+    ev_mod().begin(st, w); c_id = ev_mod().cmd_step(w, who="皇上", note="balance " + a.state)
+    with ev_mod().step(w, "edict", who="皇上", cause=[c_id], note="平衡规则" + ("开启" if a.state == "on" else "关闭")):
+        if a.state == "on": w["bal"] = 1
+        else: w.pop("bal")
     st.save(w)
     st.append_log("- R%d %s｜平衡规则%s" % (w["turn"], w["date"], "开启" if a.state == "on" else "关闭"))
     print("平衡规则已%s（undo 可复原）" % ("开启" if a.state == "on" else "关闭"))

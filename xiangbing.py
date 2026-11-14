@@ -186,9 +186,12 @@ def cmd_xiang(sim, st, a):
         n = have if len(a.args) == 1 else r2(sim.num(a.args[1], "万数"))
         if n <= 0 or n > have + 1e-9: _fail("遣散数须在 0–%g 万" % have)
         if am: am.lock(st, w)
-        w = st.load(); got = _cut(w, pv, n, False)
-        w["xiang"]["log"].append({"t": w["turn"], "k": "遣散", "pv": pv, "n": got, "by": a.by.strip()})
-        if am: w["auto"]["last_kind"] = "xiang"  # 不推进；undo 可收回
+        w = st.load()
+        ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="xiang disband " + pv)
+        with ev.step(w, "edict", who="皇上", cause=[c_id], note="乡兵遣散 " + pv):
+            got = _cut(w, pv, n, False)
+            w["xiang"]["log"].append({"t": w["turn"], "k": "遣散", "pv": pv, "n": got, "by": a.by.strip()})
+            if am: w["auto"]["last_kind"] = "xiang"  # 不推进；undo 可收回
         st.save(w)
         st.append_log("- R%d %s｜乡兵遣散 %s %g 万（余 %g 万）｜不推进｜据 %s" % (w["turn"], w["date"], pv, got, total(w, pv), a.by.strip()))
         if am: am.unlock()
@@ -206,9 +209,12 @@ def cmd_xiang(sim, st, a):
         if isinstance(spec[0], int) and x != int(x): _fail("%s 须为整数" % k)
         if isinstance(spec[0], int): x = int(x)
     if am: am.lock(st, w)
-    w = st.load(); X = w.setdefault("xiang", new_xiang()); old = cfg(w, k); X["cfg"][k] = x
-    X["log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": a.by.strip()})
-    if am: w["auto"]["last_kind"] = "xiang_set"  # 不推进；undo 可收回（不当作空旬）
+    w = st.load()
+    ev = sim.ev_mod(); ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="xiang set " + k)
+    with ev.step(w, "edict", who="皇上", cause=[c_id], note="乡兵参数 " + k):
+        X = w.setdefault("xiang", new_xiang()); old = cfg(w, k); X["cfg"][k] = x
+        X["log"].append({"t": w["turn"], "k": k, "old": old, "new": x, "by": a.by.strip()})
+        if am: w["auto"]["last_kind"] = "xiang_set"  # 不推进；undo 可收回（不当作空旬）
     st.save(w)
     st.append_log("- R%d %s｜乡兵参数 %s：%s → %s｜据 %s" % (w["turn"], w["date"], k, json.dumps(old, ensure_ascii=False), json.dumps(x, ensure_ascii=False), a.by.strip()))
     if am: am.unlock()

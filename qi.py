@@ -80,6 +80,7 @@ def cmd_qi(sim, st, a):
         st.save(w); st.append_log("- R%d %s｜期约 %s" % (w["turn"], w["date"], logline))
         if am: am.unlock()
         print(msg)
+    ev = sim.ev_mod()
     if op == "add":
         if not (a.by or "").strip(): _fail("须带 --by \"出处\"（圣裁/旨意/董事会决议/本人承诺原话）")
         if not a.what or not a.due or not a.who: _fail("用法：qi add --who 人 --what 事 --due 2旬|嘉靖元年二月上旬 [--refs a,b] --by 出处")
@@ -87,10 +88,12 @@ def cmd_qi(sim, st, a):
         R = sim.roster_map(w); who = a.who.split("/")[0]
         if who not in R: _fail("%s 不在名册" % who)
         D = parse_due(sim, w, a.due)
-        Q = w.setdefault("qi", new_qi())
-        it = {"id": "C%02d" % Q["n"], "who": who, "what": a.what.strip()[:60], "due": D, "st": "办", "made": w["turn"], "by": a.by.strip(),
-              "refs": [x for x in (a.refs or "").replace("，", ",").split(",") if x], "od": None, "ev": None, "nt": None, "ext": 0}
-        Q["n"] += 1; Q["items"].append(it); Q["log"].append({"t": w["turn"], "op": "add", "id": it["id"], "due": D, "by": it["by"]})
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="qi add")
+        with ev.step(w, "edict", who=who, cause=[c_id], note="立期约"):
+            Q = w.setdefault("qi", new_qi())
+            it = {"id": "C%02d" % Q["n"], "who": who, "what": a.what.strip()[:60], "due": D, "st": "办", "made": w["turn"], "by": a.by.strip(),
+                  "refs": [x for x in (a.refs or "").replace("，", ",").split(",") if x], "od": None, "ev": None, "nt": None, "ext": 0}
+            Q["n"] += 1; Q["items"].append(it); Q["log"].append({"t": w["turn"], "op": "add", "id": it["id"], "due": D, "by": it["by"]})
         done("立期约 " + line(sim, w, it), "立 %s：%s（%s）限 %s 旬末｜据 %s" % (it["id"], it["what"], who, sim.date_of(D)[0], it["by"]))
         return
     if op == "set":
@@ -100,8 +103,11 @@ def cmd_qi(sim, st, a):
         try: x = int(v)
         except ValueError: _fail("%s 须为整数" % k)
         if not lo <= x <= hi: _fail("%s 须在 %s–%s" % (k, lo, hi))
-        lock(); Q = w.setdefault("qi", new_qi()); old = Q["cfg"].get(k, CFG0[k][0]); Q["cfg"][k] = x
-        Q["log"].append({"t": w["turn"], "op": "set", "k": k, "old": old, "new": x, "by": a.by.strip()})
+        lock()
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="qi set " + k)
+        with ev.step(w, "edict", who="皇上", cause=[c_id], note="期约参数 " + k):
+            Q = w.setdefault("qi", new_qi()); old = Q["cfg"].get(k, CFG0[k][0]); Q["cfg"][k] = x
+            Q["log"].append({"t": w["turn"], "op": "set", "k": k, "old": old, "new": x, "by": a.by.strip()})
         done("期约参数 %s：%s → %s" % (k, old, x), "参数 %s：%s → %s｜据 %s" % (k, old, x, a.by.strip())); return
     if not a.args: _fail("用法：qi %s C01 …" % op)
     Q = w.get("qi") or _fail("期约账为空")
@@ -110,19 +116,26 @@ def cmd_qi(sim, st, a):
     if op == "done":
         if not a.who or not a.text: _fail("用法：qi done C01 --who 主人 --text 交付说明")
         if a.who.split("/")[0] != it["who"]: _fail("%s 的主人是 %s，须本人交（或先 qi extend 改期由皇上定夺）" % (it["id"], it["who"]))
-        lock(); it = next(i for i in w["qi"]["items"] if i["id"] == a.args[0])
-        it["st"] = "交"; it["done"] = {"t": w["turn"], "text": a.text[:200], "late": it.get("od") is not None}; _drop_ev(w, it)
-        w["qi"]["log"].append({"t": w["turn"], "op": "done", "id": it["id"], "who": it["who"]})
+        lock()
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="qi done " + it["id"])
+        with ev.step(w, "edict", who=it["who"], cause=[c_id], note="交期约 " + it["id"]):
+            it = next(i for i in w["qi"]["items"] if i["id"] == a.args[0])
+            it["st"] = "交"; it["done"] = {"t": w["turn"], "text": a.text[:200], "late": it.get("od") is not None}; _drop_ev(w, it)
+            w["qi"]["log"].append({"t": w["turn"], "op": "done", "id": it["id"], "who": it["who"]})
         done("期约 %s 已交%s：%s" % (it["id"], "（逾期交）" if it["done"]["late"] else "", a.text[:80]), "交 %s：%s（%s）%s" % (it["id"], it["what"], it["who"], "逾期交" if it["done"]["late"] else "如期"))
         return
     if op == "extend":
         if not (a.by or "").strip(): _fail("展期须带 --by \"出处\"（圣裁/董事会决议）")
         if not a.due: _fail("用法：qi extend C01 --due 3旬|嘉靖元年三月上旬 --by 出处")
-        lock(); it = next(i for i in w["qi"]["items"] if i["id"] == a.args[0])
+        lock()
+        it = next(i for i in w["qi"]["items"] if i["id"] == a.args[0])
         D = parse_due(sim, w, a.due); old = it["due"]
         if D <= old and it.get("od") is None: _fail("展期须晚于原限（%s）" % sim.date_of(old)[0])
-        it["due"] = D; it["od"] = None; it["nt"] = None; it["ext"] += 1; _drop_ev(w, it)
-        w["qi"]["log"].append({"t": w["turn"], "op": "extend", "id": it["id"], "old": old, "new": D, "by": a.by.strip()})
+        ev.begin(st, w); c_id = ev.cmd_step(w, who="皇上", note="qi extend " + it["id"])
+        with ev.step(w, "edict", who="皇上", cause=[c_id], note="展期 " + it["id"]):
+            it = next(i for i in w["qi"]["items"] if i["id"] == a.args[0])
+            it["due"] = D; it["od"] = None; it["nt"] = None; it["ext"] += 1; _drop_ev(w, it)
+            w["qi"]["log"].append({"t": w["turn"], "op": "extend", "id": it["id"], "old": old, "new": D, "by": a.by.strip()})
         done("期约 %s 展期：%s → %s 旬末（第%d次）" % (it["id"], sim.date_of(old)[0], sim.date_of(D)[0], it["ext"]),
              "展 %s：%s（%s）%s → %s｜据 %s" % (it["id"], it["what"], it["who"], sim.date_of(old)[0], sim.date_of(D)[0], a.by.strip()))
         return

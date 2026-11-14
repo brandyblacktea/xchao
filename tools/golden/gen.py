@@ -24,6 +24,7 @@ sha256；对拍时若指纹不符会明确报「金标过期」，而不是悄�
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import shutil
 import sys
@@ -37,9 +38,11 @@ import harness  # noqa: E402
 GOLDEN_VERSION = 1
 
 
-def _make_runner(transport: str):
+def _make_runner(transport: str, workdir: str | None = None, allow_stale: bool = False):
+    if transport == "direct" and workdir:
+        return harness.DirectRunner(workdir)
     if transport == "function":
-        return harness.FunctionRunner()
+        return harness.FunctionRunner(allow_stale=allow_stale)
     if transport == "http":
         base = os.environ.get("ENGINE_BASE_URL", "")
         token = os.environ.get("ENGINE_TOKEN", "")
@@ -95,13 +98,15 @@ def run_case(mode: str, seed: int, turns: int, keep: bool = False) -> dict:
         _drop(workdir, keep)
 
 
-def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = False) -> tuple[bool, list[str]]:
+def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = False, ignore_events: bool = False, allow_stale: bool = False) -> tuple[bool, list[str]]:
     """用指定传输跑同串，与金标逐字节比。"""
     mode, seed = golden["mode"], golden["seed"]
     workdir = _sandbox("chk-" + harness.case_id(mode, seed))
+    if ignore_events:
+        os.environ["XCHAO_EVLOG_STRICT"] = "1"
     try:
         harness.prepare_case(mode, workdir)
-        runner = _make_runner(transport)
+        runner = _make_runner(transport, workdir, allow_stale=allow_stale)
         runner.adopt(os.path.join(workdir, "w"))  # function/http 要先把起跑目录交过去
 
         failures: list[str] = []
@@ -109,9 +114,9 @@ def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = F
             argv = _legacy_init(step["argv"], mode)
             out = runner.run(argv)
             runner.flush(os.path.join(workdir, "w"))  # 把函数那边的目录落回沙盒，才好记账
-            facts = harness.normalise(os.path.join(workdir, "w"))
+            facts = harness.normalise(os.path.join(workdir, "w"), ignore_events=ignore_events)
             actual = harness.step_record(step["i"], step["argv"], out, facts)
-            diffs = harness.compare_steps(step, actual)
+            diffs = harness.compare_steps(step, actual, ignore_events=ignore_events)
             if diffs:
                 detail = harness.diff_detail(step, actual)
                 failures.append("  第 %d 步 `%s`：%s%s" % (
@@ -119,20 +124,34 @@ def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = F
                     ("\n" + detail) if detail else ""))
                 if len(failures) >= max_report:
                     break
+        if ignore_events:
+            err_files = glob.glob(os.path.join(workdir, "w", "events", "**", "errors.jsonl"), recursive=True)
+            if err_files:
+                failures.append("  events/errors.jsonl 存在（含封存局，严格对拍不允许报错）")
         return (not failures), failures
     finally:
         _drop(workdir, keep)
+
+
+def _check_case_file(path: str, transport: str, max_report: int, keep: bool, ignore_events: bool, allow_stale: bool) -> tuple[bool, list[str], int]:
+    golden = harness.load_golden(path)
+    ok, failures = check_case(
+        golden, transport, max_report, keep,
+        ignore_events=ignore_events, allow_stale=allow_stale,
+    )
+    return ok, failures, len(golden["steps"])
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="金标导出与对拍")
     ap.add_argument("--gen", action="store_true", help="导出金标（用根目录 Python）")
     ap.add_argument("--check", action="store_true", help="对拍（默认用网页引擎的 run()）")
+    ap.add_argument("--ignore-events", action="store_true", help="对拍时排除 events/")
     ap.add_argument("--seeds", default="1-20", help="种子表：1-20 / 1,3,7 / 5")
     ap.add_argument("--turns", type=int, default=120, help="每个种子的随机命令条数（与 regress.py 同口径）")
     ap.add_argument("--modes", default="legacy,bal", help="模式表，默认两种都跑")
-    ap.add_argument("--transport", default="function", choices=["function", "http"],
-                    help="对拍用的传输：function=api/engine/index.py 的 run()（默认）；http=线上函数")
+    ap.add_argument("--transport", default="function", choices=["function", "http", "direct"],
+                    help="对拍用的传输：function=api/engine/index.py 的 run()（默认）；http=线上函数；direct=本地直接跑")
     ap.add_argument("--dir", default=harness.GOLDEN_DIR, help="金标目录，默认 _golden/")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="并行进程数")
     ap.add_argument("--max-report", type=int, default=3, help="每个失败用例最多列几条差异")
@@ -157,7 +176,7 @@ def main() -> int:
 
     if args.gen:
         print("导出金标：%d 个用例（%s × 种子 %s，%d 条命令/例）"
-              % (len(cases), "+".join(modes), args.seeds, args.turns))
+              % (len(cases), "+".join(modes), args.seeds, args.turns), flush=True)
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
             futures = {pool.submit(run_case, m, s, args.turns, args.keep): (m, s) for m, s in cases}
             done = 0
@@ -169,12 +188,15 @@ def main() -> int:
                 done += 1
                 size = os.path.getsize(path) / 1024
                 print("  [%d/%d] %-16s %6.0fKB  %d 步"
-                      % (done, len(cases), harness.case_id(mode, seed), size, len(payload["steps"])))
+                      % (done, len(cases), harness.case_id(mode, seed), size, len(payload["steps"])), flush=True)
 
     if args.check:
-        print("\n对拍：传输=%s，%d 个用例" % (args.transport, len(cases)))
+        if args.ignore_events:
+            os.environ["XCHAO_EVLOG_STRICT"] = "1"
+        check_jobs = 1 if args.transport == "http" else max(1, args.jobs)
+        print("\n对拍：传输=%s，%d 个用例（并行=%d）" % (args.transport, len(cases), check_jobs), flush=True)
         current = harness.engine_fingerprint()
-        missing, stale = [], []
+        missing, stale, ready = [], [], []
         for mode, seed in cases:
             path = harness.golden_path(args.dir, mode, seed)
             if not os.path.exists(path):
@@ -184,26 +206,57 @@ def main() -> int:
             if golden.get("engine") != current and not args.allow_stale:
                 stale.append(harness.case_id(mode, seed))
                 continue
-            ok, failures = check_case(golden, args.transport, args.max_report, args.keep)
-            if ok:
-                print("  IDENTICAL  %-16s %d 步" % (harness.case_id(mode, seed), len(golden["steps"])))
-            else:
-                failed += 1
-                print("  FAIL       %-16s" % harness.case_id(mode, seed))
-                for line in failures:
-                    print(line)
+            ready.append((mode, seed, path))
+
+        if check_jobs > 1 and len(ready) > 1:
+            with ProcessPoolExecutor(max_workers=check_jobs) as pool:
+                futures = {
+                    pool.submit(
+                        _check_case_file, path, args.transport,
+                        args.max_report, args.keep, args.ignore_events, args.allow_stale,
+                    ): (mode, seed)
+                    for mode, seed, path in ready
+                }
+                done = 0
+                for fut in as_completed(futures):
+                    mode, seed = futures[fut]
+                    ok, failures, nsteps = fut.result()
+                    done += 1
+                    if ok:
+                        print("  [%d/%d] IDENTICAL  %-16s %d 步"
+                              % (done, len(ready), harness.case_id(mode, seed), nsteps), flush=True)
+                    else:
+                        failed += 1
+                        print("  [%d/%d] FAIL       %-16s"
+                              % (done, len(ready), harness.case_id(mode, seed)), flush=True)
+                        for line in failures:
+                            print(line, flush=True)
+        else:
+            for idx, (mode, seed, path) in enumerate(ready, 1):
+                ok, failures, nsteps = _check_case_file(
+                    path, args.transport, args.max_report, args.keep, args.ignore_events, args.allow_stale,
+                )
+                if ok:
+                    print("  [%d/%d] IDENTICAL  %-16s %d 步"
+                          % (idx, len(ready), harness.case_id(mode, seed), nsteps), flush=True)
+                else:
+                    failed += 1
+                    print("  [%d/%d] FAIL       %-16s"
+                          % (idx, len(ready), harness.case_id(mode, seed)), flush=True)
+                    for line in failures:
+                        print(line, flush=True)
 
         if missing:
-            print("\n缺金标（先跑 --gen）：%s" % "、".join(missing))
+            print("\n缺金标（先跑 --gen）：%s" % "、".join(missing), flush=True)
         if stale:
-            print("\n金标过期（引擎文件已变，须 --gen 重做；确要强比加 --allow-stale）：%s" % "、".join(stale))
+            print("\n金标过期（引擎文件已变，须 --gen 重做；确要强比加 --allow-stale）：%s" % "、".join(stale), flush=True)
         failed += len(missing) + len(stale)
 
     elapsed = time.time() - started
     total = len(cases)
     print("\n%s：%d/%d 个用例逐字节相同，耗时 %.1fs"
           % ("全部 IDENTICAL" if failed == 0 else "有差异（%d 个用例）" % failed,
-             total - failed, total, elapsed))
+             total - failed, total, elapsed), flush=True)
     return 0 if failed == 0 else 1
 
 
