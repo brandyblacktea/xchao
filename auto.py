@@ -100,6 +100,7 @@ PRESETS = {
               "piao_wake_per_day": 1, "deadline_mode": "xun", "dispatch_slots": ["早", "12:00"]},
 }
 DL_KINDS = ("case", "decide")  # deadline_mode=ticks：每次 tick 只减一格余旬的事项类（另有 灾/扰边 旗标）；工程、政令、民变照旬走
+MAX_CATCH_UP_XUN = 90  # J9：单次/窗口离线补算最大旬数上限（约一月 30 日或三个月 90 旬）
 def _need_by(a):
     if not (getattr(a, "by", None) or "").strip(): _fail("须带 --by \"出处\"（圣裁/旨意/董事会决议）")
     return a.by.strip()
@@ -714,7 +715,7 @@ def _tick_done(st, slot):
     for l in open(p, encoding="utf-8"):
         try: o = json.loads(l)
         except ValueError: continue
-        if o.get("slot") == slot and o.get("r") in ("推进", "已由旨意推进", "非推进日"): hit = o
+        if o.get("slot") == slot and o.get("r") in ("推进", "已由旨意推进", "非推进日", "补"): hit = o
     return hit
 def _tick_log(st, rec):
     with open(_ticks(st), "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -734,7 +735,7 @@ def cmd_tick(sim, st, a):
         for l in open(_ticks(st), encoding="utf-8"):
             try: o = json.loads(l)
             except ValueError: continue
-            if o.get("r") in ("推进", "已由旨意推进", "非推进日") and re.match(r"\d{4}-\d\d-\d\d$", o.get("slot", "")) and o["slot"] < slot: last = max(last or o["slot"], o["slot"])
+            if o.get("r") in ("推进", "已由旨意推进", "非推进日", "补") and re.match(r"\d{4}-\d\d-\d\d$", o.get("slot", "")) and o["slot"] < slot: last = max(last or o["slot"], o["slot"])
     if last:  # 漏掉的槽：只记「缺」，不连补
         dd = (datetime.date.fromisoformat(slot) - datetime.date.fromisoformat(last)).days
         for k in range(int(C["every_days"]), dd, int(C["every_days"])):
@@ -886,6 +887,254 @@ def _advance(sim, st, w, a, slot, day):
     if a.json: print(json.dumps({"旬": reports, "收件": allrecs, "唤醒": wake, "顺延": defer}, ensure_ascii=False, indent=1))
     else: print(text)
 
+def cmd_catchup(sim, st, a):
+    """离线补算：在单笔 J2 事务内逐槽推进漏槽至 --until（含），事件照常进收件箱与 defer，全程绝不叫醒（wake=[]）。"""
+    w = st.load()
+    if not w.get("auto"):
+        _fail("自动推进未开（sim.py auto on --by …），不推进、未写档")
+    A = w["auto"]
+    C = A["cfg"]
+    if C.get("cadence", "day") == "slots":
+        _fail("cadence=slots 暂不支持 catchup", 2)
+    until = getattr(a, "until", None) or ""
+    if not re.match(r"^\d{4}-\d\d-\d\d$", until):
+        _fail("--until 须为日期 YYYY-MM-DD")
+    try:
+        until_d = datetime.date.fromisoformat(until)
+    except ValueError:
+        _fail("--until 须为日期 YYYY-MM-DD")
+    max_xun = getattr(a, "max_xun", MAX_CATCH_UP_XUN)
+    if max_xun is None:
+        max_xun = MAX_CATCH_UP_XUN
+    if max_xun < 1 or max_xun > MAX_CATCH_UP_XUN:
+        _fail("--max-xun 须在 1–90")
+
+    lock(st, w)
+    try:
+        w = st.load()
+        A = w["auto"]
+        C = A["cfg"]
+        if C.get("cadence", "day") == "slots":
+            _fail("cadence=slots 暂不支持 catchup", 2)
+
+        # 基准日期：ticks.jsonl 中已办/缺槽最大 YYYY-MM-DD 与 last_adv.date[:10] 的较大者
+        ticks_last = None
+        if os.path.exists(_ticks(st)):
+            with open(_ticks(st), encoding="utf-8") as f:
+                for l in f:
+                    try:
+                        o = json.loads(l)
+                    except ValueError:
+                        continue
+                    sl = o.get("slot", "")
+                    if o.get("r") in ("推进", "已由旨意推进", "非推进日", "补", "缺") and re.match(r"^\d{4}-\d\d-\d\d$", sl):
+                        if ticks_last is None or sl > ticks_last:
+                            ticks_last = sl
+        la = A.get("last_adv") or {}
+        la_date = (la.get("date") or "")[:10]
+        if not re.match(r"^\d{4}-\d\d-\d\d$", la_date):
+            la_date = None
+        cands_last = [x for x in (ticks_last, la_date) if x]
+        last_date = max(cands_last) if cands_last else None
+
+        if last_date is not None:
+            if last_date >= until:
+                out_obj = {
+                    "done": True,
+                    "advanced_slots": 0,
+                    "advanced_xun": 0,
+                    "remaining_slots": 0,
+                    "remaining_xun": 0,
+                    "abandoned_slots": 0,
+                    "turn": w["turn"],
+                    "date": w["date"],
+                    "wake": [],
+                }
+                if getattr(a, "json", False):
+                    print(json.dumps(out_obj, ensure_ascii=False, indent=1))
+                else:
+                    print("无需补算（当前已推至 %s，第%d回合 %s）\n唤醒谁: 无" % (last_date, w["turn"], w["date"]))
+                return
+            cur_d = datetime.date.fromisoformat(last_date) + datetime.timedelta(days=1)
+            candidates = []
+            while cur_d <= until_d:
+                candidates.append(cur_d.isoformat())
+                cur_d += datetime.timedelta(days=1)
+        else:
+            candidates = [until]
+
+        xun_per_tick = max(1, int(C.get("xun_per_tick", 1)))
+        every_days = max(1, int(C.get("every_days", 1)))
+        cap_slots = MAX_CATCH_UP_XUN // xun_per_tick
+
+        def is_non_push(sl):
+            return every_days > 1 and (datetime.date.fromisoformat(sl).toordinal() % every_days) != 0
+
+        # 超出 90 旬窗口的更早漏槽记为「缺」，仅对最近 cap_slots 个推进日及所夹非推进日补算
+        push_indices = [i for i, sl in enumerate(candidates) if not is_non_push(sl)]
+        if len(push_indices) > cap_slots:
+            cutoff_idx = push_indices[len(push_indices) - cap_slots]
+            abandoned = candidates[:cutoff_idx]
+            window = candidates[cutoff_idx:]
+        else:
+            abandoned = []
+            window = candidates
+
+        abandoned_slots = len(abandoned)
+        pending_ticks = [{"slot": sl, "r": "缺", "at": now()} for sl in abandoned]
+
+        chunk_slots = max(1, int(max_xun) // xun_per_tick)
+        to_run = []
+        push_seen = 0
+        for sl in window:
+            non_push = is_non_push(sl)
+            if not non_push and push_seen >= chunk_slots:
+                break
+            to_run.append((sl, non_push))
+            if not non_push:
+                push_seen += 1
+
+        total_push_in_window = sum(1 for sl in window if not is_non_push(sl))
+        handled_push_slots = sum(1 for _, non_push in to_run if not non_push)
+        remaining_slots = total_push_in_window - handled_push_slots
+        remaining_xun = remaining_slots * xun_per_tick
+        done = remaining_slots == 0
+
+        allrecs = []
+        log_items = []
+        last_res = None
+        did_advance = False
+        did_cmd_step = False
+        advanced_slots = 0
+        hold = C.get("deadline_mode", "xun") == "ticks"
+
+        if handled_push_slots > 0:
+            if w.get("abm"):
+                sim._ABM["S"] = sim.abm_mod().load(st.npz, w)
+            ev = sim.ev_mod()
+            ev.begin(st, w)
+            first_push_handled = False
+            for sl, non_push in to_run:
+                if non_push:
+                    out = "非推进日（每%d天一推；槽 %s）\n唤醒谁: 无" % (every_days, sl)
+                    pending_ticks.append({"slot": sl, "r": "非推进日", "at": now(), "out": out})
+                    continue
+
+                is_first_push = not first_push_handled
+                first_push_handled = True
+
+                # 仅窗口内第一推进槽检查 skip_if_edict；若已由旨意推进则不重复空推，亦不调 pick_wakes
+                if is_first_push and C.get("skip_if_edict"):
+                    la_cur = A.get("last_adv") or {}
+                    bye, logn = _by_edict(st, w, C)
+                    if (la_cur.get("date") == sl and la_cur.get("kind") in ("act", "open")) or bye:
+                        ev.cmd_step(w, who="系统", note="catchup " + str(sl), k="tick")
+                        did_cmd_step = True
+                        last_res = {"旬": w["date"], "待圣裁": sim.pending(w), "注": []}
+                        out = "本日已奉旨推进（第%d回合%s），不再空推。\n唤醒谁: 无" % (w["turn"], "；上次推进后有旨：" + bye if bye else "")
+                        pending_ticks.append(dict({"slot": sl, "r": "已由旨意推进", "turn": w["turn"], "wake": [], "at": now(), "out": out}, **({"log_n": logn, "by": bye} if bye else {})))
+                        continue
+
+                slot_before = sim.flatten(w)
+                slot_recs = []
+                slot_reports = []
+                for k in range(xun_per_tick):
+                    seedbase = w["seed"]
+                    seed = "%s|%d|tick|%s|%d" % (w["seed"], w["turn"], sl, k)
+                    dice = sim.Dice(seed)
+                    notes = []
+                    start = w["date"]
+                    before = sim.flatten(w)
+                    tick_id = ev.cmd_step(w, who="系统", note="catchup " + str(sl), k="tick")
+                    did_cmd_step = True
+                    run_duties(sim, w, notes, seedbase)
+                    with ev.step(w, "close", who="系统", seed=seed, dice=dice):
+                        sim.close_events(w, notes)
+                    if hold and k:
+                        with ev.step(w, "edict", who="系统", cause=[tick_id], note="tick 期限暂搁"):
+                            keep = _dl_hold(w)
+                    else:
+                        keep = None
+                    led = sim.settle(w, dice, notes)
+                    if keep:
+                        with ev.step(w, "edict", who="系统", cause=[tick_id], note="tick 期限恢复"):
+                            _dl_put(w, keep)
+                    with ev.step(w, "random", who="系统", seed=seed, dice=dice) as rnd_ev:
+                        ev_r = sim.random_event(w, dice, notes)
+                        rnd_ev.set_rk(ev_r.get("事件"))
+                    with ev.step(w, "forced", who="系统", seed=seed, dice=dice):
+                        forced = sim.forced_events(w, dice, notes)
+                    w["turn"] += 1
+                    w["date"], _ = sim.date_of(w["turn"])
+                    with ev.step(w, "settle", who="系统", seed=seed, note="月账"):
+                        month = sim.month_report(w, sim.date_of(w["turn"] - 1)[0][:-2]) if w["turn"] % 3 == 0 else None
+                    ev.fold_last(w, lambda: sim.recompute_minxin(w))
+                    res = {
+                        "回合": w["turn"], "旬": start, "下旬": w["date"], "旨": "空旬", "账": led,
+                        "变化": sim.diff(before, sim.flatten(w)), "随机事件": ev_r, "必发": forced,
+                        "注": notes, "待圣裁": sim.pending(w), "骰": dice.log,
+                    }
+                    if month:
+                        res["月账"] = month
+                    with ev.step(w, "edict", who="系统", cause=[tick_id], note="自动推进"):
+                        recs = post_advance(sim, st, w, res, "tick")
+                        # 补算槽的推进日期按槽日记录，避免多块补算时被系统今日日期遮蔽
+                        A["last_adv"]["date"] = sl
+                    slot_recs += recs
+                    allrecs += recs
+                    slot_reports.append(res)
+                    log_items.append((sl, res))
+                    last_res = res
+
+                did_advance = True
+                advanced_slots += 1
+                slot_text = (report(sim, w, slot_reports[0], slot_recs) if xun_per_tick == 1 else report_n(sim, w, slot_reports, slot_recs, slot_before)) + "\n唤醒谁: 无"
+                pending_ticks.append({"slot": sl, "r": "补", "turn": w["turn"], "wake": [], "recs": [r["id"] for r in slot_recs], "at": now(), "out": slot_text})
+
+            if did_advance:
+                st.save(w, abm_state=sim._ABM.get("S") if w.get("abm") else None, backup=True)
+                for sl_item, res in log_items:
+                    chg = "；".join("%s %s" % (k, v) for k, v in list(res["变化"].items())[:6])
+                    st.append_log("- R%d %s｜空旬（槽 %s）｜%s｜事件：%s%s" % (
+                        res["回合"], res["旬"], sl_item, chg, res["随机事件"]["事件"],
+                        ("；" + "；".join(res["必发"])) if res["必发"] else "",
+                    ))
+            elif did_cmd_step:
+                A["last_kind_view"] = "tick"
+                st.save(w, backup=False)
+        else:
+            for sl, non_push in to_run:
+                if non_push:
+                    out = "非推进日（每%d天一推；槽 %s）\n唤醒谁: 无" % (every_days, sl)
+                    pending_ticks.append({"slot": sl, "r": "非推进日", "at": now(), "out": out})
+
+        for trec in pending_ticks:
+            _tick_log(st, trec)
+
+        if did_advance or did_cmd_step:
+            after_save(st, w, last_res, allrecs, [])
+    finally:
+        unlock()
+
+    advanced_xun = advanced_slots * xun_per_tick
+    out_obj = {
+        "done": done,
+        "advanced_slots": advanced_slots,
+        "advanced_xun": advanced_xun,
+        "remaining_slots": remaining_slots,
+        "remaining_xun": remaining_xun,
+        "abandoned_slots": abandoned_slots,
+        "turn": w["turn"],
+        "date": w["date"],
+        "wake": [],
+    }
+    if getattr(a, "json", False):
+        print(json.dumps(out_obj, ensure_ascii=False, indent=1))
+    else:
+        print("离线补算完成：共补 %d 槽（%d 旬），丢弃旧槽 %d 槽，剩余 %d 槽（%d 旬），当前第%d回合 %s\n唤醒谁: 无" % (
+            advanced_slots, advanced_xun, abandoned_slots, remaining_slots, remaining_xun, w["turn"], w["date"],
+        ))
+
 def cmd_dispatch(sim, st, a):
     """只派单、不推进：把顺延待叫的（人事重叠、上奏待票拟、转办、超额顺延者）按上限叫醒；不动回合、钱粮、日志，不留备份。"""
     w = st.load()
@@ -975,6 +1224,7 @@ def cmd_auto(sim, st, a):
         A = w["auto"]
         print(json.dumps({"自动推进": "开", "参数": {k: dict({"值": A["cfg"].get(k, CFG_SPEC[k][0]), "说明": CFG_SPEC[k][3]}, **({} if k in A["cfg"] else {"注": "存档未设，取初值"})) for k in CFG_SPEC}, "路由": A["route"],
                           "排队": A["queue"], "顺延": A["defer"], "上奏顺延": A.get("zq", []), "上次推进": A["last_adv"], "改动": A["cfg_log"][-10:]}, ensure_ascii=False, indent=1)); return
+    if op == "catchup": return cmd_catchup(sim, st, a)
     by = _need_by(a)
     ev = sim.ev_mod()
     if op == "on":
@@ -1047,8 +1297,11 @@ def cmd_auto(sim, st, a):
 
 def add_parsers(sp, argv):
     if "auto" in argv:
-        p = sp.add_parser("auto", help="自动推进开关与参数"); p.add_argument("op", nargs="?", choices=["show", "on", "off", "set", "preset", "route"]); p.add_argument("args", nargs="*")
+        ops = ["show", "on", "off", "set", "preset", "route"] + (["catchup"] if "catchup" in argv else [])
+        p = sp.add_parser("auto", help="自动推进开关与参数"); p.add_argument("op", nargs="?", choices=ops); p.add_argument("args", nargs="*")
         p.add_argument("--by"); p.add_argument("--lead"); p.add_argument("--co"); p.add_argument("--lvl", type=int); p.add_argument("--up", type=int)
+        if "catchup" in argv:
+            p.add_argument("--until"); p.add_argument("--max-xun", type=int, default=MAX_CATCH_UP_XUN); p.add_argument("--json", action="store_true")
     if "tick" in argv:
         p = sp.add_parser("tick", help="空过一旬（自动推进）"); p.add_argument("--slot"); p.add_argument("--json", action="store_true"); p.add_argument("--text", action="store_true")
     if "inbox" in argv:
