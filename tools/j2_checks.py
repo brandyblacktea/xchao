@@ -222,13 +222,15 @@ def check_2_reproducibility():
 # 检查 3：残差为 0
 # =====================================================================
 def check_3_residual(mutation_drop_abm_scope=False):
-    print("\n--- 检查 3：残差（120 回合含 act/undo，开/关 ABM 各一次，residual 为 0） ---")
+    print("\n--- 检查 3：残差（120 回合含 act/undo，开/关 ABM 各一次 + 连续数组变长场景，residual 为 0） ---")
     sys.path.insert(0, os.path.join(DEV, "tools"))
     os.environ["XCHAO_ALLOW_ANY_DIR"] = "1"
     import regress
+    import o1_checks_data as X
     raw_cmds = regress.gen_cmds(120, 7)
 
     d = setup_sandbox()
+    d_list_cases = []
     try:
         run_cli(d, "init", "--legacy")
         abm_on_done = False
@@ -250,10 +252,56 @@ def check_3_residual(mutation_drop_abm_scope=False):
         steps = evlog.read_steps(d, include_voided=True)
         residuals = [s for s in steps if s.get("k") == "residual"]
         chk(len(residuals) == 0, "120 回合跑完 residual 记录为 0 (实际: %d)" % len(residuals))
-        no_err = assert_no_errors_jsonl(d, "检查 3")
-        return len(residuals) == 0 and no_err
+        no_err = assert_no_errors_jsonl(d, "检查 3（120 回合）")
+        all_ok = len(residuals) == 0 and no_err
+
+        # 非 id 字典数组连续变长场景（1 -> 2）：连续赏赐、连续募乡兵、连续 open --plan
+        list_cases = [
+            (
+                "连续赏赐",
+                [
+                    ("init",),
+                    ("act", "--type", "赏赐", "--target", "顾惜珠", "--amount", "2"),
+                    ("act", "--type", "赏赐", "--target", "秦惊鸿", "--amount", "2"),
+                ],
+            ),
+            (
+                "连续募乡兵",
+                [
+                    ("init",),
+                    ("act", "--type", "募乡兵", "--target", "浙江", "--troops", "1"),
+                    ("act", "--type", "募乡兵", "--target", "浙江", "--troops", "1"),
+                ],
+            ),
+            (
+                "连续 open --plan",
+                [
+                    ("init",),
+                    ("open", "--plan", json.dumps(X.EX["选秀"], ensure_ascii=False), "--note", "选淑女"),
+                    ("open", "--plan", json.dumps(X.EX["开海"], ensure_ascii=False), "--note", "开海禁"),
+                ],
+            ),
+        ]
+        for label, cmds in list_cases:
+            dc = setup_sandbox()
+            d_list_cases.append(dc)
+            cmd_ok = True
+            for args in cmds:
+                out = run_cli(dc, *args)
+                if out.returncode != 0 or out.stderr:
+                    cmd_ok = False
+            chk(cmd_ok, "%s：全部命令正常执行且无 stderr" % label)
+            c_steps = evlog.read_steps(dc, include_voided=True)
+            c_res = [s for s in c_steps if s.get("k") == "residual"]
+            chk(len(c_res) == 0, "%s：residual 记录为 0 (实际: %d)" % (label, len(c_res)))
+            c_no_err = assert_no_errors_jsonl(dc, "检查 3（%s）" % label)
+            all_ok &= cmd_ok and (len(c_res) == 0) and c_no_err
+
+        return all_ok
     finally:
         shutil.rmtree(d, ignore_errors=True)
+        for dc in d_list_cases:
+            shutil.rmtree(dc, ignore_errors=True)
 
 
 # =====================================================================
@@ -594,12 +642,99 @@ def check_6_undo(mutation_single_void=False):
         chk(any("void_unknown" in r for r in unk_lines) and os.path.exists(unk_err_file),
             "检查 6 子项（点名预期 void_unknown 用例）：未知备份哈希回退时记录 void_unknown 并写入 events/errors.jsonl")
 
+        # 7. 复现 B：重访旧哈希不误封存仍在运行的新局（init --legacy -> init --force -> balance off -> balance on -> undo）
+        d_repro_b = setup_sandbox()
+        repro_b_ok = False
+        try:
+            b_cmds_ok = True
+            for c in (("init", "--legacy"), ("init", "--force"), ("balance", "off")):
+                r = run_cli(d_repro_b, *c)
+                b_cmds_ok &= (r.returncode == 0 and r.stderr == "")
+            b_exp_world = open(os.path.join(d_repro_b, "world.json"), "rb").read()
+            b_exp_anchors = json.load(open(os.path.join(d_repro_b, "events", "index.json"), encoding="utf-8"))["anchors"]
+            for c in (("balance", "on"), ("undo",)):
+                r = run_cli(d_repro_b, *c)
+                b_cmds_ok &= (r.returncode == 0 and r.stderr == "")
+            b_act_world = open(os.path.join(d_repro_b, "world.json"), "rb").read()
+            b_idx = json.load(open(os.path.join(d_repro_b, "events", "index.json"), encoding="utf-8"))
+            b_recent_state = [(e["tx"], e["voided"]) for e in b_idx["recent"]]
+            b_no_prev2 = not os.path.exists(os.path.join(d_repro_b, "events", "prev-2"))
+            b_no_err = assert_no_errors_jsonl(d_repro_b, "检查 6 复现 B（重访旧哈希不误封存新局）")
+            repro_b_ok = (
+                b_cmds_ok
+                and (b_act_world == b_exp_world)
+                and (b_idx["anchors"] == b_exp_anchors)
+                and (b_recent_state == [("T000001", False), ("T000002", False), ("T000003", True)])
+                and b_no_prev2
+                and b_no_err
+            )
+            chk(b_act_world == b_exp_world, "复现 B：undo 后 world.json 逐字节回到 balance off 后状态")
+            chk(b_idx["anchors"] == b_exp_anchors, "复现 B：undo 后 anchors 完整恢复")
+            chk(b_recent_state == [("T000001", False), ("T000002", False), ("T000003", True)],
+                "复现 B：仅 T000003 被标 voided，未误触跨 init 封存 (%r)" % b_recent_state)
+            chk(b_no_prev2, "复现 B：仍在运行的新局未误封存进 prev-2")
+        finally:
+            shutil.rmtree(d_repro_b, ignore_errors=True)
+
+        # 8. 复现 A：撤回 init --force 不误作废旧局同哈希历史事务（init -> balance off -> balance on -> init --force --legacy -> undo -> undo）
+        d_repro_a = setup_sandbox()
+        repro_a_ok = False
+        try:
+            a_cmds_ok = True
+            for c in (("init",), ("balance", "off")):
+                r = run_cli(d_repro_a, *c)
+                a_cmds_ok &= (r.returncode == 0 and r.stderr == "")
+            a_exp_world_off = open(os.path.join(d_repro_a, "world.json"), "rb").read()
+            a_exp_anchors_off = json.load(open(os.path.join(d_repro_a, "events", "index.json"), encoding="utf-8"))["anchors"]
+            r = run_cli(d_repro_a, "balance", "on")
+            a_cmds_ok &= (r.returncode == 0 and r.stderr == "")
+            a_exp_world_on = open(os.path.join(d_repro_a, "world.json"), "rb").read()
+            a_exp_anchors_on = json.load(open(os.path.join(d_repro_a, "events", "index.json"), encoding="utf-8"))["anchors"]
+            for c in (("init", "--force", "--legacy"), ("undo",)):
+                r = run_cli(d_repro_a, *c)
+                a_cmds_ok &= (r.returncode == 0 and r.stderr == "")
+            a_act_world_1 = open(os.path.join(d_repro_a, "world.json"), "rb").read()
+            a_idx_1 = json.load(open(os.path.join(d_repro_a, "events", "index.json"), encoding="utf-8"))
+            a_recent_1 = [(e["tx"], e["voided"]) for e in a_idx_1["recent"]]
+            a_no_err_1 = assert_no_errors_jsonl(d_repro_a, "检查 6 复现 A 首次 undo 后")
+
+            r2 = run_cli(d_repro_a, "undo")
+            a_cmds_ok &= (r2.returncode == 0 and r2.stderr == "")
+            a_act_world_2 = open(os.path.join(d_repro_a, "world.json"), "rb").read()
+            a_idx_2 = json.load(open(os.path.join(d_repro_a, "events", "index.json"), encoding="utf-8"))
+            a_recent_2 = [(e["tx"], e["voided"]) for e in a_idx_2["recent"]]
+            a_no_err_2 = assert_no_errors_jsonl(d_repro_a, "检查 6 复现 A 二次 undo 后")
+
+            repro_a_ok = (
+                a_cmds_ok
+                and (a_act_world_1 == a_exp_world_on)
+                and (a_idx_1["anchors"] == a_exp_anchors_on)
+                and (a_recent_1 == [("T000001", False), ("T000002", False), ("T000003", False)])
+                and a_no_err_1
+                and (a_act_world_2 == a_exp_world_off)
+                and (a_idx_2["anchors"] == a_exp_anchors_off)
+                and (a_recent_2 == [("T000001", False), ("T000002", False), ("T000003", True)])
+                and a_no_err_2
+            )
+            chk(a_act_world_1 == a_exp_world_on and a_idx_1["anchors"] == a_exp_anchors_on,
+                "复现 A 首次 undo：world 与 anchors 准确回到重开前旧局")
+            chk(a_recent_1 == [("T000001", False), ("T000002", False), ("T000003", False)],
+                "复现 A 首次 undo：换回旧局后不误作废历史同哈希事务 (%r)" % a_recent_1)
+            chk(a_act_world_2 == a_exp_world_off and a_idx_2["anchors"] == a_exp_anchors_off,
+                "复现 A 二次 undo：world 与 anchors 准确回到 balance off 后状态")
+            chk(a_recent_2 == [("T000001", False), ("T000002", False), ("T000003", True)],
+                "复现 A 二次 undo：正常只作废 T000003 且无 void_unknown (%r)" % a_recent_2)
+        finally:
+            shutil.rmtree(d_repro_a, ignore_errors=True)
+
         return (
             rec_map.get(tx_a) is True
             and rec_map.get(tx_b) is True
             and no_err_main
             and no_err_force
             and has_old_anchor_in_settle
+            and repro_b_ok
+            and repro_a_ok
         )
     finally:
         shutil.rmtree(d, ignore_errors=True)
@@ -834,6 +969,105 @@ def run_mutations():
                 f.write(orig_evlog)
     else:
         print("  [WARN] 找不到 target_undo 代码片段")
+        mut_ok = False
+
+    # 变异 4：跨 init 恢复不核对 found_idx 是否为 T000001（复现 B 回退） -> 检查 6 变红
+    print("\n[变异 4] record_undo 未核对 found_idx 对应事务是否为 T000001 -> 检查 6 复现 B")
+    target_repro_b = (
+        '        if found_idx is not None and recent[found_idx].get("tx") == "T000001" and h != "":\n'
+        '            init_entry = recent[found_idx]\n'
+        '            _void_from(ev_dir, idx, found_idx)'
+    )
+    mut_repro_b = (
+        '        init_entry = next((r for r in recent if r.get("tx") == "T000001" and not r.get("voided")), None)\n'
+        '        if init_entry is not None and init_entry.get("pre") == h and h != "":\n'
+        '            if found_idx is not None:\n'
+        '                _void_from(ev_dir, idx, found_idx)'
+    )
+    if target_repro_b in orig_evlog:
+        with open(evlog_path, "w", encoding="utf-8") as f:
+            f.write(orig_evlog.replace(target_repro_b, mut_repro_b))
+        try:
+            undo_pass_b = check_6_undo()
+            chk_m4 = not undo_pass_b
+            mut_ok &= chk_m4
+            print("  变异 4 结果: " + ("【变红 ✗ 预期】复现 B 检查捕获到重访旧哈希误封存新局" if chk_m4 else "【未变红 错误】复现 B 未捕获"))
+        finally:
+            with open(evlog_path, "w", encoding="utf-8") as f:
+                f.write(orig_evlog)
+    else:
+        print("  [WARN] 找不到 target_repro_b 代码片段")
+        mut_ok = False
+
+    # 变异 5：换回旧局后多余调用二次 _find_void_match + _void_from（复现 A 回退） -> 检查 6 变红
+    print("\n[变异 5] record_undo 换回旧局后多余二次 _void_from -> 检查 6 复现 A")
+    target_repro_a = '                os.rmdir(old_prev_dir)\n            return'
+    mut_repro_a = (
+        '                os.rmdir(old_prev_dir)\n'
+        '                restored_idx = _load_index(ev_dir)\n'
+        '                if restored_idx is not None:\n'
+        '                    r_recent = restored_idx.get("recent") or []\n'
+        '                    r_found = _find_void_match(r_recent, h)\n'
+        '                    if r_found is not None:\n'
+        '                        _void_from(ev_dir, restored_idx, r_found)\n'
+        '            return'
+    )
+    if target_repro_a in orig_evlog:
+        with open(evlog_path, "w", encoding="utf-8") as f:
+            f.write(orig_evlog.replace(target_repro_a, mut_repro_a))
+        try:
+            undo_pass_a = check_6_undo()
+            chk_m5 = not undo_pass_a
+            mut_ok &= chk_m5
+            print("  变异 5 结果: " + ("【变红 ✗ 预期】复现 A 检查捕获到换回旧局误作废与 void_unknown" if chk_m5 else "【未变红 错误】复现 A 未捕获"))
+        finally:
+            with open(evlog_path, "w", encoding="utf-8") as f:
+                f.write(orig_evlog)
+    else:
+        print("  [WARN] 找不到 target_repro_a 代码片段")
+        mut_ok = False
+
+    # 变异 6：_expand_leaf_delta 回退为单层列表下标展开 -> 检查 3 变红
+    print("\n[变异 6] _expand_leaf_delta 回退为单层列表展开 -> 检查 3 残差")
+    target_expand = (
+        '        if isinstance(ov, (dict, list)) or isinstance(nv, (dict, list)):\n'
+        '            lo = {}\n'
+        '            ln = {}\n'
+        '            if ov is not None:\n'
+        '                _walk_snap(ov, k, lo)\n'
+        '            if nv is not None:\n'
+        '                _walk_snap(nv, k, ln)\n'
+        '            keys = list(ln.keys()) + [p for p in lo if p not in ln]\n'
+        '            for p in keys:\n'
+        '                vo = lo.get(p)\n'
+        '                vn = ln.get(p)\n'
+        '                if not _eq_val(vo, vn):\n'
+        '                    out[p] = [vo, vn]'
+    )
+    mut_expand = (
+        '        if isinstance(ov, list) or isinstance(nv, list):\n'
+        '            lo = ov if isinstance(ov, list) else []\n'
+        '            ln = nv if isinstance(nv, list) else []\n'
+        '            n = max(len(lo), len(ln))\n'
+        '            for i in range(n):\n'
+        '                vo = lo[i] if i < len(lo) else None\n'
+        '                vn = ln[i] if i < len(ln) else None\n'
+        '                if not _eq_val(vo, vn):\n'
+        '                    out["%s.%d" % (k, i)] = [vo, vn]'
+    )
+    if target_expand in orig_evlog:
+        with open(evlog_path, "w", encoding="utf-8") as f:
+            f.write(orig_evlog.replace(target_expand, mut_expand))
+        try:
+            res_pass_expand = check_3_residual()
+            chk_m6 = not res_pass_expand
+            mut_ok &= chk_m6
+            print("  变异 6 结果: " + ("【变红 ✗ 预期】检查 3 捕获到单层展开产生的假 residual" if chk_m6 else "【未变红 错误】单层展开假 residual 未捕获"))
+        finally:
+            with open(evlog_path, "w", encoding="utf-8") as f:
+                f.write(orig_evlog)
+    else:
+        print("  [WARN] 找不到 target_expand 代码片段")
         mut_ok = False
 
     ok_all = saved_ok

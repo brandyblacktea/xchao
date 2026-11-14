@@ -109,6 +109,29 @@ def _eq_val(a, b):
     return type(a) is type(b) and a == b
 
 
+def _walk_snap(obj, prefix, out, lists_out=None, skip_root_meta=False):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if skip_root_meta and not prefix and k in ("turn", "date"):
+                continue
+            p = "%s.%s" % (prefix, k) if prefix else str(k)
+            _walk_snap(v, p, out, lists_out=lists_out, skip_root_meta=skip_root_meta)
+    elif isinstance(obj, list):
+        if _is_id_list(prefix, obj):
+            for item in obj:
+                if isinstance(item, dict) and "id" in item:
+                    eid = str(item["id"])
+                    _walk_snap(item, "%s.%s" % (prefix, eid), out, lists_out=lists_out, skip_root_meta=skip_root_meta)
+        else:
+            if lists_out is not None:
+                lists_out[prefix] = copy.deepcopy(obj)
+            for idx, item in enumerate(obj):
+                _walk_snap(item, "%s.%d" % (prefix, idx), out, lists_out=lists_out, skip_root_meta=skip_root_meta)
+    else:
+        if obj is not None:
+            out[prefix] = obj
+
+
 def snap(w):
     """把 world 展平为 {json_path: 值}；turn、date 已在记录头，不进 d。
     带 id 的数组元素按 id 定位（如 active.E03.p），其余数组按下标。
@@ -116,29 +139,7 @@ def snap(w):
     out = Snap()
     if not isinstance(w, dict):
         return out
-
-    def _walk(obj, prefix):
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                if not prefix and k in ("turn", "date"):
-                    continue
-                p = "%s.%s" % (prefix, k) if prefix else str(k)
-                _walk(v, p)
-        elif isinstance(obj, list):
-            if _is_id_list(prefix, obj):
-                for item in obj:
-                    if isinstance(item, dict) and "id" in item:
-                        eid = str(item["id"])
-                        _walk(item, "%s.%s" % (prefix, eid))
-            else:
-                out._lists[prefix] = copy.deepcopy(obj)
-                for idx, item in enumerate(obj):
-                    _walk(item, "%s.%d" % (prefix, idx))
-        else:
-            if obj is not None:
-                out[prefix] = obj
-
-    _walk(w, "")
+    _walk_snap(w, "", out, lists_out=out._lists, skip_root_meta=True)
     return out
 
 
@@ -189,19 +190,23 @@ def delta(a, b):
 
 
 def _expand_leaf_delta(d):
-    """把可能含整组列表的 d 展开成纯叶路径字典，供残差合成校验。"""
+    """把可能含整组列表的 d 按与 snap() 一致的规则展开成纯叶路径字典，供残差合成校验。"""
     out = {}
     for k, pair in d.items():
         ov, nv = pair[0], pair[1]
-        if isinstance(ov, list) or isinstance(nv, list):
-            lo = ov if isinstance(ov, list) else []
-            ln = nv if isinstance(nv, list) else []
-            n = max(len(lo), len(ln))
-            for i in range(n):
-                vo = lo[i] if i < len(lo) else None
-                vn = ln[i] if i < len(ln) else None
+        if isinstance(ov, (dict, list)) or isinstance(nv, (dict, list)):
+            lo = {}
+            ln = {}
+            if ov is not None:
+                _walk_snap(ov, k, lo)
+            if nv is not None:
+                _walk_snap(nv, k, ln)
+            keys = list(ln.keys()) + [p for p in lo if p not in ln]
+            for p in keys:
+                vo = lo.get(p)
+                vn = ln.get(p)
                 if not _eq_val(vo, vn):
-                    out["%s.%d" % (k, i)] = [vo, vn]
+                    out[p] = [vo, vn]
         else:
             out[k] = [ov, nv]
     return out
@@ -919,8 +924,8 @@ def _void_from(ev_dir, idx, found_idx):
 
 def record_undo(st):
     """在 cmd_undo 恢复备份后调用：按当前 world.json 的 sha256 前 16 位作废事务并逆序回滚锚表。
-    当被恢复世界哈希等于当前 init 事务的 pre 时，把当前 events/ 挪成 prev-<下一个序号>/，
-    将该 init 事务记载的重开前来源挪回 events/，再照常作废。
+    仅当本次撤销命中的事务就是当前 init（T000001）且 h 非空时，才把当前 events/ 挪成 prev-<下一个序号>/，
+    将该 init 事务记载的重开前来源挪回 events/。
     """
     global _TX
     _TX = None
@@ -935,10 +940,9 @@ def record_undo(st):
         recent = idx.get("recent") or []
         found_idx = _find_void_match(recent, h)
 
-        init_entry = next((r for r in recent if r.get("tx") == "T000001" and not r.get("voided")), None)
-        if init_entry is not None and init_entry.get("pre") == h and h != "":
-            if found_idx is not None:
-                _void_from(ev_dir, idx, found_idx)
+        if found_idx is not None and recent[found_idx].get("tx") == "T000001" and h != "":
+            init_entry = recent[found_idx]
+            _void_from(ev_dir, idx, found_idx)
             source = init_entry.get("prev_events")
             if source:
                 seqs = _prev_seqs(ev_dir)
@@ -952,12 +956,6 @@ def record_undo(st):
                 for name in os.listdir(old_prev_dir):
                     shutil.move(os.path.join(old_prev_dir, name), os.path.join(ev_dir, name))
                 os.rmdir(old_prev_dir)
-                restored_idx = _load_index(ev_dir)
-                if restored_idx is not None:
-                    r_recent = restored_idx.get("recent") or []
-                    r_found = _find_void_match(r_recent, h)
-                    if r_found is not None:
-                        _void_from(ev_dir, restored_idx, r_found)
             return
 
         if found_idx is None:
