@@ -133,6 +133,15 @@ def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = F
         _drop(workdir, keep)
 
 
+def _check_case_file(path: str, transport: str, max_report: int, keep: bool, ignore_events: bool, allow_stale: bool) -> tuple[bool, list[str], int]:
+    golden = harness.load_golden(path)
+    ok, failures = check_case(
+        golden, transport, max_report, keep,
+        ignore_events=ignore_events, allow_stale=allow_stale,
+    )
+    return ok, failures, len(golden["steps"])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="金标导出与对拍")
     ap.add_argument("--gen", action="store_true", help="导出金标（用根目录 Python）")
@@ -167,7 +176,7 @@ def main() -> int:
 
     if args.gen:
         print("导出金标：%d 个用例（%s × 种子 %s，%d 条命令/例）"
-              % (len(cases), "+".join(modes), args.seeds, args.turns))
+              % (len(cases), "+".join(modes), args.seeds, args.turns), flush=True)
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
             futures = {pool.submit(run_case, m, s, args.turns, args.keep): (m, s) for m, s in cases}
             done = 0
@@ -179,12 +188,15 @@ def main() -> int:
                 done += 1
                 size = os.path.getsize(path) / 1024
                 print("  [%d/%d] %-16s %6.0fKB  %d 步"
-                      % (done, len(cases), harness.case_id(mode, seed), size, len(payload["steps"])))
+                      % (done, len(cases), harness.case_id(mode, seed), size, len(payload["steps"])), flush=True)
 
     if args.check:
-        print("\n对拍：传输=%s，%d 个用例" % (args.transport, len(cases)))
+        if args.ignore_events:
+            os.environ["XCHAO_EVLOG_STRICT"] = "1"
+        check_jobs = 1 if args.transport == "http" else max(1, args.jobs)
+        print("\n对拍：传输=%s，%d 个用例（并行=%d）" % (args.transport, len(cases), check_jobs), flush=True)
         current = harness.engine_fingerprint()
-        missing, stale = [], []
+        missing, stale, ready = [], [], []
         for mode, seed in cases:
             path = harness.golden_path(args.dir, mode, seed)
             if not os.path.exists(path):
@@ -194,26 +206,57 @@ def main() -> int:
             if golden.get("engine") != current and not args.allow_stale:
                 stale.append(harness.case_id(mode, seed))
                 continue
-            ok, failures = check_case(golden, args.transport, args.max_report, args.keep, ignore_events=args.ignore_events, allow_stale=args.allow_stale)
-            if ok:
-                print("  IDENTICAL  %-16s %d 步" % (harness.case_id(mode, seed), len(golden["steps"])))
-            else:
-                failed += 1
-                print("  FAIL       %-16s" % harness.case_id(mode, seed))
-                for line in failures:
-                    print(line)
+            ready.append((mode, seed, path))
+
+        if check_jobs > 1 and len(ready) > 1:
+            with ProcessPoolExecutor(max_workers=check_jobs) as pool:
+                futures = {
+                    pool.submit(
+                        _check_case_file, path, args.transport,
+                        args.max_report, args.keep, args.ignore_events, args.allow_stale,
+                    ): (mode, seed)
+                    for mode, seed, path in ready
+                }
+                done = 0
+                for fut in as_completed(futures):
+                    mode, seed = futures[fut]
+                    ok, failures, nsteps = fut.result()
+                    done += 1
+                    if ok:
+                        print("  [%d/%d] IDENTICAL  %-16s %d 步"
+                              % (done, len(ready), harness.case_id(mode, seed), nsteps), flush=True)
+                    else:
+                        failed += 1
+                        print("  [%d/%d] FAIL       %-16s"
+                              % (done, len(ready), harness.case_id(mode, seed)), flush=True)
+                        for line in failures:
+                            print(line, flush=True)
+        else:
+            for idx, (mode, seed, path) in enumerate(ready, 1):
+                ok, failures, nsteps = _check_case_file(
+                    path, args.transport, args.max_report, args.keep, args.ignore_events, args.allow_stale,
+                )
+                if ok:
+                    print("  [%d/%d] IDENTICAL  %-16s %d 步"
+                          % (idx, len(ready), harness.case_id(mode, seed), nsteps), flush=True)
+                else:
+                    failed += 1
+                    print("  [%d/%d] FAIL       %-16s"
+                          % (idx, len(ready), harness.case_id(mode, seed)), flush=True)
+                    for line in failures:
+                        print(line, flush=True)
 
         if missing:
-            print("\n缺金标（先跑 --gen）：%s" % "、".join(missing))
+            print("\n缺金标（先跑 --gen）：%s" % "、".join(missing), flush=True)
         if stale:
-            print("\n金标过期（引擎文件已变，须 --gen 重做；确要强比加 --allow-stale）：%s" % "、".join(stale))
+            print("\n金标过期（引擎文件已变，须 --gen 重做；确要强比加 --allow-stale）：%s" % "、".join(stale), flush=True)
         failed += len(missing) + len(stale)
 
     elapsed = time.time() - started
     total = len(cases)
     print("\n%s：%d/%d 个用例逐字节相同，耗时 %.1fs"
           % ("全部 IDENTICAL" if failed == 0 else "有差异（%d 个用例）" % failed,
-             total - failed, total, elapsed))
+             total - failed, total, elapsed), flush=True)
     return 0 if failed == 0 else 1
 
 

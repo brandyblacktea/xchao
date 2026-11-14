@@ -30,9 +30,9 @@ ok_all = True
 def chk(cond: bool, msg: str):
     global ok_all
     ok_all &= bool(cond)
-    print(("  ✓ " if cond else "  ✗ ") + msg)
+    print(("  ✓ " if cond else "  ✗ ") + msg, flush=True)
     if not cond:
-        print("    [FAILURE DETAILS] Condition failed for: %s" % msg)
+        print("    [FAILURE DETAILS] Condition failed for: %s" % msg, flush=True)
 
 
 def run_cli(d: str, *args, env: dict | None = None, strict: bool = True) -> subprocess.CompletedProcess:
@@ -148,28 +148,50 @@ def check_repeated_init_undo():
 # =====================================================================
 # 检查 1：逐字节不变（regress 与 golden，均开启 XCHAO_EVLOG_STRICT=1 并断言无 errors.jsonl）
 # =====================================================================
+def _run_stream(cmd: list[str], env: dict[str, str], prefix: str = "    ") -> tuple[int, str]:
+    proc = subprocess.Popen(
+        cmd, cwd=DEV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, bufsize=1,
+    )
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        lines.append(line)
+        stripped = line.rstrip()
+        if stripped:
+            print(prefix + stripped, flush=True)
+    proc.wait()
+    return proc.returncode, "".join(lines)
+
+
 def check_1_byte_identical():
-    print("\n--- 检查 1：逐字节不变（全程 XCHAO_EVLOG_STRICT=1） ---")
-    # regress.py legacy seeds 1..3, bal seeds 1..3
+    print("\n--- 检查 1：逐字节不变（全程 XCHAO_EVLOG_STRICT=1） ---", flush=True)
+    # regress.py legacy seeds 1..3, bal seeds 1..3（共用 _regress/ 目录，顺序执行但实时透传进度）
     for mode in ("legacy", "bal"):
         for seed in (1, 2, 3):
+            print("  [检查 1] 启动 regress.py --mode %s --seed %d (120 回合)..." % (mode, seed), flush=True)
             cmd = [
-                sys.executable, os.path.join(DEV, "tools", "regress.py"),
+                sys.executable, "-u", os.path.join(DEV, "tools", "regress.py"),
                 "--mode", mode, "--ignore-events", "--seed", str(seed), "--turns", "120"
             ]
             env = dict(os.environ, XCHAO_ALLOW_ANY_DIR="1", PYTHONHASHSEED="0", XCHAO_EVLOG_STRICT="1")
-            proc = subprocess.run(cmd, cwd=DEV, capture_output=True, text=True, env=env)
-            chk(proc.returncode == 0 and "IDENTICAL" in proc.stdout,
+            rc, out = _run_stream(cmd, env)
+            chk(rc == 0 and "IDENTICAL" in out,
                 "regress.py --mode %s --seed %d (120 回合, STRICT=1, 无 errors.jsonl) IDENTICAL" % (mode, seed))
 
-    # golden 40 例对拍 (function)
-    cmd = [
-        sys.executable, os.path.join(DEV, "tools", "golden", "gen.py"),
-        "--check", "--ignore-events", "--allow-stale", "--seeds", "1-20"
-    ]
-    proc = subprocess.run(cmd, cwd=DEV, capture_output=True, text=True, env=dict(os.environ, PYTHONHASHSEED="0", XCHAO_EVLOG_STRICT="1"))
-    chk(proc.returncode == 0 and "全部 IDENTICAL：40/40" in proc.stdout,
-        "golden 40/40 例 --check --ignore-events (STRICT=1, 无 errors.jsonl) 全绿")
+    # golden 40 例对拍 (function)，按 legacy / bal 分批并用 --jobs 4 并行与实时打印进度
+    golden_ok = True
+    for mode in ("legacy", "bal"):
+        print("  [检查 1] 启动 golden 对拍 --modes %s --seeds 1-20 (function, jobs=4)..." % mode, flush=True)
+        cmd = [
+            sys.executable, "-u", os.path.join(DEV, "tools", "golden", "gen.py"),
+            "--check", "--ignore-events", "--allow-stale", "--modes", mode, "--seeds", "1-20", "--jobs", "4"
+        ]
+        env = dict(os.environ, PYTHONHASHSEED="0", XCHAO_EVLOG_STRICT="1")
+        rc, out = _run_stream(cmd, env)
+        mode_ok = (rc == 0 and "全部 IDENTICAL：20/20" in out)
+        golden_ok &= mode_ok
+        chk(mode_ok, "golden %s 20/20 例 --check --ignore-events (STRICT=1, 无 errors.jsonl) 全绿" % mode)
+    chk(golden_ok, "golden 40/40 例 --check --ignore-events (STRICT=1, 无 errors.jsonl) 全绿")
 
 
 # =====================================================================
