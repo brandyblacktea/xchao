@@ -48,8 +48,8 @@ def main():
         "c.check_repeated_init_undo()", "✗ 撤销第二次重开：锚表完整恢复"))
     results.append(run_case(
         "删除最初两旬 settle 的注入与政令前因", "evlog.py",
-        '                    c = list(_TX["anchors"].values())',
-        '                    c = [v for k, v in _TX["anchors"].items() if not (self.w.get("turn") <= 1 and k.startswith(("abm.inj.", "abm.pol.")))]',
+        '        c = list(_TX["anchors"].values())',
+        '        c = [v for k, v in _TX["anchors"].items() if not (self.w.get("turn") <= 1 and k.startswith(("abm.inj.", "abm.pol.")))]',
         "c.check_5_broken_chain()", "✗ 分支【赈粮】完整通过条件"))
 
     first_only = '''original = c.evlog.read_steps
