@@ -1,3 +1,4 @@
+import { isEventArchivePath } from "./event-archive";
 import { createHash } from "node:crypto";
 
 import { and, eq, sql } from "drizzle-orm";
@@ -377,6 +378,7 @@ export function trimForTransport(dir: Record<string, Buffer>): Record<string, Bu
     if (path.startsWith(BACKUP_PREFIX)) continue;
     // 凡 isNonEnginePath 为真的路径不进入发往引擎的 files 载荷
     if (isNonEnginePath(path)) continue;
+    if (isEventArchivePath(path)) continue;
     out[path] = buf;
   }
   for (const path of sentBackupPaths(dir)) out[path] = dir[path]!;

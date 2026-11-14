@@ -1,3 +1,4 @@
+import { isEventArchivePath } from "./event-archive";
 import type { Db } from "@/db";
 import { assertReadOnlyVersionGate, readVersionBindingFromDir } from "@/lib/versioning/gate";
 import type { VersionBindingRecord } from "@/lib/versioning/schema";
@@ -28,7 +29,7 @@ export interface SelectTransportResult {
  * 1. system/version_binding.json 进 pathsToLoad 做门禁判定，绝不进 pathsToSend（运输隔离）；
  * 2. 备份以 JSON 为唯一计数单元，严格只取按时间顺序最新的 1 份；若库中存在配套 NPZ 则一并加入；
  * 3. 保守回退（Conservative Passthrough）：除非引擎前缀（portraits/、upgrades/、system/）与
- *    历史旧备份外，其余所有引擎路径（world.json、log.md、abm_state.npz、ticks.jsonl、open_cache.json、
+ *    历史旧备份及 events/arch- 因果归档外，其余所有引擎路径（world.json、log.md、abm_state.npz、ticks.jsonl、open_cache.json、
  *    inbox/**、huishang/**、.auto.lock 及未来引擎文件）默认全部加载并送入。
  */
 export function selectEnginePathsForTransport(
@@ -71,10 +72,11 @@ export function selectEnginePathsForTransport(
     };
   }
 
-  // 5. 保守回退：非备份、非 Web 前缀的所有引擎路径一律加载并送入
+  // 5. 保守回退：排除旧备份、Web 前缀与因果归档，其余引擎路径加载并送入
   for (const p of pathSet) {
     if (p.startsWith("backups/")) continue;
     if (isNonEnginePath(p)) continue;
+    if (isEventArchivePath(p)) continue;
     pathsToLoad.add(p);
   }
 

@@ -511,3 +511,32 @@ describe("writeDirDelta 在 PGlite 上的行为验证", () => {
     expect(Buffer.from(row!.content).toString("utf8")).toBe("content A");
   });
 });
+
+describe("因果归档只收不送", () => {
+  for (const isUndo of [false, true]) {
+    it(`归档不读不送，近期日志照送，新增归档入库且旧归档不删除（撤销=${isUndo}）`, () => {
+      const oldArchives = ["events/arch-0-30.jsonl", "events/arch-31-60.jsonl"];
+      const recent = ["events/cur.jsonl", "events/index.json"];
+      const existing = ["world.json", ...recent, ...oldArchives];
+      const selected = selectEnginePathsForTransport(existing, { isUndo });
+      for (const paths of [selected.pathsToLoad, selected.pathsToSend]) {
+        expect(paths).toEqual(["world.json", ...recent]);
+      }
+      expect(Object.keys(trimForTransport(Object.fromEntries(existing.map(p => [p, b(p)]))))).toEqual(selected.pathsToSend);
+      const newArchive = "events/arch-61-90.jsonl";
+      const delta = computeDirDelta({ existingEntries: existing, sentPaths: selected.pathsToSend,
+        returnedFiles: { "world.json": b("{}"), [newArchive]: b("归档原文") }, isUndo });
+      expect(delta.upserts[newArchive]).toEqual(b("归档原文"));
+      for (const archive of oldArchives) expect(delta.deletes).not.toContain(archive);
+      expect(delta.deletes).toEqual(recent);
+    });
+  }
+  it("没有因果日志时发送集合与既有选路逐项一致", () => {
+    const entries = ["world.json", "log.md", "open_cache.json", "inbox/a.jsonl", "backups/world-1.json", "backups/world-2.json", "system/version_binding.json", "portraits/a.png"];
+    expect(selectEnginePathsForTransport(entries)).toEqual({
+      pathsToLoad: ["system/version_binding.json", "world.json", "log.md", "backups/world-2.json", "open_cache.json", "inbox/a.jsonl"],
+      pathsToSend: ["world.json", "log.md", "backups/world-2.json", "open_cache.json", "inbox/a.jsonl"],
+      latestBackup: { jsonPath: "backups/world-2.json", npzPath: undefined },
+    });
+  });
+});
