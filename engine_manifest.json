@@ -1,6 +1,6 @@
 {
   "schemaVersion": "v1",
-  "currentArtifactId": "v1.4-j2-4f3cf19",
+  "currentArtifactId": "v1.4.1-j9-f1bfc0f",
   "artifacts": {
     "v1.2-s0-a2f4c0c": {
       "artifactId": "v1.2-s0-a2f4c0c",
@@ -112,7 +112,7 @@
     "v1.4-j2-4f3cf19": {
       "artifactId": "v1.4-j2-4f3cf19",
       "commitSha": "4f3cf194f4ec14c82c6e78ce5fbfd25a03f594d9",
-      "executionPath": ".",
+      "executionPath": "engine/artifacts/v1.4-j2-4f3cf19",
       "compatibleFrom": [
         "v1.2-s0-a2f4c0c",
         "v1.3-z6-210cda4"
@@ -133,6 +133,64 @@
         "zonghui.py": "sha256:a8d2d737d1a448766aee7e969bfadd6b5c1482204ae9e1cc471cd7140adc15c9"
       },
       "pythonTreeDigest": "sha256:0789728c0e7981c1d16eb6583f90466f33ad588806f869200f40990250b07416",
+      "tsAdapter": {
+        "id": "ts-org-v1b2-s0",
+        "digest": "sha256:4e2499311f0df737a3e63a56e9cd310001b2c17f8ed3b5d5fb4dda471cbd54ff"
+      },
+      "configDigest": "sha256:2c8ac66cc0117c105f6f32edf9dce3e571669bb3f29b37d019f263a18a9a5c02",
+      "dataFormatVersions": {
+        "worldSchema": 1,
+        "orgExtSchema": 1,
+        "abmSchema": 2
+      },
+      "rngSpec": {
+        "macro": "python3.12-mt19937",
+        "socsim": "sha256-littleendian-numpy2.3.3-pcg64"
+      },
+      "runtimePin": {
+        "production": {
+          "python": "3.12.15",
+          "numpy": "2.3.3"
+        },
+        "compatibleDiagnosticRange": {
+          "pythonPrefix": "3.12.",
+          "numpyPrefix": "2.3."
+        }
+      },
+      "capabilities": {
+        "supportsBal": true,
+        "supportsLegacy": true,
+        "supportsOrgExt": true,
+        "supportsAbmV2": true,
+        "supportsAbmV1": false
+      },
+      "status": "active"
+    },
+    "v1.4.1-j9-f1bfc0f": {
+      "artifactId": "v1.4.1-j9-f1bfc0f",
+      "commitSha": "f1bfc0f3a114bed682a57264d98722f3c0eb9921",
+      "executionPath": ".",
+      "compatibleFrom": [
+        "v1.2-s0-a2f4c0c",
+        "v1.3-z6-210cda4",
+        "v1.4-j2-4f3cf19"
+      ],
+      "pythonFiles": {
+        "api/org/authority_change.py": "sha256:a7cf554aa004b3c3e857234a81c8eb37cdba07e2f209bd0b63ea8e9e7860f80a",
+        "api/org/dispatch.py": "sha256:a0174eff37c8d8e9b08c8512634c56e76ec105be4d398377c1b4f9d2ab464a0d",
+        "auto.py": "sha256:6caefb3b3aa920fb5f4316a69cab4379b2171fc2b25ac8c8dff7bcd8a64f19bc",
+        "evlog.py": "sha256:b61cc40caae637687b29e7832955e8ae1baf22213559f21394bb8fdd95d86782",
+        "openedict.py": "sha256:028c8ea89366775f6d2513eef103408aeeb385ed8f13b42c11fac6572a1ac4c8",
+        "opennorm.py": "sha256:3e4e570470469248e5e67de583c838cabfd4f37352a7b8a6f67bd94d2ae422e0",
+        "play.py": "sha256:40ba4b9a1d9e41ee1117bdec63e2cb52792d610977b1dc1bf25ba43990157e72",
+        "qi.py": "sha256:32f3089742ac5c502435e610147f590ddef8e82aca6c2817a6ecfbda606aae79",
+        "shangci.py": "sha256:6bc58d479c91ccdcdb125580684e2d955bc6f3163659f3a2fffe7fa5d4ec56fb",
+        "sim.py": "sha256:77d9ec1f99a646c269ad5fe33da6c7c3958e387e8f007e2badc44b1b1196d829",
+        "socsim.py": "sha256:ef272403a0b2372d36be917ec85dbfe0e311ad34961abdf396459bf946a1b08a",
+        "xiangbing.py": "sha256:18c62fbcb1243c5a0a462fef0aeff3e7185c10bac294e43c02ba73075f5420db",
+        "zonghui.py": "sha256:a8d2d737d1a448766aee7e969bfadd6b5c1482204ae9e1cc471cd7140adc15c9"
+      },
+      "pythonTreeDigest": "sha256:67bfc350b762dff175df02e2184529c2c496ae3b0049bebceef99075862af547",
       "tsAdapter": {
         "id": "ts-org-v1b2-s0",
         "digest": "sha256:4e2499311f0df737a3e63a56e9cd310001b2c17f8ed3b5d5fb4dda471cbd54ff"

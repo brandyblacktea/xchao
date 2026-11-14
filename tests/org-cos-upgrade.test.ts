@@ -589,6 +589,60 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     });
   });
 
+  it("场景一点七：绑定上一代制品 v1.4-j2-4f3cf19 兼容升级为当前 v1.4.1 制品并成功开启商号", async () => {
+    const manifest = getEngineManifest();
+    const targetArtifactId = manifest.currentArtifactId;
+    const v14Art = manifest.artifacts["v1.4-j2-4f3cf19"]!;
+    const v14Binding: VersionBindingRecord = {
+      schemaVersion: "v1",
+      saveId,
+      userId,
+      originKind: "system_init",
+      boundAtSaveVersion: 1,
+      boundAtTurn: 0,
+      priorDeclaredRef: null,
+      artifactId: "v1.4-j2-4f3cf19",
+      commitSha: v14Art.commitSha,
+      pythonTreeDigest: v14Art.pythonTreeDigest,
+      tsAdapterId: v14Art.tsAdapter.id,
+      tsAdapterDigest: v14Art.tsAdapter.digest,
+      configDigest: v14Art.configDigest,
+      boundStateDigest: "sha256:oldstate",
+      signature: "sha256:oldsig",
+    };
+
+    await db.transaction((tx) =>
+      writeDir(tx, saveId, {
+        "world.json": Buffer.from(JSON.stringify(baseWorldWithZh, null, 2), "utf8"),
+        "log.md": Buffer.from("# 嘉靖三十五年\n- 登极\n", "utf8"),
+        "system/version_binding.json": Buffer.from(JSON.stringify(v14Binding, null, 2), "utf8"),
+      }),
+    );
+
+    const postRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-open-cos-v14-upgrade"),
+      idParams(saveId),
+    );
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as any;
+    expect(postBody.ok).toBe(true);
+    expect(postBody.data.enabled).toBe(true);
+
+    const files = await loadFiles(db, saveId, ["system/version_binding.json"]);
+    const upgradedBinding = readVersionBindingFromDir(files);
+    expect(upgradedBinding).not.toBeNull();
+    expect(upgradedBinding!.artifactId).toBe(targetArtifactId);
+    expect(upgradedBinding!.originKind).toBe("explicit_upgrade");
+    expect(upgradedBinding!.priorDeclaredRef).toBe("v1.4-j2-4f3cf19");
+
+    const action = await readAction(db, saveId, 2);
+    expect(action?.bindingUpgrade).toEqual({
+      fromArtifactId: "v1.4-j2-4f3cf19",
+      toArtifactId: targetArtifactId,
+      priorDeclaredRef: "v1.4-j2-4f3cf19",
+    });
+  });
+
   it("场景二：无绑定老存档开启商号，成功开启且保持 unbound", async () => {
     // 存档无 system/version_binding.json
     await db.transaction((tx) =>

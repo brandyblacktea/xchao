@@ -436,7 +436,7 @@ describe("engine_manifest.json 全量制品打包完整性与运行守卫", { ti
       it(`制品 ${aid} 的清单 Python 文件全部存在且 SHA-256 逐一吻合`, () => {
         const artDir = art.executionPath === "." ? ROOT : path.resolve(ROOT, art.executionPath);
         const files = Object.keys(art.pythonFiles).sort();
-        const expectedCount = aid === m.currentArtifactId ? 13 : 12;
+        const expectedCount = "evlog.py" in art.pythonFiles ? 13 : 12;
         expect(files.length).toBe(expectedCount);
 
         for (const rel of files) {
