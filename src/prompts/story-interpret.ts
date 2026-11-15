@@ -33,8 +33,8 @@ export const OPEN_EDICT_OPS = [
 ] as const;
 export type OpenEdictOpType = (typeof OPEN_EDICT_OPS)[number];
 
-/** SPEC §2.12 开放旨意出资来源（仅限太仓/内帑/太仓粮，FORBID 含兵，总会本期不放） */
-export const OPEN_EDICT_SPEND_SOURCES = ["太仓", "内帑", "太仓粮"] as const;
+/** SPEC §2.12 开放旨意出资来源（太仓/内帑/太仓粮/总会，FORBID 含兵；选总会时以当前存档是否开启总会及引擎预览为准） */
+export const OPEN_EDICT_SPEND_SOURCES = ["太仓", "内帑", "太仓粮", "总会"] as const;
 export type OpenEdictSpendSource = (typeof OPEN_EDICT_SPEND_SOURCES)[number];
 
 export interface OpenEdictOpSpend {
@@ -205,7 +205,7 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
     switch (op) {
       case "spend": {
         if (typeof opObj.src !== "string" || !OPEN_EDICT_SPEND_SOURCES.includes(opObj.src as OpenEdictSpendSource)) {
-          errors.push(`${itemPath}.src 必须为 太仓/内帑/太仓粮 之一（收到 ${JSON.stringify(opObj.src)}）`);
+          errors.push(`${itemPath}.src 必须为 ${OPEN_EDICT_SPEND_SOURCES.join("/")} 之一（收到 ${JSON.stringify(opObj.src)}）`);
         }
         if (opObj.amt !== undefined && opObj.amt !== null) {
           errors.push(`${itemPath}.amt 必须省略或为 null，开放旨意严禁写任何金额数值字段（不要写 amt，数额走拨款）`);
@@ -556,7 +556,7 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
               ops: [
                 "原语列表（至多4项；原语集仅限 SPEC §2.12：spend/adj/project/decree/favor/story；档位仅限：小/中/大/极；仅 edict_open）",
                 "硬约束：只给原语与档位，不写任何数值、价格、金额字段！",
-                "spend: { op: 'spend', src: '太仓/内帑/太仓粮' }（不要写 amt，数额走拨款）",
+                "spend: { op: 'spend', src: '太仓/内帑/太仓粮/总会' }（不要写 amt，数额走拨款；选总会时以当前存档是否开启总会及引擎预览为准）",
                 "adj: { op: 'adj', key: '民心:省/税:省/人口:省/存粮:省/势:派/忠:人/好:人/北虏/倭寇/党争', dir: '+/-', tier: '小/中/大/极' }",
                 "project: { op: 'project', name: '工程/事项名', kind?: '工程/礼仪/新政/外交/廷议', tier: '小/中/大/极', done?: [adj], per?: [adj] }",
                 "decree: { op: 'decree', name: '政令名', tier: '小/中/大/极', per: [adj] }",
@@ -589,7 +589,7 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
     "   - 原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story（档位用 小/中/大/极）。单道旨意原语上限至多 4 项（ops 长度 ≤ 4）。",
     "   - 硬约束：只给原语与档位，不写任何数值、价格、金额字段！严禁输出 cost, price, need, due, dc, upkeep, val, turns, points 等数值字段，所有具体数值全由程序按价目表计算决定。",
     "   - 原语规则：",
-    "     * spend：出钱粮，{ op: 'spend', src: '太仓/内帑/太仓粮' }。src 只能是 太仓/内帑/太仓粮 之一；不要写 amt，数额走拨款！严禁自造或填写任何金额数值！",
+    "     * spend：出钱粮，{ op: 'spend', src: '太仓/内帑/太仓粮/总会' }。src 只能是 太仓/内帑/太仓粮/总会 之一；选总会时以当前存档是否开启总会及引擎预览为准，不得改写为普通拨款或擅自改扣太仓；不要写 amt，数额走拨款！严禁自造或填写任何金额数值！",
     "     * adj：一次性调某项，{ op: 'adj', key, dir: '+/-', tier: '小/中/大/极' }。key 白名单为 民心:省/税:省/人口:省/存粮:省/势:派系/忠:人/好:人/北虏/倭寇/党争。严禁写任何数值！",
     "     * project：多旬事项，{ op: 'project', name, kind?, tier: '小/中/大/极', done?: adj[], per?: adj[] }。kind 缺省为工程（可选 礼仪/新政/外交/廷议）。done 为告成效果 adj 列表，per 为在建期每旬代价 adj 列表。严禁写需银 need 或工期 due 等数值！",
     "     * decree：长期政令，{ op: 'decree', name, tier: '小/中/大/极', per: adj[] }。per 为每旬效果 adj 列表。严禁写维持费 upkeep 或期限 turns 等数值！",
@@ -611,7 +611,7 @@ export function storyInterpretUser(input: StoryInterpretInput): string {
     "   - 资产与工程编号只能照抄：资产编号（如 Z01）、在拍编号（如 Q01）必须严格照抄玩家原话或已有上下文出现的值，绝对不得自行编造或猜测。",
     "   - 严禁任何命令行片段：严禁在输出中包含 '--by'、'load'、'rule'、'on/off'、'zh ' 等任何命令行片段（'--by' 服务端会自动固定补全，其他命令绝不开放）。",
     "   - 违铁律与含糊：凭空生银（凭空得银、无本获利）、太仓入总会（违背太仓银绝不入总会铁律）、先分红（总会未年结不可即刻分红）、户部查总会账等违反总会账本铁律之事，或语义含糊（如「把总会好好打理」），一律输出 proposal: null 并在文字草稿中给出可读原因。",
-    "   - 提案边界明确：朝廷拨款/赏赐/查案走 edict_act；从总会银库出的朝廷事务仍属开放旨意另案，本单不改；仅登记表列出的总会内部经营才走 edict_org；商号入股/撤资须满足上文商号识别规则，不得混同总会自身卖股 sell。",
+    "   - 提案边界明确：朝廷拨款/赏赐/查案走 edict_act；从总会银库出的朝廷事务走 edict_open（spend.src='总会'，以当前存档是否开启总会及引擎预览为准），不得混入 edict_org，也不得擅自改走普通拨款或太仓；仅登记表列出的总会内部经营才走 edict_org；商号入股/撤资须满足上文商号识别规则，不得混同总会自身卖股 sell。",
   );
   return lines.join("\n");
 }
@@ -706,7 +706,7 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
               title: "开放旨意题名（仅 edict_open）",
               actor: "台词明确点名的经办人；否则省略或 null",
               ops: [
-                "原语列表（仅限 SPEC §2.12：spend/adj/project/decree/favor/story，档位仅限 小/中/大/极；严禁写任何数值、价格、金额字段）",
+                "原语列表（仅限 SPEC §2.12：spend/adj/project/decree/favor/story，spend.src 仅限 太仓/内帑/太仓粮/总会，档位仅限 小/中/大/极；严禁写任何数值、价格、金额字段）",
               ],
             },
             org: "组织标识：'zonghui'（仅 edict_org）",
@@ -724,7 +724,7 @@ export function summonStoryInterpretUser(input: SummonStoryInterpretInput): stri
     "1. `sufficient` 必须是布尔值；`sufficient=true` 时 `title` 非空且不超过 80 字、`oracleText` 非空且不超过 1000 字、`actionPayload` 必须是对象。",
     "2. `sufficient=false` 时 `actionPayload` 必须是 null；此时服务端不会建草稿，这是正确的 fail closed。",
     "3. 不得补造未出现的金额、人物、机构、日期、职责或事件；台词没写清的单位/参数只填 null，不猜默认值。",
-    `4. 提案 proposal 分流与硬约束：拨款/赏赐/查案仍走原 edict_act；总会经营事项（注资/竞拍置产/卖股/招租/在拍张榜）走 edict_org（op 仅限 ${allowedOps}，params 纯对象且不含未知键，数值与资产编号严格来自原话不得自造，缺项或含糊/违铁律输出 proposal: null，不得出现命令行片段）；商号入股/撤资另外须满足上文商号识别规则；非拨款/赏赐/查案且非总会经营的朝廷政策走 edict_open（原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story，档位用 小/中/大/极；硬约束：只给原语与档位，不写任何数值、价格、金额字段；spend 的 src 仅限 太仓/内帑/太仓粮，且不要写 amt，数额走拨款）；决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。`,
+    `4. 提案 proposal 分流与硬约束：拨款/赏赐/查案仍走原 edict_act；总会经营事项（注资/竞拍置产/卖股/招租/在拍张榜）走 edict_org（op 仅限 ${allowedOps}，params 纯对象且不含未知键，数值与资产编号严格来自原话不得自造，缺项或含糊/违铁律输出 proposal: null，不得出现命令行片段）；商号入股/撤资另外须满足上文商号识别规则；非拨款/赏赐/查案且非总会经营的朝廷政策走 edict_open（原语集合只用 SPEC §2.12 的 spend/adj/project/decree/favor/story，档位用 小/中/大/极；硬约束：只给原语与档位，不写任何数值、价格、金额字段；spend 的 src 仅限 太仓/内帑/太仓粮/总会（选总会时以当前存档是否开启总会及引擎预览为准，不得改作拨款或换成太仓），且不要写 amt，数额走拨款）；决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal（proposal 填 null）。`,
     "5. 建议只是意见，不替皇上决定、不声称已执行、不改任何数值或回合；正式动作仍由服务端校验与审批。",
     "6. 严格输出 JSON 对象；不要输出 Markdown 代码块、解释、注释或额外键。",
   ];

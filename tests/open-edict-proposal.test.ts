@@ -435,31 +435,31 @@ describe("T07-P2 A⑬ 开放旨意进入口谕草稿链路", () => {
       ).toThrow("旗标 \"--note\" 重复出现");
     });
 
-    it("spend.src 白名单：仅允许 太仓/内帑/太仓粮，兵、总会、空串、缺失都判 PAYLOAD_INVALID", () => {
+    it("spend.src 白名单：仅允许 太仓/内帑/太仓粮/总会，兵、空串、缺失、非字符串都判 PAYLOAD_INVALID", () => {
       const basePlan = {
         title: "开支方案",
         actor: "顾惜珠",
       };
 
-      // 1. 负例：兵、总会、空串、缺失
-      const badSrcs = ["兵", "总会", "", undefined];
+      // 1. 负例：兵、空串、缺失、非字符串
+      const badSrcs: unknown[] = ["兵", "", "   ", undefined, 123, null];
       for (const badSrc of badSrcs) {
+        const spendOp: Record<string, unknown> =
+          badSrc !== undefined
+            ? { op: "spend", src: badSrc }
+            : { op: "spend" };
         const proposal = {
           kind: "edict_open",
           plan: {
             ...basePlan,
-            ops: [
-              badSrc !== undefined
-                ? { op: "spend", src: badSrc, tier: "中" }
-                : { op: "spend", tier: "中" },
-            ],
+            ops: [spendOp, { op: "project", name: "修堤", kind: "工程", tier: "小" }],
           },
         };
         const res = buildExecutablePayload(basePayload, proposal);
         expect(res.ok).toBe(false);
         if (!res.ok) {
           expect(res.errorCode).toBe("PAYLOAD_INVALID");
-          expect(res.message).toContain("spend.src 仅支持 太仓/内帑/太仓粮");
+          expect(res.message).toContain("spend.src 仅支持 太仓/内帑/太仓粮/总会");
         }
 
         // 既有 argv 路径同样被拦截
@@ -468,22 +468,41 @@ describe("T07-P2 A⑬ 开放旨意进入口谕草稿链路", () => {
         expect(resArgv.ok).toBe(false);
         if (!resArgv.ok) {
           expect(resArgv.errorCode).toBe("PAYLOAD_INVALID");
-          expect(resArgv.message).toContain("spend.src 仅支持 太仓/内帑/太仓粮");
+          expect(resArgv.message).toContain("spend.src 仅支持 太仓/内帑/太仓粮/总会");
         }
       }
 
-      // 2. 正例：太仓、内帑、太仓粮放行
-      const goodSrcs = ["太仓", "内帑", "太仓粮"];
+      // 2. 正例：太仓、内帑、太仓粮、总会 全部放行且保留 src
+      const goodSrcs = ["太仓", "内帑", "太仓粮", "总会"];
       for (const goodSrc of goodSrcs) {
         const proposal = {
           kind: "edict_open",
           plan: {
             ...basePlan,
-            ops: [{ op: "spend", src: goodSrc, tier: "中" }],
+            ops: [
+              { op: "spend", src: goodSrc },
+              { op: "project", name: "市舶司", kind: "工程", tier: "中" },
+            ],
           },
         };
         const res = buildExecutablePayload(basePayload, proposal);
         expect(res.ok).toBe(true);
+        if (res.ok) {
+          const argv = res.actionPayload.argv as string[];
+          const parsedPlan = JSON.parse(argv[2]!);
+          expect(parsedPlan.ops[0]).toEqual({ op: "spend", src: goodSrc });
+        }
+
+        // 既有 argv 路径同样放行且原样保留 src
+        const resArgv = buildExecutablePayload({
+          argv: ["open", "--plan", JSON.stringify(proposal.plan)],
+        });
+        expect(resArgv.ok).toBe(true);
+        if (resArgv.ok) {
+          const argv = resArgv.actionPayload.argv as string[];
+          const parsedPlan = JSON.parse(argv[2]!);
+          expect(parsedPlan.ops[0]).toEqual({ op: "spend", src: goodSrc });
+        }
       }
     });
   });
@@ -676,6 +695,62 @@ describe("T07-P2 A⑬ 开放旨意进入口谕草稿链路", () => {
       const p = mapped.proposal as Record<string, unknown>;
       expect(p.unverified).toBeUndefined();
       expect(mapped.estimate).toBeUndefined(); // 起草期 check 结果不污染草稿载荷
+    });
+
+    it("model-payload：spend.src 为 总会 时校验通过并原样保留 src；非法来源（兵/空串/缺失/非字符串）拒绝并写统一拒因", async () => {
+      const mockOk = vi.fn().mockResolvedValue({
+        cost: 30.0,
+        benefit: 0.0,
+        factor: 1.0,
+        verdict: "足",
+        dc: 14,
+        dc_parts: {},
+        pays: [["总会", 30.0]],
+        hurt: [],
+        repeat: 0,
+      });
+
+      const goodMapped = await mapPayloadFromModel(
+        {
+          summary: "总会出资建仓",
+          proposal: {
+            kind: "edict_open",
+            plan: {
+              title: "总会建仓",
+              actor: "顾惜珠",
+              ops: [
+                { op: "spend", src: "总会" },
+                { op: "project", name: "通州水次仓", kind: "工程", tier: "中" },
+              ],
+            },
+          },
+        },
+        {
+          saveId: "a0000000-0000-0000-0000-000000000001",
+          oracleText: "着由总会出资建通州水次仓",
+          checkPlanFn: mockOk,
+          world: { zh: { v: 1, cash: 50, reserve: 10, rule: { big: 5.0 } }, active: [] },
+        },
+      );
+      expect(goodMapped.proposal).toBeDefined();
+      expect((goodMapped.proposal as any).plan.ops[0]).toEqual({ op: "spend", src: "总会" });
+
+      for (const badSrc of ["兵", "", "  ", undefined, 99] as unknown[]) {
+        const spendOp = badSrc === undefined ? { op: "spend" } : { op: "spend", src: badSrc };
+        const badMapped = await mapPayloadFromModel({
+          summary: "非法来源",
+          proposal: {
+            kind: "edict_open",
+            plan: {
+              title: "非法出处",
+              actor: "顾惜珠",
+              ops: [spendOp, { op: "story" }],
+            },
+          },
+        });
+        expect(badMapped.proposal).toBeUndefined();
+        expect(badMapped.rejectReason).toBe("此旨不可办理：spend.src 仅支持 太仓/内帑/太仓粮/总会。");
+      }
     });
   });
 

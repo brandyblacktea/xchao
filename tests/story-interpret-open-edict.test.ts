@@ -37,7 +37,8 @@ describe("会议成旨与口谕 story-interpret 提示词契约", () => {
     });
     expect(user).toContain("只给原语与档位，不写任何数值、价格、金额字段");
     expect(user).toContain("不要写 amt，数额走拨款");
-    expect(user).toContain("太仓/内帑/太仓粮");
+    expect(user).toContain("太仓/内帑/太仓粮/总会");
+    expect(user).toContain("选总会时以当前存档是否开启总会及引擎预览为准");
     expect(user).not.toContain("太仓/内帑/太仓粮/兵");
     expect(user).toContain("决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan");
     expect(user).toContain("输出文字草稿并不带 proposal");
@@ -52,7 +53,9 @@ describe("会议成旨与口谕 story-interpret 提示词契约", () => {
     expect(user).toContain("edict_open");
     expect(user).toContain("spend/adj/project/decree/favor/story");
     expect(user).toContain("只给原语与档位，不写任何数值、价格、金额字段");
-    expect(user).toContain("spend 的 src 仅限 太仓/内帑/太仓粮，且不要写 amt，数额走拨款");
+    expect(user).toContain("spend 的 src 仅限 太仓/内帑/太仓粮/总会");
+    expect(user).toContain("选总会时以当前存档是否开启总会及引擎预览为准");
+    expect(user).toContain("且不要写 amt，数额走拨款");
     expect(user).toContain("决议含糊、违铁律、白得之利、世外之事时不要硬凑 plan，输出文字草稿并不带 proposal");
   });
 });
@@ -230,7 +233,7 @@ describe("合成测试：不能归类的政策（如“设立浙江长期政令�
     assertNoNumericFields(fixture.actionPayload.proposal);
   });
 
-  it("spend 原语：只写 { op: 'spend', src }，src 仅限 太仓/内帑/太仓粮，不要写 amt（或为 null）", () => {
+  it("spend 原语：只写 { op: 'spend', src }，src 仅限 太仓/内帑/太仓粮/总会，不要写 amt（或为 null）", () => {
     // 纯原语用例（无 amt）
     const pureSpend = {
       kind: "edict_open",
@@ -260,6 +263,21 @@ describe("合成测试：不能归类的政策（如“设立浙江长期政令�
     };
     expect(validateStoryInterpretProposal(nullSpend).valid).toBe(true);
     assertNoNumericFields(nullSpend);
+
+    // 总会作为合法出资来源放行且保留 src
+    const zonghuiSpend = {
+      kind: "edict_open",
+      plan: {
+        title: "总会兴建水次仓",
+        actor: "顾惜珠",
+        ops: [
+          { op: "spend", src: "总会" },
+          { op: "project", name: "通州水次仓", kind: "工程", tier: "中" },
+        ],
+      },
+    };
+    expect(validateStoryInterpretProposal(zonghuiSpend).valid).toBe(true);
+    assertNoNumericFields(zonghuiSpend);
   });
 });
 
@@ -490,7 +508,19 @@ describe("合成测试：输出样例里出现数值字段的反例断言为不�
     expect(valRes.valid).toBe(false);
     expect(valRes.errors.some((e) => e.includes("上限"))).toBe(true);
   });
-  it("R1 反例：spend.src 不能是“兵”、“总会”或空字符串（仅限 太仓/内帑/太仓粮）", () => {
+  it("R1 正反例：spend.src 放行 太仓/内帑/太仓粮/总会，拒绝 兵/空字符串/缺失/非字符串", () => {
+    // 正例：总会放行
+    const goodSrcZonghui = {
+      kind: "edict_open",
+      plan: {
+        title: "总会出资",
+        ops: [{ op: "spend", src: "总会" }, { op: "story" }],
+      },
+    };
+    const resZonghui = validateStoryInterpretProposal(goodSrcZonghui);
+    expect(resZonghui.valid).toBe(true);
+    expect(resZonghui.errors).toHaveLength(0);
+
     // 兵：openedict.py:31 FORBID 含“兵”
     const badSrcBing = {
       kind: "edict_open",
@@ -501,19 +531,7 @@ describe("合成测试：输出样例里出现数值字段的反例断言为不�
     };
     const resBing = validateStoryInterpretProposal(badSrcBing);
     expect(resBing.valid).toBe(false);
-    expect(resBing.errors.some((e) => e.includes("太仓/内帑/太仓粮"))).toBe(true);
-
-    // 总会：本期未开启总会
-    const badSrcZonghui = {
-      kind: "edict_open",
-      plan: {
-        title: "总会出资",
-        ops: [{ op: "spend", src: "总会" }],
-      },
-    };
-    const resZonghui = validateStoryInterpretProposal(badSrcZonghui);
-    expect(resZonghui.valid).toBe(false);
-    expect(resZonghui.errors.some((e) => e.includes("太仓/内帑/太仓粮"))).toBe(true);
+    expect(resBing.errors.some((e) => e.includes("太仓/内帑/太仓粮/总会"))).toBe(true);
 
     // 空字符串
     const badSrcEmpty = {
@@ -525,7 +543,26 @@ describe("合成测试：输出样例里出现数值字段的反例断言为不�
     };
     const resEmpty = validateStoryInterpretProposal(badSrcEmpty);
     expect(resEmpty.valid).toBe(false);
-    expect(resEmpty.errors.some((e) => e.includes("太仓/内帑/太仓粮"))).toBe(true);
+    expect(resEmpty.errors.some((e) => e.includes("太仓/内帑/太仓粮/总会"))).toBe(true);
+
+    // 缺失 src 或非字符串
+    const badSrcMissing = {
+      kind: "edict_open",
+      plan: {
+        title: "缺出处",
+        ops: [{ op: "spend" }],
+      },
+    };
+    expect(validateStoryInterpretProposal(badSrcMissing).valid).toBe(false);
+
+    const badSrcNum = {
+      kind: "edict_open",
+      plan: {
+        title: "非字符串出处",
+        ops: [{ op: "spend", src: 123 }],
+      },
+    };
+    expect(validateStoryInterpretProposal(badSrcNum).valid).toBe(false);
   });
 
   it("R3 反例：spend.amt 任何非 null 值（含数字、字符串）及 plan 中任何 JSON number 均判不合格", () => {

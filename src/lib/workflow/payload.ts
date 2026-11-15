@@ -59,8 +59,11 @@ export const OPEN_VALID_OPS = new Set([
   "story",
 ]);
 
-/** 开放旨意 spend 原语允许的支出出处（太仓、内帑、太仓粮）。 */
-export const SPEND_VALID_SRCS: ReadonlySet<string> = new Set(["太仓", "内帑", "太仓粮"]);
+/** 开放旨意 spend 原语允许的支出出处（太仓、内帑、太仓粮、总会）。 */
+export const SPEND_VALID_SRCS: ReadonlySet<string> = new Set(["太仓", "内帑", "太仓粮", "总会"]);
+
+/** 非法 spend.src 的统一拒绝文案。 */
+export const SPEND_INVALID_SRC_MESSAGE = "此旨不可办理：spend.src 仅支持 太仓/内帑/太仓粮/总会。";
 
 /** 开放旨意方案中严禁出现的数值字段键名。 */
 const NUMERIC_FIELD_KEYS = new Set([
@@ -475,7 +478,7 @@ function acceptExistingArgv(base: Record<string, unknown>, argv: string[]): Buil
       if (opItem.op === "spend") {
         const rawSrc = opItem.src;
         if (typeof rawSrc !== "string" || !rawSrc.trim() || !SPEND_VALID_SRCS.has(rawSrc.trim())) {
-          return invalid("此旨不可办理：spend.src 仅支持 太仓/内帑/太仓粮。");
+          return invalid(SPEND_INVALID_SRC_MESSAGE);
         }
       }
     }
@@ -674,7 +677,7 @@ function buildFromOpenProposal(
     if (opName === "spend") {
       const rawSrc = opItem.src;
       if (typeof rawSrc !== "string" || !rawSrc.trim() || !SPEND_VALID_SRCS.has(rawSrc.trim())) {
-        return invalid("此旨不可办理：spend.src 仅支持 太仓/内帑/太仓粮。");
+        return invalid(SPEND_INVALID_SRC_MESSAGE);
       }
     }
   }
@@ -682,6 +685,18 @@ function buildFromOpenProposal(
   if (containsNumericField(rawPlan)) {
     return invalid("此旨不可办理：方案包含数值字段（amt、数量、价格等），开放旨意仅允许原语与档位。");
   }
+
+  const normalizedOps = rawOps.map((opItem) => {
+    if (
+      isPlainObject(opItem) &&
+      opItem.op === "spend" &&
+      typeof opItem.src === "string" &&
+      opItem.src !== opItem.src.trim()
+    ) {
+      return { ...opItem, src: opItem.src.trim() };
+    }
+    return opItem;
+  });
 
   const proposalNote =
     typeof proposal.note === "string" && proposal.note.trim() ? proposal.note.trim() : null;
@@ -694,7 +709,7 @@ function buildFromOpenProposal(
   const canonicalPlan = {
     title,
     actor,
-    ops: rawOps,
+    ops: normalizedOps,
   };
 
   const planJson = canonicalJson(canonicalPlan);
