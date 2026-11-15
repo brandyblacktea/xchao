@@ -7,7 +7,7 @@ import {
   WORKFLOW_LIMITS,
   WorkflowValidationError,
 } from "@/lib/workflow/draft";
-import { SPEND_VALID_SRCS } from "@/lib/workflow/payload";
+import { SPEND_INVALID_SRC_MESSAGE, SPEND_VALID_SRCS } from "@/lib/workflow/payload";
 import { validateOrgEdictProposal } from "@/prompts/story-interpret";
 
 /** 模型输出无效或超限（重试提示，HTTP 503 code=4）。 */
@@ -81,7 +81,7 @@ export async function mapPayloadFromModel(
           rejectOp && typeof rejectOp.why === "string" && rejectOp.why.trim()
             ? rejectOp.why.trim()
             : invalidSpend
-            ? "此旨不可办理：spend.src 仅支持 太仓/内帑/太仓粮。"
+            ? SPEND_INVALID_SRC_MESSAGE
             : "此旨不可办理";
         delete payload.proposal;
         payload.rejectReason = why;
