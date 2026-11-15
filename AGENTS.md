@@ -10,4 +10,4 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 ## 本仓库的项目规则
 
-任何编程助手（Codex、Cursor、Claude 等）开工前，**必须先完整读仓库根目录的 `CLAUDE.md`**，再读派单板上的本期任务。`CLAUDE.md` 的硬性规则同样适用于你，例如：规则引擎那十个 Python 文件一行不改；git 作者邮箱必须是 `43712342+brandyblacktea@users.noreply.github.com`；只推自己的功能分支，不推 `master`、不自行合并；代码注释与测试名用中文。需求以 `spec/SPEC.md` 为准。
+任何编程助手（Codex、Cursor、Claude 等）开工前，**必须先完整读仓库根目录的 `CLAUDE.md`**，再读派单板上的本期任务。`CLAUDE.md` 的硬性规则同样适用于你，例如：十三个规则制品 Python 文件未经站主批准一行不改；git 作者邮箱必须是 `43712342+brandyblacktea@users.noreply.github.com`；实现方只推自己的功能分支，不推 `master`、不自行合并（主理依授权独立审阅后负责合并与探活）；代码注释与测试名用中文。需求以 `spec/SPEC.md` 为准。
