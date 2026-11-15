@@ -364,7 +364,7 @@ def check_3_residual(mutation_drop_abm_scope=False):
         def read_w():
             return json.load(open(os.path.join(d_full, "world.json"), encoding="utf-8"))
 
-        run_f("init")
+        run_f("init", "--p4")
         # roster: init / add / replace / remove
         run_f("roster", "init", "--by", "建档")
         run_f("roster", "add", "沈嘉禾", "--post", "编修", "--fac", "内阁", "--org", "朝廷", "--by", "添员")
@@ -816,12 +816,12 @@ def check_6_undo(mutation_single_void=False):
         chk(any("void_unknown" in r for r in unk_lines) and os.path.exists(unk_err_file),
             "检查 6 子项（点名预期 void_unknown 用例）：未知备份哈希回退时记录 void_unknown 并写入 events/errors.jsonl")
 
-        # 7. 复现 B：重访旧哈希不误封存仍在运行的新局（init --legacy -> init --force -> balance off -> balance on -> undo）
+        # 7. 复现 B：重访旧哈希不误封存仍在运行的新局（init --legacy -> init --force --p4 -> balance off -> balance on -> undo）
         d_repro_b = setup_sandbox()
         repro_b_ok = False
         try:
             b_cmds_ok = True
-            for c in (("init", "--legacy"), ("init", "--force"), ("balance", "off")):
+            for c in (("init", "--legacy"), ("init", "--force", "--p4"), ("balance", "off")):
                 r = run_cli(d_repro_b, *c)
                 b_cmds_ok &= (r.returncode == 0 and r.stderr == "")
             b_exp_world = open(os.path.join(d_repro_b, "world.json"), "rb").read()
@@ -850,12 +850,12 @@ def check_6_undo(mutation_single_void=False):
         finally:
             shutil.rmtree(d_repro_b, ignore_errors=True)
 
-        # 8. 复现 A：撤回 init --force 不误作废旧局同哈希历史事务（init -> balance off -> balance on -> init --force --legacy -> undo -> undo）
+        # 8. 复现 A：撤回 init --force 不误作废旧局同哈希历史事务（init --p4 -> balance off -> balance on -> init --force --legacy -> undo -> undo）
         d_repro_a = setup_sandbox()
         repro_a_ok = False
         try:
             a_cmds_ok = True
-            for c in (("init",), ("balance", "off")):
+            for c in (("init", "--p4"), ("balance", "off")):
                 r = run_cli(d_repro_a, *c)
                 a_cmds_ok &= (r.returncode == 0 and r.stderr == "")
             a_exp_world_off = open(os.path.join(d_repro_a, "world.json"), "rb").read()
@@ -1099,6 +1099,41 @@ def check_10_annals_consistency() -> bool:
     finally:
         shutil.rmtree(d, ignore_errors=True)
         shutil.rmtree(d_ext, ignore_errors=True)
+
+
+# =====================================================================
+# 检查 11：J1 默认新局（bal=1、zh、cos 10家、roster 17人）与推进残差为 0
+# =====================================================================
+def check_j1_default_init() -> bool:
+    print("\n--- 检查 11：J1 新局默认主线化（sim.py init 默认含平衡/总会/10商号/17人名册且推进无残差） ---")
+    d = setup_sandbox()
+    try:
+        r0 = run_cli(d, "init")
+        w0 = json.load(open(os.path.join(d, "world.json"), encoding="utf-8"))
+        init_ok = (
+            r0.returncode == 0
+            and r0.stderr == ""
+            and w0.get("bal") == 1
+            and isinstance(w0.get("zh"), dict)
+            and w0["zh"].get("stakes") == []
+            and len((w0.get("cos") or {}).get("list") or []) == 10
+            and len(w0.get("roster") or []) == 17
+            and not w0.get("abm")
+            and not w0.get("auto")
+        )
+        chk(init_ok, "默认 sim.py init 含 bal=1、zh（stakes=[]）、10 家商号、17 人名册，且未默认开启 abm/auto")
+
+        adv_ok = True
+        for i in range(6):
+            r = run_cli(d, "act", "--type", "任免", "--target", "张三", "--mode", "任", "--actor", "沈清漪", "--seed", str(i + 1))
+            adv_ok &= (r.returncode == 0 and r.stderr == "")
+        steps = evlog.read_steps(d, include_voided=True)
+        res_steps = [s for s in steps if s.get("k") == "residual"]
+        chk(adv_ok and len(res_steps) == 0, "J1 默认开局推进 6 旬无 stderr 且 J2 残差为 0（实际: %d）" % len(res_steps))
+        no_err = assert_no_errors_jsonl(d, "检查 11 J1 默认 init")
+        return init_ok and adv_ok and (len(res_steps) == 0) and no_err
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 # =====================================================================
@@ -1373,12 +1408,13 @@ def main():
     check_8_baseline()
     check_9_fault_isolation()
     check_10_annals_consistency()
+    check_j1_default_init()
 
     mut_ok = run_mutations()
 
     print("\n=====================================================================")
     if ok_all and mut_ok:
-        print("全部 10 项检查均通过（除检查 9 外全程 XCHAO_EVLOG_STRICT=1 且无 errors.jsonl），全部变异验证变红！")
+        print("全部 11 项检查均通过（除检查 9 外全程 XCHAO_EVLOG_STRICT=1 且无 errors.jsonl），全部变异验证变红！")
         return 0
     else:
         print("存在失败的检查项或变异验证！(checks=%s, mutations=%s)" % (ok_all, mut_ok))

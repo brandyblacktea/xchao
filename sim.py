@@ -1099,6 +1099,21 @@ def cmd_init(st, a):
     prev_events = ev_mod().archive_prev_events_on_force_init(st)
     w = INIT()
     if getattr(a, "legacy", False): w.pop("bal")  # 旧规则新局（与 P4 前逐字节一致）
+    elif not getattr(a, "p4", False):  # J1 新局默认主线化：总会、名册、商号（不默认开 abm 与 auto）
+        zh = zh_mod()
+        w["zh"] = zh.new_zh()
+        zh.materialize(sys.modules[__name__], w)
+        for s in zh.NEW_STAFF:
+            if s["name"] not in {r["name"] for r in w["roster"]}:
+                w["roster"].append(dict(s, since=0, by="J1新局默认"))
+                w["loy"][s["name"]] = list(DEFAULT_LOY)
+        w["cos"] = {
+            "v": 1,
+            "list": zh.make_seed_cos(0),
+            "nid": 11,
+            "y_shock": {},
+        }
+        w["zh"]["stakes"] = []
     ev_mod().begin(st, w, is_init=True, prev_events=prev_events)
     st.save(w, backup=False)
     if os.path.exists(st.npz): os.remove(st.npz)  # 重置后 ABM 关闭；旧 npz 已随备份保存，undo 可复原
@@ -1283,6 +1298,8 @@ def build_parser(argv=None):
     p = sp.add_parser("init"); p.add_argument("--force", action="store_true")
     if "--legacy" in (sys.argv[1:] if argv is None else argv):  # 只在用到时登记
         p.add_argument("--legacy", action="store_true", help="新局用旧规则（不开平衡规则）")
+    if "--p4" in (sys.argv[1:] if argv is None else argv):  # 只在用到时登记，使旧帮助输出逐字节不变
+        p.add_argument("--p4", action="store_true", help="新局用 P4 平衡基线（不开总会/名册/商号）")
     if "abm" in (sys.argv[1:] if argv is None else argv):  # 只在用到时登记，使旧命令的 --help/报错输出逐字节不变
         p = sp.add_parser("abm", help="社会模拟层开关（试验）"); p.add_argument("state", choices=["on", "off"])
         p.add_argument("--n", type=int, default=30000, help="代表户数（开启时）")

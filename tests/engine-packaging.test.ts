@@ -314,7 +314,12 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
 
     const m = loadEngineManifest();
     const artifactIds = Object.keys(m.artifacts);
-    expect(artifactIds.length).toBeGreaterThanOrEqual(2);
+    expect(artifactIds.length).toBeGreaterThanOrEqual(5);
+    expect(artifactIds).toContain("v1.2-s0-a2f4c0c");
+    expect(artifactIds).toContain("v1.3-z6-210cda4");
+    expect(artifactIds).toContain("v1.4-j2-4f3cf19");
+    expect(artifactIds).toContain("v1.4.1-j9-f1bfc0f");
+    expect(m.currentArtifactId).toMatch(/^v1\.5-j1-[0-9a-f]{7}$/);
     for (const aid of artifactIds) {
       expect(
         diag.artifactsChecked[aid]?.valid,
