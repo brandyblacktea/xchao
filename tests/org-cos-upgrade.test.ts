@@ -71,7 +71,7 @@ beforeAll(async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "xchao-test-cos-"));
   try {
     const file = path.join(dir, "world.json");
-    execFileSync("python3", ["sim.py", "--world", file, "init", "--force"]);
+    execFileSync("python3", ["sim.py", "--world", file, "init", "--force", "--p4"]);
     execFileSync("python3", ["sim.py", "--world", file, "zh", "on", "--by", "测试初始化开启总会"]);
     baseWorldWithZh = JSON.parse(readFileSync(file, "utf8")) as Record<string, any>;
   } finally {
@@ -589,7 +589,7 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     });
   });
 
-  it("场景一点七：绑定上一代制品 v1.4-j2-4f3cf19 兼容升级为当前 v1.4.1 制品并成功开启商号", async () => {
+  it("场景一点七：绑定上一代制品 v1.4-j2-4f3cf19 兼容升级为当前 v1.5 制品并成功开启商号", async () => {
     const manifest = getEngineManifest();
     const targetArtifactId = manifest.currentArtifactId;
     const v14Art = manifest.artifacts["v1.4-j2-4f3cf19"]!;
@@ -640,6 +640,62 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
       fromArtifactId: "v1.4-j2-4f3cf19",
       toArtifactId: targetArtifactId,
       priorDeclaredRef: "v1.4-j2-4f3cf19",
+    });
+  });
+
+  it("场景一点八：绑定上一代制品 v1.4.1-j9-f1bfc0f 兼容升级为当前 v1.5 制品并成功开启商号", async () => {
+    const manifest = getEngineManifest();
+    const targetArtifactId = manifest.currentArtifactId;
+    expect(Object.keys(manifest.artifacts)).toContain("v1.4.1-j9-f1bfc0f");
+    expect(targetArtifactId).toMatch(/^v1\.5-j1-[0-9a-f]{7}$/);
+    const v141Art = manifest.artifacts["v1.4.1-j9-f1bfc0f"]!;
+    const v141Binding: VersionBindingRecord = {
+      schemaVersion: "v1",
+      saveId,
+      userId,
+      originKind: "system_init",
+      boundAtSaveVersion: 1,
+      boundAtTurn: 0,
+      priorDeclaredRef: null,
+      artifactId: "v1.4.1-j9-f1bfc0f",
+      commitSha: v141Art.commitSha,
+      pythonTreeDigest: v141Art.pythonTreeDigest,
+      tsAdapterId: v141Art.tsAdapter.id,
+      tsAdapterDigest: v141Art.tsAdapter.digest,
+      configDigest: v141Art.configDigest,
+      boundStateDigest: "sha256:oldstate",
+      signature: "sha256:oldsig",
+    };
+
+    await db.transaction((tx) =>
+      writeDir(tx, saveId, {
+        "world.json": Buffer.from(JSON.stringify(baseWorldWithZh, null, 2), "utf8"),
+        "log.md": Buffer.from("# 嘉靖三十五年\n- 登极\n", "utf8"),
+        "system/version_binding.json": Buffer.from(JSON.stringify(v141Binding, null, 2), "utf8"),
+      }),
+    );
+
+    const postRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-open-cos-v141-upgrade"),
+      idParams(saveId),
+    );
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as any;
+    expect(postBody.ok).toBe(true);
+    expect(postBody.data.enabled).toBe(true);
+
+    const files = await loadFiles(db, saveId, ["system/version_binding.json"]);
+    const upgradedBinding = readVersionBindingFromDir(files);
+    expect(upgradedBinding).not.toBeNull();
+    expect(upgradedBinding!.artifactId).toBe(targetArtifactId);
+    expect(upgradedBinding!.originKind).toBe("explicit_upgrade");
+    expect(upgradedBinding!.priorDeclaredRef).toBe("v1.4.1-j9-f1bfc0f");
+
+    const action = await readAction(db, saveId, 2);
+    expect(action?.bindingUpgrade).toEqual({
+      fromArtifactId: "v1.4.1-j9-f1bfc0f",
+      toArtifactId: targetArtifactId,
+      priorDeclaredRef: "v1.4.1-j9-f1bfc0f",
     });
   });
 
@@ -779,6 +835,45 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
     expect(postBody.data.cos.list[0].id).toBe("C01");
 
     // 数据库版本不变
+    const [savedSave] = await db.select().from(save).where(eq(save.id, saveId));
+    expect(savedSave?.version).toBe(1);
+  });
+
+  it("场景五点五：J1 默认 init 的新局已自带 zh 与 10 家商号，调 POST /cos 幂等返回 enabled: true", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-j1-cos-idemp-"));
+    let j1World: Record<string, any>;
+    let j1Log: string;
+    try {
+      const wfile = path.join(dir, "world.json");
+      execFileSync("python3", ["sim.py", "--world", wfile, "init", "--force"]);
+      j1World = JSON.parse(readFileSync(wfile, "utf8")) as Record<string, any>;
+      j1Log = readFileSync(path.join(dir, "log.md"), "utf8");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    expect(j1World.zh).toBeDefined();
+    expect(j1World.zh.stakes).toEqual([]);
+    expect(j1World.cos?.list).toHaveLength(10);
+
+    await db.transaction((tx) =>
+      writeDir(tx, saveId, {
+        "world.json": Buffer.from(JSON.stringify(j1World, null, 2), "utf8"),
+        "log.md": Buffer.from(j1Log, "utf8"),
+      }),
+    );
+
+    const postRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-j1-already-open"),
+      idParams(saveId),
+    );
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as any;
+    expect(postBody.ok).toBe(true);
+    expect(postBody.data.enabled).toBe(true);
+    expect(postBody.data.cos.list).toHaveLength(10);
+    expect(postBody.data.version).toBe(1);
+
     const [savedSave] = await db.select().from(save).where(eq(save.id, saveId));
     expect(savedSave?.version).toBe(1);
   });

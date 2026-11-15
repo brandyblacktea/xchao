@@ -119,7 +119,7 @@ beforeAll(async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "xchao-test-zh-"));
   try {
     const file = path.join(dir, "world.json");
-    execFileSync("python3", ["sim.py", "--world", file, "init", "--force"]);
+    execFileSync("python3", ["sim.py", "--world", file, "init", "--force", "--p4"]);
     execFileSync("python3", ["sim.py", "--world", file, "zh", "on", "--by", "测试初始化"]);
     baseWorldWithZh = JSON.parse(readFileSync(file, "utf8")) as Record<string, any>;
   } finally {

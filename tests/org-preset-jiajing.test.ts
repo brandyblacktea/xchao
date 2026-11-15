@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -123,9 +123,30 @@ beforeAll(() => {
 }, 60_000);
 
 describe("默认世界与预设岗位：不新设、不遗漏", () => {
-  it("默认世界 init 后没有 org_ext（预设不改变零职权基线）", () => {
+  it("默认世界 init 后没有 org_ext（预设不改变零职权基线），但已按 J1 主线物化 17 人名册", () => {
     expect(world.org_ext).toBeUndefined();
-    expect((world as { roster?: unknown }).roster).toBeUndefined();
+    const rosterList = (world as { roster?: Array<{ name: string }> }).roster;
+    expect(Array.isArray(rosterList)).toBe(true);
+    expect(rosterList).toHaveLength(17);
+    const names = new Set(rosterList!.map((r) => r.name));
+    expect(names.has("林知夏")).toBe(true);
+    expect(names.has("温婉宁")).toBe(true);
+
+    // 验证 --legacy 与 --p4 均保持无存档名册
+    const dir = mkdtempSync(path.join(tmpdir(), "xchao-jiajing-modes-"));
+    try {
+      const legacyFile = path.join(dir, "legacy.json");
+      execFileSync(PYTHON, ["sim.py", "--world", legacyFile, "init", "--force", "--legacy"], { cwd: process.cwd() });
+      const wLegacy = JSON.parse(readFileSync(legacyFile, "utf8")) as { roster?: unknown };
+      expect(wLegacy.roster).toBeUndefined();
+
+      const p4File = path.join(dir, "p4.json");
+      execFileSync(PYTHON, ["sim.py", "--world", p4File, "init", "--force", "--p4"], { cwd: process.cwd() });
+      const wP4 = JSON.parse(readFileSync(p4File, "utf8")) as { roster?: unknown };
+      expect(wP4.roster).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("seedOrgExt 对默认名册产出 15 个岗位", () => {
