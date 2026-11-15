@@ -38,11 +38,11 @@ import harness  # noqa: E402
 GOLDEN_VERSION = 1
 
 
-def _make_runner(transport: str, workdir: str | None = None, allow_stale: bool = False):
+def _make_runner(transport: str, workdir: str | None = None, allow_stale: bool = False, engine_dir: str | None = None):
     if transport == "direct" and workdir:
-        return harness.DirectRunner(workdir)
+        return harness.DirectRunner(workdir, engine_dir=engine_dir)
     if transport == "function":
-        return harness.FunctionRunner(allow_stale=allow_stale)
+        return harness.FunctionRunner(allow_stale=allow_stale, engine_dir=engine_dir)
     if transport == "http":
         base = os.environ.get("ENGINE_BASE_URL", "")
         token = os.environ.get("ENGINE_TOKEN", "")
@@ -74,12 +74,12 @@ def _drop(path: str, keep: bool) -> None:
     harness.clean_sandbox(path)
 
 
-def run_case(mode: str, seed: int, turns: int, keep: bool = False) -> dict:
-    """用根目录 Python 跑一串命令，逐步记账成金标。"""
+def run_case(mode: str, seed: int, turns: int, keep: bool = False, engine_dir: str | None = None) -> dict:
+    """用根目录 Python（或指定 --engine-dir）跑一串命令，逐步记账成金标。"""
     workdir = _sandbox("gen-" + harness.case_id(mode, seed))
     try:
-        harness.prepare_case(mode, workdir)
-        runner = harness.DirectRunner(workdir)
+        harness.prepare_case(mode, workdir, engine_dir=engine_dir)
+        runner = harness.DirectRunner(workdir, engine_dir=engine_dir)
         steps = []
         cmds = harness.commands(turns, seed)
         for i, argv in enumerate(cmds):
@@ -92,21 +92,21 @@ def run_case(mode: str, seed: int, turns: int, keep: bool = False) -> dict:
             "seed": seed,
             "turns": turns,
             "steps": steps,
-            "engine": harness.engine_fingerprint(),
+            "engine": harness.engine_fingerprint(engine_dir=engine_dir),
         }
     finally:
         _drop(workdir, keep)
 
 
-def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = False, ignore_events: bool = False, allow_stale: bool = False) -> tuple[bool, list[str]]:
+def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = False, ignore_events: bool = False, allow_stale: bool = False, engine_dir: str | None = None) -> tuple[bool, list[str]]:
     """用指定传输跑同串，与金标逐字节比。"""
     mode, seed = golden["mode"], golden["seed"]
     workdir = _sandbox("chk-" + harness.case_id(mode, seed))
     if ignore_events:
         os.environ["XCHAO_EVLOG_STRICT"] = "1"
     try:
-        harness.prepare_case(mode, workdir)
-        runner = _make_runner(transport, workdir, allow_stale=allow_stale)
+        harness.prepare_case(mode, workdir, engine_dir=engine_dir)
+        runner = _make_runner(transport, workdir, allow_stale=allow_stale, engine_dir=engine_dir)
         runner.adopt(os.path.join(workdir, "w"))  # function/http 要先把起跑目录交过去
 
         failures: list[str] = []
@@ -133,11 +133,11 @@ def check_case(golden: dict, transport: str, max_report: int = 3, keep: bool = F
         _drop(workdir, keep)
 
 
-def _check_case_file(path: str, transport: str, max_report: int, keep: bool, ignore_events: bool, allow_stale: bool) -> tuple[bool, list[str], int]:
+def _check_case_file(path: str, transport: str, max_report: int, keep: bool, ignore_events: bool, allow_stale: bool, engine_dir: str | None = None) -> tuple[bool, list[str], int]:
     golden = harness.load_golden(path)
     ok, failures = check_case(
         golden, transport, max_report, keep,
-        ignore_events=ignore_events, allow_stale=allow_stale,
+        ignore_events=ignore_events, allow_stale=allow_stale, engine_dir=engine_dir,
     )
     return ok, failures, len(golden["steps"])
 
@@ -153,6 +153,7 @@ def main() -> int:
     ap.add_argument("--transport", default="function", choices=["function", "http", "direct"],
                     help="对拍用的传输：function=api/engine/index.py 的 run()（默认）；http=线上函数；direct=本地直接跑")
     ap.add_argument("--dir", default=harness.GOLDEN_DIR, help="金标目录，默认 _golden/")
+    ap.add_argument("--engine-dir", default=None, help="目标规则制品目录，默认仓库根目录")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="并行进程数")
     ap.add_argument("--max-report", type=int, default=3, help="每个失败用例最多列几条差异")
     ap.add_argument("--keep", action="store_true", help="保留沙盒供复盘（默认跑完即清）")
@@ -178,7 +179,7 @@ def main() -> int:
         print("导出金标：%d 个用例（%s × 种子 %s，%d 条命令/例）"
               % (len(cases), "+".join(modes), args.seeds, args.turns), flush=True)
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            futures = {pool.submit(run_case, m, s, args.turns, args.keep): (m, s) for m, s in cases}
+            futures = {pool.submit(run_case, m, s, args.turns, args.keep, args.engine_dir): (m, s) for m, s in cases}
             done = 0
             for fut in as_completed(futures):
                 mode, seed = futures[fut]
@@ -195,7 +196,7 @@ def main() -> int:
             os.environ["XCHAO_EVLOG_STRICT"] = "1"
         check_jobs = 1 if args.transport == "http" else max(1, args.jobs)
         print("\n对拍：传输=%s，%d 个用例（并行=%d）" % (args.transport, len(cases), check_jobs), flush=True)
-        current = harness.engine_fingerprint()
+        current = harness.engine_fingerprint(engine_dir=args.engine_dir)
         missing, stale, ready = [], [], []
         for mode, seed in cases:
             path = harness.golden_path(args.dir, mode, seed)
@@ -213,7 +214,7 @@ def main() -> int:
                 futures = {
                     pool.submit(
                         _check_case_file, path, args.transport,
-                        args.max_report, args.keep, args.ignore_events, args.allow_stale,
+                        args.max_report, args.keep, args.ignore_events, args.allow_stale, args.engine_dir,
                     ): (mode, seed)
                     for mode, seed, path in ready
                 }
@@ -234,7 +235,7 @@ def main() -> int:
         else:
             for idx, (mode, seed, path) in enumerate(ready, 1):
                 ok, failures, nsteps = _check_case_file(
-                    path, args.transport, args.max_report, args.keep, args.ignore_events, args.allow_stale,
+                    path, args.transport, args.max_report, args.keep, args.ignore_events, args.allow_stale, args.engine_dir,
                 )
                 if ok:
                     print("  [%d/%d] IDENTICAL  %-16s %d 步"

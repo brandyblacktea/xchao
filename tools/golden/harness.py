@@ -60,11 +60,18 @@ def commands(turns: int, seed: int) -> list[list[str]]:
     return _gen_cmds()(turns, seed)
 
 
-def engine_fingerprint() -> dict[str, str]:
+def resolve_engine_dir(engine_dir: str | None = None) -> str:
+    """解析目标引擎目录：显式参数 > XCHAO_FORCE_ARTIFACT_DIR > 仓库根目录。"""
+    raw = engine_dir or os.environ.get("XCHAO_FORCE_ARTIFACT_DIR")
+    return os.path.abspath(raw) if raw else ROOT
+
+
+def engine_fingerprint(engine_dir: str | None = None) -> dict[str, str]:
     """引擎十个文件的 sha256，记进金标头：换了引擎，金标就该重做。"""
+    base_dir = resolve_engine_dir(engine_dir)
     out = {}
     for name in ENGINE_FILES:
-        path = os.path.join(ROOT, name)
+        path = os.path.join(base_dir, name)
         if os.path.exists(path):
             with open(path, "rb") as f:
                 out[name] = hashlib.sha256(f.read()).hexdigest()
@@ -77,10 +84,11 @@ def sha256_bytes(data: bytes) -> str:
 
 # ── 沙盒 ──────────────────────────────────────────────────────────
 
-def prepare_case(mode: str, workdir: str) -> str:
+def prepare_case(mode: str, workdir: str, engine_dir: str | None = None) -> str:
     """按模式准备起跑目录，返回 world.json 的路径。只写 workdir 里面。"""
     if mode not in MODES:
         raise ValueError("未知模式：%r（只认 %s）" % (mode, "/".join(MODES)))
+    base_dir = resolve_engine_dir(engine_dir)
     wdir = os.path.join(workdir, "w")
     os.makedirs(wdir, exist_ok=True)
     world = os.path.join(wdir, "world.json")
@@ -93,20 +101,24 @@ def prepare_case(mode: str, workdir: str) -> str:
             shutil.copy2(src, os.path.join(wdir, name))
     else:
         proc = subprocess.run(
-            [sys.executable, os.path.join(ROOT, "sim.py"), "--world", world, "init"],
-            cwd=ROOT, capture_output=True, env=_direct_env(),
+            [sys.executable, os.path.join(base_dir, "sim.py"), "--world", world, "init"],
+            cwd=base_dir, capture_output=True, env=_direct_env(base_dir),
         )
         if proc.returncode != 0:
             raise RuntimeError("bal 起跑 fail：%s" % proc.stderr.decode("utf-8", "replace")[-300:])
     return world
 
 
-def _direct_env() -> dict[str, str]:
+def _direct_env(engine_dir: str | None = None) -> dict[str, str]:
+    base_dir = resolve_engine_dir(engine_dir)
     env = dict(os.environ)
     env["PYTHONHASHSEED"] = "0"
     env["TZ"] = "Asia/Shanghai"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if os.path.abspath(base_dir) != os.path.abspath(ROOT):
+        # 隔离冻结制品子目录的模块导入路径，禁止回落读取仓库根目录模块
+        env["PYTHONPATH"] = os.pathsep.join([base_dir, os.path.join(base_dir, "api", "org")])
     for key in ("DATABASE_URL", "DATABASE_URL_UNPOOLED", "APP_SECRET", "APP_PASSWORD",
                 "ENGINE_TOKEN", "CRON_SECRET"):
         env.pop(key, None)
@@ -116,12 +128,13 @@ def _direct_env() -> dict[str, str]:
 # ── 两条腿 ────────────────────────────────────────────────────────
 
 class DirectRunner:
-    """根目录直接跑 Python。"""
+    """根目录直接跑 Python（或指定 --engine-dir 制品目录）。"""
 
     name = "direct"
 
-    def __init__(self, workdir: str) -> None:
+    def __init__(self, workdir: str, engine_dir: str | None = None) -> None:
         self.workdir = workdir
+        self.engine_dir = resolve_engine_dir(engine_dir)
 
     def adopt(self, wdir: str) -> None:
         """直接跑时沙盒就是真身，无需交接。"""
@@ -132,8 +145,8 @@ class DirectRunner:
     def run(self, argv: list[str]) -> dict:
         world = os.path.join(self.workdir, "w", "world.json")
         proc = subprocess.run(
-            [sys.executable, os.path.join(ROOT, "sim.py"), "--world", world] + argv,
-            cwd=ROOT, capture_output=True, env=_direct_env(),
+            [sys.executable, os.path.join(self.engine_dir, "sim.py"), "--world", world] + argv,
+            cwd=self.engine_dir, capture_output=True, env=_direct_env(self.engine_dir),
         )
         return {
             "rc": proc.returncode,
@@ -180,27 +193,32 @@ class FunctionRunner(_RemoteRunner):
 
     name = "function"
 
-    def __init__(self, allow_stale: bool = False) -> None:
+    def __init__(self, allow_stale: bool = False, engine_dir: str | None = None) -> None:
         super().__init__()
         import importlib.util  # noqa: PLC0415
 
-        engine_dir = os.path.join(ROOT, "api", "engine")
-        sys.path.insert(0, engine_dir)
-        spec = importlib.util.spec_from_file_location("xchao_engine_index", os.path.join(engine_dir, "index.py"))
+        self.engine_dir = resolve_engine_dir(engine_dir)
+        self.allow_stale = allow_stale
+        api_engine_dir = os.path.join(ROOT, "api", "engine")
+        sys.path.insert(0, api_engine_dir)
+        spec = importlib.util.spec_from_file_location("xchao_engine_index", os.path.join(api_engine_dir, "index.py"))
         module = importlib.util.module_from_spec(spec)
         sys.modules["xchao_engine_index"] = module
         spec.loader.exec_module(module)
+        import manifest as em  # noqa: PLC0415
         if allow_stale:
             # 允许对拍在引擎源码修改中（新制品发布前）仍验证网页引擎函数 run()
-            import manifest as em
             em.verify_artifact_tree_digest = lambda ad, ed, *_args: (True, "")
+        self._manifest_mod = em
         self._run = module.run
         self._module = module
 
     def run(self, argv: list[str]) -> dict:
-        # 只在本地测试函数入口补传这一项；生产白名单和故障注入变量均不放宽。
+        # 只在本地测试函数入口补传 STRICT 与测试指定的制品目录；生产白名单与故障注入变量均不放宽。
         from unittest.mock import patch
         original_env = self._module._engine_env
+        original_resolve = self._manifest_mod.resolve_artifact_dir
+        target_dir = self.engine_dir
 
         def strict_env(artifact_dir=None):
             env = original_env(artifact_dir)
@@ -208,7 +226,21 @@ class FunctionRunner(_RemoteRunner):
                 env["XCHAO_EVLOG_STRICT"] = "1"
             return env
 
-        with patch.object(self._module, "_engine_env", strict_env):
+        def scoped_resolve(artifact_id=None, app_dir=None):
+            if os.path.abspath(target_dir) != os.path.abspath(ROOT):
+                m = self._manifest_mod.get_manifest()
+                for art_def in m.get("artifacts", {}).values():
+                    ep = art_def.get("executionPath", ".")
+                    cand = os.path.abspath(ROOT if ep == "." else (ep if os.path.isabs(ep) else os.path.join(ROOT, ep)))
+                    if cand == os.path.abspath(target_dir):
+                        return art_def, target_dir
+                if self.allow_stale:
+                    return {"pythonTreeDigest": "", "pythonFiles": {}}, target_dir
+                raise FileNotFoundError("未找到匹配制品目录：%s" % (target_dir,))
+            return original_resolve(artifact_id, app_dir)
+
+        with patch.object(self._module, "_engine_env", strict_env), \
+             patch.object(self._manifest_mod, "resolve_artifact_dir", scoped_resolve):
             return self._accept(self._run({"argv": argv, "files": self._files}))
 
 

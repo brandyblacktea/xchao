@@ -383,7 +383,7 @@ def check_max_xun_cap_and_chunks():
     try:
         now_t3 = {"XCHAO_NOW": "2026-05-01T19:00:00"}
         now_cu3 = {"XCHAO_NOW": "2026-05-04T19:00:00"}
-        run_cli(d3, "init", "--force", env=now_t3)
+        run_cli(d3, "init", "--force", "--p4", env=now_t3)
         run_cli(d3, "auto", "on", "--by", "测试", env=now_t3)
         run_cli(d3, "tick", "--slot", "2026-05-01", env=now_t3)  # turn=1
         # 同回合发一条「据：圣谕」指令（如 zh on --by 圣谕）触发 _by_edict
@@ -411,7 +411,6 @@ def check_abm_benchmark_90xun() -> float:
         for cmd in (
             ("init", "--force"),
             ("abm", "on", "--n", "30000"),
-            ("zh", "on", "--by", "测试"),
             ("auto", "on", "--by", "测试"),
             ("tick", "--slot", "2026-01-01"),
         ):

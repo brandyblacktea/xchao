@@ -447,14 +447,9 @@ def run_single_j3_seed(
         auto.cmd_inbox = _fast_cmd_inbox
         auto.CMDS["inbox"] = _fast_cmd_inbox
 
-        # 2. 启用主线全套配置：ABM、平衡、开放旨意（默认开）、名册、总会与商号、自动推进（每天 1 旬）
+        # 2. 启用主线全套配置：init 已默认含平衡、开放旨意、名册、总会与商号；仅补开 ABM 与自动推进（每天 1 旬）
         for init_cmd in (
             ("abm", "on"),
-            ("balance", "on"),
-            ("open", "on"),
-            ("roster", "init", "--by", "验收"),
-            ("zh", "on", "--by", "验收"),
-            ("zh", "co", "on", "--by", "验收"),
             ("auto", "on", "--by", "验收"),
         ):
             rc, out, err = _run_inproc_cli(tmp_dir, *init_cmd)

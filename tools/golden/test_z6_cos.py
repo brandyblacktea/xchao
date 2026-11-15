@@ -64,10 +64,22 @@ def create_sandbox(tag: str) -> str:
 # ---------------- 1. 种子名册与初始估值 ----------------
 def test_seed_firms():
     print("[1/11] 测试预设种子名册与初始估值...")
+    sb_def = create_sandbox("seed-j1-default")
     sb = create_sandbox("seed")
     try:
-        rc, out, err = run_engine_cmd(["init"], sb)
-        assert rc == 0, f"init failed: {err}"
+        # 1a. 验证 J1 默认不带 --p4 的 init 已直接包含 10 家商号、stakes=[] 与 17 人名册
+        rc, out, err = run_engine_cmd(["init"], sb_def)
+        assert rc == 0, f"default init failed: {err}"
+        with open(os.path.join(sb_def, "world.json"), "r", encoding="utf-8") as f:
+            w_def = json.load(f)
+        assert w_def.get("bal") == 1, "默认 init 应包含 bal=1"
+        assert isinstance(w_def.get("zh"), dict) and w_def["zh"].get("stakes") == [], "默认 init 应含 zh 且 stakes=[]"
+        assert len((w_def.get("cos") or {}).get("list", [])) == 10, "默认 init 应含 10 家预设商号"
+        assert len(w_def.get("roster") or []) == 17, f"默认 init 应含 17 人名册，实得 {len(w_def.get('roster') or [])}"
+
+        # 1b. 使用 --p4 构造未开启态，验证 zh on 与 zh co on 命令本身
+        rc, out, err = run_engine_cmd(["init", "--p4"], sb)
+        assert rc == 0, f"init --p4 failed: {err}"
         rc, out, err = run_engine_cmd(["zh", "on", "--by", "圣裁 2026-10-22 10:13 第5条"], sb)
         assert rc == 0, f"zh on failed: {err}"
         rc, out, err = run_engine_cmd(["zh", "co", "on", "--by", "圣裁 2026-11-08"], sb)
@@ -108,8 +120,9 @@ def test_seed_firms():
         assert show_data["在营"] == 10
         assert show_data["倒闭"] == 0
         assert len(show_data["持股"]) == 0
-        print("  ✓ 预设种子名册 10 家商号字段与估值校验通过")
+        print("  ✓ 预设种子名册 10 家商号字段与估值校验通过（含 J1 默认 init）")
     finally:
+        shutil.rmtree(sb_def, ignore_errors=True)
         shutil.rmtree(sb, ignore_errors=True)
 
 # ---------------- 2. 命令交互全覆盖与拒办校验 ----------------
@@ -117,7 +130,7 @@ def test_commands_and_rejections():
     print("[2/11] 测试命令交互全覆盖（on/show/invest/divest/undo 及拒办）...")
     sb = create_sandbox("cmds")
     try:
-        run_engine_cmd(["init"], sb)
+        run_engine_cmd(["init", "--p4"], sb)
         run_engine_cmd(["zh", "on", "--by", "圣裁 2026-10-22 10:13 第5条"], sb)
         
         # 1. 开启前撤销验证
@@ -261,7 +274,7 @@ def test_accounting_gain_loss_and_conservation():
     print("[3/11] 测试损益核算口径与守恒断言（投资当年撤资亏损、商号倒闭损失、分红三分、资金守恒）...")
     sb = create_sandbox("acct")
     try:
-        run_engine_cmd(["init"], sb)
+        run_engine_cmd(["init", "--p4"], sb)
         run_engine_cmd(["zh", "on", "--by", "圣裁"], sb)
         run_engine_cmd(["zh", "co", "on", "--by", "圣裁"], sb)
         run_engine_cmd(["zh", "inject", "100", "--by", "圣裁"], sb)
@@ -295,7 +308,7 @@ def test_accounting_gain_loss_and_conservation():
         # ② 持股商号倒闭损失与分红三分检验（使用 seed=9：C09 倒闭清算，C01 正常分红）
         sb2 = create_sandbox("acct2")
         try:
-            run_engine_cmd(["init"], sb2)
+            run_engine_cmd(["init", "--p4"], sb2)
             with open(os.path.join(sb2, "world.json"), "r", encoding="utf-8") as f:
                 w_s9 = json.load(f)
             w_s9["seed"] = 9
@@ -360,7 +373,7 @@ def test_hash_seed_independence():
             return rc, out, err
 
         for sb, hseed in [(sb1, 0), (sb2, 12345)]:
-            run_independent_proc(["init"], sb, hseed)
+            run_independent_proc(["init", "--p4"], sb, hseed)
             with open(os.path.join(sb, "world.json"), "r", encoding="utf-8") as f:
                 w = json.load(f)
             w["seed"] = 9
@@ -425,7 +438,7 @@ def test_settlement_timing_strictly_annual():
     print("[6/11] 测试年结时机严格性检验（逐旬推进 72 旬，非年结旬绝无商号流水与简史泄漏）...")
     sb = create_sandbox("timing")
     try:
-        run_engine_cmd(["init"], sb)
+        run_engine_cmd(["init", "--p4"], sb)
         with open(os.path.join(sb, "world.json"), "r", encoding="utf-8") as f:
             w = json.load(f)
         w["seed"] = 9
@@ -468,7 +481,7 @@ def test_lifecycle_360_turns():
     print("[7/11] 测试 360 旬长跑生命周期（固定种子 20261108，覆盖年结分红、倒闭清算、简史轮转）...")
     sb = create_sandbox("life360")
     try:
-        rc, _, err = run_engine_cmd(["init"], sb); assert rc == 0, err
+        rc, _, err = run_engine_cmd(["init", "--p4"], sb); assert rc == 0, err
         rc, _, err = run_engine_cmd(["zh", "on", "--by", "圣裁"], sb); assert rc == 0, err
         rc, _, err = run_engine_cmd(["zh", "co", "on", "--by", "圣裁"], sb); assert rc == 0, err
         rc, _, err = run_engine_cmd(["zh", "inject", "100", "--by", "圣裁"], sb); assert rc == 0, err
@@ -518,7 +531,8 @@ def test_old_fixtures_zero_path():
         sb_new = create_sandbox(f"fix-new-{tag}")
         sb_old = create_sandbox(f"fix-old-{tag}")
         try:
-            run_engine_cmd(init_cmd, sb_new, use_old=False)
+            new_init_cmd = init_cmd + ["--p4"] if init_cmd[:1] == ["init"] else init_cmd
+            run_engine_cmd(new_init_cmd, sb_new, use_old=False)
             run_engine_cmd(init_cmd, sb_old, use_old=True)
             if prep_cmd:
                 run_engine_cmd(prep_cmd, sb_new, use_old=False)
@@ -548,7 +562,7 @@ def test_rollback_safety():
     print("[9/11] 测试回退安全（旧版引擎 a2f4c0c 读取含 cos 存档不崩、原样保留 cos 与 stakes）...")
     sb = create_sandbox("rollback")
     try:
-        run_engine_cmd(["init"], sb, use_old=False)
+        run_engine_cmd(["init", "--p4"], sb, use_old=False)
         run_engine_cmd(["zh", "on", "--by", "圣裁"], sb, use_old=False)
         run_engine_cmd(["zh", "co", "on", "--by", "圣裁"], sb, use_old=False)
         run_engine_cmd(["zh", "inject", "100", "--by", "圣裁"], sb, use_old=False)
@@ -636,7 +650,7 @@ def test_mutation_testing():
     def check_mut1():
         sb = create_sandbox("mut1")
         try:
-            run_engine_cmd(["init"], sb)
+            run_engine_cmd(["init", "--p4"], sb)
             run_engine_cmd(["zh", "on", "--by", "圣裁"], sb)
             run_engine_cmd(["zh", "co", "on", "--by", "圣裁"], sb)
             run_engine_cmd(["zh", "inject", "100", "--by", "圣裁"], sb)
@@ -657,7 +671,7 @@ def test_mutation_testing():
     def check_mut2():
         sb = create_sandbox("mut2")
         try:
-            run_engine_cmd(["init"], sb)
+            run_engine_cmd(["init", "--p4"], sb)
             run_engine_cmd(["zh", "on", "--by", "圣裁"], sb)
             run_engine_cmd(["zh", "co", "on", "--by", "圣裁"], sb)
             run_engine_cmd(["zh", "inject", "100", "--by", "圣裁"], sb)
@@ -682,7 +696,7 @@ def test_mutation_testing():
     def check_mut3():
         sb = create_sandbox("mut3")
         try:
-            run_engine_cmd(["init"], sb)
+            run_engine_cmd(["init", "--p4"], sb)
             run_engine_cmd(["zh", "on", "--by", "圣裁"], sb)
             run_engine_cmd(["zh", "co", "on", "--by", "圣裁"], sb)
             run_engine_cmd(["zh", "inject", "100", "--by", "圣裁"], sb)
@@ -716,7 +730,7 @@ def test_mutation_testing():
                 return rc
 
             for sb, hseed in [(sb1, 0), (sb2, 12345)]:
-                run_proc(["init"], sb, hseed)
+                run_proc(["init", "--p4"], sb, hseed)
                 with open(os.path.join(sb, "world.json"), "r", encoding="utf-8") as f:
                     w = json.load(f)
                 w["seed"] = 9
@@ -769,7 +783,7 @@ def test_mutation_testing():
     def check_mut6():
         sb = create_sandbox("mut_timing")
         try:
-            run_engine_cmd(["init"], sb)
+            run_engine_cmd(["init", "--p4"], sb)
             run_engine_cmd(["zh", "on", "--by", "圣裁"], sb)
             run_engine_cmd(["zh", "co", "on", "--by", "圣裁"], sb)
             run_engine_cmd(["zh", "inject", "100", "--by", "圣裁"], sb)
