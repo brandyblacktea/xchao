@@ -4,8 +4,9 @@ import { getDb, type Db } from "@/db";
 import { save, worldState } from "@/db/schema";
 import { dispatchInSaveTx } from "@/engine-client/dispatch";
 import { loadFiles, type Tx } from "@/engine-client/dir";
-import { getShanghaiNow, shanghaiDate } from "@/engine-client/tick-run";
+import { getShanghaiNow, isJ9CatchupSupportedArtifact, shanghaiDate } from "@/engine-client/tick-run";
 import { PlayerFacingError } from "@/lib/api-error";
+import { readVersionBindingFromDir } from "@/lib/versioning/gate";
 import { getLastSlotDate } from "./advance-mode";
 
 export const MAX_CATCH_UP_XUN = 90;
@@ -160,9 +161,89 @@ export interface ExecuteCatchUpOptions extends CatchUpPlanOptions {
 }
 
 /**
+ * 旧制品（v1.2 / v1.3 / v1.4）兼容路径：保留逐槽 `mode: "tick"` 补算语义。
+ * 不改绑定、不静默升级，完整保持每槽独立事务、每槽版本 +1、每槽备份与原叫醒规则。
+ */
+async function executeLegacyPerSlotCatchUp(input: {
+  db: Db;
+  saveId: string;
+  userId: string;
+  effectiveSlots: string[];
+  xunPerTick: number;
+  totalBudgetMs: number;
+  perSlotBudgetMs: number;
+  startTime: number;
+  initialTurn: number;
+}): Promise<{
+  done: boolean;
+  advancedSlots: number;
+  advancedXun: number;
+  remainingSlots: number;
+  remainingXun: number;
+  turn: number;
+}> {
+  const {
+    db,
+    saveId,
+    userId,
+    effectiveSlots,
+    xunPerTick,
+    totalBudgetMs,
+    perSlotBudgetMs,
+    startTime,
+  } = input;
+
+  let currentTurn = input.initialTurn;
+  let advancedSlots = 0;
+  let advancedXun = 0;
+  let processedSlots = 0;
+
+  for (const slot of effectiveSlots) {
+    // 检查剩余时间预算：至少执行一槽后，若剩余预算不足以下一槽则截断退出
+    const elapsed = Date.now() - startTime;
+    if (processedSlots > 0 && elapsed > totalBudgetMs - perSlotBudgetMs) {
+      break;
+    }
+
+    // 单槽独立事务执行
+    const outcome = await db.transaction(async (tx) => {
+      return dispatchInSaveTx(tx, {
+        saveId,
+        userId,
+        mode: "tick",
+        slot,
+        rejectSlotsCadence: true,
+      });
+    });
+
+    processedSlots++;
+    currentTurn = outcome.turn;
+
+    if (outcome.persisted) {
+      advancedSlots++;
+      advancedXun += xunPerTick;
+    }
+  }
+
+  const remainingSlots = effectiveSlots.length - processedSlots;
+  const remainingXun = remainingSlots * xunPerTick;
+  const done = remainingSlots === 0;
+
+  return {
+    done,
+    advancedSlots,
+    advancedXun,
+    remainingSlots,
+    remainingXun,
+    turn: currentTurn,
+  };
+}
+
+/**
  * 执行补算（POST /api/saves/:id/catch-up）。
- * 按块调用 `dispatchInSaveTx(..., { mode: "catchup" })`，每块一个事务，块间释放行锁。
- * 保持 90 旬上限、advance_mode === "lazy" 前置门禁与时间预算截断。
+ * - 严格按 `system/version_binding.json` 解析实际运行制品（无绑定时使用当前制品，不看 `save.rules_version`）；
+ * - 支持 J9 的制品按块调用 `dispatchInSaveTx(..., { mode: "catchup" })`，每块一个事务，块间释放行锁；
+ * - 不支持 J9 的冻结旧制品（v1.2 / v1.3 / v1.4）保留原有逐槽 `tick` 兼容行为。
  */
 export async function executeCatchUp(
   db: Db,
@@ -200,80 +281,111 @@ export async function executeCatchUp(
   const perSlotBudgetMs = opts?.perSlotBudgetMs ?? DEFAULT_CATCH_UP_PER_SLOT_BUDGET_MS;
   const startTime = Date.now();
 
-  const files = await loadFiles(db, saveId, ["world.json"]);
+  const files = await loadFiles(db, saveId, ["world.json", "system/version_binding.json"]);
   const world = files["world.json"]
     ? (JSON.parse(files["world.json"].toString("utf8")) as Record<string, any>)
     : null;
   const cfg = ((world?.auto as Record<string, any> | undefined)?.cfg ?? {}) as Record<string, any>;
   const xunPerTick = Number(cfg.xun_per_tick ?? 1) || 1;
 
+  // 严格按 system/version_binding.json 解析真实运行制品（无绑定使用当前制品），禁止读取 save.rules_version
+  let boundArtifactId: string | undefined;
+  try {
+    boundArtifactId = readVersionBindingFromDir(files)?.artifactId;
+  } catch {
+    // 绑定文件损坏时保留给事务内 assertReadOnlyVersionGate 统一按门禁拦截
+    boundArtifactId = undefined;
+  }
+  const supportsBatchCatchup = isJ9CatchupSupportedArtifact(boundArtifactId);
+
   let advancedSlots = 0;
   let advancedXun = 0;
   let remainingSlots = plan.pendingSlots;
   let remainingXun = plan.pendingXun;
-  let chunksRun = 0;
   let done = false;
 
-  while (true) {
-    // 下一块循环前检查剩余时间预算：至少跑完 1 块后，若剩余预算不足则截断退出（支持断点续跑）
-    const elapsed = Date.now() - startTime;
-    if (chunksRun > 0 && elapsed > totalBudgetMs - perSlotBudgetMs) {
-      done = false;
-      break;
-    }
-
-    let chunkMaxXun = Math.min(
-      MAX_CATCH_UP_XUN,
-      Math.max(1, opts?.maxXunPerChunk ?? MAX_CATCH_UP_XUN),
-    );
-    if (hasExplicitBudget) {
-      const remainingMs = Math.max(0, totalBudgetMs - elapsed);
-      const budgetSlots =
-        perSlotBudgetMs > 0
-          ? Math.max(1, Math.floor(remainingMs / perSlotBudgetMs))
-          : MAX_CATCH_UP_XUN;
-      chunkMaxXun = Math.min(chunkMaxXun, budgetSlots * xunPerTick);
-    }
-
-    // 单块独立事务执行，块间释放存档行锁
-    const outcome = await db.transaction(async (tx) => {
-      return dispatchInSaveTx(tx, {
-        saveId,
-        userId,
-        mode: "catchup",
-        catchupUntil: plan.toDate!,
-        catchupMaxXun: chunkMaxXun,
-        rejectSlotsCadence: true,
-      });
+  if (!supportsBatchCatchup) {
+    const legacyRes = await executeLegacyPerSlotCatchUp({
+      db,
+      saveId,
+      userId,
+      effectiveSlots: plan.effectiveSlots,
+      xunPerTick,
+      totalBudgetMs,
+      perSlotBudgetMs,
+      startTime,
+      initialTurn: currentTurn,
     });
+    currentTurn = legacyRes.turn;
+    advancedSlots = legacyRes.advancedSlots;
+    advancedXun = legacyRes.advancedXun;
+    remainingSlots = legacyRes.remainingSlots;
+    remainingXun = legacyRes.remainingXun;
+    done = legacyRes.done;
+  } else {
+    let chunksRun = 0;
 
-    chunksRun += 1;
-    if (outcome.code !== 0) {
-      throw new PlayerFacingError(
-        `补算执行失败（退出码 ${outcome.code}）：${(outcome.stderr || outcome.stdout).slice(0, 200)}`,
+    while (true) {
+      // 下一块循环前检查剩余时间预算：至少跑完 1 块后，若剩余预算不足则截断退出（支持断点续跑）
+      const elapsed = Date.now() - startTime;
+      if (chunksRun > 0 && elapsed > totalBudgetMs - perSlotBudgetMs) {
+        done = false;
+        break;
+      }
+
+      let chunkMaxXun = Math.min(
+        MAX_CATCH_UP_XUN,
+        Math.max(1, opts?.maxXunPerChunk ?? MAX_CATCH_UP_XUN),
       );
-    }
+      if (hasExplicitBudget) {
+        const remainingMs = Math.max(0, totalBudgetMs - elapsed);
+        const budgetSlots =
+          perSlotBudgetMs > 0
+            ? Math.max(1, Math.floor(remainingMs / perSlotBudgetMs))
+            : MAX_CATCH_UP_XUN;
+        chunkMaxXun = Math.min(chunkMaxXun, budgetSlots * xunPerTick);
+      }
 
-    if (outcome.catchup) {
-      currentTurn = outcome.catchup.turn;
-      advancedSlots += outcome.catchup.advancedSlots;
-      advancedXun += outcome.catchup.advancedXun;
-      remainingSlots = outcome.catchup.remainingSlots;
-      remainingXun = outcome.catchup.remainingXun;
-      done = outcome.catchup.done;
-    } else if (!outcome.persisted) {
-      remainingSlots = 0;
-      remainingXun = 0;
-      done = true;
-    } else {
-      currentTurn = outcome.turn;
-      remainingSlots = 0;
-      remainingXun = 0;
-      done = true;
-    }
+      // 单块独立事务执行，块间释放存档行锁
+      const outcome = await db.transaction(async (tx) => {
+        return dispatchInSaveTx(tx, {
+          saveId,
+          userId,
+          mode: "catchup",
+          catchupUntil: plan.toDate!,
+          catchupMaxXun: chunkMaxXun,
+          rejectSlotsCadence: true,
+        });
+      });
 
-    if (done || !outcome.persisted) {
-      break;
+      chunksRun += 1;
+      if (outcome.code !== 0 && outcome.code !== 5) {
+        throw new PlayerFacingError(
+          `补算执行失败（退出码 ${outcome.code}）：${(outcome.stderr || outcome.stdout).slice(0, 200)}`,
+        );
+      }
+
+      if (outcome.catchup) {
+        currentTurn = outcome.catchup.turn;
+        advancedSlots += outcome.catchup.advancedSlots;
+        advancedXun += outcome.catchup.advancedXun;
+        remainingSlots = outcome.catchup.remainingSlots;
+        remainingXun = outcome.catchup.remainingXun;
+        done = outcome.catchup.done;
+      } else if (!outcome.persisted) {
+        remainingSlots = 0;
+        remainingXun = 0;
+        done = true;
+      } else {
+        currentTurn = outcome.turn;
+        remainingSlots = 0;
+        remainingXun = 0;
+        done = true;
+      }
+
+      if (done || !outcome.persisted) {
+        break;
+      }
     }
   }
 

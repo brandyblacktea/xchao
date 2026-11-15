@@ -61,6 +61,7 @@ import {
   getTickOutcomeForSlot,
   hasByteChanges,
   InvalidSlotError,
+  isJ9CatchupSupportedArtifact,
   markTickRunErrorInTx,
   parseTickOutcome,
   recordPostRollbackTickRunError,
@@ -238,6 +239,9 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
 
     let resolvedSlot: string | undefined = opts.slot;
     if (opts.mode === "catchup") {
+      if (!isJ9CatchupSupportedArtifact(artifactId)) {
+        throw new PlayerFacingError(`规则制品 ${artifactId ?? "未知"} 不支持批量离线补算`);
+      }
       const cfg = ((worldBefore?.["auto"] as Record<string, any> | undefined)?.["cfg"] ?? {}) as Record<string, any>;
       const cadence = cfg["cadence"] === "slots" ? "slots" : "day";
       if (opts.rejectSlotsCadence && cadence === "slots") {

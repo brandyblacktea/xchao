@@ -5,6 +5,7 @@ import { drizzle } from "drizzle-orm/pglite";
 import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import { readFileSync, mkdtempSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -13,11 +14,14 @@ import * as schema from "@/db/schema";
 import { appUser, eventLog, idempotency, save, saveFile, tickRun, worldState } from "@/db/schema";
 import { loadDir, loadFiles, writeDir } from "@/engine-client/dir";
 import { dispatchInSaveTx } from "@/engine-client/dispatch";
+import { isJ9CatchupSupportedArtifact } from "@/engine-client/tick-run";
 import { GET, POST } from "@/app/api/saves/[id]/catch-up/route";
 import { addDays, executeCatchUp, generateDateSequence } from "@/lib/cron/catch-up";
 import { PlayerFacingError } from "@/lib/api-error";
 import { ORG_SCHEMA_VERSION, type OrgExt } from "@/lib/org/schema";
 import { SEED_VERSION, stableId } from "@/lib/org/seed";
+import { getEngineArtifact } from "@/lib/versioning/manifest";
+import type { VersionBindingRecord } from "@/lib/versioning/schema";
 
 const state = vi.hoisted(() => ({
   user: null as { id: string; role?: string } | null,
@@ -226,8 +230,47 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     };
   }
 
+  /** 构造符合现有路由签名算法的完整 explicit_upgrade 版本绑定文件 */
+  function buildExplicitBindingBuffer(input: {
+    saveId: string;
+    userId: string;
+    artifactId: string;
+    boundAtSaveVersion: number;
+    boundAtTurn: number;
+    worldBytes: Buffer;
+  }): Buffer {
+    const artifact = getEngineArtifact(input.artifactId);
+    if (!artifact) {
+      throw new Error(`测试夹具找不到制品 ${input.artifactId}`);
+    }
+    const boundStateDigest = `sha256:${crypto.createHash("sha256").update(input.worldBytes).digest("hex")}`;
+    const unsigned: Omit<VersionBindingRecord, "signature"> = {
+      schemaVersion: "v1",
+      saveId: input.saveId,
+      userId: input.userId,
+      originKind: "explicit_upgrade",
+      boundAtSaveVersion: input.boundAtSaveVersion,
+      boundAtTurn: input.boundAtTurn,
+      priorDeclaredRef: null,
+      artifactId: artifact.artifactId,
+      commitSha: artifact.commitSha,
+      pythonTreeDigest: artifact.pythonTreeDigest,
+      tsAdapterId: artifact.tsAdapter.id,
+      tsAdapterDigest: artifact.tsAdapter.digest,
+      configDigest: artifact.configDigest,
+      boundStateDigest,
+      dataFormatVersions: artifact.dataFormatVersions,
+      rngSpec: artifact.rngSpec,
+    };
+    const signature = `sha256:${crypto.createHash("sha256").update(JSON.stringify(unsigned)).digest("hex")}`;
+    const fullRecord: VersionBindingRecord = { ...unsigned, signature };
+    return Buffer.from(JSON.stringify(fullRecord, null, 2), "utf8");
+  }
+
   async function createSaveFixture(opts?: {
     userId?: string;
+    rulesVersion?: string;
+    bindingArtifactId?: string;
     advanceMode?: "off" | "lazy" | "background";
     autoOn?: boolean;
     cadence?: "day" | "slots";
@@ -240,13 +283,15 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     withZai?: boolean;
   }) {
     const targetUserId = opts?.userId ?? ownerId;
+    const initialVersion = opts?.version ?? 1;
+    const initialTurn = opts?.turn ?? 0;
     const [s] = await db
       .insert(save)
       .values({
         userId: targetUserId,
         name: "Test Catch-Up Save",
-        rulesVersion: "v1.4.1-j9-f1bfc0f",
-        version: opts?.version ?? 1,
+        rulesVersion: opts?.rulesVersion ?? "v1.4.1-j9-f1bfc0f",
+        version: initialVersion,
         advanceMode: opts?.advanceMode ?? "lazy",
         autoOn: opts?.autoOn ?? true,
         archived: false,
@@ -255,7 +300,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
 
     const world = JSON.parse(JSON.stringify(baseWorld)) as Record<string, any>;
     world.date = "嘉靖元年正月上旬";
-    world.turn = opts?.turn ?? 0;
+    world.turn = initialTurn;
     world.auto = JSON.parse(JSON.stringify(autoBase));
     world.auto.cfg = {
       ...world.auto.cfg,
@@ -275,15 +320,26 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     if (opts?.lastSlotDate) {
       world.auto.last_adv = {
         date: opts.lastSlotDate,
-        turn: opts.turn ?? 0,
+        turn: initialTurn,
         kind: "tick",
       };
     }
 
+    const worldBytes = Buffer.from(JSON.stringify(world, null, 2), "utf8");
     const files: Record<string, Buffer> = {
-      "world.json": Buffer.from(JSON.stringify(world, null, 2), "utf8"),
+      "world.json": worldBytes,
       "log.md": Buffer.from("# 起居注\n\n- R0 嘉靖元年正月上旬｜新局开启\n", "utf8"),
     };
+    if (opts?.bindingArtifactId) {
+      files["system/version_binding.json"] = buildExplicitBindingBuffer({
+        saveId: s!.id,
+        userId: targetUserId,
+        artifactId: opts.bindingArtifactId,
+        boundAtSaveVersion: initialVersion,
+        boundAtTurn: initialTurn,
+        worldBytes,
+      });
+    }
     if (opts?.lastSlotDate) {
       files["ticks.jsonl"] = Buffer.from(
         JSON.stringify({ slot: opts.lastSlotDate, r: "推进", at: `${opts.lastSlotDate}T00:00:00` }) + "\n",
@@ -793,6 +849,254 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
         expect(bodyZero.ok).toBe(true);
         expect(bodyZero.data.done).toBe(true);
         expect(bodyZero.data.advancedSlots).toBe(3);
+      } finally {
+        delete process.env.XCHAO_NOW;
+      }
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────
+  // 3.5 历史制品绑定矩阵兼容回归（v1.2 / v1.3 / v1.4 与未绑定/v1.4.1 对照）
+  // ────────────────────────────────────────────────────────────────
+  describe("历史制品绑定矩阵兼容回归", () => {
+    it("isJ9CatchupSupportedArtifact 严格按 artifactId 与 manifest 判定能力", () => {
+      expect(isJ9CatchupSupportedArtifact(undefined)).toBe(true);
+      expect(isJ9CatchupSupportedArtifact("v1.4.1-j9-f1bfc0f")).toBe(true);
+      expect(isJ9CatchupSupportedArtifact("v1.2-s0-a2f4c0c")).toBe(false);
+      expect(isJ9CatchupSupportedArtifact("v1.3-z6-210cda4")).toBe(false);
+      expect(isJ9CatchupSupportedArtifact("v1.4-j2-4f3cf19")).toBe(false);
+      expect(isJ9CatchupSupportedArtifact("v99-nonexistent")).toBe(false);
+    });
+
+    it.each([
+      { artifactId: "v1.2-s0-a2f4c0c", label: "v1.2" },
+      { artifactId: "v1.3-z6-210cda4", label: "v1.3" },
+      { artifactId: "v1.4-j2-4f3cf19", label: "v1.4" },
+    ])(
+      "旧制品 $label（$artifactId，即便 rules_version 为 v1.4.1）按原逐槽 tick 补算 2 槽且不改绑定",
+      async ({ artifactId }) => {
+        process.env.XCHAO_NOW = "2026-11-03T12:00:00";
+        try {
+          // 刻意把 save.rulesVersion 设为新版本标签，验证路由依据只能是 system/version_binding.json
+          const s = await createSaveFixture({
+            rulesVersion: "v1.4.1-j9-f1bfc0f",
+            bindingArtifactId: artifactId,
+            lastSlotDate: "2026-11-01",
+            xunPerTick: 1,
+            version: 1,
+            turn: 0,
+          });
+          const beforeBinding = await loadFiles(db, s.id, ["system/version_binding.json"]);
+          const bindingBytesBefore = beforeBinding["system/version_binding.json"]!;
+          expect(bindingBytesBefore).toBeDefined();
+
+          const res = await POST(
+            new Request(`http://localhost/api/saves/${s.id}/catch-up`, { method: "POST" }),
+            { params: Promise.resolve({ id: s.id }) },
+          );
+          expect(res.status).toBe(200);
+          const body = await res.json();
+          expect(body.ok).toBe(true);
+          expect(body.data.done).toBe(true);
+          expect(body.data.advancedSlots).toBe(2);
+          expect(body.data.advancedXun).toBe(2);
+          expect(body.data.remainingSlots).toBe(0);
+          expect(body.data.turn).toBe(2);
+
+          // 旧制品走原逐槽 tick：2 槽各自独立事务提交，save.version 从 1 递增到 3
+          const [saveRow] = await db.select().from(save).where(eq(save.id, s.id));
+          expect(saveRow!.version).toBe(3);
+
+          // ticks.jsonl 为原有逐槽 "推进" 语义，而非 J9 批量 "补"
+          const afterFiles = await loadFiles(db, s.id, ["ticks.jsonl", "system/version_binding.json"]);
+          const ticksRows = afterFiles["ticks.jsonl"]!
+            .toString("utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as Record<string, any>)
+            .filter((r) => ["2026-11-02", "2026-11-03"].includes(r.slot));
+          expect(ticksRows.map((r) => r.slot)).toEqual(["2026-11-02", "2026-11-03"]);
+          expect(ticksRows.every((r) => r.r === "推进")).toBe(true);
+
+          // 严禁静默升级或篡改 system/version_binding.json
+          expect(afterFiles["system/version_binding.json"]).toBeDefined();
+          expect(Buffer.compare(afterFiles["system/version_binding.json"]!, bindingBytesBefore)).toBe(0);
+
+          // tick_run 与 event_log 完整落库，且后续 GET 待补为 0
+          const tickRows = await db
+            .select()
+            .from(tickRun)
+            .where(eq(tickRun.saveId, s.id))
+            .orderBy(asc(tickRun.slot));
+          expect(tickRows.map((r) => r.slot)).toEqual(["2026-11-01", "2026-11-02", "2026-11-03"]);
+          expect(tickRows.every((r) => r.status === "done")).toBe(true);
+
+          const eventRows = await db
+            .select()
+            .from(eventLog)
+            .where(eq(eventLog.saveId, s.id))
+            .orderBy(asc(eventLog.seq));
+          expect(eventRows.length).toBe(2);
+          expect(eventRows.every((e) => e.kind === "空旬")).toBe(true);
+
+          const getAfter = await GET(new Request(`http://localhost/api/saves/${s.id}/catch-up`), {
+            params: Promise.resolve({ id: s.id }),
+          });
+          expect(getAfter.status).toBe(200);
+          const getAfterBody = await getAfter.json();
+          expect(getAfterBody.data.pendingSlots).toBe(0);
+        } finally {
+          delete process.env.XCHAO_NOW;
+        }
+      },
+      30_000,
+    );
+
+    it("旧制品 v1.3-z6-210cda4 支持时间预算截断与断点续跑且保持绑定不变", async () => {
+      process.env.XCHAO_NOW = "2026-11-04T12:00:00";
+      try {
+        const s = await createSaveFixture({
+          rulesVersion: "v1.3-z6-210cda4",
+          bindingArtifactId: "v1.3-z6-210cda4",
+          lastSlotDate: "2026-11-01",
+          xunPerTick: 1,
+          version: 1,
+          turn: 0,
+        });
+        const beforeBinding = (await loadFiles(db, s.id, ["system/version_binding.json"]))[
+          "system/version_binding.json"
+        ]!;
+
+        const part1 = await executeCatchUp(db, s.id, ownerId, {
+          totalBudgetMs: 50,
+          perSlotBudgetMs: 5000,
+        });
+        expect(part1.done).toBe(false);
+        expect(part1.advancedSlots).toBe(1);
+        expect(part1.remainingSlots).toBe(2);
+
+        const part2 = await executeCatchUp(db, s.id, ownerId);
+        expect(part2.done).toBe(true);
+        expect(part2.advancedSlots).toBe(2);
+        expect(part2.remainingSlots).toBe(0);
+        expect(part2.turn).toBe(3);
+
+        const [saveRow] = await db.select().from(save).where(eq(save.id, s.id));
+        expect(saveRow!.version).toBe(4); // 1 + 3 槽逐次提交
+
+        const afterBinding = (await loadFiles(db, s.id, ["system/version_binding.json"]))[
+          "system/version_binding.json"
+        ]!;
+        expect(Buffer.compare(afterBinding, beforeBinding)).toBe(0);
+      } finally {
+        delete process.env.XCHAO_NOW;
+      }
+    });
+
+    it("dispatchInSaveTx 直接传 mode=catchup 遇到旧制品绑定时前置拒绝而不调用引擎", async () => {
+      const s = await createSaveFixture({
+        rulesVersion: "v1.4.1-j9-f1bfc0f",
+        bindingArtifactId: "v1.3-z6-210cda4",
+        lastSlotDate: "2026-11-01",
+        version: 5,
+      });
+      await expect(
+        db.transaction((tx) =>
+          dispatchInSaveTx(tx, {
+            saveId: s.id,
+            userId: ownerId,
+            mode: "catchup",
+            catchupUntil: "2026-11-03",
+            catchupMaxXun: 90,
+            rejectSlotsCadence: true,
+          }),
+        ),
+      ).rejects.toThrowError(new PlayerFacingError("规则制品 v1.3-z6-210cda4 不支持批量离线补算"));
+
+      const [saveRow] = await db.select().from(save).where(eq(save.id, s.id));
+      expect(saveRow!.version).toBe(5);
+    });
+
+    it("显式绑定 v1.4.1-j9-f1bfc0f（即便 rules_version 标为 v1.2）走 J9 单块批量补算且绑定不变", async () => {
+      process.env.XCHAO_NOW = "2026-11-03T12:00:00";
+      try {
+        const s = await createSaveFixture({
+          rulesVersion: "v1.2-s0-a2f4c0c",
+          bindingArtifactId: "v1.4.1-j9-f1bfc0f",
+          lastSlotDate: "2026-11-01",
+          xunPerTick: 1,
+          version: 1,
+          turn: 0,
+        });
+        const beforeBinding = (await loadFiles(db, s.id, ["system/version_binding.json"]))[
+          "system/version_binding.json"
+        ]!;
+
+        const res = await POST(
+          new Request(`http://localhost/api/saves/${s.id}/catch-up`, { method: "POST" }),
+          { params: Promise.resolve({ id: s.id }) },
+        );
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.data.done).toBe(true);
+        expect(body.data.advancedSlots).toBe(2);
+        expect(body.data.turn).toBe(2);
+
+        // 单块批量补算仅递增 1 次版本（1 -> 2）
+        const [saveRow] = await db.select().from(save).where(eq(save.id, s.id));
+        expect(saveRow!.version).toBe(2);
+
+        const afterFiles = await loadFiles(db, s.id, ["ticks.jsonl", "system/version_binding.json"]);
+        const ticksRows = afterFiles["ticks.jsonl"]!
+          .toString("utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, any>)
+          .filter((r) => ["2026-11-02", "2026-11-03"].includes(r.slot));
+        expect(ticksRows.every((r) => r.r === "补" && Array.isArray(r.wake) && r.wake.length === 0)).toBe(true);
+        expect(Buffer.compare(afterFiles["system/version_binding.json"]!, beforeBinding)).toBe(0);
+      } finally {
+        delete process.env.XCHAO_NOW;
+      }
+    });
+
+    it("无 system/version_binding.json 的未绑定档（即便 rules_version 为 v1.2）沿用当前制品批量补算", async () => {
+      process.env.XCHAO_NOW = "2026-11-03T12:00:00";
+      try {
+        const s = await createSaveFixture({
+          rulesVersion: "v1.2-s0-a2f4c0c",
+          lastSlotDate: "2026-11-01",
+          xunPerTick: 1,
+          version: 1,
+          turn: 0,
+        });
+
+        const res = await POST(
+          new Request(`http://localhost/api/saves/${s.id}/catch-up`, { method: "POST" }),
+          { params: Promise.resolve({ id: s.id }) },
+        );
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.data.done).toBe(true);
+        expect(body.data.advancedSlots).toBe(2);
+        expect(body.data.turn).toBe(2);
+
+        // 使用当前制品 v1.4.1-j9-f1bfc0f 单块补算，save.version 为 2，且不凭空写回 binding 文件
+        const [saveRow] = await db.select().from(save).where(eq(save.id, s.id));
+        expect(saveRow!.version).toBe(2);
+
+        const afterFiles = await loadFiles(db, s.id, ["ticks.jsonl", "system/version_binding.json"]);
+        expect(afterFiles["system/version_binding.json"]).toBeUndefined();
+        const ticksRows = afterFiles["ticks.jsonl"]!
+          .toString("utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, any>)
+          .filter((r) => ["2026-11-02", "2026-11-03"].includes(r.slot));
+        expect(ticksRows.every((r) => r.r === "补" && Array.isArray(r.wake) && r.wake.length === 0)).toBe(true);
       } finally {
         delete process.env.XCHAO_NOW;
       }
