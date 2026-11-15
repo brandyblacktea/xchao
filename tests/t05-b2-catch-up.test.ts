@@ -6,7 +6,7 @@ import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
-import { readFileSync, mkdtempSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -16,10 +16,12 @@ import { loadDir, loadFiles, writeDir } from "@/engine-client/dir";
 import { dispatchInSaveTx } from "@/engine-client/dispatch";
 import { isJ9CatchupSupportedArtifact } from "@/engine-client/tick-run";
 import { GET, POST } from "@/app/api/saves/[id]/catch-up/route";
+import { POST as postCos } from "@/app/api/saves/[id]/org/zonghui/cos/route";
 import { addDays, executeCatchUp, generateDateSequence } from "@/lib/cron/catch-up";
 import { PlayerFacingError } from "@/lib/api-error";
 import { ORG_SCHEMA_VERSION, type OrgExt } from "@/lib/org/schema";
 import { SEED_VERSION, stableId } from "@/lib/org/seed";
+import { readVersionBindingFromDir } from "@/lib/versioning/gate";
 import { getEngineArtifact } from "@/lib/versioning/manifest";
 import type { VersionBindingRecord } from "@/lib/versioning/schema";
 
@@ -78,6 +80,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
   let ownerId = "";
   let otherUserId = "";
   let baseWorld: Record<string, any>;
+  let baseWorldWithZh: Record<string, any>;
   let autoBase: Record<string, any>;
 
   beforeAll(async () => {
@@ -175,10 +178,20 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     );
 
     const dir = mkdtempSync(path.join(os.tmpdir(), "xchao-sim-t05-catchup-"));
-    const file = path.join(dir, "world.json");
-    execFileSync("python3", ["sim.py", "--world", file, "init", "--force"]);
-    execFileSync("python3", ["sim.py", "--world", file, "roster", "init", "--by", "董事会"]);
-    baseWorld = JSON.parse(readFileSync(file, "utf8"));
+    try {
+      const file = path.join(dir, "world.json");
+      execFileSync("python3", ["sim.py", "--world", file, "init", "--force"]);
+      execFileSync("python3", ["sim.py", "--world", file, "roster", "init", "--by", "董事会"]);
+      baseWorld = JSON.parse(readFileSync(file, "utf8"));
+
+      const zhFile = path.join(dir, "world-zh.json");
+      execFileSync("python3", ["sim.py", "--world", zhFile, "init", "--force"]);
+      execFileSync("python3", ["sim.py", "--world", zhFile, "roster", "init", "--by", "董事会"]);
+      execFileSync("python3", ["sim.py", "--world", zhFile, "zh", "on", "--by", "董事会"]);
+      baseWorldWithZh = JSON.parse(readFileSync(zhFile, "utf8"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 60_000);
 
   afterAll(async () => {
@@ -1109,8 +1122,123 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
   describe("真实本地 PostgreSQL 双标签页并发测试", () => {
     const sqlClient = postgres(pgUrl, { max: 10, prepare: false });
     const realDb = drizzlePostgres(sqlClient, { schema });
+    const sqlClient2 = postgres(pgUrl, { max: 5, prepare: false });
+    const realDb2 = drizzlePostgres(sqlClient2, { schema });
     const realUserId = "00000000-0000-0000-0000-000000000077";
     const realSaveId = "a0000000-0000-0000-0000-000000000077";
+
+    function createDeferred<T = void>() {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    function withTxInterception(
+      baseDb: typeof realDb,
+      hooks: {
+        beforeTx?: (txIndex: number) => Promise<void>;
+        beforeCommit?: (txIndex: number) => Promise<void>;
+      },
+    ): typeof realDb {
+      let txIndex = 0;
+      return new Proxy(baseDb, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (cb: (tx: any) => Promise<any>, config?: any) => {
+              txIndex += 1;
+              const currentIndex = txIndex;
+              if (hooks.beforeTx) {
+                await hooks.beforeTx(currentIndex);
+              }
+              return target.transaction(async (tx) => {
+                const res = await cb(tx);
+                if (hooks.beforeCommit) {
+                  await hooks.beforeCommit(currentIndex);
+                }
+                return res;
+              }, config);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }
+
+    async function seedRealPgSave(opts?: {
+      rulesVersion?: string;
+      bindingArtifactId?: string;
+      withZh?: boolean;
+      withOrgExt?: boolean;
+      withZai?: boolean;
+      version?: number;
+      lastSlotDate?: string;
+    }) {
+      await cleanupRealPg();
+
+      const rulesVersion = opts?.rulesVersion ?? "v1.4.1-j9-f1bfc0f";
+      const version = opts?.version ?? 1;
+      const lastSlotDate = opts?.lastSlotDate ?? "2026-11-01";
+
+      await sqlClient`INSERT INTO app_user (id, email) VALUES (${realUserId}, 'concurrent-catchup@test.local') ON CONFLICT DO NOTHING`;
+      await sqlClient`INSERT INTO save (id, user_id, name, rules_version, version, advance_mode, auto_on, archived)
+        VALUES (${realSaveId}, ${realUserId}, 'Concurrent Catch-Up Save', ${rulesVersion}, ${version}, 'lazy', true, false)`;
+
+      const sourceWorld = opts?.withZh ? baseWorldWithZh : baseWorld;
+      const world = JSON.parse(JSON.stringify(sourceWorld)) as Record<string, any>;
+      world.date = "嘉靖元年正月上旬";
+      world.turn = 0;
+      world.auto = JSON.parse(JSON.stringify(autoBase));
+      world.auto.cfg = {
+        ...world.auto.cfg,
+        cadence: "day",
+        xun_per_tick: 1,
+        every_days: 1,
+        skip_if_edict: 0,
+      };
+      if (opts?.withOrgExt) {
+        world.org_ext = makeTestOrgExt(realSaveId);
+      }
+      if (opts?.withZai) {
+        world.flags = { ...(world.flags ?? {}), zai: { 北直隶: 2 } };
+      }
+      world.auto.last_adv = {
+        date: lastSlotDate,
+        turn: 0,
+        kind: "tick",
+      };
+
+      const worldBytes = Buffer.from(JSON.stringify(world, null, 2), "utf8");
+      const files: Record<string, Buffer> = {
+        "world.json": worldBytes,
+        "log.md": Buffer.from("# 起居注\n\n- R0 嘉靖元年正月上旬｜新局开启\n", "utf8"),
+        "ticks.jsonl": Buffer.from(
+          JSON.stringify({ slot: lastSlotDate, r: "推进", at: `${lastSlotDate}T00:00:00` }) + "\n",
+          "utf8",
+        ),
+      };
+      if (opts?.bindingArtifactId) {
+        files["system/version_binding.json"] = buildExplicitBindingBuffer({
+          saveId: realSaveId,
+          userId: realUserId,
+          artifactId: opts.bindingArtifactId,
+          boundAtSaveVersion: version,
+          boundAtTurn: 0,
+          worldBytes,
+        });
+      }
+      await realDb.transaction((tx) => writeDir(tx, realSaveId, files));
+
+      await sqlClient`INSERT INTO tick_run (save_id, slot, status, turn_from, turn_to)
+        VALUES (${realSaveId}, ${lastSlotDate}, 'done', 0, 0)`;
+
+      state.db = realDb;
+      state.user = { id: realUserId, role: "player" };
+    }
 
     async function cleanupRealPg() {
       if (!pgAvailable) return;
@@ -1125,45 +1253,13 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
 
     beforeEach(async () => {
       if (!pgAvailable) return;
-      await cleanupRealPg();
-
-      await sqlClient`INSERT INTO app_user (id, email) VALUES (${realUserId}, 'concurrent-catchup@test.local') ON CONFLICT DO NOTHING`;
-      await sqlClient`INSERT INTO save (id, user_id, name, rules_version, version, advance_mode, auto_on, archived)
-        VALUES (${realSaveId}, ${realUserId}, 'Concurrent Catch-Up Save', 'v1.4.1-j9-f1bfc0f', 1, 'lazy', true, false)`;
-
-      const world = JSON.parse(JSON.stringify(baseWorld)) as Record<string, any>;
-      world.date = "嘉靖元年正月上旬";
-      world.turn = 0;
-      world.auto = JSON.parse(JSON.stringify(autoBase));
-      world.auto.cfg = {
-        ...world.auto.cfg,
-        cadence: "day",
-        xun_per_tick: 1,
-        every_days: 1,
-        skip_if_edict: 0,
-      };
-      world.auto.last_adv = {
-        date: "2026-11-01",
-        turn: 0,
-        kind: "tick",
-      };
-
-      const files: Record<string, Buffer> = {
-        "world.json": Buffer.from(JSON.stringify(world, null, 2), "utf8"),
-        "log.md": Buffer.from("# 起居注\n\n- R0 嘉靖元年正月上旬｜新局开启\n", "utf8"),
-      };
-      await realDb.transaction((tx) => writeDir(tx, realSaveId, files));
-
-      await sqlClient`INSERT INTO tick_run (save_id, slot, status, turn_from, turn_to)
-        VALUES (${realSaveId}, '2026-11-01', 'done', 0, 0)`;
-
-      state.db = realDb;
-      state.user = { id: realUserId, role: "player" };
+      await seedRealPgSave();
     });
 
     afterAll(async () => {
       await cleanupRealPg().catch(() => {});
       await sqlClient.end({ timeout: 1 }).catch(() => {});
+      await sqlClient2.end({ timeout: 1 }).catch(() => {});
     });
 
     it.skipIf(!pgAvailable)(
@@ -1216,13 +1312,277 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
             .trim()
             .split("\n")
             .filter(Boolean)
-            .map((l) => JSON.parse(l) as Record<string, any>);
+            .map((l) => JSON.parse(l) as Record<string, any>)
+            .filter((r) => ["2026-11-02", "2026-11-03"].includes(r.slot));
           expect(ticksRows.map((r) => r.slot)).toEqual(["2026-11-02", "2026-11-03"]);
           expect(ticksRows.every((r) => r.r === "补" && Array.isArray(r.wake) && r.wake.length === 0)).toBe(true);
 
           const eventRows = await sqlClient`SELECT kind, turn FROM event_log WHERE save_id = ${realSaveId} ORDER BY seq ASC`;
           expect(eventRows.length).toBe(2);
           expect(eventRows.every((r) => r.kind === "空旬")).toBe(true);
+        } finally {
+          delete process.env.XCHAO_NOW;
+        }
+      },
+      60_000,
+    );
+
+    it.skipIf(!pgAvailable)(
+      "真 PG 双连接行锁并发 + 真实开启商号接口：计划后、首事务进锁前从 v1.3 升级为 v1.4.1，锁内切为 J9 批量补算且零唤醒",
+      async () => {
+        await seedRealPgSave({
+          rulesVersion: "v1.3-z6-210cda4",
+          bindingArtifactId: "v1.3-z6-210cda4",
+          withZh: true,
+          withOrgExt: true,
+          withZai: true,
+          version: 1,
+          lastSlotDate: "2026-11-01",
+        });
+
+        process.env.XCHAO_NOW = "2026-11-03T12:00:00";
+        try {
+          const catchupAtTxEntry = createDeferred();
+          const allowCatchupTx = createDeferred();
+          const cosHoldingRowLock = createDeferred();
+          const allowCosCommit = createDeferred();
+
+          const proxiedCatchUpDb = withTxInterception(realDb, {
+            beforeTx: async (txIndex) => {
+              if (txIndex === 1) {
+                catchupAtTxEntry.resolve();
+                await allowCatchupTx.promise;
+              }
+            },
+          });
+
+          const proxiedCosDb = withTxInterception(realDb2, {
+            beforeCommit: async () => {
+              cosHoldingRowLock.resolve();
+              await allowCosCommit.promise;
+            },
+          });
+
+          // 1. 先发起补算请求，使其在锁外完成计划读取（此时库内仍为 v1.3），并停在首事务入锁前
+          state.db = proxiedCatchUpDb;
+          const catchupPromise = POST(
+            new Request(`http://localhost/api/saves/${realSaveId}/catch-up`, { method: "POST" }),
+            { params: Promise.resolve({ id: realSaveId }) },
+          );
+          await catchupAtTxEntry.promise;
+
+          // 2. 通过第二条真 PG 连接发起真实 POST /org/zonghui/cos 升级绑定到 v1.4.1，并在提交前持有 save FOR UPDATE 行锁
+          state.db = proxiedCosDb;
+          const cosPromise = postCos(
+            new Request(`http://localhost/api/saves/${realSaveId}/org/zonghui/cos`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "idempotency-key": "pg-r2-upgrade-before-tx1",
+              },
+              body: "{}",
+            }),
+            { params: Promise.resolve({ id: realSaveId }) },
+          );
+          await cosHoldingRowLock.promise;
+
+          // 3. 放行补算进入首事务，使其真实阻塞在 PostgreSQL 的 save FOR UPDATE 行锁队列上
+          allowCatchupTx.resolve();
+
+          let sawPgLockWait = false;
+          const deadline = Date.now() + 3000;
+          while (Date.now() < deadline) {
+            const locks = await sqlClient`
+              SELECT wait_event_type, wait_event
+              FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND wait_event_type = 'Lock'
+                AND state = 'active'
+            `;
+            if (locks.length > 0) {
+              sawPgLockWait = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          expect(sawPgLockWait).toBe(true);
+
+          // 4. 放行商号接口提交：绑定变为 v1.4.1；随后 PG 唤醒补算首事务，锁内重读绑定并自动切换 J9 catchup
+          allowCosCommit.resolve();
+          const [cosRes, catchupRes] = await Promise.all([cosPromise, catchupPromise]);
+
+          expect(cosRes.status).toBe(200);
+          expect(catchupRes.status).toBe(200);
+          const catchupBody = await catchupRes.json();
+          expect(catchupBody.ok).toBe(true);
+          expect(catchupBody.data.done).toBe(true);
+          expect(catchupBody.data.advancedSlots).toBe(2);
+          expect(catchupBody.data.turn).toBe(2);
+
+          // 版本：初始 1 -> 开启商号升级 2 -> J9 单块补算 3
+          const [saveRow] = await sqlClient`SELECT version FROM save WHERE id = ${realSaveId}`;
+          expect(Number(saveRow!.version)).toBe(3);
+
+          const dirAfter = await loadDir(realDb, realSaveId);
+          expect(readVersionBindingFromDir(dirAfter)?.artifactId).toBe("v1.4.1-j9-f1bfc0f");
+
+          // 核心断言：两条补算槽位均为 r="补" 且 wake=[]（即使带 org_ext + 灾情也不得出现传统 tick 唤醒 顾惜珠）
+          const ticksRows = dirAfter["ticks.jsonl"]!
+            .toString("utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as Record<string, any>)
+            .filter((r) => ["2026-11-02", "2026-11-03"].includes(r.slot));
+          expect(ticksRows.map((r) => r.slot)).toEqual(["2026-11-02", "2026-11-03"]);
+          expect(ticksRows.every((r) => r.r === "补" && Array.isArray(r.wake) && r.wake.length === 0)).toBe(true);
+
+          // world.auto.woke 为空、defer 与 inbox/*.jsonl 完整保留
+          const worldAfter = JSON.parse(dirAfter["world.json"]!.toString("utf8")) as Record<string, any>;
+          expect(worldAfter.auto?.woke ?? {}).toEqual({});
+          expect(Array.isArray(worldAfter.auto?.defer)).toBe(true);
+          expect(worldAfter.auto.defer.length).toBeGreaterThan(0);
+          const inboxLines = Object.entries(dirAfter)
+            .filter(([p]) => p.startsWith("inbox/") && p.endsWith(".jsonl"))
+            .flatMap(([, buf]) => buf.toString("utf8").split("\n").map((l) => l.trim()).filter(Boolean));
+          expect(inboxLines.length).toBeGreaterThan(0);
+
+          const runs = await sqlClient`
+            SELECT slot, status FROM tick_run
+            WHERE save_id = ${realSaveId} AND slot IN ('2026-11-02', '2026-11-03')
+            ORDER BY slot ASC
+          `;
+          expect(runs.map((r) => ({ slot: r.slot, status: r.status }))).toEqual([
+            { slot: "2026-11-02", status: "done" },
+            { slot: "2026-11-03", status: "done" },
+          ]);
+
+          state.db = realDb;
+          const getAfter = await GET(new Request(`http://localhost/api/saves/${realSaveId}/catch-up`), {
+            params: Promise.resolve({ id: realSaveId }),
+          });
+          expect(getAfter.status).toBe(200);
+          const getAfterBody = await getAfter.json();
+          expect(getAfterBody.data.pendingSlots).toBe(0);
+        } finally {
+          delete process.env.XCHAO_NOW;
+        }
+      },
+      60_000,
+    );
+
+    it.skipIf(!pgAvailable)(
+      "真 PG 双连接交错 + 真实开启商号接口：旧制品逐槽补算槽 1 与槽 2 之间升级为 v1.4.1，槽 1 保持推进、槽 2 锁内切为 J9 批量补算且零唤醒",
+      async () => {
+        await seedRealPgSave({
+          rulesVersion: "v1.3-z6-210cda4",
+          bindingArtifactId: "v1.3-z6-210cda4",
+          withZh: true,
+          withOrgExt: true,
+          withZai: true,
+          version: 1,
+          lastSlotDate: "2026-11-01",
+        });
+
+        process.env.XCHAO_NOW = "2026-11-03T12:00:00";
+        try {
+          const betweenSlotsEntry = createDeferred();
+          const allowSlot2Tx = createDeferred();
+
+          const proxiedCatchUpDb = withTxInterception(realDb, {
+            beforeTx: async (txIndex) => {
+              if (txIndex === 2) {
+                // 槽 1 已在 v1.3 下完成并释放行锁；此时在槽 2 进入行锁前暂停并插入商号升级
+                betweenSlotsEntry.resolve();
+                await allowSlot2Tx.promise;
+              }
+            },
+          });
+
+          state.db = proxiedCatchUpDb;
+          const catchupPromise = POST(
+            new Request(`http://localhost/api/saves/${realSaveId}/catch-up`, { method: "POST" }),
+            { params: Promise.resolve({ id: realSaveId }) },
+          );
+
+          await betweenSlotsEntry.promise;
+
+          // 在第二条真 PG 连接上调用真实 POST /org/zonghui/cos 从 v1.3 升级为 v1.4.1
+          state.db = realDb2;
+          const cosRes = await postCos(
+            new Request(`http://localhost/api/saves/${realSaveId}/org/zonghui/cos`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "idempotency-key": "pg-r2-upgrade-between-slots",
+              },
+              body: "{}",
+            }),
+            { params: Promise.resolve({ id: realSaveId }) },
+          );
+          expect(cosRes.status).toBe(200);
+
+          // 放行槽 2 进入事务：应在 FOR UPDATE 行锁内发现绑定已变更为 v1.4.1，立即切为 J9 catchup
+          allowSlot2Tx.resolve();
+          const catchupRes = await catchupPromise;
+          expect(catchupRes.status).toBe(200);
+          const catchupBody = await catchupRes.json();
+          expect(catchupBody.ok).toBe(true);
+          expect(catchupBody.data.done).toBe(true);
+          expect(catchupBody.data.advancedSlots).toBe(2);
+          expect(catchupBody.data.turn).toBe(2);
+
+          // 版本：初始 1 -> 槽 1 旧版 tick 2 -> 商号升级 3 -> 槽 2 J9 catchup 4
+          const [saveRow] = await sqlClient`SELECT version FROM save WHERE id = ${realSaveId}`;
+          expect(Number(saveRow!.version)).toBe(4);
+
+          const dirAfter = await loadDir(realDb, realSaveId);
+          expect(readVersionBindingFromDir(dirAfter)?.artifactId).toBe("v1.4.1-j9-f1bfc0f");
+
+          const ticksRows = dirAfter["ticks.jsonl"]!
+            .toString("utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as Record<string, any>)
+            .filter((r) => ["2026-11-02", "2026-11-03"].includes(r.slot));
+          expect(ticksRows.length).toBe(2);
+          // 槽 1（升级前）保留旧逐槽 r="推进"
+          expect(ticksRows[0]!.slot).toBe("2026-11-02");
+          expect(ticksRows[0]!.r).toBe("推进");
+          // 槽 2（升级后）锁内切换为 J9 r="补" 且绝对零唤醒（不能唤醒 顾惜珠）
+          expect(ticksRows[1]!.slot).toBe("2026-11-03");
+          expect(ticksRows[1]!.r).toBe("补");
+          expect(ticksRows[1]!.wake).toEqual([]);
+
+          const worldAfter = JSON.parse(dirAfter["world.json"]!.toString("utf8")) as Record<string, any>;
+          expect(worldAfter.auto?.woke?.["2026-11-03"]).toBeUndefined();
+          const allWokenNames = Object.values(worldAfter.auto?.woke ?? {}).flatMap((v: any) => v?.n ?? []);
+          expect(allWokenNames).toEqual([]);
+          expect(Array.isArray(worldAfter.auto?.defer)).toBe(true);
+          expect(worldAfter.auto.defer.length).toBeGreaterThan(0);
+          const inboxLines = Object.entries(dirAfter)
+            .filter(([p]) => p.startsWith("inbox/") && p.endsWith(".jsonl"))
+            .flatMap(([, buf]) => buf.toString("utf8").split("\n").map((l) => l.trim()).filter(Boolean));
+          expect(inboxLines.length).toBeGreaterThan(0);
+
+          const runs = await sqlClient`
+            SELECT slot, status FROM tick_run
+            WHERE save_id = ${realSaveId} AND slot IN ('2026-11-02', '2026-11-03')
+            ORDER BY slot ASC
+          `;
+          expect(runs.map((r) => ({ slot: r.slot, status: r.status }))).toEqual([
+            { slot: "2026-11-02", status: "done" },
+            { slot: "2026-11-03", status: "done" },
+          ]);
+
+          state.db = realDb;
+          const getAfter = await GET(new Request(`http://localhost/api/saves/${realSaveId}/catch-up`), {
+            params: Promise.resolve({ id: realSaveId }),
+          });
+          expect(getAfter.status).toBe(200);
+          const getAfterBody = await getAfter.json();
+          expect(getAfterBody.data.pendingSlots).toBe(0);
         } finally {
           delete process.env.XCHAO_NOW;
         }

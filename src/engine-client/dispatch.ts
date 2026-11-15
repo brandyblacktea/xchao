@@ -179,6 +179,71 @@ function parseCatchupStdout(stdout: string): DispatchResult["catchup"] | undefin
   }
 }
 
+const CATCHUP_RECORDED_RESULTS = new Set(["推进", "已由旨意推进", "非推进日", "补", "缺"]);
+
+/**
+ * 若旧制品（v1.2/v1.3/v1.4）曾在后来的日期执行过按槽补推（`tick --slot <往期日期>`），
+ * 其 `post_advance` 会把 `world.auto.last_adv.date` 写成执行当天的现实日期 `today()`，
+ * 即使 `ticks.jsonl` 实际仅推至更早的槽日。跨制品升级到 J9 后若继续补算剩余槽位，
+ * `auto catchup` 会取 `max(ticks_last, last_adv.date)` 而误跳剩余槽位。
+ * 仅在传给引擎的临时 payload 中把 `last_adv.date` 对齐到 `ticks.jsonl` 最大槽日（不改 `loadedFiles` 基线）。
+ */
+function buildCatchupEnginePayload(
+  payload: Record<string, string>,
+  loadedFiles: DirMap,
+  catchupUntil: string,
+): Record<string, string> {
+  const ticksBuf = loadedFiles["ticks.jsonl"];
+  const worldBuf = loadedFiles["world.json"];
+  if (!ticksBuf || !worldBuf) return payload;
+
+  let ticksLast: string | null = null;
+  for (const line of ticksBuf.toString("utf8").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const slot = obj["slot"];
+      const r = obj["r"];
+      if (
+        typeof r === "string" &&
+        CATCHUP_RECORDED_RESULTS.has(r) &&
+        typeof slot === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(slot)
+      ) {
+        if (ticksLast === null || slot > ticksLast) {
+          ticksLast = slot;
+        }
+      }
+    } catch {
+      // 忽略损坏行
+    }
+  }
+  if (!ticksLast || ticksLast >= catchupUntil) return payload;
+
+  try {
+    const worldObj = JSON.parse(worldBuf.toString("utf8")) as Record<string, any>;
+    const lastAdv = worldObj?.["auto"]?.["last_adv"] as Record<string, any> | undefined;
+    const laDate = typeof lastAdv?.["date"] === "string" ? lastAdv["date"].slice(0, 10) : "";
+    if (
+      lastAdv?.["kind"] !== "tick" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(laDate) ||
+      ticksLast >= laDate
+    ) {
+      return payload;
+    }
+
+    const clonedWorld = JSON.parse(JSON.stringify(worldObj)) as Record<string, any>;
+    clonedWorld["auto"]["last_adv"]["date"] = ticksLast;
+    return {
+      ...payload,
+      "world.json": Buffer.from(JSON.stringify(clonedWorld, null, 2), "utf8").toString("base64"),
+    };
+  } catch {
+    return payload;
+  }
+}
+
 export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchResult> {
   const db = getDb();
   const context: DispatchContext = opts.context ?? {};
@@ -305,7 +370,11 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         : opts.mode === "catchup"
           ? ["auto", "catchup", "--until", opts.catchupUntil!, "--max-xun", String(catchupMaxXun), "--json"]
           : ["tick", ...(resolvedSlot ? ["--slot", resolvedSlot] : []), ...(beforeWorld.org_ext ? ["--json"] : [])];
-    const result: EngineResult = await callEngine({ argv, files: payload, timeout: opts.timeout, artifactId });
+    const enginePayload =
+      opts.mode === "catchup"
+        ? buildCatchupEnginePayload(payload, loadedFiles, opts.catchupUntil!)
+        : payload;
+    const result: EngineResult = await callEngine({ argv, files: enginePayload, timeout: opts.timeout, artifactId });
     const catchupSummary = opts.mode === "catchup" ? parseCatchupStdout(result.stdout) : undefined;
 
     const persisted = PERSIST_CODES.has(result.code) && result.files !== null;
