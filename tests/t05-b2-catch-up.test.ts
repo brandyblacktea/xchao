@@ -10,10 +10,14 @@ import path from "node:path";
 import os from "node:os";
 
 import * as schema from "@/db/schema";
-import { appUser, eventLog, save, saveFile, tickRun, worldState } from "@/db/schema";
-import { writeDir } from "@/engine-client/dir";
+import { appUser, eventLog, idempotency, save, saveFile, tickRun, worldState } from "@/db/schema";
+import { loadDir, loadFiles, writeDir } from "@/engine-client/dir";
+import { dispatchInSaveTx } from "@/engine-client/dispatch";
 import { GET, POST } from "@/app/api/saves/[id]/catch-up/route";
 import { addDays, executeCatchUp, generateDateSequence } from "@/lib/cron/catch-up";
+import { PlayerFacingError } from "@/lib/api-error";
+import { ORG_SCHEMA_VERSION, type OrgExt } from "@/lib/org/schema";
+import { SEED_VERSION, stableId } from "@/lib/org/seed";
 
 const state = vi.hoisted(() => ({
   user: null as { id: string; role?: string } | null,
@@ -169,6 +173,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     const dir = mkdtempSync(path.join(os.tmpdir(), "xchao-sim-t05-catchup-"));
     const file = path.join(dir, "world.json");
     execFileSync("python3", ["sim.py", "--world", file, "init", "--force"]);
+    execFileSync("python3", ["sim.py", "--world", file, "roster", "init", "--by", "董事会"]);
     baseWorld = JSON.parse(readFileSync(file, "utf8"));
   }, 60_000);
 
@@ -188,6 +193,39 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     state.user = { id: ownerId, role: "player" };
   });
 
+  /** 构造带名册人物的最小 org_ext 映射，用于验证补算不触发误清空收件箱的重投逻辑 */
+  function makeTestOrgExt(namespace: string): OrgExt {
+    const u = (name: string) => stableId(namespace, "u", name);
+    const p = (org: string, post: string) => stableId(namespace, "p", JSON.stringify([org, post]));
+    const c = (name: string) => stableId(namespace, "c", name);
+    const a = (name: string, org: string, post: string) => stableId(namespace, "a", JSON.stringify([name, org, post]));
+    return {
+      schemaVersion: ORG_SCHEMA_VERSION,
+      revision: 1,
+      enabledAtTurn: 0,
+      source: `seed-v${SEED_VERSION}`,
+      units: [{ id: u("朝廷"), name: "朝廷", parentId: null, kind: "court", status: "active" }],
+      positions: [
+        { id: p("朝廷", "户部"), unitId: u("朝廷"), name: "户部", maxHolders: 1 },
+        { id: p("朝廷", "司礼监"), unitId: u("朝廷"), name: "司礼监", maxHolders: 1 },
+      ],
+      characters: [
+        { id: c("顾惜珠"), engineName: "顾惜珠", status: "active" },
+        { id: c("魏芷凝"), engineName: "魏芷凝", status: "active" },
+      ],
+      appointments: [
+        { id: a("顾惜珠", "朝廷", "户部"), characterId: c("顾惜珠"), positionId: p("朝廷", "户部"), startTurn: 0, primary: true, source: "seed", status: "active" },
+        { id: a("魏芷凝", "朝廷", "司礼监"), characterId: c("魏芷凝"), positionId: p("朝廷", "司礼监"), startTurn: 0, primary: true, source: "seed", status: "active" },
+      ],
+      powers: [],
+      grants: [],
+      restrictions: [],
+      requirements: [],
+      flowRoles: [],
+      legacyBindings: [],
+    };
+  }
+
   async function createSaveFixture(opts?: {
     userId?: string;
     advanceMode?: "off" | "lazy" | "background";
@@ -198,6 +236,8 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     lastSlotDate?: string;
     version?: number;
     turn?: number;
+    withOrgExt?: boolean;
+    withZai?: boolean;
   }) {
     const targetUserId = opts?.userId ?? ownerId;
     const [s] = await db
@@ -205,7 +245,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
       .values({
         userId: targetUserId,
         name: "Test Catch-Up Save",
-        rulesVersion: "v1.2-s0-a2f4c0c",
+        rulesVersion: "v1.4.1-j9-f1bfc0f",
         version: opts?.version ?? 1,
         advanceMode: opts?.advanceMode ?? "lazy",
         autoOn: opts?.autoOn ?? true,
@@ -224,6 +264,13 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
       every_days: opts?.everyDays ?? 1,
       skip_if_edict: 0,
     };
+
+    if (opts?.withOrgExt) {
+      world.org_ext = makeTestOrgExt(s!.id);
+    }
+    if (opts?.withZai) {
+      world.flags = { ...(world.flags ?? {}), zai: { 北直隶: 2 } };
+    }
 
     if (opts?.lastSlotDate) {
       world.auto.last_adv = {
@@ -428,7 +475,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
   // 3. POST /api/saves/:id/catch-up 执行测试
   // ────────────────────────────────────────────────────────────────
   describe("POST /api/saves/:id/catch-up 执行", () => {
-    it("POST: 严格升序与独立事务推进（逐日加版本、记录 tick_run）", async () => {
+    it("POST: 单块补算写入 ticks.jsonl / tick_run / event_log 并递增一次版本", async () => {
       process.env.XCHAO_NOW = "2026-11-04T12:00:00";
       try {
         // 上次推进 2026-11-01，待补 11-02, 11-03, 11-04 共 3 天
@@ -447,18 +494,31 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
         expect(body.data.remainingSlots).toBe(0);
         expect(body.data.turn).toBe(3);
 
-        // 验证版本号：每次独立 transaction 递增 1，3 槽共递增 3（10 -> 13）
+        // 单块补算在同一事务内落库，3 槽共递增 1 次版本（10 -> 11）
         const [saveRow] = await db.select().from(save).where(eq(save.id, s.id));
-        expect(saveRow!.version).toBe(13);
+        expect(saveRow!.version).toBe(11);
+        expect(saveRow!.lastKind).toBe("tick");
 
-        // 验证 tick_run 中每个槽严格升序记录为 done
+        // 验证 ticks.jsonl 记录 "r": "补" 且 wake: []
+        const loadedAfter = await loadFiles(db, s.id, ["ticks.jsonl"]);
+        expect(loadedAfter["ticks.jsonl"]).toBeDefined();
+        const ticksRows = loadedAfter["ticks.jsonl"]!
+          .toString("utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, any>);
+        const catchupTickRows = ticksRows.filter((r) => ["2026-11-02", "2026-11-03", "2026-11-04"].includes(r.slot));
+        expect(catchupTickRows.map((r) => r.slot)).toEqual(["2026-11-02", "2026-11-03", "2026-11-04"]);
+        expect(catchupTickRows.every((r) => r.r === "补" && Array.isArray(r.wake) && r.wake.length === 0)).toBe(true);
+
+        // 验证 tick_run 中每个槽严格同步为 done，且 turnFrom/turnTo/woke 正确
         const tickRows = await db
           .select()
           .from(tickRun)
           .where(eq(tickRun.saveId, s.id))
           .orderBy(asc(tickRun.slot));
 
-        // 11-01 (初始), 11-02, 11-03, 11-04
         expect(tickRows.map((r) => r.slot)).toEqual([
           "2026-11-01",
           "2026-11-02",
@@ -466,6 +526,118 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
           "2026-11-04",
         ]);
         expect(tickRows.every((r) => r.status === "done")).toBe(true);
+        expect(tickRows.slice(1).map((r) => ({ slot: r.slot, from: r.turnFrom, to: r.turnTo, woke: r.woke }))).toEqual([
+          { slot: "2026-11-02", from: 0, to: 1, woke: [] },
+          { slot: "2026-11-03", from: 1, to: 2, woke: [] },
+          { slot: "2026-11-04", from: 2, to: 3, woke: [] },
+        ]);
+
+        // 验证 event_log 已同步写入 3 条新增起居注行（kind = "空旬"）
+        const eventRows = await db
+          .select()
+          .from(eventLog)
+          .where(eq(eventLog.saveId, s.id))
+          .orderBy(asc(eventLog.seq));
+        expect(eventRows.length).toBe(3);
+        expect(eventRows.every((e) => e.kind === "空旬")).toBe(true);
+        expect(eventRows.map((e) => e.turn)).toEqual([1, 2, 3]);
+
+        // 验证后续 GET /api/saves/:id/catch-up 待补为 0
+        const getAfter = await GET(new Request(`http://localhost/api/saves/${s.id}/catch-up`), {
+          params: Promise.resolve({ id: s.id }),
+        });
+        expect(getAfter.status).toBe(200);
+        const getAfterBody = await getAfter.json();
+        expect(getAfterBody.data.pendingSlots).toBe(0);
+        expect(getAfterBody.data.pendingXun).toBe(0);
+      } finally {
+        delete process.env.XCHAO_NOW;
+      }
+    });
+
+    it("POST: 开启 org_ext 且补算期产生事件时，单块完成 5 槽补算并完整保留 inbox/*.jsonl 与 world.auto.defer", async () => {
+      process.env.XCHAO_NOW = "2026-11-06T12:00:00";
+      try {
+        const s = await createSaveFixture({
+          lastSlotDate: "2026-11-01",
+          xunPerTick: 1,
+          version: 5,
+          turn: 0,
+          withOrgExt: true,
+          withZai: true,
+        });
+
+        const res = await POST(
+          new Request(`http://localhost/api/saves/${s.id}/catch-up`, { method: "POST" }),
+          { params: Promise.resolve({ id: s.id }) },
+        );
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.data.done).toBe(true);
+        expect(body.data.advancedSlots).toBe(5);
+        expect(body.data.advancedXun).toBe(5);
+        expect(body.data.turn).toBe(5);
+
+        // 版本递增一次（5 -> 6）
+        const [saveRow] = await db.select().from(save).where(eq(save.id, s.id));
+        expect(saveRow!.version).toBe(6);
+
+        // 引擎补算期间写入的 inbox/*.jsonl 必须完整保留，不得被 redeliverEngineEvents 清空
+        const dirAfter = await loadDir(db, s.id);
+        const inboxEntries = Object.entries(dirAfter).filter(
+          ([p]) => p.startsWith("inbox/") && p.endsWith(".jsonl"),
+        );
+        const nonEmptyInboxLines = inboxEntries.flatMap(([, buf]) =>
+          buf
+            .toString("utf8")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean),
+        );
+        expect(nonEmptyInboxLines.length).toBeGreaterThan(0);
+
+        // world.auto.defer 完整保留（包含补算期间延后处理的事件/状态），world.auto.woke 为空
+        expect(dirAfter["world.json"]).toBeDefined();
+        const updatedWorld = JSON.parse(dirAfter["world.json"]!.toString("utf8")) as Record<string, any>;
+        expect(Array.isArray(updatedWorld.auto?.defer)).toBe(true);
+        expect(updatedWorld.auto.defer.length).toBeGreaterThan(0);
+        expect(updatedWorld.auto?.woke ?? {}).toEqual({});
+
+        // ticks.jsonl、tick_run、event_log 与后续 GET 全部一致
+        const expectedSlots = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06"];
+        expect(dirAfter["ticks.jsonl"]).toBeDefined();
+        const ticksRows = dirAfter["ticks.jsonl"]!
+          .toString("utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, any>)
+          .filter((r) => expectedSlots.includes(r.slot));
+        expect(ticksRows.length).toBe(5);
+        expect(ticksRows.every((r) => r.r === "补" && Array.isArray(r.wake) && r.wake.length === 0)).toBe(true);
+
+        const tickRows = await db
+          .select()
+          .from(tickRun)
+          .where(eq(tickRun.saveId, s.id))
+          .orderBy(asc(tickRun.slot));
+        expect(tickRows.map((r) => r.slot)).toEqual(["2026-11-01", ...expectedSlots]);
+        expect(tickRows.every((r) => r.status === "done")).toBe(true);
+
+        const eventRows = await db
+          .select()
+          .from(eventLog)
+          .where(eq(eventLog.saveId, s.id))
+          .orderBy(asc(eventLog.seq));
+        expect(eventRows.length).toBe(5);
+        expect(eventRows.every((e) => e.kind === "空旬")).toBe(true);
+
+        const getAfter = await GET(new Request(`http://localhost/api/saves/${s.id}/catch-up`), {
+          params: Promise.resolve({ id: s.id }),
+        });
+        expect(getAfter.status).toBe(200);
+        const getAfterBody = await getAfter.json();
+        expect(getAfterBody.data.pendingSlots).toBe(0);
       } finally {
         delete process.env.XCHAO_NOW;
       }
@@ -488,14 +660,19 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
         expect(body.data.done).toBe(true);
         expect(body.data.advancedSlots).toBe(90);
 
-        // 检查 tick_run 中是否持久化了放弃槽位的 missed 记录
+        // 检查 tick_run 中是否持久化了放弃槽位的 missed 记录与补算完成的 done 记录
         const missedRows = await db
           .select()
           .from(tickRun)
           .where(and(eq(tickRun.saveId, s.id), eq(tickRun.status, "missed")));
+        expect(missedRows.length).toBe(10);
 
-        // 引擎在推进第一槽时会把断流的缺口记为缺
-        expect(missedRows.length).toBeGreaterThan(0);
+        const doneRows = await db
+          .select()
+          .from(tickRun)
+          .where(and(eq(tickRun.saveId, s.id), eq(tickRun.status, "done")));
+        // 初始 1 槽 + 本次补算 90 槽
+        expect(doneRows.length).toBe(91);
       } finally {
         delete process.env.XCHAO_NOW;
       }
@@ -521,6 +698,62 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
       } finally {
         delete process.env.XCHAO_NOW;
       }
+    });
+
+    it("函数级: 引擎零字节变化时不写库不递增版本且不记台账（幂等重复补算）", async () => {
+      process.env.XCHAO_NOW = "2026-11-03T12:00:00";
+      try {
+        const s = await createSaveFixture({ lastSlotDate: "2026-11-01", xunPerTick: 1, version: 1 });
+        const first = await executeCatchUp(db, s.id, ownerId);
+        expect(first.done).toBe(true);
+        expect(first.advancedSlots).toBe(2);
+
+        const [saveAfterFirst] = await db.select().from(save).where(eq(save.id, s.id));
+        expect(saveAfterFirst!.version).toBe(2);
+
+        const eventCountBefore = (await db.select().from(eventLog).where(eq(eventLog.saveId, s.id))).length;
+        const tickCountBefore = (await db.select().from(tickRun).where(eq(tickRun.saveId, s.id))).length;
+        const ledgerCountBefore = (await db.select().from(idempotency)).length;
+
+        // 重复直接调用 dispatchInSaveTx(mode: "catchup") 到同一个 until 日期
+        const repeatRes = await db.transaction((tx) =>
+          dispatchInSaveTx(tx, {
+            saveId: s.id,
+            userId: ownerId,
+            mode: "catchup",
+            catchupUntil: "2026-11-03",
+            catchupMaxXun: 90,
+            rejectSlotsCadence: true,
+          }),
+        );
+
+        expect(repeatRes.persisted).toBe(false);
+        expect(repeatRes.version).toBe(2);
+
+        const [saveAfterRepeat] = await db.select().from(save).where(eq(save.id, s.id));
+        expect(saveAfterRepeat!.version).toBe(2);
+        expect((await db.select().from(eventLog).where(eq(eventLog.saveId, s.id))).length).toBe(eventCountBefore);
+        expect((await db.select().from(tickRun).where(eq(tickRun.saveId, s.id))).length).toBe(tickCountBefore);
+        expect((await db.select().from(idempotency)).length).toBe(ledgerCountBefore);
+      } finally {
+        delete process.env.XCHAO_NOW;
+      }
+    });
+
+    it("函数级: dispatchInSaveTx catchup 模式遇到 cadence=slots 时按门禁拒推", async () => {
+      const s = await createSaveFixture({ cadence: "slots", lastSlotDate: "2026-11-01" });
+      await expect(
+        db.transaction((tx) =>
+          dispatchInSaveTx(tx, {
+            saveId: s.id,
+            userId: ownerId,
+            mode: "catchup",
+            catchupUntil: "2026-11-03",
+            catchupMaxXun: 90,
+            rejectSlotsCadence: true,
+          }),
+        ),
+      ).rejects.toThrowError(new PlayerFacingError("本存档的节律暂不支持网页推进"));
     });
 
     it("POST: 路由完全忽略客户端传入的预算参数（传入超大预算或 0 均不生效，仍按默认常量运行）", async () => {
@@ -577,6 +810,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
 
     async function cleanupRealPg() {
       if (!pgAvailable) return;
+      await sqlClient`DELETE FROM idempotency WHERE user_id = ${realUserId}`;
       await sqlClient`DELETE FROM tick_run WHERE save_id = ${realSaveId}`;
       await sqlClient`DELETE FROM world_state WHERE save_id = ${realSaveId}`;
       await sqlClient`DELETE FROM save_file WHERE save_id = ${realSaveId}`;
@@ -591,7 +825,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
 
       await sqlClient`INSERT INTO app_user (id, email) VALUES (${realUserId}, 'concurrent-catchup@test.local') ON CONFLICT DO NOTHING`;
       await sqlClient`INSERT INTO save (id, user_id, name, rules_version, version, advance_mode, auto_on, archived)
-        VALUES (${realSaveId}, ${realUserId}, 'Concurrent Catch-Up Save', 'v1.2-s0-a2f4c0c', 1, 'lazy', true, false)`;
+        VALUES (${realSaveId}, ${realUserId}, 'Concurrent Catch-Up Save', 'v1.4.1-j9-f1bfc0f', 1, 'lazy', true, false)`;
 
       const world = JSON.parse(JSON.stringify(baseWorld)) as Record<string, any>;
       world.date = "嘉靖元年正月上旬";
@@ -629,7 +863,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     });
 
     it.skipIf(!pgAvailable)(
-      "双标签页并发调 POST /api/saves/:id/catch-up：依赖 acquireTickRun 互斥，每个 slot 严格推进一次，零 500",
+      "双标签页并发调 POST /api/saves/:id/catch-up：依赖存档行锁互斥与零变化保护，2 槽单块补算最终 save.version 为 2",
       async () => {
         // 模拟今天为 2026-11-03（待补 11-02, 11-03 共 2 槽）
         process.env.XCHAO_NOW = "2026-11-03T12:00:00";
@@ -655,13 +889,13 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
           const body1 = await res1.json();
           const body2 = await res2.json();
 
-          // 两个标签页推进的槽位之和严格等于 2，绝不多推！
+          // 两个标签页推进的槽位之和严格等于 2（先入锁者完成 2 槽，后者零变化跳过）
           const totalAdvanced = body1.data.advancedSlots + body2.data.advancedSlots;
           expect(totalAdvanced).toBe(2);
 
-          // 最终版本递增严格为 2（从 1 递增到 3）
+          // 最终版本递增严格为 1（从 1 递增到 2）
           const [saveRow] = await sqlClient`SELECT version FROM save WHERE id = ${realSaveId}`;
-          expect(Number(saveRow!.version)).toBe(3);
+          expect(Number(saveRow!.version)).toBe(2);
 
           // tick_run 表针对 11-02 与 11-03 状态严格为 done，且各自仅 1 条记录
           const runs = await sqlClient`SELECT slot, status FROM tick_run WHERE save_id = ${realSaveId} AND slot IN ('2026-11-02', '2026-11-03') ORDER BY slot ASC`;
@@ -670,6 +904,21 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
           expect(runs[0]!.status).toBe("done");
           expect(runs[1]!.slot).toBe("2026-11-03");
           expect(runs[1]!.status).toBe("done");
+
+          // 验证 ticks.jsonl 记录 "r": "补" 且 wake: []，event_log 写入 2 条 "空旬"
+          const [ticksFileRow] = await sqlClient`SELECT content FROM save_file WHERE save_id = ${realSaveId} AND path = 'ticks.jsonl'`;
+          const ticksRows = Buffer.from(ticksFileRow!.content)
+            .toString("utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as Record<string, any>);
+          expect(ticksRows.map((r) => r.slot)).toEqual(["2026-11-02", "2026-11-03"]);
+          expect(ticksRows.every((r) => r.r === "补" && Array.isArray(r.wake) && r.wake.length === 0)).toBe(true);
+
+          const eventRows = await sqlClient`SELECT kind, turn FROM event_log WHERE save_id = ${realSaveId} ORDER BY seq ASC`;
+          expect(eventRows.length).toBe(2);
+          expect(eventRows.every((r) => r.kind === "空旬")).toBe(true);
         } finally {
           delete process.env.XCHAO_NOW;
         }

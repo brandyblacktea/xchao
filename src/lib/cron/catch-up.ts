@@ -156,12 +156,13 @@ export async function computeCatchUpPlan(
 export interface ExecuteCatchUpOptions extends CatchUpPlanOptions {
   totalBudgetMs?: number;
   perSlotBudgetMs?: number;
+  maxXunPerChunk?: number;
 }
 
 /**
  * 执行补算（POST /api/saves/:id/catch-up）。
- * 每个 slot 是一次独立的 dispatchInSaveTx 调用。
- * 槽间放开行锁，中途失败或耗尽时间预算退出时，已跑完的保留。
+ * 按块调用 `dispatchInSaveTx(..., { mode: "catchup" })`，每块一个事务，块间释放行锁。
+ * 保持 90 旬上限、advance_mode === "lazy" 前置门禁与时间预算截断。
  */
 export async function executeCatchUp(
   db: Db,
@@ -181,7 +182,7 @@ export async function executeCatchUp(
   let currentTurn = Number(worldRow?.turn ?? 0);
   let currentDate = worldRow?.dateLabel ?? null;
 
-  if (plan.effectiveSlots.length === 0) {
+  if (plan.effectiveSlots.length === 0 || !plan.toDate) {
     return {
       done: true,
       advancedSlots: 0,
@@ -193,6 +194,8 @@ export async function executeCatchUp(
     };
   }
 
+  const hasExplicitBudget =
+    opts?.totalBudgetMs !== undefined || opts?.perSlotBudgetMs !== undefined;
   const totalBudgetMs = opts?.totalBudgetMs ?? DEFAULT_CATCH_UP_TOTAL_BUDGET_MS;
   const perSlotBudgetMs = opts?.perSlotBudgetMs ?? DEFAULT_CATCH_UP_PER_SLOT_BUDGET_MS;
   const startTime = Date.now();
@@ -206,32 +209,71 @@ export async function executeCatchUp(
 
   let advancedSlots = 0;
   let advancedXun = 0;
-  let processedSlots = 0;
+  let remainingSlots = plan.pendingSlots;
+  let remainingXun = plan.pendingXun;
+  let chunksRun = 0;
+  let done = false;
 
-  for (const slot of plan.effectiveSlots) {
-    // 检查剩余时间预算：至少执行一槽后，若剩余预算不足以下一槽则截断退出
+  while (true) {
+    // 下一块循环前检查剩余时间预算：至少跑完 1 块后，若剩余预算不足则截断退出（支持断点续跑）
     const elapsed = Date.now() - startTime;
-    if (processedSlots > 0 && elapsed > totalBudgetMs - perSlotBudgetMs) {
+    if (chunksRun > 0 && elapsed > totalBudgetMs - perSlotBudgetMs) {
+      done = false;
       break;
     }
 
-    // 单槽独立事务执行
+    let chunkMaxXun = Math.min(
+      MAX_CATCH_UP_XUN,
+      Math.max(1, opts?.maxXunPerChunk ?? MAX_CATCH_UP_XUN),
+    );
+    if (hasExplicitBudget) {
+      const remainingMs = Math.max(0, totalBudgetMs - elapsed);
+      const budgetSlots =
+        perSlotBudgetMs > 0
+          ? Math.max(1, Math.floor(remainingMs / perSlotBudgetMs))
+          : MAX_CATCH_UP_XUN;
+      chunkMaxXun = Math.min(chunkMaxXun, budgetSlots * xunPerTick);
+    }
+
+    // 单块独立事务执行，块间释放存档行锁
     const outcome = await db.transaction(async (tx) => {
       return dispatchInSaveTx(tx, {
         saveId,
         userId,
-        mode: "tick",
-        slot,
+        mode: "catchup",
+        catchupUntil: plan.toDate!,
+        catchupMaxXun: chunkMaxXun,
         rejectSlotsCadence: true,
       });
     });
 
-    processedSlots++;
-    currentTurn = outcome.turn;
+    chunksRun += 1;
+    if (outcome.code !== 0) {
+      throw new PlayerFacingError(
+        `补算执行失败（退出码 ${outcome.code}）：${(outcome.stderr || outcome.stdout).slice(0, 200)}`,
+      );
+    }
 
-    if (outcome.persisted) {
-      advancedSlots++;
-      advancedXun += xunPerTick;
+    if (outcome.catchup) {
+      currentTurn = outcome.catchup.turn;
+      advancedSlots += outcome.catchup.advancedSlots;
+      advancedXun += outcome.catchup.advancedXun;
+      remainingSlots = outcome.catchup.remainingSlots;
+      remainingXun = outcome.catchup.remainingXun;
+      done = outcome.catchup.done;
+    } else if (!outcome.persisted) {
+      remainingSlots = 0;
+      remainingXun = 0;
+      done = true;
+    } else {
+      currentTurn = outcome.turn;
+      remainingSlots = 0;
+      remainingXun = 0;
+      done = true;
+    }
+
+    if (done || !outcome.persisted) {
+      break;
     }
   }
 
@@ -247,10 +289,6 @@ export async function executeCatchUp(
     currentDate = latestState.dateLabel;
   }
 
-  const remainingSlots = plan.effectiveSlots.length - processedSlots;
-  const remainingXun = remainingSlots * xunPerTick;
-  const done = remainingSlots === 0;
-
   return {
     done,
     advancedSlots,
@@ -261,3 +299,4 @@ export async function executeCatchUp(
     turn: currentTurn,
   };
 }
+

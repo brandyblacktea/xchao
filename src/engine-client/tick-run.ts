@@ -435,3 +435,137 @@ export function extractMissedSlots(
   return missed;
 }
 
+export interface CatchupTickEntry {
+  slot: string;
+  status: "done" | "skip_edict" | "missed";
+  turnFrom: number;
+  turnTo: number;
+  woke: string[] | null;
+}
+
+/**
+ * 比较补算前后的 ticks.jsonl，提取本次新增记录并映射为 tick_run 行：
+ * - r === "补" / "非推进日" / "推进" -> status = "done"
+ * - r === "已由旨意推进" -> status = "skip_edict"
+ * - r === "缺" -> status = "missed"
+ */
+export function extractCatchupTickEntries(
+  beforeTicksJsonl?: Buffer | null,
+  afterTicksJsonl?: Buffer | null,
+  initialTurn = 0,
+): CatchupTickEntry[] {
+  if (!afterTicksJsonl) return [];
+  const beforeText = beforeTicksJsonl ? beforeTicksJsonl.toString("utf8") : "";
+  const afterText = afterTicksJsonl.toString("utf8");
+  if (!afterText || beforeText === afterText) return [];
+
+  const beforeLines = beforeText
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  const afterLines = afterText
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  let newLines: string[];
+  if (
+    afterLines.length >= beforeLines.length &&
+    beforeLines.every((line, idx) => afterLines[idx] === line)
+  ) {
+    newLines = afterLines.slice(beforeLines.length);
+  } else {
+    const counts = new Map<string, number>();
+    for (const l of beforeLines) {
+      counts.set(l, (counts.get(l) ?? 0) + 1);
+    }
+    newLines = [];
+    for (const l of afterLines) {
+      const c = counts.get(l) ?? 0;
+      if (c > 0) {
+        counts.set(l, c - 1);
+      } else {
+        newLines.push(l);
+      }
+    }
+  }
+
+  const entries: CatchupTickEntry[] = [];
+  let runningTurn = initialTurn;
+
+  for (const line of newLines) {
+    try {
+      const obj = JSON.parse(line) as Record<string, any>;
+      const slot = obj["slot"];
+      const r = obj["r"];
+      if (typeof slot !== "string" || !slot) continue;
+
+      if (r === "补" || r === "推进") {
+        const turnFrom = runningTurn;
+        const turnTo = typeof obj["turn"] === "number" ? obj["turn"] : runningTurn;
+        runningTurn = turnTo;
+        const woke = Array.isArray(obj["wake"]) ? obj["wake"].map(String) : [];
+        entries.push({ slot, status: "done", turnFrom, turnTo, woke });
+      } else if (r === "非推进日") {
+        entries.push({
+          slot,
+          status: "done",
+          turnFrom: runningTurn,
+          turnTo: runningTurn,
+          woke: [],
+        });
+      } else if (r === "已由旨意推进") {
+        const turnFrom = runningTurn;
+        const turnTo = typeof obj["turn"] === "number" ? obj["turn"] : runningTurn;
+        runningTurn = turnTo;
+        const woke = Array.isArray(obj["wake"]) ? obj["wake"].map(String) : [];
+        entries.push({ slot, status: "skip_edict", turnFrom, turnTo, woke });
+      } else if (r === "缺") {
+        entries.push({
+          slot,
+          status: "missed",
+          turnFrom: runningTurn,
+          turnTo: runningTurn,
+          woke: null,
+        });
+      }
+    } catch {
+      // 忽略无法解析的脏行
+    }
+  }
+
+  return entries;
+}
+
+/**
+ * 在同一事务内把本次补算新增的 ticks.jsonl 记录同步写入 tick_run 表。
+ */
+export async function syncCatchupTickRunsTx(
+  tx: Tx,
+  saveId: string,
+  entries: readonly CatchupTickEntry[],
+): Promise<void> {
+  for (const entry of entries) {
+    await tx
+      .insert(tickRun)
+      .values({
+        saveId,
+        slot: entry.slot,
+        status: entry.status,
+        turnFrom: entry.turnFrom,
+        turnTo: entry.turnTo,
+        woke: entry.woke,
+      })
+      .onConflictDoUpdate({
+        target: [tickRun.saveId, tickRun.slot],
+        set: {
+          status: entry.status,
+          turnFrom: entry.turnFrom,
+          turnTo: entry.turnTo,
+          woke: entry.woke,
+        },
+        where: sql`${tickRun.status} not in ('done', 'skip_edict')`,
+      });
+  }
+}
+
