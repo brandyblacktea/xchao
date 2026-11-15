@@ -13,7 +13,48 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 
 import { tickRun } from "@/db/schema";
 import { redactLog } from "@/lib/redact";
+import { getEngineArtifact, getEngineManifest } from "@/lib/versioning/manifest";
+import type { EngineManifest } from "@/lib/versioning/schema";
 import type { DirMap, Tx } from "./dir";
+
+const PRE_J9_ARTIFACT_IDS: ReadonlySet<string> = new Set([
+  "v1.2-s0-a2f4c0c",
+  "v1.3-z6-210cda4",
+  "v1.4-j2-4f3cf19",
+]);
+
+const PRE_J9_AUTO_PY_SHA256S: ReadonlySet<string> = new Set([
+  "sha256:8bd5b821dd4ee95369d4f0eb47214b37cc6b0291a8693b66aacb54a68c6e11b6",
+  "sha256:2e17cd85dc8ebb490c79c4e41de5fdf4928614b0097d2a46fa6c799b846c4d7c",
+]);
+
+/**
+ * 判断指定规则制品是否支持 J9 批量离线补算（`auto catchup`）。
+ *
+ * - 严格按版本绑定解析出的 `artifactId`（未绑定时使用清单 `currentArtifactId`）与
+ *   `engine_manifest.json` 判定，严禁读取 `save.rules_version`；
+ * - 冻结的 v1.2 / v1.3 / v1.4（含对应 `auto.py` 摘要）返回 `false`，走原逐槽 `tick` 兼容路径；
+ * - `v1.4.1-j9-f1bfc0f` 及后续支持 J9 的制品返回 `true`。
+ */
+export function isJ9CatchupSupportedArtifact(
+  artifactId?: string,
+  manifest?: EngineManifest,
+): boolean {
+  const m = manifest ?? getEngineManifest();
+  const effectiveId = artifactId ?? m.currentArtifactId;
+  if (PRE_J9_ARTIFACT_IDS.has(effectiveId)) {
+    return false;
+  }
+  const artifact = getEngineArtifact(effectiveId, m);
+  if (!artifact) {
+    return false;
+  }
+  const autoPySha = artifact.pythonFiles?.["auto.py"];
+  if (autoPySha && PRE_J9_AUTO_PY_SHA256S.has(autoPySha)) {
+    return false;
+  }
+  return true;
+}
 
 export class SlotConflictError extends Error {
   constructor(message = "该时段推进已在进行中或已完成") {
@@ -433,5 +474,139 @@ export function extractMissedSlots(
     }
   }
   return missed;
+}
+
+export interface CatchupTickEntry {
+  slot: string;
+  status: "done" | "skip_edict" | "missed";
+  turnFrom: number;
+  turnTo: number;
+  woke: string[] | null;
+}
+
+/**
+ * 比较补算前后的 ticks.jsonl，提取本次新增记录并映射为 tick_run 行：
+ * - r === "补" / "非推进日" / "推进" -> status = "done"
+ * - r === "已由旨意推进" -> status = "skip_edict"
+ * - r === "缺" -> status = "missed"
+ */
+export function extractCatchupTickEntries(
+  beforeTicksJsonl?: Buffer | null,
+  afterTicksJsonl?: Buffer | null,
+  initialTurn = 0,
+): CatchupTickEntry[] {
+  if (!afterTicksJsonl) return [];
+  const beforeText = beforeTicksJsonl ? beforeTicksJsonl.toString("utf8") : "";
+  const afterText = afterTicksJsonl.toString("utf8");
+  if (!afterText || beforeText === afterText) return [];
+
+  const beforeLines = beforeText
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  const afterLines = afterText
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  let newLines: string[];
+  if (
+    afterLines.length >= beforeLines.length &&
+    beforeLines.every((line, idx) => afterLines[idx] === line)
+  ) {
+    newLines = afterLines.slice(beforeLines.length);
+  } else {
+    const counts = new Map<string, number>();
+    for (const l of beforeLines) {
+      counts.set(l, (counts.get(l) ?? 0) + 1);
+    }
+    newLines = [];
+    for (const l of afterLines) {
+      const c = counts.get(l) ?? 0;
+      if (c > 0) {
+        counts.set(l, c - 1);
+      } else {
+        newLines.push(l);
+      }
+    }
+  }
+
+  const entries: CatchupTickEntry[] = [];
+  let runningTurn = initialTurn;
+
+  for (const line of newLines) {
+    try {
+      const obj = JSON.parse(line) as Record<string, any>;
+      const slot = obj["slot"];
+      const r = obj["r"];
+      if (typeof slot !== "string" || !slot) continue;
+
+      if (r === "补" || r === "推进") {
+        const turnFrom = runningTurn;
+        const turnTo = typeof obj["turn"] === "number" ? obj["turn"] : runningTurn;
+        runningTurn = turnTo;
+        const woke = Array.isArray(obj["wake"]) ? obj["wake"].map(String) : [];
+        entries.push({ slot, status: "done", turnFrom, turnTo, woke });
+      } else if (r === "非推进日") {
+        entries.push({
+          slot,
+          status: "done",
+          turnFrom: runningTurn,
+          turnTo: runningTurn,
+          woke: [],
+        });
+      } else if (r === "已由旨意推进") {
+        const turnFrom = runningTurn;
+        const turnTo = typeof obj["turn"] === "number" ? obj["turn"] : runningTurn;
+        runningTurn = turnTo;
+        const woke = Array.isArray(obj["wake"]) ? obj["wake"].map(String) : [];
+        entries.push({ slot, status: "skip_edict", turnFrom, turnTo, woke });
+      } else if (r === "缺") {
+        entries.push({
+          slot,
+          status: "missed",
+          turnFrom: runningTurn,
+          turnTo: runningTurn,
+          woke: null,
+        });
+      }
+    } catch {
+      // 忽略无法解析的脏行
+    }
+  }
+
+  return entries;
+}
+
+/**
+ * 在同一事务内把本次补算新增的 ticks.jsonl 记录同步写入 tick_run 表。
+ */
+export async function syncCatchupTickRunsTx(
+  tx: Tx,
+  saveId: string,
+  entries: readonly CatchupTickEntry[],
+): Promise<void> {
+  for (const entry of entries) {
+    await tx
+      .insert(tickRun)
+      .values({
+        saveId,
+        slot: entry.slot,
+        status: entry.status,
+        turnFrom: entry.turnFrom,
+        turnTo: entry.turnTo,
+        woke: entry.woke,
+      })
+      .onConflictDoUpdate({
+        target: [tickRun.saveId, tickRun.slot],
+        set: {
+          status: entry.status,
+          turnFrom: entry.turnFrom,
+          turnTo: entry.turnTo,
+          woke: entry.woke,
+        },
+        where: sql`${tickRun.status} not in ('done', 'skip_edict')`,
+      });
+  }
 }
 

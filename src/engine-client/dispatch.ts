@@ -27,12 +27,10 @@ import { appendEventLogTx } from "@/ai/edict";
 import { ambientSecrets, redactLog } from "@/lib/redact";
 import { callEngine, type EngineResult } from "@/engine-client/client";
 import {
-  dirToPayload,
   listDirEntries,
   loadFiles,
   payloadToDir,
   writeDirDelta,
-  type DirMap,
   type Tx,
 } from "./dir";
 import { computeDirDelta, loadEngineTransportFiles, selectEnginePathsForTransport } from "@/engine-client/transport-delta";
@@ -56,16 +54,19 @@ import type { OrgExt } from "@/lib/org/schema";
 import {
   acquireTickRun,
   completeTickRun,
+  extractCatchupTickEntries,
   extractMissedSlots,
   getTickOutcomeForSlot,
   hasByteChanges,
   InvalidSlotError,
+  isJ9CatchupSupportedArtifact,
   markTickRunErrorInTx,
   parseTickOutcome,
   recordPostRollbackTickRunError,
   recordTickRunError,
   resolveTickSlot,
   SlotConflictError,
+  syncCatchupTickRunsTx,
 } from "./tick-run";
 import { PlayerFacingError } from "@/lib/api-error";
 
@@ -78,9 +79,13 @@ export interface DispatchContext {
 
 export interface DispatchOptions {
   saveId: string;
-  /** `event` 只掷一次随机事件（不推进）；`tick` 推一旬 */
-  mode: "event" | "tick";
+  /** `event` 只掷一次随机事件（不推进）；`tick` 推一旬；`catchup` 离线补算 */
+  mode: "event" | "tick" | "catchup";
   slot?: string;
+  /** 离线补算截止日期（YYYY-MM-DD，mode === "catchup" 时必填） */
+  catchupUntil?: string;
+  /** 单块补算最大旬数（1..90，mode === "catchup" 时默认 90） */
+  catchupMaxXun?: number;
   /** 可复现种子（只对 `event` 有效；引擎 `--seed` 要整数） */
   seed?: number;
   /** 抄送（司礼监）；已解析成引擎人名 */
@@ -137,9 +142,40 @@ export interface DispatchResult {
   eventLogSeqs?: number[];
   /** 规范化槽名（T05 切片一：推进所使用的标准槽名） */
   slot?: string;
+  /** 离线补算引擎摘要（仅 mode === "catchup" 返回） */
+  catchup?: {
+    done: boolean;
+    advancedSlots: number;
+    advancedXun: number;
+    remainingSlots: number;
+    remainingXun: number;
+    abandonedSlots: number;
+    turn: number;
+    date: string;
+  };
 }
 
 const PERSIST_CODES = new Set([0, 5]);
+
+function parseCatchupStdout(stdout: string): DispatchResult["catchup"] | undefined {
+  const text = stdout.trim();
+  if (!text.startsWith("{")) return undefined;
+  try {
+    const obj = JSON.parse(text) as Record<string, unknown>;
+    return {
+      done: Boolean(obj["done"]),
+      advancedSlots: Number(obj["advanced_slots"] ?? 0),
+      advancedXun: Number(obj["advanced_xun"] ?? 0),
+      remainingSlots: Number(obj["remaining_slots"] ?? 0),
+      remainingXun: Number(obj["remaining_xun"] ?? 0),
+      abandonedSlots: Number(obj["abandoned_slots"] ?? 0),
+      turn: Number(obj["turn"] ?? 0),
+      date: String(obj["date"] ?? ""),
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchResult> {
   const db = getDb();
@@ -185,7 +221,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     }
 
     const transport = await loadEngineTransportFiles(tx, opts.saveId, {
-      kind: opts.mode,
+      kind: opts.mode === "catchup" ? "tick" : opts.mode,
       isUndo: false,
       artifactId: opts.artifactId,
     });
@@ -200,7 +236,19 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       : null;
 
     let resolvedSlot: string | undefined = opts.slot;
-    if (opts.mode === "tick") {
+    if (opts.mode === "catchup") {
+      if (!isJ9CatchupSupportedArtifact(artifactId)) {
+        throw new PlayerFacingError(`规则制品 ${artifactId ?? "未知"} 不支持批量离线补算`);
+      }
+      const cfg = ((worldBefore?.["auto"] as Record<string, any> | undefined)?.["cfg"] ?? {}) as Record<string, any>;
+      const cadence = cfg["cadence"] === "slots" ? "slots" : "day";
+      if (opts.rejectSlotsCadence && cadence === "slots") {
+        throw new PlayerFacingError("本存档的节律暂不支持网页推进");
+      }
+      if (!opts.catchupUntil) {
+        throw new Error("catchup 模式缺少 catchupUntil");
+      }
+    } else if (opts.mode === "tick") {
       const slotResolution = resolveTickSlot(worldBefore, opts.slot);
       if (opts.rejectSlotsCadence && slotResolution.cadence === "slots") {
         throw new PlayerFacingError("本存档的节律暂不支持网页推进");
@@ -248,11 +296,15 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       }
     }
 
+    const catchupMaxXun = Math.max(1, Math.min(90, Math.floor(opts.catchupMaxXun ?? 90)));
     const argv =
       opts.mode === "event"
         ? ["event", ...(opts.seed !== undefined ? ["--seed", String(opts.seed)] : [])]
-        : ["tick", ...(resolvedSlot ? ["--slot", resolvedSlot] : []), ...(beforeWorld.org_ext ? ["--json"] : [])];
+        : opts.mode === "catchup"
+          ? ["auto", "catchup", "--until", opts.catchupUntil!, "--max-xun", String(catchupMaxXun), "--json"]
+          : ["tick", ...(resolvedSlot ? ["--slot", resolvedSlot] : []), ...(beforeWorld.org_ext ? ["--json"] : [])];
     const result: EngineResult = await callEngine({ argv, files: payload, timeout: opts.timeout, artifactId });
+    const catchupSummary = opts.mode === "catchup" ? parseCatchupStdout(result.stdout) : undefined;
 
     const persisted = PERSIST_CODES.has(result.code) && result.files !== null;
     if (!persisted) {
@@ -274,6 +326,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         turn: 0,
         orgRevision: null,
         slot: resolvedSlot,
+        catchup: catchupSummary,
       };
     }
 
@@ -301,7 +354,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     }
 
     // ── 审阅 R1：可靠识别真实引擎文件零变化 ──
-    // 若引擎自身回包相对于送入目录完全无任何字节改动（如 _tick_done 命中），
+    // 若引擎自身回包相对于送入目录完全无任何字节改动（如 _tick_done 命中或并发补算已无待补槽），
     // 严禁走重投抹空历史 recs，严禁写回 save_file，严禁虚增 save.version 与台账。
     const engineHasChanges = hasByteChanges(loadedFiles, returnedFiles, []);
     if (!engineHasChanges) {
@@ -328,17 +381,20 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         events: [],
         records: [],
         failures: [],
-        skipped: [
-          {
-            kind: "slot_already_taken",
-            reason: `槽位 ${resolvedSlot} 此前已完成，未重推、未写档`,
-          },
-        ],
+        skipped: opts.mode === "catchup"
+          ? []
+          : [
+              {
+                kind: "slot_already_taken",
+                reason: `槽位 ${resolvedSlot} 此前已完成，未重推、未写档`,
+              },
+            ],
         turn: Number(worldBefore?.["turn"] ?? 0),
         orgRevision: worldBefore ? readOrgExt(worldBefore)?.revision ?? null : null,
         org_anchor: orgAnchor(worldBefore),
         slot: resolvedSlot,
         eventLogSeqs: [],
+        catchup: catchupSummary,
       };
     }
 
@@ -370,6 +426,10 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         failures: redelivered.failures,
         skipped: redelivered.skipped,
       };
+    } else if (opts.mode === "catchup") {
+      // 补算模式严禁调用 redeliverEngineEvents 或 planDelivery，
+      // 直接保留引擎写入的 inbox/*.jsonl 与 world.auto.defer
+      outcome = { events: [], records: [], failures: [], skipped: [] };
     } else {
       outcome = await planDelivery({ ext, world, stdout: result.stdout, mode: opts.mode, turn, date, cc: opts.cc });
     }
@@ -413,14 +473,17 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
         org_anchor: orgAnchor(world),
         slot: resolvedSlot,
         eventLogSeqs: [],
+        catchup: catchupSummary,
       };
     }
 
     await writeDirDelta(tx, opts.saveId, delta);
     const autoOn = Boolean(world["auto"]);
     const engineLastKind =
-      (world["auto"] as Record<string, any> | undefined)?.["last_kind"] ??
-      (opts.mode === "tick" ? "tick" : "admin");
+      opts.mode === "catchup"
+        ? "tick"
+        : ((world["auto"] as Record<string, any> | undefined)?.["last_kind"] ??
+            (opts.mode === "tick" ? "tick" : "admin"));
     await tx
       .update(save)
       .set({
@@ -436,17 +499,20 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     const newLogLines = extractAppendedLogLines(loadedFiles["log.md"], returnedFiles["log.md"]);
     const eventLogSeqs: number[] = [];
     if (newLogLines.length > 0) {
-      const kind = opts.mode === "tick" ? "空旬" : "事件";
+      const kind = opts.mode === "tick" || opts.mode === "catchup" ? "空旬" : "事件";
       let settlementRes: Record<string, any> | null = null;
-      try {
-        settlementRes = JSON.parse(result.stdout);
-      } catch {
-        settlementRes = null;
+      if (opts.mode !== "catchup") {
+        try {
+          settlementRes = JSON.parse(result.stdout);
+        } catch {
+          settlementRes = null;
+        }
       }
-      // P3：tick 写 event_log 的 report 留空（不放整段引擎 stdout，避免在开启组织扩展时存入 --json 结构化文本）
-      const report = opts.mode === "tick"
-        ? undefined
-        : ((settlementRes?.["随机事件"] as Record<string, any> | undefined)?.["事件"] as string | undefined);
+      // P3：tick / catchup 写 event_log 的 report 留空（不放整段引擎 stdout，避免在开启组织扩展时存入 --json 结构化文本）
+      const report =
+        opts.mode === "tick" || opts.mode === "catchup"
+          ? undefined
+          : ((settlementRes?.["随机事件"] as Record<string, any> | undefined)?.["事件"] as string | undefined);
 
       for (const line of newLogLines) {
         const m = /- R(\d+)/.exec(line);
@@ -467,11 +533,11 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       }
     }
 
-    // 操作台账（审阅 A-1/A-2）：派单也要能被撤销持久识别。
+    // 操作台账（审阅 A-1/A-2）：派单与补算也要能被撤销持久识别。
     // 派单**不改 org_ext**，所以只能靠「这一次落库被撤」来判定，不能靠组织摘要。
     const createdBackups = changedBackupPaths(existingEntries, delta);
     const removedBackups = removedBackupPaths(existingEntries, delta);
-    const actionKind = opts.mode === "tick" ? "tick" : "dispatch";
+    const actionKind = opts.mode === "tick" || opts.mode === "catchup" ? "tick" : "dispatch";
     await recordAction(tx, row.userId, {
       saveId: opts.saveId,
       versionAfter: row.version + 1,
@@ -489,7 +555,14 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
     await recordBackupLinks(tx, row.userId, opts.saveId, row.version + 1, createdBackups, actionKind);
     await deleteBackupLinks(tx, opts.saveId, removedBackups);
 
-    if (opts.mode === "tick" && resolvedSlot) {
+    if (opts.mode === "catchup") {
+      const tickEntries = extractCatchupTickEntries(
+        loadedFiles["ticks.jsonl"],
+        returnedFiles["ticks.jsonl"],
+        Number(worldBefore?.["turn"] ?? 0),
+      );
+      await syncCatchupTickRunsTx(tx, opts.saveId, tickEntries);
+    } else if (opts.mode === "tick" && resolvedSlot) {
       const outcomeTick = parseTickOutcome(result.stdout, returnedFiles["ticks.jsonl"]);
       const tickStatus = outcomeTick.isSkipEdict ? "skip_edict" : "done";
       await completeTickRun(tx, opts.saveId, resolvedSlot, {
@@ -538,6 +611,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       ledgerVersion: row.version + 1,
       eventLogSeq: eventLogSeqs[0],
       eventLogSeqs,
+      catchup: catchupSummary,
     };
 }
 
