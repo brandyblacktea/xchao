@@ -93,10 +93,18 @@ export async function computeCatchUpPlan(
     throw new PlayerFacingError("自动推进已因撤销而关闭，请重新开启");
   }
 
-  const files = await loadFiles(db, saveId, ["world.json"]);
+  const files = await loadFiles(db, saveId, ["world.json", "system/version_binding.json"]);
   const world = files["world.json"]
     ? (JSON.parse(files["world.json"].toString("utf8")) as Record<string, any>)
     : null;
+
+  let boundArtifactId: string | undefined;
+  try {
+    boundArtifactId = readVersionBindingFromDir(files)?.artifactId;
+  } catch {
+    boundArtifactId = undefined;
+  }
+  const supportsBatchCatchup = isJ9CatchupSupportedArtifact(boundArtifactId);
 
   const cfg = ((world?.auto as Record<string, any> | undefined)?.cfg ?? {}) as Record<string, any>;
   const cadence = (cfg.cadence === "slots" ? "slots" : "day") as "day" | "slots";
@@ -107,7 +115,15 @@ export async function computeCatchUpPlan(
   const xunPerTick = Number(cfg.xun_per_tick ?? 1) || 1;
   const maxSlots = Math.floor(MAX_CATCH_UP_XUN / xunPerTick);
 
-  const lastSlotDate = await getLastSlotDate(db, saveId, world);
+  let lastSlotDate = await getLastSlotDate(db, saveId, world);
+  if (supportsBatchCatchup) {
+    // J9 引擎 `auto catchup` 以 `max(ticks_last, last_adv.date)` 为起点，只读计划同口径对齐
+    const rawWorldDate = (world?.auto as Record<string, any> | undefined)?.last_adv?.date;
+    const worldDate = typeof rawWorldDate === "string" ? rawWorldDate.slice(0, 10) : "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(worldDate) && (!lastSlotDate || worldDate > lastSlotDate)) {
+      lastSlotDate = worldDate;
+    }
+  }
   const now = opts?.now ? opts.now() : getShanghaiNow();
   const today = shanghaiDate(now);
 
