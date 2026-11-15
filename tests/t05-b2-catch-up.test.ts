@@ -1119,7 +1119,6 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
     });
 
     it("R3 对照：历史槽 tick 自然生成 last_adv 晚于 ticks 最大槽日时，网页与直调引擎结果一致且零变化不写库", async () => {
-      process.env.XCHAO_NOW = "2026-11-15T12:00:00";
       try {
         // 保持历史显式绑定 v1.4.1-j9-f1bfc0f，复现 R3 审阅场景：初始 2026-11-01
         const s = await createSaveFixture({
@@ -1132,7 +1131,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
           turn: 0,
         });
 
-        // 2026-11-15 执行历史槽 tick --slot 2026-11-02：引擎自然写入 last_adv.date = "2026-11-15"
+        // 执行历史槽，由真实引擎写入当前日期；不能假定回归运行日永远是 2026-11-15
         const tickRes = await db.transaction((tx) =>
           dispatchInSaveTx(tx, {
             saveId: s.id,
@@ -1148,8 +1147,13 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
 
         const dirBefore = await loadDir(db, s.id);
         const worldBeforeCatchup = JSON.parse(dirBefore["world.json"]!.toString("utf8")) as Record<string, any>;
+        const engineDay = String(worldBeforeCatchup.auto?.last_adv?.date ?? "");
+        expect(engineDay).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+        expect(engineDay > "2026-11-02").toBe(true);
+        // 网页时钟与真实引擎的已观察日期对齐，不放宽生产环境的时间变量白名单。
+        process.env.XCHAO_NOW = `${engineDay}T12:00:00`;
         expect(worldBeforeCatchup.auto?.last_adv).toMatchObject({
-          date: "2026-11-15",
+          date: engineDay,
           kind: "tick",
           turn: 1,
         });
@@ -1158,9 +1162,9 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
         const eventCountBefore = (await db.select().from(eventLog).where(eq(eventLog.saveId, s.id))).length;
         const idempotencyBefore = (await db.select().from(idempotency)).length;
 
-        // 1. 直接对同一绑定、同一原始目录调用引擎 auto catchup --until 2026-11-15
+        // 1. 直接对同一绑定、同一原始目录调用引擎 auto catchup --until <引擎当前日期>
         const directRes = await callEngine({
-          argv: ["auto", "catchup", "--until", "2026-11-15", "--max-xun", "90", "--json"],
+          argv: ["auto", "catchup", "--until", engineDay, "--max-xun", "90", "--json"],
           files: dirToPayload(dirBefore),
           artifactId: "v1.4.1-j9-f1bfc0f",
         });
@@ -1177,7 +1181,7 @@ describe("T05-b2 打开时补算与只读规划（GET/POST /api/saves/:id/catch-
             saveId: s.id,
             userId: ownerId,
             mode: "catchup",
-            catchupUntil: "2026-11-15",
+            catchupUntil: engineDay,
             catchupMaxXun: 90,
             rejectSlotsCadence: true,
           }),
