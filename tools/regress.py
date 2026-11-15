@@ -114,7 +114,8 @@ def main():
             init_env = dict(os.environ, PYTHONHASHSEED="0")
             if side == "new" and a.ignore_events:
                 init_env["XCHAO_EVLOG_STRICT"] = "1"
-            subprocess.run([sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json"), "init"], cwd=d, capture_output=True, check=True, env=init_env)
+            init_args = ["init", "--p4"] if (a.mode == "bal" and side == "new") else ["init"]
+            subprocess.run([sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json")] + init_args, cwd=d, capture_output=True, check=True, env=init_env)
     cmds = gen_cmds(a.turns, a.seed)
     nfail = 0; nact = 0; nerr = 0
     import collections; tally = collections.Counter(); first = None
@@ -122,7 +123,12 @@ def main():
         outs = {}
         for side in ("old", "new"):
             d = os.path.join(BOX, side)
-            cc = c + ["--legacy"] if (a.mode == "legacy" and side == "new" and c[:1] == ["init"]) else c
+            if a.mode == "legacy" and side == "new" and c[:1] == ["init"]:
+                cc = c + ["--legacy"]
+            elif a.mode == "bal" and side == "new" and c[:1] == ["init"]:
+                cc = c + ["--p4"]
+            else:
+                cc = c
             argv = [sys.executable, "sim.py", "--world", os.path.join(d, "w", "world.json")] + cc
             env = dict(os.environ, PYTHONHASHSEED="0")
             if side == "new" and a.ignore_events:
