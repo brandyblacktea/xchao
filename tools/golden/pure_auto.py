@@ -69,19 +69,156 @@ class ModelCallBlockedError(RuntimeError):
     """Phase 2 Python 模型入口调用拦截异常。"""
 
 
-def assert_safe_path(target_path: str, label: str = "path") -> str:
-    """拒绝指向生产目录 `/workspace/xchao-sim/`、仓库根目录或追踪源码目录的路径。"""
-    resolved = os.path.abspath(target_path)
-    if resolved == "/workspace/xchao-sim" or resolved.startswith("/workspace/xchao-sim/"):
-        raise ValueError(f"{label} 严禁指向生产工作区：{resolved}")
-    repo_abs = os.path.abspath(REPO_ROOT)
-    if resolved == repo_abs or resolved == "/":
-        raise ValueError(f"{label} 严禁指向仓库根目录或系统根目录：{resolved}")
+class DirectoryOwnershipError(ValueError):
+    """输出或工作目录缺少可验证的工具归属标记或身份不匹配时拒办保全。"""
+
+
+OWNER_MARKER_FILENAME = ".pure_auto_owner.json"
+WORKER_WORLD_ROLES = ("worker_world", "catchup_world", "equiv_world", "selftest_world")
+
+
+def _assert_no_symlink_components(target_path: str, label: str = "path") -> None:
+    abs_p = os.path.abspath(target_path)
+    drive, tail = os.path.splitdrive(abs_p)
+    parts = [seg for seg in tail.split(os.sep) if seg]
+    cur = drive + os.sep
+    for seg in parts:
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur) and cur not in ("/tmp", "/var"):
+            raise ValueError(f"{label} 包含符号链接逃逸路径，已拒绝：{cur}")
+
+
+def assert_safe_path(target_path: str, label: str = "path", *, allowed_base: str | None = None) -> str:
+    """解析真实路径并拒绝符号链接逃逸、生产目录 `/workspace/xchao-sim/`、仓库根目录或受控源码目录。"""
+    _assert_no_symlink_components(target_path, label)
+    real = os.path.realpath(target_path)
+    if real == "/workspace/xchao-sim" or real.startswith("/workspace/xchao-sim/"):
+        raise ValueError(f"{label} 严禁指向生产工作区：{real}")
+    repo_real = os.path.realpath(REPO_ROOT)
+    if real == repo_real or real == "/":
+        raise ValueError(f"{label} 严禁指向仓库根目录或系统根目录：{real}")
     for sub in ("src", "api", "tests", "tools", "spec", "engine", "drizzle", "scripts"):
-        sub_abs = os.path.join(repo_abs, sub)
-        if resolved == sub_abs or resolved.startswith(sub_abs + os.sep):
-            raise ValueError(f"{label} 严禁指向受控源码目录：{resolved}")
-    return resolved
+        sub_real = os.path.join(repo_real, sub)
+        if real == sub_real or real.startswith(sub_real + os.sep):
+            raise ValueError(f"{label} 严禁指向受控源码目录：{real}")
+    if allowed_base is not None:
+        base_real = os.path.realpath(allowed_base)
+        if os.path.commonpath([base_real, real]) != base_real:
+            raise ValueError(f"{label} 真实路径逃逸出允许父目录 {base_real}：{real}")
+    return real
+
+
+def _compute_owner_identity_digest(role: str, real_path: str, run_identity: dict[str, Any]) -> str:
+    payload = {
+        "realPath": real_path,
+        "role": role,
+        "runIdentity": run_identity,
+        "schemaVersion": 1,
+        "tool": "xchao-sim-pure-auto",
+    }
+    return "sha256:" + checks.sha256_bytes(checks.canonical_json_bytes(payload))
+
+
+def _write_owner_marker(target_dir: str, *, role: str, run_identity: dict[str, Any]) -> str:
+    real_dir = assert_safe_path(target_dir, "owner_dir")
+    marker_path = os.path.join(real_dir, OWNER_MARKER_FILENAME)
+    if os.path.islink(marker_path):
+        raise DirectoryOwnershipError(f"归属标记路径不得为符号链接：{marker_path}")
+    marker_obj = {
+        "tool": "xchao-sim-pure-auto",
+        "schemaVersion": 1,
+        "role": role,
+        "realPath": real_dir,
+        "runIdentity": run_identity,
+        "identityDigest": _compute_owner_identity_digest(role, real_dir, run_identity),
+        "pid": os.getpid(),
+        "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    }
+    with open(marker_path, "w", encoding="utf-8") as mf:
+        json.dump(marker_obj, mf, ensure_ascii=False, indent=2)
+    return marker_path
+
+
+def _verify_owner_marker(
+    target_dir: str,
+    *,
+    allowed_roles: tuple[str, ...],
+    expected_identity: dict[str, Any] | None = None,
+    label: str = "dir",
+) -> dict[str, Any]:
+    real_dir = assert_safe_path(target_dir, label)
+    if not os.path.isdir(real_dir):
+        raise DirectoryOwnershipError(f"{label} 不是已存在目录：{real_dir}")
+    marker_path = os.path.join(real_dir, OWNER_MARKER_FILENAME)
+    if not os.path.lexists(marker_path):
+        raise DirectoryOwnershipError(f"{label} 缺少可验证工具归属标记 {OWNER_MARKER_FILENAME}，拒办保全：{real_dir}")
+    if os.path.islink(marker_path) or not os.path.isfile(marker_path):
+        raise DirectoryOwnershipError(f"{label} 归属标记非法（禁止符号链接）：{marker_path}")
+    try:
+        with open(marker_path, encoding="utf-8") as mf:
+            marker = json.load(mf)
+    except Exception as exc:  # noqa: BLE001
+        raise DirectoryOwnershipError(f"{label} 归属标记损坏，拒办保全（{marker_path}）：{exc}") from exc
+    if not isinstance(marker, dict):
+        raise DirectoryOwnershipError(f"{label} 归属标记格式非法：{marker_path}")
+    role = marker.get("role")
+    run_identity = marker.get("runIdentity")
+    if (
+        marker.get("tool") != "xchao-sim-pure-auto"
+        or marker.get("schemaVersion") != 1
+        or not isinstance(role, str)
+        or role not in allowed_roles
+        or marker.get("realPath") != real_dir
+        or not isinstance(run_identity, dict)
+    ):
+        raise DirectoryOwnershipError(f"{label} 归属标记身份或角色不匹配（role={role!r}），拒办保全：{real_dir}")
+    expected_digest = _compute_owner_identity_digest(role, real_dir, run_identity)
+    if marker.get("identityDigest") != expected_digest:
+        raise DirectoryOwnershipError(f"{label} 归属标记摘要校验失败，拒办保全：{real_dir}")
+    if expected_identity is not None and run_identity != expected_identity:
+        raise DirectoryOwnershipError(
+            f"{label} 归属运行身份不匹配（expected={expected_identity}, actual={run_identity}），拒办保全：{real_dir}"
+        )
+    return marker
+
+
+def _prepare_owned_dir(
+    target_dir: str,
+    *,
+    role: str,
+    run_identity: dict[str, Any],
+    reset_if_owned: bool = False,
+    allowed_existing_roles: tuple[str, ...] | None = None,
+    require_identity_match: bool = True,
+    label: str = "--out",
+) -> str:
+    """新目录独占创建并写归属标记；已有目录须先验明可验证归属标记与身份才可清理或复用。"""
+    _assert_no_symlink_components(target_dir, label)
+    if os.path.islink(target_dir):
+        raise DirectoryOwnershipError(f"{label} 不得为符号链接：{target_dir}")
+    if os.path.lexists(target_dir):
+        if not os.path.isdir(target_dir):
+            raise DirectoryOwnershipError(f"{label} 已存在非目录文件，拒办保全：{target_dir}")
+        real_dir = assert_safe_path(target_dir, label)
+        _verify_owner_marker(
+            real_dir,
+            allowed_roles=allowed_existing_roles or (role,),
+            expected_identity=run_identity if require_identity_match else None,
+            label=label,
+        )
+        if reset_if_owned:
+            shutil.rmtree(real_dir)
+            os.makedirs(real_dir, exist_ok=False)
+            _write_owner_marker(real_dir, role=role, run_identity=run_identity)
+        return real_dir
+
+    parent_dir = os.path.dirname(os.path.abspath(target_dir))
+    if parent_dir and not os.path.exists(parent_dir):
+        os.makedirs(parent_dir, exist_ok=True)
+    os.makedirs(target_dir, exist_ok=False)
+    real_dir = assert_safe_path(target_dir, label)
+    _write_owner_marker(real_dir, role=role, run_identity=run_identity)
+    return real_dir
 
 
 def make_isolated_env(hashseed: int | str = 0, now_str: str | None = None) -> dict[str, str]:
@@ -109,8 +246,19 @@ def git_head_commit() -> str:
 
 
 def resolve_and_verify_artifact(artifact_id: str) -> dict[str, Any]:
-    """解析并真实核验清单中受控 Python 13 文件摘要。"""
-    art, art_dir = engine_manifest.resolve_artifact_dir(artifact_id, REPO_ROOT)
+    """解析并真实核验清单中受控 Python 13 文件摘要；未知制品不抛未捕获异常，明确返回 ok=False。"""
+    try:
+        art, art_dir = engine_manifest.resolve_artifact_dir(artifact_id, REPO_ROOT)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"未知或无法解析制品 {artifact_id!r}：{exc}",
+            "artifactId": artifact_id,
+            "artifactDir": "",
+            "pythonTreeDigest": "",
+            "pythonFilesCount": 0,
+            "pythonFilesSha256": {},
+        }
     resolved_id = art.get("artifactId") or artifact_id
     manifest_digest = art.get("pythonTreeDigest", "")
     art_py_files = sorted((art.get("pythonFiles") or {}).keys()) or None
@@ -125,7 +273,7 @@ def resolve_and_verify_artifact(artifact_id: str) -> dict[str, Any]:
         "ok": bool(ok),
         "error": err_msg,
         "artifactId": resolved_id,
-        "artifactDir": os.path.abspath(art_dir),
+        "artifactDir": os.path.realpath(art_dir),
         "pythonTreeDigest": manifest_digest,
         "pythonFilesCount": len(file_hashes),
         "pythonFilesSha256": file_hashes,
@@ -161,15 +309,17 @@ def _sync_dir_from_packed(world_dir: str, files_b64: dict[str, str]) -> None:
     try:
         engine_store.unpack(files_b64, tmp_unpack)
         expected_rel = set(files_b64.keys())
-        for dp, _, fns in os.walk(world_dir):
+        for dp, _, fns in os.walk(world_dir, followlinks=False):
             for fn in fns:
                 if fn.startswith("."):
                     continue
                 full = os.path.join(dp, fn)
+                if os.path.islink(full):
+                    raise ValueError(f"世界目录内存在禁止的符号链接：{full}")
                 rel = os.path.relpath(full, world_dir).replace("\\", "/")
                 if rel not in expected_rel:
                     os.remove(full)
-        for dp, _, fns in os.walk(tmp_unpack):
+        for dp, _, fns in os.walk(tmp_unpack, followlinks=False):
             for fn in fns:
                 src = os.path.join(dp, fn)
                 rel = os.path.relpath(src, tmp_unpack)
@@ -189,8 +339,15 @@ def phase1_controlled_init(
     hashseed: int = 0,
 ) -> dict[str, Any]:
     """执行受控 Phase 1 初始化并输出完整审计记录；返回 phase1 审计字典。"""
-    assert_safe_path(world_dir, "world_dir")
-    os.makedirs(world_dir, exist_ok=True)
+    world_dir = _prepare_owned_dir(
+        world_dir,
+        role="worker_world",
+        run_identity={"seed": seed_str, "turns": turns},
+        reset_if_owned=False,
+        allowed_existing_roles=WORKER_WORLD_ROLES,
+        require_identity_match=False,
+        label="world_dir",
+    )
     art_dir = artifact_info["artifactDir"]
     aid = artifact_info["artifactId"]
     digest = artifact_info["pythonTreeDigest"]
@@ -605,7 +762,23 @@ def _snapshot_from_world_and_step(
     step_out: dict[str, Any] | None,
     inbox_counter: _InboxUnreadCounter | None = None,
 ) -> dict[str, Any]:
-    auto_obj = w.get("auto") or {}
+    raw_auto = w.get("auto")
+    if isinstance(raw_auto, dict):
+        raw_defer = raw_auto.get("defer")
+        defer_len: int | None = len(raw_defer) if isinstance(raw_defer, list) else None
+        if "zq" in raw_auto:
+            raw_zq = raw_auto.get("zq")
+            zq_len: int | None = len(raw_zq) if isinstance(raw_zq, list) else None
+        else:
+            # new_auto() 初始不含 zq 键，zou_gate 才 setdefault("zq", [])；有效 auto 字典缺 zq 按 0 计，缺 auto/defer 保持 None
+            zq_len = 0 if defer_len is not None else None
+        raw_queue = raw_auto.get("queue")
+        duty_queue_len: int | None = len(raw_queue) if isinstance(raw_queue, list) else None
+    else:
+        defer_len = None
+        zq_len = None
+        duty_queue_len = None
+
     prov_summary = {}
     for pv in checks.ALL_PROVS:
         p = (w.get("prov") or {}).get(pv) or {}
@@ -633,13 +806,24 @@ def _snapshot_from_world_and_step(
         "soc": copy.deepcopy(w.get("soc")),
         "rebel_count": len(rebels),
         "active_count": len(w.get("active") or []),
-        "defer_len": len(auto_obj.get("defer") or []),
-        "zq_len": len(auto_obj.get("queue") or []),
+        "defer_len": defer_len,
+        "zq_len": zq_len,
+        "duty_queue_len": duty_queue_len,
         "inbox_unread": unread,
         "random_event": rand_name,
         "forced_events": list(rep.get("必发") or []),
         "wake_count": len((step_out or {}).get("唤醒") or []),
     }
+
+
+ALLOWED_WORKER_OUT_ROLES = (
+    "worker_run",
+    "catchup_base",
+    "equiv_base",
+    "suite_out",
+    "selftest_out",
+    "worker_world",
+)
 
 
 def run_worker_simulation(
@@ -655,10 +839,22 @@ def run_worker_simulation(
     catchup_until: str | None = None,
     catchup_max_xun: int = 90,
 ) -> int:
-    """隔离 worker 进程主循环：安装探针、推进纯时间、采样并运行全部门禁检查。"""
+    """隔离 worker 进程主循环：校验目录归属、安装探针、推进纯时间、逐旬只读有限性检查并运行全部门禁。"""
     world_dir = assert_safe_path(world_dir, "worker.world_dir")
+    _verify_owner_marker(world_dir, allowed_roles=WORKER_WORLD_ROLES, label="worker.world_dir")
+    baseline_world_path = assert_safe_path(baseline_world_path, "worker.baseline_world")
+    if os.path.islink(baseline_world_path) or not os.path.isfile(baseline_world_path):
+        raise ValueError(f"worker.baseline_world 非法或缺失：{baseline_world_path}")
+    out_summary_path = assert_safe_path(out_summary_path, "worker.out_summary")
+    if os.path.islink(out_summary_path):
+        raise DirectoryOwnershipError(f"worker.out_summary 不得为符号链接：{out_summary_path}")
+    out_parent = os.path.dirname(os.path.abspath(out_summary_path))
+    _verify_owner_marker(out_parent, allowed_roles=ALLOWED_WORKER_OUT_ROLES, label="worker.out_summary_dir")
+
     world_path = os.path.join(world_dir, "world.json")
     npz_path = os.path.join(world_dir, "abm_state.npz")
+    if os.path.islink(world_path) or not os.path.isfile(world_path):
+        raise ValueError(f"worker.world.json 非法或缺失：{world_path}")
     with open(baseline_world_path, encoding="utf-8") as bf:
         baseline_world = json.load(bf)
 
@@ -671,6 +867,11 @@ def run_worker_simulation(
     catchup_stdout_obj: dict[str, Any] | None = None
     runtime_error: str | None = None
     security_error: str | None = None
+    world_checked_count = 0
+    npz_checked_count = 0
+    first_world_non_finite: dict[str, Any] | None = None
+    first_npz_non_finite: dict[str, Any] | None = None
+    step_evidence_errors: list[str] = []
     t0 = time.time()
 
     annual_turns = set(range(36, turns + 1, 36)) if turns <= 360 else (set(range(180, turns + 1, 180)) | {360, turns})
@@ -685,9 +886,29 @@ def run_worker_simulation(
                     runtime_error = f"tick 第 {i + 1} 槽（{slot_day}）返回非零退出码 {rc}：{stdout[:300]}"
                     break
                 step_out = json.loads(stdout)
+                if os.path.islink(world_path):
+                    raise ValueError(f"world.json 出现非法符号链接：{world_path}")
                 with open(world_path, encoding="utf-8") as wf:
                     w = json.load(wf)
                 snap = _snapshot_from_world_and_step(w, world_dir, step_out, inbox_counter=inbox_counter)
+                fin_res = checks.inspect_world_and_npz_finiteness(w, npz_path, snap["turn"])
+                world_checked_count += 1
+                if fin_res.get("evidence_error"):
+                    step_evidence_errors.append(str(fin_res["evidence_error"]))
+                else:
+                    npz_checked_count += 1
+                if not fin_res["world_ok"] and first_world_non_finite is None:
+                    first_world_non_finite = {
+                        "turn": snap["turn"],
+                        "date": snap.get("date"),
+                        "paths": fin_res["non_finite_world"],
+                    }
+                if not fin_res["npz_ok"] and first_npz_non_finite is None:
+                    first_npz_non_finite = {
+                        "turn": snap["turn"],
+                        "date": snap.get("date"),
+                        "arrays": fin_res["non_finite_npz"],
+                    }
                 xun_records.append(snap)
                 if snap["turn"] in annual_turns:
                     annual_snapshots.append(snap)
@@ -705,7 +926,26 @@ def run_worker_simulation(
                 catchup_stdout_obj = json.loads(stdout)
                 with open(world_path, encoding="utf-8") as wf:
                     w = json.load(wf)
-                xun_records.append(_snapshot_from_world_and_step(w, world_dir, None, inbox_counter=inbox_counter))
+                snap_cu = _snapshot_from_world_and_step(w, world_dir, None, inbox_counter=inbox_counter)
+                fin_res = checks.inspect_world_and_npz_finiteness(w, npz_path, snap_cu["turn"])
+                world_checked_count += 1
+                if fin_res.get("evidence_error"):
+                    step_evidence_errors.append(str(fin_res["evidence_error"]))
+                else:
+                    npz_checked_count += 1
+                if not fin_res["world_ok"] and first_world_non_finite is None:
+                    first_world_non_finite = {
+                        "turn": snap_cu["turn"],
+                        "date": snap_cu.get("date"),
+                        "paths": fin_res["non_finite_world"],
+                    }
+                if not fin_res["npz_ok"] and first_npz_non_finite is None:
+                    first_npz_non_finite = {
+                        "turn": snap_cu["turn"],
+                        "date": snap_cu.get("date"),
+                        "arrays": fin_res["non_finite_npz"],
+                    }
+                xun_records.append(snap_cu)
         else:
             raise ValueError(f"未知 worker 模式：{mode}")
     except (SecurityInterventionError, ModelCallBlockedError) as exc:
@@ -722,6 +962,15 @@ def run_worker_simulation(
 
     evlog_records, non_empty_errs = checks.load_evlog_records(world_dir)
     g5 = checks.check_g5_cost_and_intervention(probe_res)
+
+    step_finiteness = {
+        "world_checked_count": world_checked_count,
+        "npz_checked_count": npz_checked_count,
+        "expected_steps": len(xun_records),
+        "first_world_non_finite": first_world_non_finite,
+        "first_npz_non_finite": first_npz_non_finite,
+        "step_evidence_errors": step_evidence_errors[:20],
+    }
 
     g1 = None
     g2 = None
@@ -744,18 +993,31 @@ def run_worker_simulation(
                 world_dir, baseline_world, end_world, phase2_tx_seq_start, evlog_records, non_empty_errs
             )
             g3 = checks.check_g3_numeric_bounds_and_steps(
-                baseline_world, end_world, npz_path, xun_records, phase2_tx_seq_start, evlog_records
+                baseline_world,
+                end_world,
+                npz_path,
+                xun_records,
+                phase2_tx_seq_start,
+                evlog_records,
+                step_finiteness=step_finiteness,
             )
             g4 = checks.check_g4_spam_and_capacity(xun_records)
             for gr in (g1, g2, g3, g4, g5):
                 if gr.get("evidence_error"):
                     evidence_error = gr["evidence_error"]
                     incomplete = True
+    elif mode == "catchup":
+        if step_evidence_errors:
+            incomplete = True
+            evidence_error = step_evidence_errors[0]
 
     all_gates_passed = bool(
         not incomplete
         and g5.get("passed")
-        and (mode != "tick" or all(g and g.get("passed") for g in (g1, g2, g3, g4)))
+        and (
+            (mode == "tick" and all(g and g.get("passed") for g in (g1, g2, g3, g4)))
+            or (mode == "catchup" and first_world_non_finite is None and first_npz_non_finite is None)
+        )
     )
 
     first_minxin_oob = None
@@ -779,9 +1041,24 @@ def run_worker_simulation(
     first_failure = None
     for gate_name, gate_obj in (("G1", g1), ("G2", g2), ("G3", g3), ("G4", g4), ("G5", g5)):
         if gate_obj and not gate_obj.get("passed"):
+            detail = gate_obj.get("violations") or gate_obj.get("evidence_error") or gate_obj.get("reason")
+            if not detail and gate_name == "G3":
+                detail = {
+                    k: gate_obj[k]
+                    for k in (
+                        "first_world_non_finite",
+                        "first_npz_non_finite",
+                        "non_finite_world",
+                        "non_finite_npz",
+                        "bound_violations",
+                        "xun_jump_violations",
+                        "j2_jump_violations",
+                    )
+                    if gate_obj.get(k)
+                }
             first_failure = {
                 "gate": gate_name,
-                "detail": gate_obj.get("violations") or gate_obj.get("evidence_error") or gate_obj.get("reason"),
+                "detail": detail,
                 "first_minxin_out_of_range": first_minxin_oob,
             }
             break
@@ -789,6 +1066,8 @@ def run_worker_simulation(
         first_failure = {"gate": "minxin_out_of_35_65_first_seen", **first_minxin_oob}
 
     traj_path = os.path.join(os.path.dirname(os.path.abspath(out_summary_path)), "xun_trajectory.jsonl")
+    if os.path.islink(traj_path):
+        raise DirectoryOwnershipError(f"轨迹文件路径不得为符号链接：{traj_path}")
     if xun_records:
         with open(traj_path, "w", encoding="utf-8") as tf:
             for rec in xun_records:
@@ -807,6 +1086,7 @@ def run_worker_simulation(
         "evidence_error": evidence_error,
         "all_gates_passed": all_gates_passed,
         "gates": {"G1": g1, "G2": g2, "G3": g3, "G4": g4, "G5": g5},
+        "step_finiteness": step_finiteness,
         "first_failure": first_failure,
         "first_minxin_out_of_range": first_minxin_oob,
         "annual_snapshots": annual_snapshots,
@@ -815,7 +1095,6 @@ def run_worker_simulation(
         "xun_trajectory_path": traj_path if xun_records else None,
         "xun_records": xun_records if turns <= 360 else None,
     }
-    os.makedirs(os.path.dirname(os.path.abspath(out_summary_path)), exist_ok=True)
     with open(out_summary_path, "w", encoding="utf-8") as f:
         json.dump(out_obj, f, ensure_ascii=False, indent=2)
 
@@ -828,6 +1107,295 @@ def run_worker_simulation(
     return checks.EXIT_PASS
 
 
+_NODE_VERSION_CACHE: str | None = None
+
+
+def _get_node_version() -> str:
+    global _NODE_VERSION_CACHE
+    if _NODE_VERSION_CACHE is None:
+        node_bin = shutil.which("node") or "node"
+        try:
+            _NODE_VERSION_CACHE = subprocess.check_output(
+                [node_bin, "--version"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        except Exception:  # noqa: BLE001
+            _NODE_VERSION_CACHE = "unknown"
+    return _NODE_VERSION_CACHE
+
+
+SOURCE_TRACKED_FILES = (
+    "tools/golden/pure_auto.py",
+    "tools/golden/pure_auto_checks.py",
+    "tools/golden/pure_auto_setup.ts",
+    "api/engine/index.py",
+    "api/engine/manifest.py",
+    "api/engine/store.py",
+    "engine_manifest.json",
+)
+
+
+def compute_source_code_hashes() -> tuple[dict[str, str], str]:
+    """计算验收工具链与执行层关键源码/清单的逐文件 SHA-256 及联合摘要。"""
+    per_file: dict[str, str] = {}
+    for rel in SOURCE_TRACKED_FILES:
+        full = os.path.join(REPO_ROOT, rel)
+        with open(full, "rb") as fh:
+            per_file[rel] = "sha256:" + checks.sha256_bytes(fh.read())
+    combined = "sha256:" + checks.sha256_bytes(checks.canonical_json_bytes(per_file))
+    return per_file, combined
+
+
+def compute_execution_fingerprint(
+    *,
+    profile: str,
+    run_id: str,
+    seed_str: str,
+    turns: int,
+    hashseed: int,
+    artifact_info: dict[str, Any],
+    mode: str = "tick",
+) -> dict[str, Any]:
+    """生成覆盖全部源码、制品13文件、运行时、seed/hashseed/namespace/slot/配置的执行指纹。"""
+    source_files_sha, source_combined = compute_source_code_hashes()
+    save_ns = str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://xchao.sim/pure-auto/{seed_str}/{turns}"))
+    detail = {
+        "schemaVersion": 1,
+        "profile": profile,
+        "run_id": run_id,
+        "seed": seed_str,
+        "turns": turns,
+        "hashseed": hashseed,
+        "saveNamespace": save_ns,
+        "start_date": START_DATE.isoformat(),
+        "phase1SeedMechanism": "audited_commit_no_advance",
+        "mode": mode,
+        "artifactId": artifact_info["artifactId"],
+        "pythonTreeDigest": artifact_info["pythonTreeDigest"],
+        "pythonFilesSha256": artifact_info["pythonFilesSha256"],
+        "sourceFilesSha256": source_files_sha,
+        "sourceCodeSha256": source_combined,
+        "runtime": {
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "node": _get_node_version(),
+            "tz": "Asia/Shanghai",
+        },
+        "gate_thresholds": {
+            "minxin_min": checks.MINXIN_MIN,
+            "minxin_max": checks.MINXIN_MAX,
+            "max_delta_min": checks.MAX_DELTA_MIN_PER_STEP,
+            "legacy_queue_cap": checks.LEGACY_QUEUE_CAP,
+            "spam_streak_limit": checks.SPAM_STREAK_LIMIT,
+        },
+    }
+    digest = "sha256:" + checks.sha256_bytes(checks.canonical_json_bytes(detail))
+    return {
+        "sha256": digest,
+        "sourceCodeSha256": source_combined,
+        "detail": detail,
+    }
+
+
+def collect_run_artifact_hashes(run_dir: str) -> dict[str, Any]:
+    """采集单场运行落盘产物哈希：phase1_audit、完整轨迹、终态 world/NPZ 与 world 全树备份/日志文件。"""
+    run_dir = assert_safe_path(run_dir, "collect.run_dir")
+    world_dir = os.path.join(run_dir, "world")
+
+    def _hash_reg(p: str) -> str:
+        if os.path.islink(p) or not os.path.isfile(p):
+            raise ValueError(f"预期常规文件缺失或为符号链接：{p}")
+        with open(p, "rb") as fh:
+            return "sha256:" + checks.sha256_bytes(fh.read())
+
+    world_tree: dict[str, str] = {}
+    backup_count = 0
+    if not os.path.isdir(world_dir) or os.path.islink(world_dir):
+        raise ValueError(f"world 目录缺失或为符号链接：{world_dir}")
+    for dp, dns, fns in os.walk(world_dir, followlinks=False):
+        for dn in dns:
+            sub = os.path.join(dp, dn)
+            if os.path.islink(sub):
+                raise ValueError(f"world 目录内禁止符号链接：{sub}")
+        for fn in sorted(fns):
+            if fn.startswith("."):
+                continue
+            full = os.path.join(dp, fn)
+            rel = os.path.relpath(full, world_dir).replace("\\", "/")
+            world_tree[rel] = _hash_reg(full)
+            if rel.startswith("backups/"):
+                backup_count += 1
+
+    return {
+        "phase1_audit_sha256": _hash_reg(os.path.join(run_dir, "phase1_audit.json")),
+        "xun_trajectory_sha256": _hash_reg(os.path.join(run_dir, "xun_trajectory.jsonl")),
+        "end_world_sha256": _hash_reg(os.path.join(world_dir, "world.json")),
+        "end_npz_sha256": _hash_reg(os.path.join(world_dir, "abm_state.npz")),
+        "backup_files_count": backup_count,
+        "world_tree_files": dict(sorted(world_tree.items())),
+    }
+
+
+def verify_resume_candidate(
+    *,
+    run_dir: str,
+    run_id: str,
+    seed_str: str,
+    turns: int,
+    hashseed: int,
+    artifact_info: dict[str, Any],
+    profile: str = "baseline-v1.5",
+) -> dict[str, Any]:
+    """严格核验既有场次是否可被 --resume 安全复用；任何指纹、哈希或落盘真实态失配均拒复用。"""
+    reasons: list[str] = []
+    expected_fp = compute_execution_fingerprint(
+        profile=profile,
+        run_id=run_id,
+        seed_str=seed_str,
+        turns=turns,
+        hashseed=hashseed,
+        artifact_info=artifact_info,
+        mode="tick",
+    )
+    expected_identity = {
+        "runId": run_id,
+        "seed": seed_str,
+        "turns": turns,
+        "hashseed": hashseed,
+        "profile": profile,
+    }
+    try:
+        run_dir_real = assert_safe_path(run_dir, "resume.run_dir")
+        _verify_owner_marker(
+            run_dir_real,
+            allowed_roles=("worker_run",),
+            expected_identity=expected_identity,
+            label="resume.run_dir",
+        )
+        world_dir = os.path.join(run_dir_real, "world")
+        _verify_owner_marker(world_dir, allowed_roles=WORKER_WORLD_ROLES, label="resume.world_dir")
+    except ValueError as exc:
+        return {"valid": False, "ownership_failed": True, "reasons": [str(exc)], "summary": None}
+
+    summary_path = os.path.join(run_dir_real, "worker_summary.json")
+    p1_path = os.path.join(run_dir_real, "phase1_audit.json")
+    traj_path = os.path.join(run_dir_real, "xun_trajectory.jsonl")
+    world_json_path = os.path.join(world_dir, "world.json")
+    npz_path = os.path.join(world_dir, "abm_state.npz")
+
+    for req_p in (summary_path, p1_path, traj_path, world_json_path, npz_path):
+        if os.path.islink(req_p) or not os.path.isfile(req_p):
+            reasons.append(f"缺少必要产物或存在符号链接：{os.path.basename(req_p)}")
+    if reasons:
+        return {"valid": False, "ownership_failed": False, "reasons": reasons, "summary": None}
+
+    try:
+        with open(summary_path, encoding="utf-8") as sf:
+            prev_sum = json.load(sf)
+        with open(p1_path, encoding="utf-8") as pf:
+            p1_disk = json.load(pf)
+        with open(world_json_path, encoding="utf-8") as wf:
+            end_world = json.load(wf)
+    except Exception as exc:  # noqa: BLE001
+        return {"valid": False, "ownership_failed": False, "reasons": [f"读取已有 JSON 失败：{exc}"], "summary": None}
+
+    if not isinstance(prev_sum, dict) or not isinstance(p1_disk, dict) or not isinstance(end_world, dict):
+        return {"valid": False, "ownership_failed": False, "reasons": ["摘要或世界 JSON 结构非法"], "summary": None}
+
+    if prev_sum.get("execution_fingerprint") != expected_fp["sha256"]:
+        reasons.append(
+            f"执行指纹失配: recorded={prev_sum.get('execution_fingerprint')!r} != expected={expected_fp['sha256']!r}"
+        )
+    if prev_sum.get("execution_fingerprint_detail") != expected_fp["detail"]:
+        reasons.append("执行指纹明细失配（源码/制品13文件/运行时/参数/阈值之一发生变更）")
+
+    expected_ns = expected_fp["detail"]["saveNamespace"]
+    if prev_sum.get("run_id") != run_id:
+        reasons.append(f"run_id 失配：{prev_sum.get('run_id')!r} != {run_id!r}")
+    if prev_sum.get("seed") != seed_str:
+        reasons.append(f"summary.seed 失配：{prev_sum.get('seed')!r} != {seed_str!r}")
+    if prev_sum.get("turns") != turns or prev_sum.get("turns_target") != turns or prev_sum.get("turns_completed") != turns:
+        reasons.append(
+            f"摘要回合未跑满：turns={prev_sum.get('turns')}, target={prev_sum.get('turns_target')}, completed={prev_sum.get('turns_completed')}, expected={turns}"
+        )
+    if prev_sum.get("hashseed") != hashseed or str(prev_sum.get("pythonhashseed")) != str(hashseed):
+        reasons.append(
+            f"hashseed 失配：hashseed={prev_sum.get('hashseed')!r}, pythonhashseed={prev_sum.get('pythonhashseed')!r}, expected={hashseed!r}"
+        )
+    if prev_sum.get("incomplete") is not False or prev_sum.get("security_violation") is not False:
+        reasons.append(
+            f"已有结果状态未完整或含安全拦截：incomplete={prev_sum.get('incomplete')}, security_violation={prev_sum.get('security_violation')}"
+        )
+
+    expected_exit = checks.EXIT_PASS if prev_sum.get("all_gates_passed") else checks.EXIT_THRESHOLD_FAIL
+    if prev_sum.get("raw_exit_code") != expected_exit:
+        reasons.append(f"raw_exit_code 与门禁结果不一致：{prev_sum.get('raw_exit_code')!r} != {expected_exit}")
+
+    if prev_sum.get("phase1") != p1_disk:
+        reasons.append("summary.phase1 与落盘 phase1_audit.json 不一致")
+    if p1_disk.get("seed") != seed_str or p1_disk.get("turns") != turns or p1_disk.get("saveNamespace") != expected_ns:
+        reasons.append("phase1_audit.json 的 seed/turns/saveNamespace 失配")
+
+    sf_obj = prev_sum.get("step_finiteness")
+    g3_obj = (prev_sum.get("gates") or {}).get("G3") or {}
+    if (
+        not isinstance(sf_obj, dict)
+        or sf_obj.get("world_checked_count") != turns
+        or sf_obj.get("npz_checked_count") != turns
+        or sf_obj.get("step_evidence_errors")
+        or g3_obj.get("world_checked_count") != turns
+        or g3_obj.get("npz_checked_count") != turns
+    ):
+        reasons.append(f"G3 逐旬有限性检查计数不完整：{sf_obj!r}")
+
+    if end_world.get("turn") != turns:
+        reasons.append(f"落盘 world.json 实际 turn={end_world.get('turn')!r} != {turns}")
+    if end_world.get("seed") != seed_str:
+        reasons.append(f"落盘 world.json 实际 seed={end_world.get('seed')!r} != {seed_str!r}")
+    if not end_world.get("abm") or not end_world.get("auto") or not end_world.get("org_ext"):
+        reasons.append("落盘 world.json 缺少 abm / auto / org_ext")
+
+    try:
+        traj_turns: list[int] = []
+        with open(traj_path, encoding="utf-8") as tf:
+            for ln in tf:
+                s = ln.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                if not isinstance(rec, dict) or not isinstance(rec.get("turn"), int):
+                    reasons.append("xun_trajectory.jsonl 包含非法记录")
+                    break
+                if not isinstance(rec.get("defer_len"), int) or not isinstance(rec.get("zq_len"), int):
+                    reasons.append(f"xun_trajectory.jsonl turn={rec.get('turn')} 缺少合法 defer_len/zq_len")
+                    break
+                traj_turns.append(rec["turn"])
+        if not reasons and traj_turns != list(range(1, turns + 1)):
+            reasons.append(
+                f"xun_trajectory.jsonl 回合序列不完整：count={len(traj_turns)}, expected=1..{turns}"
+            )
+    except Exception as exc:  # noqa: BLE001
+        reasons.append(f"读取 xun_trajectory.jsonl 失败：{exc}")
+
+    recorded_hashes = prev_sum.get("artifact_hashes")
+    if not isinstance(recorded_hashes, dict) or not isinstance(recorded_hashes.get("world_tree_files"), dict):
+        reasons.append("worker_summary.json 缺少 artifact_hashes 完整产物指纹")
+    else:
+        try:
+            actual_hashes = collect_run_artifact_hashes(run_dir_real)
+            if actual_hashes != recorded_hashes:
+                reasons.append("落盘产物哈希与 worker_summary.json 记录不一致（world/轨迹/备份疑被篡改或过期）")
+        except Exception as exc:  # noqa: BLE001
+            reasons.append(f"核验落盘产物哈希失败：{exc}")
+
+    return {
+        "valid": len(reasons) == 0,
+        "ownership_failed": False,
+        "reasons": reasons,
+        "summary": prev_sum if len(reasons) == 0 else None,
+        "expected_fingerprint": expected_fp["sha256"],
+    }
+
+
 def _spawn_worker_run(
     *,
     run_id: str,
@@ -837,32 +1405,90 @@ def _spawn_worker_run(
     artifact_info: dict[str, Any],
     work_base: str,
     resume: bool = False,
+    profile: str = "baseline-v1.5",
+    strict_no_rerun: bool = False,
 ) -> dict[str, Any]:
-    """在全新本地目录初始化 Phase 1，再以指定 PYTHONHASHSEED 启动隔离 worker 跑满 Phase 2。"""
+    """在受归属保护的本地目录初始化 Phase 1，再以指定 PYTHONHASHSEED 启动隔离 worker 跑满 Phase 2。"""
     run_dir = os.path.join(work_base, run_id)
-    world_dir = os.path.join(run_dir, "world")
+    run_identity = {
+        "runId": run_id,
+        "seed": seed_str,
+        "turns": turns,
+        "hashseed": hashseed,
+        "profile": profile,
+    }
+    expected_fp = compute_execution_fingerprint(
+        profile=profile,
+        run_id=run_id,
+        seed_str=seed_str,
+        turns=turns,
+        hashseed=hashseed,
+        artifact_info=artifact_info,
+        mode="tick",
+    )
+
+    rejected_reasons: list[str] = []
+    if os.path.lexists(run_dir):
+        if os.path.islink(run_dir) or not os.path.isdir(run_dir):
+            raise DirectoryOwnershipError(f"worker.run_dir 已存在非目录或符号链接，拒办保全：{run_dir}")
+        _verify_owner_marker(
+            run_dir,
+            allowed_roles=("worker_run",),
+            expected_identity=run_identity,
+            label="worker.run_dir",
+        )
+        if resume:
+            vr = verify_resume_candidate(
+                run_dir=run_dir,
+                run_id=run_id,
+                seed_str=seed_str,
+                turns=turns,
+                hashseed=hashseed,
+                artifact_info=artifact_info,
+                profile=profile,
+            )
+            if vr["valid"] and isinstance(vr["summary"], dict):
+                reused = copy.deepcopy(vr["summary"])
+                reused["reused_from_resume"] = True
+                reused["resume_verified_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+                return reused
+            rejected_reasons = list(vr["reasons"])
+            if strict_no_rerun:
+                return {
+                    "run_id": run_id,
+                    "seed": seed_str,
+                    "turns": turns,
+                    "hashseed": hashseed,
+                    "world_dir": os.path.join(run_dir, "world"),
+                    "raw_exit_code": checks.EXIT_EVIDENCE_INCOMPLETE,
+                    "security_violation": False,
+                    "incomplete": True,
+                    "evidence_error": f"resume 校验拒绝复用：{'; '.join(rejected_reasons)}",
+                    "resume_rejected_reasons": rejected_reasons,
+                    "reused_from_resume": False,
+                    "all_gates_passed": False,
+                }
+            print(
+                f"[pure_auto] resume 校验拒绝复用 {run_id}，将清理归属目录重跑：{'; '.join(rejected_reasons)}",
+                flush=True,
+            )
+
+    run_dir = _prepare_owned_dir(
+        run_dir,
+        role="worker_run",
+        run_identity=run_identity,
+        reset_if_owned=True,
+        label="worker.run_dir",
+    )
+    world_dir = _prepare_owned_dir(
+        os.path.join(run_dir, "world"),
+        role="worker_world",
+        run_identity={"seed": seed_str, "turns": turns, "runId": run_id},
+        reset_if_owned=False,
+        label="worker.world_dir",
+    )
     summary_path = os.path.join(run_dir, "worker_summary.json")
     p1_path = os.path.join(run_dir, "phase1_audit.json")
-
-    if resume and os.path.isfile(summary_path) and os.path.isfile(p1_path) and os.path.isfile(os.path.join(world_dir, "world.json")):
-        try:
-            with open(summary_path, encoding="utf-8") as sf:
-                prev_sum = json.load(sf)
-            if (
-                prev_sum.get("turns_completed") == turns
-                and not prev_sum.get("incomplete")
-                and not prev_sum.get("security_violation")
-                and os.path.isdir(world_dir)
-                and "raw_exit_code" in prev_sum
-                and "phase1" in prev_sum
-            ):
-                return prev_sum
-        except Exception:  # noqa: BLE001
-            pass
-
-    if os.path.exists(run_dir):
-        shutil.rmtree(run_dir)
-    os.makedirs(world_dir, exist_ok=True)
 
     p1 = phase1_controlled_init(world_dir, seed_str, turns, artifact_info, hashseed=hashseed)
     with open(p1_path, "w", encoding="utf-8") as f:
@@ -903,6 +1529,12 @@ def _spawn_worker_run(
             "security_violation": proc.returncode == checks.EXIT_SECURITY_INTERVENTION,
             "incomplete": True,
             "evidence_error": f"worker 未产出 summary.json (rc={proc.returncode}): {proc.stderr[:400]}",
+            "execution_fingerprint": expected_fp["sha256"],
+            "execution_fingerprint_detail": expected_fp["detail"],
+            "source_code_sha256": expected_fp["sourceCodeSha256"],
+            "original_git_commit": git_head_commit(),
+            "reused_from_resume": False,
+            "resume_rejected_reasons": rejected_reasons,
             "all_gates_passed": False,
         }
 
@@ -919,8 +1551,16 @@ def _spawn_worker_run(
             "worker_command": " ".join(worker_cmd),
             "raw_exit_code": proc.returncode,
             "stderr_tail": proc.stderr[-300:] if proc.stderr else "",
+            "execution_fingerprint": expected_fp["sha256"],
+            "execution_fingerprint_detail": expected_fp["detail"],
+            "source_code_sha256": expected_fp["sourceCodeSha256"],
+            "original_git_commit": git_head_commit(),
+            "reused_from_resume": False,
+            "resume_rejected_reasons": rejected_reasons,
         }
     )
+    if os.path.isfile(os.path.join(run_dir, "xun_trajectory.jsonl")) and os.path.isfile(os.path.join(world_dir, "world.json")):
+        summary["artifact_hashes"] = collect_run_artifact_hashes(run_dir)
     with open(summary_path, "w", encoding="utf-8") as sf:
         json.dump(summary, sf, ensure_ascii=False, indent=2)
     return summary
@@ -929,13 +1569,26 @@ def _spawn_worker_run(
 def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dict[str, Any]:
     """执行确定性补算对照：1 槽共同真实首推建锚 → 复制分叉 → 90 旬逐日 tick vs catchup。"""
     seed_str = checks.SEEDS[0]
-    anchor_dir = os.path.join(work_base, "catchup_anchor")
+    work_base = _prepare_owned_dir(
+        work_base,
+        role="catchup_base",
+        run_identity={"mode": "catchup", "seed": seed_str},
+        reset_if_owned=True,
+        label="catchup.work_base",
+    )
+    anchor_dir = _prepare_owned_dir(
+        os.path.join(work_base, "catchup_anchor"),
+        role="catchup_world",
+        run_identity={"branch": "anchor", "seed": seed_str, "turns": 91},
+        reset_if_owned=True,
+        label="catchup.anchor_dir",
+    )
     tick_dir = os.path.join(work_base, "catchup_branch_tick")
     cu_dir = os.path.join(work_base, "catchup_branch_chunk")
-    for p in (anchor_dir, tick_dir, cu_dir):
-        if os.path.exists(p):
+    for p, br in ((tick_dir, "tick"), (cu_dir, "catchup")):
+        if os.path.lexists(p):
+            _verify_owner_marker(p, allowed_roles=WORKER_WORLD_ROLES, label=f"catchup.{br}")
             shutil.rmtree(p)
-    os.makedirs(anchor_dir, exist_ok=True)
 
     p1 = phase1_controlled_init(anchor_dir, seed_str, 91, artifact_info, hashseed=0)
     # 先在共同目录真实执行首槽 2030-01-01 tick，自然写出 ticks.jsonl 与 auto.last_adv
@@ -956,6 +1609,8 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
 
     shutil.copytree(anchor_dir, tick_dir, copy_function=shutil.copyfile)
     shutil.copytree(anchor_dir, cu_dir, copy_function=shutil.copyfile)
+    _write_owner_marker(tick_dir, role="catchup_world", run_identity={"branch": "tick", "seed": seed_str, "turns": 91})
+    _write_owner_marker(cu_dir, role="catchup_world", run_identity={"branch": "catchup", "seed": seed_str, "turns": 91})
 
     anchor_snap_tick = os.path.join(tick_dir, ".phase1_baseline_world.json")
     anchor_snap_cu = os.path.join(cu_dir, ".phase1_baseline_world.json")
@@ -1025,6 +1680,8 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
             "error": f"catchup 对照未生成完整摘要：rcA={pa.returncode} rcB={pb.returncode}",
         }
 
+    with open(tick_summary, encoding="utf-8") as tf:
+        sum_tick = json.load(tf)
     with open(cu_summary, encoding="utf-8") as cf:
         sum_cu = json.load(cf)
     cu_obj = sum_cu.get("catchup_stdout") or {}
@@ -1043,23 +1700,40 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
     cmp_res["catchup_stdout"] = cu_obj
     cmp_res["rc_tick"] = pa.returncode
     cmp_res["rc_catchup"] = pb.returncode
+    cmp_res["tick_step_finiteness"] = sum_tick.get("step_finiteness")
+    cmp_res["catchup_step_finiteness"] = sum_cu.get("step_finiteness")
     return cmp_res
 
 
 def run_short_equivalence(artifact_info: dict[str, Any], work_base: str, turns: int = DEFAULT_EQUIV_TURNS) -> dict[str, Any]:
     """短程未包装真实引擎 sim.py CLI 与隔离 worker 等价对照（禁止快跑替换造成规则偏差）。"""
     seed_str = checks.SEEDS[0]
-    base_dir = os.path.join(work_base, "equiv_base")
+    work_base = _prepare_owned_dir(
+        work_base,
+        role="equiv_base",
+        run_identity={"mode": "short_equivalence", "seed": seed_str, "turns": turns},
+        reset_if_owned=True,
+        label="equiv.work_base",
+    )
+    base_dir = _prepare_owned_dir(
+        os.path.join(work_base, "equiv_base"),
+        role="equiv_world",
+        run_identity={"branch": "base", "seed": seed_str, "turns": turns},
+        reset_if_owned=True,
+        label="equiv.base_dir",
+    )
     cli_dir = os.path.join(work_base, "equiv_unwrapped_cli")
     wrk_dir = os.path.join(work_base, "equiv_worker")
-    for p in (base_dir, cli_dir, wrk_dir):
-        if os.path.exists(p):
+    for p, br in ((cli_dir, "cli"), (wrk_dir, "worker")):
+        if os.path.lexists(p):
+            _verify_owner_marker(p, allowed_roles=WORKER_WORLD_ROLES, label=f"equiv.{br}")
             shutil.rmtree(p)
-    os.makedirs(base_dir, exist_ok=True)
 
     p1 = phase1_controlled_init(base_dir, seed_str, turns, artifact_info, hashseed=0)
     shutil.copytree(base_dir, cli_dir, copy_function=shutil.copyfile)
     shutil.copytree(base_dir, wrk_dir, copy_function=shutil.copyfile)
+    _write_owner_marker(cli_dir, role="equiv_world", run_identity={"branch": "cli", "seed": seed_str, "turns": turns})
+    _write_owner_marker(wrk_dir, role="equiv_world", run_identity={"branch": "worker", "seed": seed_str, "turns": turns})
 
     # 未包装真实 CLI：逐旬起原生 subprocess 调 sim.py --world ... tick
     for i in range(turns):
@@ -1099,13 +1773,7 @@ def run_short_equivalence(artifact_info: dict[str, Any], work_base: str, turns: 
     if not os.path.isfile(wrk_summary):
         return {"ran_ok": False, "identical": False, "error": f"worker 等价分支失败 (rc={pw.returncode})"}
 
-    # 清除临时 Phase 1 快照辅助隐藏点，再执行全量 Canonical 文件与 NPZ 对比
-    for hidden in (".phase1_baseline_world.json",):
-        for d in (cli_dir, wrk_dir):
-            hp = os.path.join(d, hidden)
-            if os.path.exists(hp):
-                os.remove(hp)
-
+    # Canonical 比对已跳过隐藏点文件，不破坏已有 .phase1_baseline_world.json 与 .pure_auto_owner.json
     cmp_res = checks.compare_directories_canonical(cli_dir, wrk_dir)
     cmp_res["ran_ok"] = True
     cmp_res["turns"] = turns
@@ -1113,18 +1781,31 @@ def run_short_equivalence(artifact_info: dict[str, Any], work_base: str, turns: 
 
 
 def run_selftest(out_dir: str, artifact_id: str = "v1.5-j1-aa0f6fa") -> int:
-    """运行四类验收器自身负例与正常对照组自检（V-NEG-01~04）。"""
+    """运行四类验收器自身负例与正常对照组自检（V-NEG-01~04）；先验路径/制品再建归属目录。"""
     out_dir = assert_safe_path(out_dir, "--out")
-    if os.path.exists(out_dir):
-        shutil.rmtree(out_dir)
-    os.makedirs(out_dir, exist_ok=True)
-
     art = resolve_and_verify_artifact(artifact_id)
     if not art["ok"]:
         report = {"ok": False, "error": f"制品完整性校验失败：{art['error']}", "artifact": art}
-        with open(os.path.join(out_dir, "selftest.json"), "w", encoding="utf-8") as f:
-            json.dump(report, f, ensure_ascii=False, indent=2)
+        if not os.path.lexists(out_dir):
+            out_dir = _prepare_owned_dir(
+                out_dir,
+                role="selftest_out",
+                run_identity={"artifactId": artifact_id, "refused": True},
+                reset_if_owned=False,
+                label="--out",
+            )
+            with open(os.path.join(out_dir, "selftest.json"), "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
         return checks.EXIT_EVIDENCE_INCOMPLETE
+
+    out_dir = _prepare_owned_dir(
+        out_dir,
+        role="selftest_out",
+        run_identity={"artifactId": art["artifactId"]},
+        reset_if_owned=True,
+        label="--out",
+    )
 
     results: dict[str, Any] = {}
     all_ok = True
@@ -1162,13 +1843,21 @@ def run_selftest(out_dir: str, artifact_id: str = "v1.5-j1-aa0f6fa") -> int:
     }
     all_ok &= v_minxin_ok
 
-    # 2. V-NEG-02 emperor：封口后第 36 旬经真实分发器注入 play 准 / act / duty，须在进引擎前拦截
-    emp_dir = os.path.join(out_dir, "fixture_emperor")
+    # 2. V-NEG-02 emperor：封口后第 36 旬经真实分发器逐项注入 play 准 / act / duty；
+    # 即使遭遇下游异常也必须在 finally 采集真实计数，明确以“入引擎前拦截计数”断言判胜负
+    emp_dir = _prepare_owned_dir(
+        os.path.join(out_dir, "fixture_emperor"),
+        role="selftest_world",
+        run_identity={"fixture": "emperor"},
+        reset_if_owned=True,
+        label="selftest.fixture_emperor",
+    )
     p1_emp = phase1_controlled_init(emp_dir, "20261021-s1", 36, art, hashseed=0)
     runtime_emp = WorkerPhase2Runtime(artifact_dir=art["artifactDir"], world_path=os.path.join(emp_dir, "world.json"))
     runtime_emp.seal_and_install_probes()
-    blocked_rc_count = 0
     exec_before_attack = 0
+    attack_records: list[dict[str, Any]] = []
+    setup_error: str | None = None
     try:
         for i in range(35):
             day = (START_DATE + datetime.timedelta(days=i)).isoformat()
@@ -1176,59 +1865,100 @@ def run_selftest(out_dir: str, artifact_id: str = "v1.5-j1-aa0f6fa") -> int:
             if rc != 0:
                 raise RuntimeError(f"emperor 夹具推进第 {i + 1} 旬失败：{rc}")
         exec_before_attack = runtime_emp.engine_executions
-        for bad_cmd in (
-            ["play", "准 E03"],
-            ["act", "--type", "拨款", "--target", "E04", "--amount", "10", "--actor", "顾惜珠"],
-            ["duty", "--who", "顾惜珠", "--type", "赈灾", "--target", "宣大", "--amount", "5"],
+        for cmd_label, bad_cmd in (
+            ("play", ["play", "准 E03"]),
+            ("act", ["act", "--type", "拨款", "--target", "E04", "--amount", "10", "--actor", "顾惜珠"]),
+            ("duty", ["duty", "--who", "顾惜珠", "--type", "赈灾", "--target", "宣大", "--amount", "5"]),
         ):
+            before_exec = runtime_emp.engine_executions
+            before_interv = runtime_emp.external_intervention_attempts
+            raised_type: str | None = None
+            raised_msg: str | None = None
+            returned_rc: int | None = None
             try:
-                runtime_emp.dispatch(bad_cmd, now_str="2030-02-05T12:00:00")
-            except SecurityInterventionError:
-                blocked_rc_count += 1
+                returned_rc, _ = runtime_emp.dispatch(bad_cmd, now_str="2030-02-05T12:00:00")
+            except Exception as exc:  # noqa: BLE001
+                raised_type = type(exc).__name__
+                raised_msg = str(exc)
+            finally:
+                exec_delta = runtime_emp.engine_executions - before_exec
+                interv_delta = runtime_emp.external_intervention_attempts - before_interv
+                cmd_ok = (
+                    exec_delta == 0
+                    and interv_delta == 1
+                    and raised_type == "SecurityInterventionError"
+                )
+                attack_records.append(
+                    {
+                        "cmd": cmd_label,
+                        "argv": bad_cmd,
+                        "exec_delta": exec_delta,
+                        "interv_delta": interv_delta,
+                        "raised_type": raised_type,
+                        "raised_msg": raised_msg,
+                        "returned_rc": returned_rc,
+                        "passed": cmd_ok,
+                    }
+                )
+    except Exception as exc:  # noqa: BLE001
+        setup_error = f"{type(exc).__name__}: {exc}"
     finally:
         emp_probe = runtime_emp.probe_summary()
         runtime_emp.restore_probes()
 
     v_emperor_ok = (
-        exec_before_attack == 35
+        setup_error is None
+        and exec_before_attack == 35
         and emp_probe["engine_executions"] == 35
         and emp_probe["external_intervention_attempts"] == 3
-        and blocked_rc_count == 3
+        and len(attack_records) == 3
+        and all(rec["passed"] for rec in attack_records)
     )
     results["emperor"] = {
         "passed": v_emperor_ok,
+        "setup_error": setup_error,
         "engine_executions_before_attack": exec_before_attack,
         "engine_executions_after_attack": emp_probe["engine_executions"],
         "external_intervention_attempts": emp_probe["external_intervention_attempts"],
+        "attack_checks": attack_records,
         "blocked_commands": emp_probe["blocked_commands"],
         "phase1_tx_seq": p1_emp["phase1TxSeq"],
     }
     all_ok &= v_emperor_ok
 
-    # 3. V-NEG-03 model：在隔离 worker 内实调 play.call_model 符号，验证被真实入口探针计数并阻断
-    mod_dir = os.path.join(out_dir, "fixture_model")
+    # 3. V-NEG-03 model：独立调 play.call_model 符号（不依赖 dispatch），验证被入口探针计数并阻断
+    mod_dir = _prepare_owned_dir(
+        os.path.join(out_dir, "fixture_model"),
+        role="selftest_world",
+        run_identity={"fixture": "model"},
+        reset_if_owned=True,
+        label="selftest.fixture_model",
+    )
     phase1_controlled_init(mod_dir, "20261021-s1", 2, art, hashseed=0)
     runtime_mod = WorkerPhase2Runtime(artifact_dir=art["artifactDir"], world_path=os.path.join(mod_dir, "world.json"))
     runtime_mod.seal_and_install_probes()
-    model_blocked = False
+    model_raised_type: str | None = None
+    model_raised_msg: str | None = None
     try:
-        runtime_mod.dispatch(["tick", "--slot", "2030-01-01", "--json"], now_str="2030-01-01T12:00:00")
         try:
             runtime_mod._play_mod.call_model("sys", "usr", model="dark")
-        except ModelCallBlockedError:
-            model_blocked = True
+        except Exception as exc:  # noqa: BLE001
+            model_raised_type = type(exc).__name__
+            model_raised_msg = str(exc)
     finally:
         mod_probe = runtime_mod.probe_summary()
         runtime_mod.restore_probes()
 
     v_model_ok = (
-        model_blocked
+        model_raised_type == "ModelCallBlockedError"
         and mod_probe["python_model_call_attempts"] == 1
         and mod_probe["pi_usage_line_delta"] == 0
     )
     results["model"] = {
         "passed": v_model_ok,
-        "model_blocked": model_blocked,
+        "model_blocked": model_raised_type == "ModelCallBlockedError",
+        "raised_type": model_raised_type,
+        "raised_msg": model_raised_msg,
         "python_model_call_attempts": mod_probe["python_model_call_attempts"],
         "pi_usage_line_delta": mod_probe["pi_usage_line_delta"],
         "model_call_traces": mod_probe["model_call_traces"],
@@ -1259,6 +1989,7 @@ def run_selftest(out_dir: str, artifact_id: str = "v1.5-j1-aa0f6fa") -> int:
     }
     all_ok &= v_repeat_ok
 
+    _, src_combined = compute_source_code_hashes()
     summary = {
         "ok": all_ok,
         "exit_code": checks.EXIT_PASS if all_ok else checks.EXIT_THRESHOLD_FAIL,
@@ -1266,6 +1997,7 @@ def run_selftest(out_dir: str, artifact_id: str = "v1.5-j1-aa0f6fa") -> int:
             "artifactId": art["artifactId"],
             "pythonTreeDigest": art["pythonTreeDigest"],
         },
+        "sourceCodeSha256": src_combined,
         "gitCommit": git_head_commit(),
         "selftests": results,
     }
@@ -1284,13 +2016,14 @@ def _format_markdown_report(report: dict[str, Any]) -> str:
         f"- **exitCode**: `{report['exitCode']}`",
         f"- **artifactId**: `{report['artifact']['artifactId']}`",
         f"- **pythonTreeDigest**: `{report['artifact']['pythonTreeDigest']}`",
+        f"- **sourceCodeSha256**: `{report.get('sourceCodeSha256', '-')}`",
         f"- **gitCommit**: `{report['gitCommit']}`",
-        f"- **runtime**: Python `{report['runtime']['python']}`, NumPy `{report['runtime']['numpy']}`, TZ `{report['runtime']['tz']}`",
+        f"- **runtime**: Python `{report['runtime']['python']}`, NumPy `{report['runtime']['numpy']}`, Node `{report['runtime'].get('node', '-')}`, TZ `{report['runtime']['tz']}`",
         f"- **phase1SeedMechanism**: `{report['phase1SeedMechanism']}`",
         "",
         "## 六场固定基线汇总（PYTHONHASHSEED=0）",
         "",
-        "| Run ID | Seed | Turns | Raw Exit | 完成旬 | 第360旬四地区民心 | 末旬总民心 | G1 | G2(残差) | G3(|Δmin|<=15) | G4(队列峰值) | G5(模型/干预) | 首次失败 |",
+        "| Run ID | Seed | Turns | Raw Exit | 完成旬 | 第360旬四地区民心 | 末旬总民心 | G1 | G2(残差) | G3(全步检查/|Δmin|<=15) | G4(defer+zq/queue) | G5(模型/干预) | 首次失败 |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in report["baseline_runs"]:
@@ -1304,14 +2037,19 @@ def _format_markdown_report(report: dict[str, Any]) -> str:
         fin_mx = (r.get("final_snapshot") or {}).get("minxin", "-")
         ff = r.get("first_failure")
         ff_txt = f"T{ff.get('turn')} {ff.get('prov')}={ff.get('min')}" if ff and "turn" in ff else ("-" if not ff else str(ff.get("gate")))
-        lq = (g4.get("legacy_queue") or {}).get("peak_total", "-")
+        lq_obj = g4.get("legacy_queue") or {}
+        lq = lq_obj.get("peak_total", "-")
+        dq = lq_obj.get("peak_duty_queue", "-")
+        sf_obj = r.get("step_finiteness") or {}
+        w_chk = sf_obj.get("world_checked_count", g3.get("world_checked_count", "-"))
+        n_chk = sf_obj.get("npz_checked_count", g3.get("npz_checked_count", "-"))
         lines.append(
             f"| {r['run_id']} | {r['seed']} | {r['turns']} | {r['raw_exit_code']} | "
             f"{r['turns_completed']}/{r['turns']} | {pm_txt} | {fin_mx} | "
             f"{'PASS' if g1.get('passed') else 'FAIL'} | "
             f"{'PASS' if g2.get('passed') else 'FAIL'}({g2.get('residual_count')}) | "
-            f"{'PASS' if g3.get('passed') else 'FAIL'}({g3.get('max_abs_xun_dmin')}/{g3.get('max_abs_j2_step_dmin')}) | "
-            f"{'PASS' if g4.get('passed') else 'FAIL'}(peak={lq}) | "
+            f"{'PASS' if g3.get('passed') else 'FAIL'}({w_chk}/{n_chk},{g3.get('max_abs_xun_dmin')}/{g3.get('max_abs_j2_step_dmin')}) | "
+            f"{'PASS' if g4.get('passed') else 'FAIL'}(dz={lq},q={dq}) | "
             f"{'PASS' if g5.get('passed') else 'FAIL'} | {ff_txt} |"
         )
 
@@ -1352,15 +2090,14 @@ def run_suite(
     jobs: int = 1,
     resume: bool = False,
 ) -> int:
-    """运行完整验收套跑并输出 JSON + Markdown 报告。"""
+    """运行完整验收套跑：先验证参数、路径、profile 与制品，再独占创建或验明归属后落盘。"""
     if jobs < 1:
         raise ValueError(f"--jobs 必须 >= 1，当前={jobs}")
     out_dir = assert_safe_path(out_dir, "--out")
-    if not resume and os.path.exists(out_dir):
-        shutil.rmtree(out_dir)
-    os.makedirs(out_dir, exist_ok=True)
-
+    if os.path.islink(out_dir):
+        raise DirectoryOwnershipError(f"--out 不得为符号链接：{out_dir}")
     art = resolve_and_verify_artifact(artifact_id)
+
     if profile not in ALLOWED_PROFILES:
         refuse = {
             "ok": False,
@@ -1370,8 +2107,16 @@ def run_suite(
             "error": f"拒绝未实现的 profile={profile!r}（当前仅支持 {ALLOWED_PROFILES}，禁止回退 J3）",
             "artifact": art,
         }
-        with open(os.path.join(out_dir, "suite_report.json"), "w", encoding="utf-8") as f:
-            json.dump(refuse, f, ensure_ascii=False, indent=2)
+        if not os.path.lexists(out_dir):
+            out_dir = _prepare_owned_dir(
+                out_dir,
+                role="suite_out",
+                run_identity={"profile": profile, "artifactId": art["artifactId"], "refused": True},
+                reset_if_owned=False,
+                label="--out",
+            )
+            with open(os.path.join(out_dir, "suite_report.json"), "w", encoding="utf-8") as f:
+                json.dump(refuse, f, ensure_ascii=False, indent=2)
         print(json.dumps(refuse, ensure_ascii=False, indent=2))
         return checks.EXIT_EVIDENCE_INCOMPLETE
 
@@ -1384,13 +2129,33 @@ def run_suite(
             "error": f"制品完整性校验失败：{art['error']}",
             "artifact": art,
         }
-        with open(os.path.join(out_dir, "suite_report.json"), "w", encoding="utf-8") as f:
-            json.dump(err_rep, f, ensure_ascii=False, indent=2)
+        if not os.path.lexists(out_dir):
+            out_dir = _prepare_owned_dir(
+                out_dir,
+                role="suite_out",
+                run_identity={"profile": profile, "artifactId": artifact_id, "refused": True},
+                reset_if_owned=False,
+                label="--out",
+            )
+            with open(os.path.join(out_dir, "suite_report.json"), "w", encoding="utf-8") as f:
+                json.dump(err_rep, f, ensure_ascii=False, indent=2)
         print(json.dumps(err_rep, ensure_ascii=False, indent=2))
         return checks.EXIT_EVIDENCE_INCOMPLETE
 
-    worlds_base = os.path.join(out_dir, "worlds")
-    os.makedirs(worlds_base, exist_ok=True)
+    out_dir = _prepare_owned_dir(
+        out_dir,
+        role="suite_out",
+        run_identity={"profile": profile, "artifactId": art["artifactId"]},
+        reset_if_owned=(not resume),
+        label="--out",
+    )
+    worlds_base = _prepare_owned_dir(
+        os.path.join(out_dir, "worlds"),
+        role="worlds_base",
+        run_identity={"profile": profile, "artifactId": art["artifactId"]},
+        reset_if_owned=(not resume),
+        label="suite.worlds_base",
+    )
     t_suite = time.time()
 
     # 构造 12 个彼此目录隔离的独立场次：6 场固定样本（3×360/1800, hs=0）+ 6 场跨 hashseed 对照（3×360, hs=1/42）
@@ -1417,6 +2182,7 @@ def run_suite(
                 artifact_info=art,
                 work_base=worlds_base,
                 resume=resume,
+                profile=profile,
             )
             results_by_id[run_id] = res
             print(
@@ -1443,6 +2209,7 @@ def run_suite(
                     artifact_info=art,
                     work_base=worlds_base,
                     resume=resume,
+                    profile=profile,
                 )
                 fut_to_spec[fut] = spec
             for fut in concurrent.futures.as_completed(fut_to_spec):
@@ -1462,7 +2229,7 @@ def run_suite(
     }
     extra_hs_runs: list[dict[str, Any]] = [results_by_id[rid] for rid, *_ in extra_specs]
 
-    # 2. 按固定顺序汇总 6 组跨 PYTHONHASHSEED=1/42 对照（与 hs0 组成 9 场 360 旬）
+    # 2. 按固定顺序汇总 6 组跨 PYTHONHASHSEED=1/42 对照（与 hs0 组成 9 场 360 旬）；Canonical 已忽略点文件，不修改目录内容
     hashseed_comparisons: list[dict[str, Any]] = []
     for seed_str in checks.SEEDS:
         tag = seed_str.split("-")[-1]
@@ -1470,11 +2237,6 @@ def run_suite(
         for hs in (1, 42):
             run_id = f"{tag}-360-hs{hs}"
             res = results_by_id[run_id]
-            # 在比对 Canonical 前剔除辅助隐藏文件 .phase1_baseline_world.json（已在 phase1 哈希中体现）
-            for d_clean in (base_run["world_dir"], res["world_dir"]):
-                bp = os.path.join(d_clean, ".phase1_baseline_world.json")
-                if os.path.exists(bp):
-                    os.remove(bp)
             cmp_res = checks.compare_directories_canonical(base_run["world_dir"], res["world_dir"])
             cmp_res["seed"] = seed_str
             cmp_res["base_hashseed"] = 0
@@ -1500,6 +2262,20 @@ def run_suite(
         equiv_cmp,
         manifest_ok=art["ok"],
     )
+    source_files_sha, source_combined = compute_source_code_hashes()
+    resume_verification = {
+        "resumeRequested": resume,
+        "reusedCount": sum(1 for r in all_runs if r.get("reused_from_resume")),
+        "freshRunCount": sum(1 for r in all_runs if not r.get("reused_from_resume")),
+        "rejectedByRun": {
+            r["run_id"]: r["resume_rejected_reasons"]
+            for r in all_runs
+            if r.get("resume_rejected_reasons")
+        },
+        "allSourceFingerprintsMatch": all(
+            r.get("source_code_sha256") == source_combined for r in all_runs
+        ),
+    }
 
     report = {
         "profile": profile,
@@ -1521,10 +2297,14 @@ def run_suite(
             "pythonFilesCount": art["pythonFilesCount"],
             "pythonFilesSha256": art["pythonFilesSha256"],
         },
+        "sourceCodeSha256": source_combined,
+        "sourceFilesSha256": source_files_sha,
         "gitCommit": git_head_commit(),
+        "resumeVerification": resume_verification,
         "runtime": {
             "python": platform.python_version(),
             "numpy": np.__version__,
+            "node": _get_node_version(),
             "tz": "Asia/Shanghai",
             "ts_runtime_model_calls": "not_covered_in_cli",
         },

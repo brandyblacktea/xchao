@@ -324,22 +324,83 @@ def check_g2_conservation_and_j2(
     }
 
 
-def _find_non_finite(obj: Any, prefix: str = "") -> list[str]:
+def _find_non_finite(obj: Any, prefix: str = "", limit: int = 10) -> list[str]:
     bad: list[str] = []
-    if isinstance(obj, bool):
-        return bad
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            bad.append(f"{prefix}={obj!r}")
-        return bad
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            sub = f"{prefix}.{k}" if prefix else str(k)
-            bad.extend(_find_non_finite(v, sub))
-    elif isinstance(obj, list):
-        for idx, item in enumerate(obj):
-            bad.extend(_find_non_finite(item, f"{prefix}[{idx}]"))
+
+    def _walk(cur: Any, pfx: str) -> None:
+        if len(bad) >= limit:
+            return
+        if isinstance(cur, bool):
+            return
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                bad.append(f"{pfx}={cur!r}")
+            return
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                sub = f"{pfx}.{k}" if pfx else str(k)
+                _walk(v, sub)
+                if len(bad) >= limit:
+                    return
+        elif isinstance(cur, (list, tuple)):
+            for idx, item in enumerate(cur):
+                _walk(item, f"{pfx}[{idx}]")
+                if len(bad) >= limit:
+                    return
+
+    _walk(obj, prefix)
     return bad
+
+
+def inspect_world_and_npz_finiteness(
+    world_obj: dict[str, Any],
+    npz_path: str,
+    turn: int,
+) -> dict[str, Any]:
+    """只读检查单步完整 world 树与完整 abm_state.npz 全部数值数组有限性，不改写任何文件或随机数。"""
+    non_finite_world = _find_non_finite(world_obj, f"step(t={turn}).world")
+    if os.path.islink(npz_path) or not os.path.isfile(npz_path):
+        return {
+            "turn": turn,
+            "world_ok": not non_finite_world,
+            "npz_ok": False,
+            "non_finite_world": non_finite_world,
+            "non_finite_npz": [],
+            "npz_arrays_checked": 0,
+            "evidence_error": f"turn={turn} 缺少或非法 ABM 状态文件（禁止符号链接）：{npz_path}",
+        }
+
+    non_finite_npz: list[str] = []
+    npz_arrays = 0
+    try:
+        with np.load(npz_path, allow_pickle=False) as zf:
+            for name in sorted(zf.files):
+                arr = zf[name]
+                npz_arrays += 1
+                if np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.complexfloating):
+                    if not np.isfinite(arr).all():
+                        bad_n = int((~np.isfinite(arr)).sum())
+                        non_finite_npz.append(f"t={turn}:{name}:non_finite={bad_n}")
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "turn": turn,
+            "world_ok": not non_finite_world,
+            "npz_ok": False,
+            "non_finite_world": non_finite_world,
+            "non_finite_npz": [],
+            "npz_arrays_checked": npz_arrays,
+            "evidence_error": f"turn={turn} 读取 NPZ 失败（{npz_path}）：{exc}",
+        }
+
+    return {
+        "turn": turn,
+        "world_ok": not non_finite_world,
+        "npz_ok": not non_finite_npz,
+        "non_finite_world": non_finite_world,
+        "non_finite_npz": non_finite_npz,
+        "npz_arrays_checked": npz_arrays,
+        "evidence_error": None,
+    }
 
 
 def check_g3_numeric_bounds_and_steps(
@@ -349,15 +410,16 @@ def check_g3_numeric_bounds_and_steps(
     xun_snapshots: list[dict[str, Any]],
     phase2_tx_seq_start: int,
     evlog_records: list[dict[str, Any]],
+    step_finiteness: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """G3 门禁：全树与 NPZ 无 NaN/Inf、有界字段合法、逐旬与 J2 结算步 |Δmin|<=15。"""
+    """G3 门禁：全过程逐旬完整 world+NPZ 无 NaN/Inf、有界字段合法、逐旬与 J2 结算步 |Δmin|<=15。"""
     non_finite_world = _find_non_finite(end_world, "world")
 
-    if not os.path.isfile(npz_path):
+    if os.path.islink(npz_path) or not os.path.isfile(npz_path):
         return {
             "gate": "G3",
             "passed": False,
-            "evidence_error": f"缺少 ABM 状态文件：{npz_path}",
+            "evidence_error": f"缺少或非法 ABM 状态文件：{npz_path}",
             "violations": [],
         }
 
@@ -379,6 +441,56 @@ def check_g3_numeric_bounds_and_steps(
             "evidence_error": f"读取 NPZ 失败（{npz_path}）：{exc}",
             "violations": [],
         }
+
+    # A5 强制校验：逐旬推进必须留有完整 world 与 NPZ 有限性检查计数；缺证或计数不足必须标 incomplete
+    if not isinstance(step_finiteness, dict):
+        return {
+            "gate": "G3",
+            "passed": False,
+            "evidence_error": "缺少全过程逐旬完整 world/NPZ 有限性检查证据（step_finiteness=None）",
+            "violations": [],
+        }
+    expected_steps = len(xun_snapshots)
+    world_checked_count = step_finiteness.get("world_checked_count")
+    npz_checked_count = step_finiteness.get("npz_checked_count")
+    step_ev_errs = step_finiteness.get("step_evidence_errors") or []
+    first_world_non_finite = step_finiteness.get("first_world_non_finite")
+    first_npz_non_finite = step_finiteness.get("first_npz_non_finite")
+
+    if step_ev_errs:
+        return {
+            "gate": "G3",
+            "passed": False,
+            "evidence_error": f"逐旬完整 world/NPZ 检查发生缺证错误：{step_ev_errs[0]}",
+            "world_checked_count": world_checked_count,
+            "npz_checked_count": npz_checked_count,
+            "violations": [],
+        }
+    if (
+        expected_steps == 0
+        or not isinstance(world_checked_count, int)
+        or not isinstance(npz_checked_count, int)
+        or world_checked_count != expected_steps
+        or npz_checked_count != expected_steps
+    ):
+        return {
+            "gate": "G3",
+            "passed": False,
+            "evidence_error": (
+                f"逐旬完整 world/NPZ 有限性检查计数不完整："
+                f"world_checked={world_checked_count}, npz_checked={npz_checked_count}, expected={expected_steps}"
+            ),
+            "world_checked_count": world_checked_count,
+            "npz_checked_count": npz_checked_count,
+            "violations": [],
+        }
+
+    if isinstance(first_world_non_finite, dict):
+        paths = first_world_non_finite.get("paths") or []
+        non_finite_world = list(paths[:10]) + non_finite_world
+    if isinstance(first_npz_non_finite, dict):
+        arrs = first_npz_non_finite.get("arrays") or []
+        non_finite_npz = list(arrs[:10]) + non_finite_npz
 
     bound_violations: list[dict[str, Any]] = []
     xun_jump_violations: list[dict[str, Any]] = []
@@ -484,6 +596,10 @@ def check_g3_numeric_bounds_and_steps(
         "passed": passed,
         "evidence_error": None,
         "npz_arrays_checked": npz_arrays,
+        "world_checked_count": world_checked_count,
+        "npz_checked_count": npz_checked_count,
+        "first_world_non_finite": first_world_non_finite,
+        "first_npz_non_finite": first_npz_non_finite,
         "non_finite_world": non_finite_world[:10],
         "non_finite_npz": non_finite_npz[:10],
         "bound_violations": bound_violations[:20],
@@ -558,11 +674,33 @@ def check_notification_stream(
     }
 
 
+def _valid_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None
+    return val
+
+
 def check_g4_spam_and_capacity(
     xun_snapshots: list[dict[str, Any]],
     synthetic_notifications: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """G4 门禁：非无事随机事件连续 ≤3、旧队列 defer+zq <=64，及新域 unsupported 标注。"""
+    """G4 门禁：非无事随机事件连续 ≤3、旧队列 defer+zq <=64（缺输入禁默认0，queue另列），及新域 unsupported 标注。"""
+    if not xun_snapshots:
+        return {
+            "gate": "G4",
+            "passed": False,
+            "evidence_error": "缺少逐旬快照，无法校验 G4 刷屏与队列容量",
+            "random_event_max_streak": 0,
+            "random_violations": [],
+            "legacy_queue": {},
+            "new_domains": {
+                "j5_working_memory": "unsupported",
+                "j6_proposals": "unsupported",
+                "j7_unread_observations": "unsupported",
+            },
+            "synthetic_notification_check": {"status": "unsupported"},
+        }
+
     max_random_streak = 0
     cur_event = ""
     cur_streak = 0
@@ -571,6 +709,7 @@ def check_g4_spam_and_capacity(
     peak_defer = 0
     peak_zq = 0
     peak_total_legacy = 0
+    peak_duty_queue: int | None = None
     peak_inbox_unread = 0
     queue_violations: list[dict[str, Any]] = []
     first_total_legacy: int | None = None
@@ -593,10 +732,35 @@ def check_g4_spam_and_capacity(
             cur_event = ""
             cur_streak = 0
 
-        d_len = int(snap.get("defer_len", 0))
-        z_len = int(snap.get("zq_len", 0))
+        if "defer_len" not in snap or "zq_len" not in snap:
+            return {
+                "gate": "G4",
+                "passed": False,
+                "evidence_error": f"turn={turn} 缺少 defer_len 或 zq_len 容量输入（禁止默认按 0 处理）",
+                "random_event_max_streak": max_random_streak,
+                "random_violations": random_violations[:20],
+                "legacy_queue": {},
+            }
+        d_len = _valid_nonneg_int(snap.get("defer_len"))
+        z_len = _valid_nonneg_int(snap.get("zq_len"))
+        if d_len is None or z_len is None:
+            return {
+                "gate": "G4",
+                "passed": False,
+                "evidence_error": (
+                    f"turn={turn} 队列容量输入缺失或非法（禁止默认按 0 处理）："
+                    f"defer_len={snap.get('defer_len')!r}, zq_len={snap.get('zq_len')!r}"
+                ),
+                "random_event_max_streak": max_random_streak,
+                "random_violations": random_violations[:20],
+                "legacy_queue": {},
+            }
+
         tot = d_len + z_len
-        inbox_unread = int(snap.get("inbox_unread", 0))
+        dq_len = _valid_nonneg_int(snap.get("duty_queue_len"))
+        if dq_len is not None:
+            peak_duty_queue = dq_len if peak_duty_queue is None else max(peak_duty_queue, dq_len)
+        inbox_unread = _valid_nonneg_int(snap.get("inbox_unread")) or 0
         if first_total_legacy is None:
             first_total_legacy = tot
         last_total_legacy = tot
@@ -629,6 +793,7 @@ def check_g4_spam_and_capacity(
             "start_total": first_total_legacy if first_total_legacy is not None else 0,
             "end_total": last_total_legacy,
             "growth": last_total_legacy - (first_total_legacy if first_total_legacy is not None else 0),
+            "peak_duty_queue": peak_duty_queue,
             "peak_inbox_unread": peak_inbox_unread,
             "violations": queue_violations[:20],
         },
@@ -708,12 +873,20 @@ def compare_directories_canonical(dir_a: str, dir_b: str) -> dict[str, Any]:
     diffs: list[str] = []
 
     def _collect(root: str) -> dict[str, str]:
+        if os.path.islink(root):
+            raise ValueError(f"规范化比对目录不得为符号链接：{root}")
         out: dict[str, str] = {}
-        for dp, _, fns in os.walk(root):
+        for dp, dns, fns in os.walk(root, followlinks=False):
+            for dn in dns:
+                sub = os.path.join(dp, dn)
+                if os.path.islink(sub):
+                    raise ValueError(f"规范化比对目录内存在禁止的符号链接目录：{sub}")
             for fn in fns:
                 if fn.startswith("."):
                     continue
                 full = os.path.join(dp, fn)
+                if os.path.islink(full):
+                    raise ValueError(f"规范化比对目录内存在禁止的符号链接文件：{full}")
                 rel = os.path.relpath(full, root).replace("\\", "/")
                 out[rel] = full
         return out

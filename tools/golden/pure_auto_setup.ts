@@ -11,6 +11,7 @@
  */
 
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -34,6 +35,71 @@ interface EngineMetaSubset {
   roster?: Record<string, string>;
   rosterFacs?: Record<string, string>;
   rosterDefaults?: DefaultRosterRow[];
+}
+
+function canonicalJson(val: unknown): string {
+  if (val === null || typeof val !== "object") {
+    return JSON.stringify(val);
+  }
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+}
+
+function computeOwnerIdentityDigest(payload: {
+  tool: string;
+  schemaVersion: number;
+  role: string;
+  realPath: string;
+  runIdentity: Record<string, unknown>;
+}): string {
+  const raw = canonicalJson(payload);
+  return `sha256:${crypto.createHash("sha256").update(raw, "utf8").digest("hex")}`;
+}
+
+function assertNoSymlinkComponents(targetPath: string, label: string): void {
+  const abs = path.resolve(targetPath);
+  const parsed = path.parse(abs);
+  const rel = abs.slice(parsed.root.length);
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = parsed.root;
+  for (const seg of parts) {
+    cur = path.join(cur, seg);
+    if (!fs.existsSync(cur)) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink()) {
+          throw new Error(`${label} 包含符号链接路径，已拒绝：${cur}`);
+        }
+      } catch (err: any) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      continue;
+    }
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      throw new Error(`${label} 包含符号链接逃逸路径，已拒绝：${cur}`);
+    }
+  }
+}
+
+function assertPathOutsideControlledTrees(realTarget: string, repoRoot: string, label: string): void {
+  const resolvedRepo = fs.realpathSync(repoRoot);
+  if (realTarget === "/workspace/xchao-sim" || realTarget.startsWith("/workspace/xchao-sim/")) {
+    throw new Error(`${label} 严禁操作生产工作区路径：${realTarget}`);
+  }
+  if (realTarget === resolvedRepo || realTarget === "/") {
+    throw new Error(`${label} 严禁指向仓库根目录或系统根目录：${realTarget}`);
+  }
+  for (const sub of ["src", "api", "tests", "tools", "spec", "engine", "drizzle", "scripts"]) {
+    const subReal = path.join(resolvedRepo, sub);
+    if (realTarget === subReal || realTarget.startsWith(`${subReal}${path.sep}`)) {
+      throw new Error(`${label} 严禁指向受控源码目录：${realTarget}`);
+    }
+  }
 }
 
 function parseCli(argv: string[]): CliArgs {
@@ -68,19 +134,74 @@ function parseCli(argv: string[]): CliArgs {
   };
 }
 
-function assertSafeWorldDir(worldDir: string, repoRoot: string): void {
-  const resolved = path.resolve(worldDir);
-  const resolvedRepo = path.resolve(repoRoot);
-  if (resolved === "/workspace/xchao-sim" || resolved.startsWith("/workspace/xchao-sim/")) {
-    throw new Error(`严禁操作生产工作区路径：${resolved}`);
+function assertSafeOwnedWorldDir(worldDir: string, repoRoot: string, outJson?: string): string {
+  assertNoSymlinkComponents(worldDir, "--world-dir");
+  if (!fs.existsSync(worldDir)) {
+    throw new Error(`目标目录不存在（TS 助手禁止接管未创建目录）：${worldDir}`);
   }
-  if (resolved === resolvedRepo || resolved === "/") {
-    throw new Error(`严禁在仓库根目录或系统根目录执行初始化：${resolved}`);
+  const dirStat = fs.lstatSync(worldDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`目标路径必须是真实目录（禁止符号链接）：${worldDir}`);
   }
-  const worldPath = path.join(resolved, "world.json");
+  const realWorldDir = fs.realpathSync(worldDir);
+  assertPathOutsideControlledTrees(realWorldDir, repoRoot, "--world-dir");
+
+  if (outJson) {
+    assertNoSymlinkComponents(outJson, "--out-json");
+    const outParent = path.dirname(outJson);
+    if (fs.existsSync(outParent)) {
+      assertPathOutsideControlledTrees(fs.realpathSync(outParent), repoRoot, "--out-json");
+    }
+  }
+
+  // 验证目录归属标记与运行身份（防止未经控制器创建的用户目录被原地改写）
+  const markerPath = path.join(realWorldDir, ".pure_auto_owner.json");
+  if (!fs.existsSync(markerPath)) {
+    throw new Error(`目录缺少可验证的工具归属标记 .pure_auto_owner.json，已拒办保全原目录：${realWorldDir}`);
+  }
+  const markerStat = fs.lstatSync(markerPath);
+  if (markerStat.isSymbolicLink() || !markerStat.isFile()) {
+    throw new Error(`目录归属标记非法（禁止符号链接）：${markerPath}`);
+  }
+  let marker: Record<string, unknown>;
+  try {
+    marker = JSON.parse(fs.readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+  } catch {
+    throw new Error(`目录归属标记 JSON 解析失败，已拒办：${markerPath}`);
+  }
+  const allowedRoles = new Set(["worker_world", "catchup_world", "equiv_world", "selftest_world"]);
+  if (
+    marker["tool"] !== "xchao-sim-pure-auto" ||
+    marker["schemaVersion"] !== 1 ||
+    typeof marker["role"] !== "string" ||
+    !allowedRoles.has(marker["role"]) ||
+    marker["realPath"] !== realWorldDir ||
+    typeof marker["runIdentity"] !== "object" ||
+    marker["runIdentity"] === null ||
+    Array.isArray(marker["runIdentity"])
+  ) {
+    throw new Error(`目录归属标记身份无效，已拒办保全原目录：${realWorldDir}`);
+  }
+  const expectedDigest = computeOwnerIdentityDigest({
+    tool: "xchao-sim-pure-auto",
+    schemaVersion: 1,
+    role: marker["role"],
+    realPath: realWorldDir,
+    runIdentity: marker["runIdentity"] as Record<string, unknown>,
+  });
+  if (marker["identityDigest"] !== expectedDigest) {
+    throw new Error(`目录归属标记签名不匹配（expected=${expectedDigest}），已拒办：${realWorldDir}`);
+  }
+
+  const worldPath = path.join(realWorldDir, "world.json");
   if (!fs.existsSync(worldPath)) {
     throw new Error(`目标目录缺少 world.json：${worldPath}`);
   }
+  const wStat = fs.lstatSync(worldPath);
+  if (wStat.isSymbolicLink() || !wStat.isFile()) {
+    throw new Error(`world.json 非法或为符号链接：${worldPath}`);
+  }
+  return realWorldDir;
 }
 
 function packLocalDir(dir: string): Record<string, string> {
@@ -91,7 +212,9 @@ function packLocalDir(dir: string): Record<string, string> {
       if (ent.name.startsWith(".")) continue;
       const full = path.join(cur, ent.name);
       const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
-      if (ent.isDirectory()) {
+      if (ent.isSymbolicLink()) {
+        throw new Error(`工作目录内存在禁止的符号链接：${full}`);
+      } else if (ent.isDirectory()) {
         walk(full, rel);
       } else if (ent.isFile()) {
         out[rel] = fs.readFileSync(full).toString("base64");
@@ -182,7 +305,8 @@ async function main(): Promise<void> {
   if (engineTransport() !== "local" || process.env.ENGINE_BASE_URL) {
     throw new Error("离线受控初始化只允许在本地模式运行，禁止设置 ENGINE_TRANSPORT=http 或 ENGINE_BASE_URL");
   }
-  assertSafeWorldDir(args.worldDir, repoRoot);
+  const realWorldDir = assertSafeOwnedWorldDir(args.worldDir, repoRoot, args.outJson);
+  args.worldDir = realWorldDir;
 
   const worldPath = path.join(args.worldDir, "world.json");
   const world = JSON.parse(fs.readFileSync(worldPath, "utf8")) as Record<string, any>;
