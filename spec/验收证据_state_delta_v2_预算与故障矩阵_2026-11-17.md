@@ -6,7 +6,7 @@
 
 主理核对基准 master `1574338989bf2d6d7113edfbdd2a4e023b3c9b9a`；与事实代码基线 `d3a1bfb00e3cd90be03fcc03af00f846eb8c7c64` 的 `src/api/engine_manifest.json/vercel.json` 无代码差异。真实 manifest 源文件是 `api/engine/manifest.py`；`index.py` 的 `engine_manifest` 是导入别名。
 
-| PR160 场景 | Req B | Resp B | 旧 1.5 MiB 切片方向数（Req/Resp） |
+| J5-P1 协议准备 PR #157 场景 | Req B | Resp B | 按候选 1.5 MiB 片长的数学推导（Req/Resp） |
 |---|---:|---:|---:|
 | S3a2 | 2,258,849 | 3,026,633 | 2/2 |
 | S3b | 2,305,005 | 3,072,789 | 2/2 |
@@ -14,11 +14,13 @@
 | S6d | 3,130,140 | 23,435 | 2/1 |
 | S8 | 3,450,686 | 4,218,469 | 3/3 |
 
-旧切片数仅由体积推导，不是 v2 请求。其余 PR160 样本：原始 J5 分别 410,337 / 444,952 / 1,304,210 B，Base64 547,116 / 593,272 / 1,738,948 B；S5 中间 NPZ 968,886→1,291,848 B，turn183 NPZ 949,829→1,266,440 B；HWM 256 条合法样本 29,920→39,896 B。缺少可靠 gzip 分项，故不补值。PR160 12 场、8640 旬完整运行 exit 1，是失败诊断，不是放行证据。
+上述场景及其余协议预算样本均来自 J5-P1 协议准备 PR #157：原始 J5 分别 410,337 / 444,952 / 1,304,210 B，Base64 547,116 / 593,272 / 1,738,948 B；S5 中间 NPZ 968,886→1,291,848 B，turn183 NPZ 949,829→1,266,440 B；HWM 256 条合法样本 29,920→39,896 B。片数只是按候选 1.5 MiB 片长作数学推导，不代表旧 v1 已实现分片，也不是 v2 请求。缺少可靠 gzip 分项，故不补值。PR #160 提供的是 12 场、8640 旬完整运行（exit 1）及本卡下述真实保存目录来源；这是失败诊断，不是放行证据。
 
 ## 保存的 1800 旬目录静态量测
 
 只读脚本读取原目录 `s{1,2,3}-1800-hs0/world`，未运行引擎、PG 或 HTTP。每档 `world.turn=1800`，共 1818 个文件；两个精确根相对路径 `.phase1_baseline_world.json`、`.pure_auto_owner.json` 只计 inventory、不进 payload；`.auto.lock` 保留。payload 1816 文件。测前后每文件路径、size、SHA-256 相同。完整 evidence JSON 在 `/tmp/xchao-v2-1800-measure/measurement.json`，SHA-256 `89ca304027fdce225cec3135f7f5ca2294e2ea36201d3ff45a634b640c4ae6b0`；脚本 `/tmp/measure_stage1_transport_v2.py` SHA-256 `16b94c1b75e0d61aadd0e0acbd0a91881ab66d907c7336e36e7efb0456939c71`。
+
+每方向 43 片上限配合单片 1.5 MiB，是新提议的数学容量：输入及输出各最多 43 片，各自逻辑大小 ≤64 MiB，会话合计最多 86 片、逻辑大小 ≤128 MiB；每个现有 HTTP 请求/响应仍须各自完整 JSON <3,000,000 B。
 
 计量对象仅为 `{path: base64(fileBytes)}` 完整目录字典的紧凑 JSON 静态包装，非合法协议包、实际请求或响应；不含 HTTP 外层、argv、stdout/stderr、`txMeta`、绑定与 org 回传。
 
