@@ -20,7 +20,7 @@
 
 只读脚本读取原目录 `s{1,2,3}-1800-hs0/world`，未运行引擎、PG 或 HTTP。每档 `world.turn=1800`，共 1818 个文件；两个精确根相对路径 `.phase1_baseline_world.json`、`.pure_auto_owner.json` 只计 inventory、不进 payload；`.auto.lock` 保留。payload 1816 文件。测前后每文件路径、size、SHA-256 相同。完整 evidence JSON 在 `/tmp/xchao-v2-1800-measure/measurement.json`，SHA-256 `89ca304027fdce225cec3135f7f5ca2294e2ea36201d3ff45a634b640c4ae6b0`；脚本 `/tmp/measure_stage1_transport_v2.py` SHA-256 `16b94c1b75e0d61aadd0e0acbd0a91881ab66d907c7336e36e7efb0456939c71`。
 
-每方向 43 片上限配合单片 1.5 MiB，是新提议的数学容量：输入及输出各最多 43 片，各自逻辑大小 ≤64 MiB，会话合计最多 86 片、逻辑大小 ≤128 MiB；每个现有 HTTP 请求/响应仍须各自完整 JSON <3,000,000 B。
+每方向 43 片上限配合单片 1.5 MiB，是新提议的数学容量：输入及输出各最多 43 片，各自逻辑大小 ≤64 MiB，会话合计最多 86 片、逻辑大小 ≤128 MiB；每个现有 HTTP 请求/响应仍须各自实际未压缩 JSON body <3,000,000 B。
 
 计量对象仅为 `{path: base64(fileBytes)}` 完整目录字典的紧凑 JSON 静态包装，非合法协议包、实际请求或响应；不含 HTTP 外层、argv、stdout/stderr、`txMeta`、绑定与 org 回传。
 
@@ -31,6 +31,48 @@
 | s3 | 24,823,257 | 33,100,180 | 33,158,020 | 8,874,421 | 3,000,000 < 33,158,020 ≤ 67,108,864 |
 
 此比较只说明测得的静态字典数值低于 64 MiB 数值；它不证明 v2 对应逻辑配额定义、协议 schema、selector 覆盖、传输时限或 HTTP 请求/响应合规。完整 P1/v2 包与真实 `Resp/stdout/stderr/txMeta/org_return` 均为 `missing_evidence`。不能将 Base64 片段累计的 wire 大小与逻辑暂存字节额度混用，也不能将 gzip 结果当协议门槛。
+
+### 原目录分项清单（raw bytes）
+
+以下分类由已保存 `measurement.json` 逐文件 size/path 汇总，没有重跑长测或改动档案；`other` 包含 `world.json`、ticks、HWM、绑定文件及其他未归类文件。
+
+| 世界 | NPZ | log.md | inbox | J2活动索引/当前 | J2 arch归档 | 全部备份 | 其他 | 合计 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| s1 | 501,301 | 771,625 | 16,724,263 | 327,073 | 11,817,369 | 5,339,116 | 2,279,652 | 37,760,399 |
+| s2 | 631,619 | 775,837 | 14,274,659 | 302,676 | 10,749,627 | 6,651,012 | 2,172,139 | 35,557,569 |
+| s3 | 552,886 | 593,319 | 7,643,567 | 220,543 | 8,273,823 | 5,870,844 | 1,668,275 | 24,823,257 |
+
+### 现行 selector 下的 files 字典静态计长
+
+源码位置是 `src/engine-client/transport-delta.ts::selectEnginePathsForTransport`，排序委托 `src/engine-client/run.ts::latestBackupSort`。规则制品必须显式声明协议能力，未来 v2 才可由宿主按实际制品能力交集选路；客户端声明支持本身不够。`system/version_binding.json` 只供 TS 门禁读取、不发给引擎；只选择最新一份 JSON 备份及其同名 NPZ；排除 `portraits/`、`upgrades/`、`system/`、旧备份和 `events/arch-*`；其余引擎路径（含 world、log、当前 NPZ、inbox、当前 J2 文件、ticks、HWM、`.auto.lock`）按保守规则入选。Harness 两个根文件不是存档路径，不入 selector。
+
+主理在已有依赖的 `/workspace/xchao-review160-gates` 实际运行真实 TypeScript 纯函数 `selectEnginePathsForTransport`；先核对 `transport-delta.ts`、`run.ts`、`undo-ledger.ts`、`event-archive.ts` 与本卡代码基线一致。函数只读取 measurement inventory 的路径清单；大小来自逐文件 size，未读文件正文、未调用引擎、PG 或 HTTP。三档均选中 27 个文件，最新备份配对为 turn 1799：
+
+| 世界 | selector文件数 | 选中inbox raw B | 选中当前J2 raw B | 选中J2归档 | 选中log raw B | 选中NPZ raw B | 最新备份配对raw B | files字典紧凑JSON B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| s1 | 27 | 16,724,263 | 327,073 | 0 | 771,625 | 501,301 | 532,440 | 28,182,556 |
+| s2 | 27 | 14,274,659 | 302,676 | 0 | 775,837 | 631,619 | 662,838 | 25,093,776 |
+| s3 | 27 | 7,643,567 | 220,543 | 0 | 593,319 | 552,886 | 582,448 | 15,015,464 |
+
+这列只有 Base64 `files` JSON 字典，不含 `argv`、artifactId、外层请求JSON、gzip、manifest、stdout/`txMeta`、绑定或 org 回传，因此不是实际 Req/Resp。该 15–28 MB 字典本身已高于 3,000,000 B 数字门槛，指出现行 full-files 选集对这些目录存在明确预算缺口；它不等同于 v2 新协议已实现或响应准入结果。P1/v2 完整模式和真实 HTTP 输入/输出仍 `missing_evidence`。
+
+原始目录量测命令（输出路径须是新的 `/tmp` 子路径；现有量测已留存，本轮未重跑）：
+
+```bash
+python3 -B /tmp/measure_stage1_transport_v2.py --repo /workspace/xchao-stage1-transport-v2 --suite /tmp/xchao160-final-suite --out /tmp/xchao-v2-1800-rerun
+```
+
+真实 selector 只读调用的复跑命令（使用既有依赖与已保存 inventory；脚本位于 `/tmp`）：
+
+```bash
+cd /workspace/xchao-review160-gates && ./node_modules/.bin/tsx /tmp/stage1-selector-account.ts
+```
+
+该脚本把各世界 `inventory_before.filter(v => !v.control_only).map(v => v.path)` 传入真实 TS 纯函数，再用同一清单的每文件 size 按 Base64 JSON 字典公式计长；不加载正文，不执行引擎、PG 或 HTTP。它只测 `files` 字典，不产生实际 Req/Resp。脚本 SHA-256：`717f77a5118e681cc10647fbbef2a13b65acd0dc018d0b52cfc200bc45df3284`。
+
+### P1 已审回执闭包边界与拒绝例
+
+J5-P1 已审协议要求完整业务闭包，不可因分片而裁剪：`world.json` 永存；最新备份连同配对 `.npz` 与 `.j5state` 等适用配对项原子处理，未送出的其余备份字节保留；未送达观察、事件归档和错误历史不得因普通前向调用被遗漏/删除；`epoch_hwm.json` 单调、有界且不随 undo 回退，版本绑定须按回执恢复/校验。正例：普通前向调用未送入的观察和备份逐字节保留；撤销最新备份时一并消费真实配对文件并按回执恢复绑定/HWM；含未知归档的未送入路径仍保留。负例：缺失或降级 HWM、HWM 回退或跨 lineage、绑定不匹配/缺失、需要的配对 NPZ/J5 状态缺失、首片目标非空、试图删除免删 `events/arch-*` 或未获搬移回执的 `events/errors.jsonl`、未知协议或制品未声明能力，均 fail closed / 整事务零写入。实际 HTTP 每个未压缩 body 仍必须各自 `<3,000,000 B`；gzip 不能代签。
 
 ## 故障及验收矩阵（全部待测）
 

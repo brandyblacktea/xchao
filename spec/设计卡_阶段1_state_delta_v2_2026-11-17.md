@@ -4,9 +4,19 @@
 
 ## 建议路径和职责
 
-建议由 Web 宿主持久化 PostgreSQL 暂存，使用短效、最小权限 Pull/Push 凭据；引擎无 PG 权限。宿主先验证上传绑定、片段和摘要，再在主档锁外调用引擎做纯计算，最后以短事务 CAS 提交结果。只有成功 CAS 才固化目录差分、业务账及 `tick_run`。该路线相对已审 P1 §5.1 的锁内 HTTP 回调有架构变化，明确待审；不把暂存会话当权威存档。
+建议由 Web 宿主持久化 PostgreSQL 暂存，使用短效、最小权限 Pull/Push 凭据；引擎无 PG 权限。Web 在真实 save 行锁内读出当前绑定与目录，按规则制品能力和当前 selector 生成并封存不可变输入；客户端不能上传、替换或重绑定此输入。Web 随后在主档锁外调用引擎做纯计算，最后以短事务 CAS 提交结果。只有成功 CAS 才固化目录差分、业务账及 `tick_run`。该路线相对已审 P1 §5.1 的锁内 HTTP 回调有架构变化，明确待审；不把暂存会话当权威存档。
 
-调用链建议：创建会话并原子预留 → 分片 Push → 完整性验证/封存 → 锁外 Pull 与引擎计算 → 当前 generation 的 Push → 校验全部输出 → 最终短事务校验用户/档/版本/绑定、CAS、目录与账一并提交。引擎只可读其锁定的输入和当前会话暂存，不读未提交他人分片、不等待同一主档锁。若 `existingTx`、组织回投或 COS 仍无法拆为 prepare / execute / finalize，v2 必须拒绝，不能把外部副作用塞进重试事务。
+调用链建议：prepare 从锁内存档生成不可变输入并 COMMIT → 签发 Pull → 锁外 Pull 与引擎计算 → 当前 generation 将输出分片 Push 暂存 → 校验全部输出 → finalize 短事务校验用户/档/版本/绑定、CAS、目录与账一并提交。能力选择必须由规则制品 manifest 明确声明支持的协议能力，并由宿主与制品能力交集选路；仅凭客户端声称支持不得进入 v2。引擎只可读已封存输入和当前会话暂存，不读未提交他人分片、不等待同一主档锁。HTTP 等待期间不保留 PG 连接或锁；Pull 的短读事务须在开始发送 HTTP 响应前结束，Push 的短写事务须在返回 HTTP 响应前结束。若 `existingTx`、组织回投或 COS 仍无法拆为 prepare / execute / finalize，v2 必须拒绝，不能把外部副作用塞进重试事务。
+
+### 建议状态与锁顺序
+
+| 阶段 / 状态 | 事务、锁顺序 | 可见性与失败边界 |
+|---|---|---|
+| prepare → `prepared` | 短事务按 `save 行 → session 行` 加锁；校验当前用户、档、版本与绑定/制品能力，按真实 selector 从该版本目录生成不可变输入及清单哈希；预留量、目标业务槽和 generation 只记在暂存 session，不创建或改变 `tick_run`/其他业务台账，随后 COMMIT | 仅 COMMIT 成功后才签发 Pull 凭据；COMMIT 失败无会话可拉、无槽占用、无账。响应丢失时以同一 prepare 幂等键查询已提交状态并重取凭据，不重复预留 |
+| Pull / 引擎执行 / Push → `executing` / `output_staged` | Pull/Push 各自只做短 session 存储读写；不取得 save 行锁。数据库短事务提交后才开始/结束对应 HTTP 响应；网络等待及引擎执行期间无 PG 连接/事务/锁 | 只允许绑定用户、档版本、方向与当前有效 generation 的凭据；输入不可变，输出不完整时不可 finalize；过期或迟到 generation 拒绝 |
+| finalize → `committed` / `conflict` | 短事务依次锁 `save 行 → session/generation 行 → tick_run/槽行`；重读并复核 saveVersion、version binding、规则制品能力、org revision、输入目录清单哈希、槽归属及有效 generation，再 CAS 并提交目录差分、业务账、`tick_run` 与 session 终态 | 若预检/CAS 条件冲突，在同一事务只写 session 的终态 `409 conflict` 并 COMMIT，业务目录/账/tick_run 不写；业务提交遇数据库异常则整笔回滚，不伪记冲突。响应丢失时终态查询返回已提交结果，不重复 CAS |
+
+所有路径禁止先持有 session 行锁再等待 save 行锁；Push/Pull 不获取 save 行锁，避免锁序反转。prepare 只在暂存行预留槽，429（同用户已有活跃 reservation 或站点容量满）不创建/改动业务 `tick_run`。旧版普通写先提交导致快照版本变化时，v2 finalize 在 CAS 得 `409`，两者语义不可混为一谈。任何引擎失败、封存失败、事务中断、超时、CAS 冲突均不可产生半写入。普通 tick 零文件变化的既有语义须精确保留：`dispatch.ts` 引擎回包零字节变化可完成 `tick_run` 记录而不写 `save_file`/不增 `save.version`；补算 catchup 的零变化不写回档案或该记录。它们是成功的“无档案变化”结果；失败 CAS 是单独保存的暂存冲突终态，不能简写成所有路径都零写入。
 
 ## 并发、预算与故障边界
 
@@ -36,7 +46,7 @@ PR160 12 场、8640 旬全量结果为失败（exit 1）；它不提供上述五
 
 ## 依赖及验收计划
 
-真实现有输入选择实现位于 `src/engine-client/transport-delta.ts` 的 `selectEnginePathsForTransport`，备份排序为 `src/engine-client/run.ts` 的 `latestBackupSort`；manifest 实际路径为 `api/engine/manifest.py`（调用侧别名 `engine_manifest` 不是文件名）。拟议依赖为 TS 纯核心、宿主路由、后续迁移、规则制品及真 PG/HTTP 调用方，精确函数和迁移号待正式实施卡定稿。
+真实现有输入选择实现位于 `src/engine-client/transport-delta.ts` 的 `selectEnginePathsForTransport`，备份排序为 `src/engine-client/run.ts` 的 `latestBackupSort`；manifest 实际路径为 `api/engine/manifest.py`（调用侧别名 `engine_manifest` 不是文件名）。拟议依赖为 TS 纯核心、宿主路由、后续迁移、规则制品及真 PG/HTTP 调用方，精确函数和迁移号待正式实施卡定稿。P1 已审回执闭包要求 `world.json` 持久保留；备份 JSON 与配对 NPZ 必须成对处理；未送达观察、有效绑定与 J5/HWM 证据不得被清理或遗漏；缺 HWM、坏绑定、缺配对文件、非空目标首片等按原准备卡拒绝，不能用新传输绕过。
 
 验收应覆盖状态机、同键幂等、跨用户隔离、错版本/错绑定、迟到 generation、片序/摘要/长度错误、并发 CAS、进程崩溃、TTL/清理失败、部分输出、legacy/v2 竞态、无外部副作用及 v1 字节/行为不变。当前均为计划，未运行。不得重跑长跑、改写保存目录或访问生产 DB/凭证。
 
