@@ -838,10 +838,17 @@ def run_worker_simulation(
     mode: str = "tick",
     catchup_until: str | None = None,
     catchup_max_xun: int = 90,
+    gate_scope: str = "baseline",
 ) -> int:
     """隔离 worker 进程主循环：校验目录归属、安装探针、推进纯时间、逐旬只读有限性检查并运行全部门禁。"""
     world_dir = assert_safe_path(world_dir, "worker.world_dir")
-    _verify_owner_marker(world_dir, allowed_roles=WORKER_WORLD_ROLES, label="worker.world_dir")
+    world_owner = _verify_owner_marker(world_dir, allowed_roles=WORKER_WORLD_ROLES, label="worker.world_dir")
+    if gate_scope not in ("baseline", "comparison"):
+        raise ValueError(f"未知worker门禁范围：{gate_scope}")
+    if gate_scope == "comparison" and (
+        world_owner["role"] not in ("catchup_world", "equiv_world") or turns >= 360
+    ):
+        raise ValueError("辅助对照门禁仅允许受控短程/catchup分支，不能替代360/1800基线")
     baseline_world_path = assert_safe_path(baseline_world_path, "worker.baseline_world")
     if os.path.islink(baseline_world_path) or not os.path.isfile(baseline_world_path):
         raise ValueError(f"worker.baseline_world 非法或缺失：{baseline_world_path}")
@@ -988,7 +995,12 @@ def run_worker_simulation(
             incomplete = True
             evidence_error = f"仅完成 {len(xun_records)}/{turns} 旬"
         else:
-            g1 = checks.check_g1_minxin(xun_records)
+            g1 = (
+                checks.check_g1_minxin(xun_records)
+                if gate_scope == "baseline"
+                else {"gate": "G1", "passed": True, "applicability": "not_applicable",
+                      "reason": "辅助短程比较不含第360旬；六场基线门槛保留"}
+            )
             g2 = checks.check_g2_conservation_and_j2(
                 world_dir, baseline_world, end_world, phase2_tx_seq_start, evlog_records, non_empty_errs
             )
@@ -1010,6 +1022,14 @@ def run_worker_simulation(
         if step_evidence_errors:
             incomplete = True
             evidence_error = step_evidence_errors[0]
+        if non_empty_errs:
+            incomplete = True
+            evidence_error = f"catchup发现非空J2错误日志：{non_empty_errs}"
+
+    turns_advanced = int(end_world.get("turn", -1)) - int(baseline_world.get("turn", -1))
+    if turns_advanced != turns:
+        incomplete = True
+        evidence_error = f"实际推进旬数{turns_advanced}与目标{turns}不符"
 
     all_gates_passed = bool(
         not incomplete
@@ -1076,8 +1096,11 @@ def run_worker_simulation(
     out_obj = {
         "ok": all_gates_passed,
         "mode": mode,
+        "gate_scope": gate_scope,
+        "turn_start": baseline_world.get("turn"),
+        "turn_end": end_world.get("turn"),
         "turns_target": turns,
-        "turns_completed": len(xun_records),
+        "turns_completed": turns_advanced,
         "elapsed_sec": elapsed_sec,
         "pythonhashseed": os.environ.get("PYTHONHASHSEED"),
         "security_violation": bool(security_error or g5.get("security_violation")),
@@ -1131,13 +1154,33 @@ SOURCE_TRACKED_FILES = (
     "api/engine/manifest.py",
     "api/engine/store.py",
     "engine_manifest.json",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "requirements.txt",
+    "pyproject.toml",
 )
 
 
 def compute_source_code_hashes() -> tuple[dict[str, str], str]:
     """计算验收工具链与执行层关键源码/清单的逐文件 SHA-256 及联合摘要。"""
     per_file: dict[str, str] = {}
-    for rel in SOURCE_TRACKED_FILES:
+    # 保守覆盖整个受控 src/api 源树：包括组织物化、投影、审计提交与传输的传递依赖。
+    # 文件集合本身也参与摘要，因此新增/删除模块同样使缓存失效；不读取凭证或游戏数据。
+    tracked = set(SOURCE_TRACKED_FILES)
+    for source_dir in ("src", "api"):
+        for dp, dns, fns in os.walk(os.path.join(REPO_ROOT, source_dir), followlinks=False):
+            for dirname in dns:
+                if os.path.islink(os.path.join(dp, dirname)):
+                    raise ValueError(f"来源源码目录不得为符号链接：{os.path.join(dp, dirname)}")
+            dns[:] = sorted(d for d in dns if d != "__pycache__")
+            for name in sorted(fns):
+                if name.endswith((".ts", ".tsx", ".js", ".mjs", ".cjs", ".py", ".json")):
+                    full = os.path.join(dp, name)
+                    if os.path.islink(full):
+                        raise ValueError(f"来源源码不得为符号链接：{full}")
+                    tracked.add(os.path.relpath(full, REPO_ROOT).replace(os.sep, "/"))
+    for rel in sorted(tracked):
         full = os.path.join(REPO_ROOT, rel)
         with open(full, "rb") as fh:
             per_file[rel] = "sha256:" + checks.sha256_bytes(fh.read())
@@ -1566,6 +1609,66 @@ def _spawn_worker_run(
     return summary
 
 
+def validate_comparison_worker(
+    summary_path: str, raw_exit_code: int, *, turns: int, start_turn: int, mode: str
+) -> dict[str, Any]:
+    """辅助对照的完成/有限性/成本证据必须通过，不能只凭终态相同吞掉worker失败。"""
+    def reject(reason: str, security: bool = False) -> dict[str, Any]:
+        return {"passed": False, "exit_code": checks.EXIT_SECURITY_INTERVENTION if security else checks.EXIT_EVIDENCE_INCOMPLETE,
+                "error": reason}
+
+    if raw_exit_code == checks.EXIT_SECURITY_INTERVENTION:
+        return reject("辅助worker报告外部干预或模型企图", True)
+    try:
+        with open(summary_path, encoding="utf-8") as sf:
+            summary = json.load(sf)
+    except (OSError, ValueError) as exc:
+        return reject(f"辅助worker摘要缺失或损坏：{exc}")
+    if not isinstance(summary, dict):
+        return reject("辅助worker摘要不是对象")
+    gates = summary.get("gates")
+    if not isinstance(gates, dict) or not isinstance(gates.get("G5"), dict):
+        return reject("辅助worker缺少结构合法的零成本门禁")
+    g5 = gates["G5"]
+    if summary.get("security_violation") or g5.get("security_violation"):
+        return reject("辅助worker安全门禁失败", True)
+    if summary.get("security_violation") is not False or g5.get("security_violation") is not False:
+        return reject("辅助worker缺少明确安全状态")
+    if raw_exit_code != 0:
+        return reject(f"辅助worker异常退出：{raw_exit_code}")
+    if summary.get("incomplete") is not False or summary.get("evidence_error") or summary.get("all_gates_passed") is not True:
+        return reject(f"辅助worker缺证或门禁失败：{summary.get('evidence_error')}")
+    if summary.get("gate_scope") != "comparison" or summary.get("mode") != mode:
+        return reject("辅助worker门禁范围或运行模式不匹配")
+    if (summary.get("turns_target") != turns or summary.get("turns_completed") != turns
+            or summary.get("turn_start") != start_turn or summary.get("turn_end") != start_turn + turns):
+        return reject("辅助worker实际起止旬数或完成数不匹配")
+    fin = summary.get("step_finiteness")
+    if not isinstance(fin, dict):
+        return reject("辅助worker缺少有限性检查")
+    expected_checks = turns if mode == "tick" else 1
+    if (fin.get("world_checked_count") != expected_checks or fin.get("npz_checked_count") != expected_checks
+            or fin.get("expected_steps") != expected_checks or fin.get("step_evidence_errors")
+            or fin.get("first_world_non_finite") or fin.get("first_npz_non_finite")):
+        return reject("辅助worker有限性检查缺步或发现异常")
+    if g5.get("passed") is not True or type(g5.get("pi_usage_line_delta")) is not int or g5["pi_usage_line_delta"] != 0:
+        return reject("辅助worker缺少通过的零成本门禁")
+    for field in ("external_intervention_attempts", "python_model_call_attempts", "network_block_attempts", "subprocess_block_attempts"):
+        value = g5.get(field)
+        if type(value) is not int or value != 0:
+            return reject(f"辅助worker安全计数缺失、非法或非零：{field}", type(value) is int and value > 0)
+    return {"passed": True, "exit_code": checks.EXIT_PASS}
+
+
+def combine_comparison_statuses(statuses: list[dict[str, Any]]) -> dict[str, Any]:
+    """先收集全部对照分支，再按安全3优先于缺证2汇总，不能被第一支失败短路。"""
+    failures = [s for s in statuses if not s.get("passed")]
+    if failures:
+        failure = max(failures, key=lambda s: s.get("exit_code", checks.EXIT_EVIDENCE_INCOMPLETE))
+        return {**failure, "worker_statuses": statuses}
+    return {"passed": True, "exit_code": checks.EXIT_PASS, "worker_statuses": statuses}
+
+
 def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dict[str, Any]:
     """执行确定性补算对照：1 槽共同真实首推建锚 → 复制分叉 → 90 旬逐日 tick vs catchup。"""
     seed_str = checks.SEEDS[0]
@@ -1614,6 +1717,11 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
 
     anchor_snap_tick = os.path.join(tick_dir, ".phase1_baseline_world.json")
     anchor_snap_cu = os.path.join(cu_dir, ".phase1_baseline_world.json")
+    for snapshot in (anchor_snap_tick, anchor_snap_cu):
+        with open(snapshot, "w", encoding="utf-8") as sf:
+            json.dump(anchor_world, sf, ensure_ascii=False)
+    with open(os.path.join(anchor_dir, "events", "index.json"), encoding="utf-8") as af:
+        branch_tx_start = int(json.load(af)["tx_seq"]) + 1
     tick_summary = os.path.join(work_base, "catchup_tick_summary.json")
     cu_summary = os.path.join(work_base, "catchup_cu_summary.json")
 
@@ -1626,6 +1734,8 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
         "-u",
         os.path.abspath(__file__),
         "worker",
+        "--gate-scope",
+        "comparison",
         "--world-dir",
         tick_dir,
         "--artifact-dir",
@@ -1637,7 +1747,7 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
         "--mode",
         "tick",
         "--phase2-tx-seq-start",
-        str(p1["phase2TxSeqStart"]),
+        str(branch_tx_start),
         "--baseline-world",
         anchor_snap_tick,
         "--out-summary",
@@ -1652,6 +1762,8 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
         "-u",
         os.path.abspath(__file__),
         "worker",
+        "--gate-scope",
+        "comparison",
         "--world-dir",
         cu_dir,
         "--artifact-dir",
@@ -1665,7 +1777,7 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
         "--catchup-max-xun",
         "90",
         "--phase2-tx-seq-start",
-        str(p1["phase2TxSeqStart"]),
+        str(branch_tx_start),
         "--baseline-world",
         anchor_snap_cu,
         "--out-summary",
@@ -1678,7 +1790,21 @@ def run_catchup_comparison(artifact_info: dict[str, Any], work_base: str) -> dic
             "ran_ok": False,
             "identical": False,
             "error": f"catchup 对照未生成完整摘要：rcA={pa.returncode} rcB={pb.returncode}",
+            "exit_code": checks.EXIT_SECURITY_INTERVENTION if checks.EXIT_SECURITY_INTERVENTION in (pa.returncode, pb.returncode) else checks.EXIT_EVIDENCE_INCOMPLETE,
         }
+
+    branch_statuses = []
+    for label, summary_path, proc, mode in (
+        ("tick", tick_summary, pa, "tick"), ("catchup", cu_summary, pb, "catchup")
+    ):
+        status = validate_comparison_worker(
+            summary_path, proc.returncode, turns=DEFAULT_CATCHUP_TURNS,
+            start_turn=1, mode=mode,
+        )
+        branch_statuses.append({"branch": label, **status})
+    combined = combine_comparison_statuses(branch_statuses)
+    if not combined["passed"]:
+        return {"ran_ok": False, "identical": False, **combined}
 
     with open(tick_summary, encoding="utf-8") as tf:
         sum_tick = json.load(tf)
@@ -1756,6 +1882,8 @@ def run_short_equivalence(artifact_info: dict[str, Any], work_base: str, turns: 
         "-u",
         os.path.abspath(__file__),
         "worker",
+        "--gate-scope",
+        "comparison",
         "--world-dir",
         wrk_dir,
         "--artifact-dir",
@@ -1771,12 +1899,18 @@ def run_short_equivalence(artifact_info: dict[str, Any], work_base: str, turns: 
     ]
     pw = subprocess.run(cmd_w, cwd=REPO_ROOT, env=make_isolated_env(hashseed=0, now_str="2030-01-01T12:00:00"), capture_output=True, text=True)
     if not os.path.isfile(wrk_summary):
-        return {"ran_ok": False, "identical": False, "error": f"worker 等价分支失败 (rc={pw.returncode})"}
+        return {"ran_ok": False, "identical": False, "error": f"worker 等价分支失败 (rc={pw.returncode})", "exit_code": checks.EXIT_SECURITY_INTERVENTION if pw.returncode == checks.EXIT_SECURITY_INTERVENTION else checks.EXIT_EVIDENCE_INCOMPLETE}
+
+    status = validate_comparison_worker(wrk_summary, pw.returncode, turns=turns, start_turn=0, mode="tick")
+    if not status["passed"]:
+        return {"ran_ok": False, "identical": False, **status}
 
     # Canonical 比对已跳过隐藏点文件，不破坏已有 .phase1_baseline_world.json 与 .pure_auto_owner.json
     cmp_res = checks.compare_directories_canonical(cli_dir, wrk_dir)
     cmp_res["ran_ok"] = True
     cmp_res["turns"] = turns
+    cmp_res["worker_raw_exit_code"] = pw.returncode
+    cmp_res["worker_status"] = status
     return cmp_res
 
 
@@ -2351,6 +2485,7 @@ def main() -> int:
     p_wk.add_argument("--out-summary", required=True)
     p_wk.add_argument("--start-slot-idx", type=int, default=0)
     p_wk.add_argument("--mode", choices=["tick", "catchup"], default="tick")
+    p_wk.add_argument("--gate-scope", choices=["baseline", "comparison"], default="baseline")
     p_wk.add_argument("--catchup-until")
     p_wk.add_argument("--catchup-max-xun", type=int, default=90)
 
@@ -2378,6 +2513,7 @@ def main() -> int:
                 mode=args.mode,
                 catchup_until=args.catchup_until,
                 catchup_max_xun=args.catchup_max_xun,
+                gate_scope=args.gate_scope,
             )
     except ValueError as exc:
         print(f"参数或路径边界错误：{exc}", file=sys.stderr)

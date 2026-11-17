@@ -641,6 +641,94 @@ class TestPureAutoGatesAndSecurity(unittest.TestCase):
                 self.assertTrue(res.get("incomplete"))
                 self.assertTrue(res.get("resume_rejected_reasons"))
 
+    def test_A3_实际依赖与运行配置物理变异使缓存失效(self) -> None:
+        """真实改组织初始化模块及运行配置，指纹必须变化、旧缓存必须拒复用，恢复后重新合法。"""
+        art = pure_auto.resolve_and_verify_artifact("v1.5-j1-aa0f6fa")
+        for rel in ("src/lib/org/changes/enable.ts", "tsconfig.json", "package-lock.json"):
+            with self.subTest(dependency=rel):
+                base = os.path.join(self.tmpdir, rel.replace("/", "_"))
+                rd, _ = self._build_valid_resume_fixture(base, art)
+                args = dict(run_dir=rd, run_id="s1-360-hs0", seed_str="20261021-s1", turns=360, hashseed=0, artifact_info=art)
+                original_fp = pure_auto.compute_source_code_hashes()[1]
+                full = os.path.join(REPO_ROOT, rel)
+                with open(full, "rb") as f:
+                    original = f.read()
+                try:
+                    # 仅临时物理变异，正式提交不改生产依赖；顶层throw会使组织初始化导入失败。
+                    changed = original + b'\nthrow new Error("A3 dependency mutation");\n' if rel.endswith(".ts") else original + b"\n "
+                    with open(full, "wb") as f:
+                        f.write(changed)
+                    self.assertNotEqual(original_fp, pure_auto.compute_source_code_hashes()[1])
+                    rejected = pure_auto.verify_resume_candidate(**args)
+                    self.assertFalse(rejected["valid"], "实际依赖变更后旧缓存被误复用")
+                    self.assertTrue(any("指纹" in reason for reason in rejected["reasons"]))
+                finally:
+                    with open(full, "wb") as f:
+                        f.write(original)
+                self.assertEqual(original_fp, pure_auto.compute_source_code_hashes()[1])
+                self.assertTrue(pure_auto.verify_resume_candidate(**args)["valid"])
+
+    def test_A6_辅助对照状态完整性及安全退出码不能被终态相同掩盖(self) -> None:
+        """缺摘要、缺步、异常退出与安全企图均拒绝辅助对照，且退出3优先传播。"""
+        import copy
+
+        path = os.path.join(self.tmpdir, "aux_summary.json")
+        good = {
+            "mode": "tick", "gate_scope": "comparison", "turns_target": 90,
+            "turns_completed": 90, "turn_start": 1, "turn_end": 91,
+            "incomplete": False, "evidence_error": None, "all_gates_passed": True,
+            "security_violation": False,
+            "step_finiteness": {"world_checked_count": 90, "npz_checked_count": 90, "expected_steps": 90,
+                                 "first_world_non_finite": None, "first_npz_non_finite": None, "step_evidence_errors": []},
+            "gates": {"G5": {"passed": True, "security_violation": False, "pi_usage_line_delta": 0,
+                               "external_intervention_attempts": 0, "python_model_call_attempts": 0,
+                               "network_block_attempts": 0, "subprocess_block_attempts": 0}},
+        }
+        def check(summary, rc=0):
+            if summary is None:
+                if os.path.exists(path):
+                    os.remove(path)
+            else:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(summary, f)
+            return pure_auto.validate_comparison_worker(path, rc, turns=90, start_turn=1, mode="tick")
+
+        self.assertTrue(check(good)["passed"])
+        cases = [("missing", None, 0), ("exit2", good, 2), ("exit1", good, 1), ("exit3", None, 3)]
+        for field, value in (("incomplete", True), ("evidence_error", "缺少证据"), ("security_violation", True),
+                             ("turns_completed", 89), ("gate_scope", "baseline")):
+            bad = copy.deepcopy(good); bad[field] = value; cases.append((field, bad, 0))
+        for field in ("world_checked_count", "npz_checked_count"):
+            bad = copy.deepcopy(good); bad["step_finiteness"].pop(field); cases.append((field, bad, 0))
+        bad = copy.deepcopy(good); bad["gates"]["G5"]["python_model_call_attempts"] = 1
+        cases.append(("model_attempt", bad, 0))
+        for name, summary, rc in cases:
+            with self.subTest(case=name):
+                result = check(summary, rc)
+                self.assertFalse(result["passed"], name)
+                self.assertIn(result["exit_code"], (2, 3))
+        for field, bad_value in (("gates", []), ("step_finiteness", "broken")):
+            bad = copy.deepcopy(good); bad[field] = bad_value
+            with self.subTest(bad_nested_type=field):
+                self.assertEqual(check(bad)["exit_code"], 2)
+        bad = copy.deepcopy(good); bad["gates"]["G5"] = "broken"
+        self.assertEqual(check(bad)["exit_code"], 2)
+        for value in (None, "bad", -1, False, 0.0):
+            bad = copy.deepcopy(good); bad["gates"]["G5"]["network_block_attempts"] = value
+            with self.subTest(invalid_counter=value):
+                result = check(bad)
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["exit_code"], 2)
+        combined = pure_auto.combine_comparison_statuses([
+            {"branch": "tick", "passed": False, "exit_code": 2, "error": "缺证"},
+            {"branch": "catchup", "passed": False, "exit_code": 3, "error": "模型企图"},
+        ])
+        self.assertEqual(combined["exit_code"], 3)
+        security = {"ran_ok": False, "identical": False, "exit_code": 3}
+        self.assertEqual(checks.determine_suite_exit_code([], [], security, None, True), 3)
+        # 原六场G1仍必须看到第360旬；辅助范围不能偷偷修改检查器阈值。
+        self.assertFalse(checks.check_g1_minxin([{"turn": 90, "prov": {}}])["passed"])
+
     def test_A4_预校验目录所有权与符号链接逃逸保全(self) -> None:
         """A4：非法 profile/未知 artifact/无标记目录/符号链接逃逸均拒办并保全 preexisting/keep.txt。"""
         # 1. 不存在的新目录用于非法 profile 拒绝时返回 exit 2 且 stage1Qualified=False

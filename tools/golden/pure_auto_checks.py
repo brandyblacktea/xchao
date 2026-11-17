@@ -1078,6 +1078,9 @@ def determine_suite_exit_code(
     for run in runs:
         if run.get("security_violation"):
             return EXIT_SECURITY_INTERVENTION
+    for comparison in (catchup_check, equiv_check):
+        if comparison and comparison.get("exit_code") == EXIT_SECURITY_INTERVENTION:
+            return EXIT_SECURITY_INTERVENTION
     for run in runs:
         if run.get("incomplete") or run.get("evidence_error"):
             return EXIT_EVIDENCE_INCOMPLETE
