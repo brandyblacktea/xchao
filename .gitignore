@@ -44,7 +44,12 @@ pi_usage.jsonl
 # 凭证扫描的临时输出
 .security-scan/
 
-# Neon 集成顺带装的 agent skills，与本应用无关
-.agents/
+# 忽略本地安装的技能，仅跟踪 xchao 交接技能。
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/xchao-handoff/
+/.agents/skills/xchao-handoff/*
+!/.agents/skills/xchao-handoff/SKILL.md
 .claude/
 skills-lock.json

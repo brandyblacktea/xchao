@@ -1,0 +1,5 @@
+# 受信任的 Codex 项目会话最多同时容纳 3 个 Agent 线程。
+[agents]
+max_concurrent_threads_per_session = 3
+# 0.163.0 的 V1 调度器只允许主理直接派工。
+max_depth = 1
