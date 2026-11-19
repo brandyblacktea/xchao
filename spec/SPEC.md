@@ -1545,7 +1545,7 @@ erDiagram
 
 ### 5.6 定时推进（Cron）
 
-**实现状态更新**：以下是目标调度设计；当前已有引擎tick与显式组织dispatch，但网页cron/懒推入口未齐。T05负责接通，不能以配置表或预留tick_run表认定完成。（注：T05 b1–b3 的 `advance_mode` 0018 迁移、`/api/cron/tick` 路由与 J9 懒补算已合入 `master`；`src/proxy.ts` 在 503 守门后对 `/api/cron/tick` 的放行及其 E2E 测例属 PR #174 / `fix/m1-174-acceptance` 候选改动，待主理独立复验后决定合并，尚未合入 `master`；`vercel.json` 后台定时配置 b4 仍待站主决定何时启用。）
+**实现状态更新**：以下是目标调度设计；当前已有引擎tick与显式组织dispatch，但网页cron/懒推入口未齐。T05负责接通，不能以配置表或预留tick_run表认定完成。（注：T05 b1–b3 的 `advance_mode` 0018 迁移、`/api/cron/tick` 路由、J9 懒补算，以及 PR #174 中 `src/proxy.ts` 在 503 守门后放行 `/api/cron/tick` 及其 E2E 测例均已合并上线至 `master@2636fc3` 并通过线上 `401` Fail-Closed 探活；仅 `vercel.json` 后台定时配置 b4 仍待站主决定何时启用。）
 
 **推进入口做成传输无关（2026-10-27 定）**：只留一个入口 `/api/cron/tick?slot=…`，以 `CRON_SECRET` 把门，谁来调都行——Vercel Cron、外部调度器、管理员手点。这样部署计划的选择随时可逆。
 
