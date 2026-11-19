@@ -2,7 +2,7 @@
 
 > **文档角色**：Project Orchestrator 维护的全局架构、功能盘点、开发现状、阶段计划、验收标准与多 Agent 分级协作单一索引文档。  
 > **治理优先级**：**站主 > `spec/纲领.md`（V1.2.2）> `spec/SPEC.md` 与项目委员会/主理决定**。本文件服从 `CLAUDE.md`、`AGENTS.md`、`spec/纲领.md`、`spec/SPEC.md` 与 `spec/派单板.md`，不替代 `spec/SPEC.md` 作为产品需求唯一来源，也不绕过站主审批红线。  
-> **基线快照**：`master = e647752`（PR #171，2026-11-18）｜M1 功能分支：`feat/m1-env-gates-hardening`｜当前规则制品：`v1.5-j1-aa0f6fa`｜DB 迁移：`0018`（下一号 `0019`）｜最后更新：2026-11-19 UTC。
+> **基线快照**：`master = e647752`（PR #171，2026-11-18）｜PR #174 候选返修分支：`fix/m1-174-acceptance`（承接 `feat/m1-env-gates-hardening` @ `1b35be2`，待主理独立复验，尚未合入 `master`）｜当前规则制品：`v1.5-j1-aa0f6fa`｜DB 迁移：`0018`（下一号 `0019`）｜实时派工以 `spec/派单板.md` 为准。
 
 ---
 
@@ -24,7 +24,7 @@
           ▼
 [xchao-engine · Vercel Python 函数 api/engine/index.py]
    ├── 制品清单与校验：engine_manifest.json + api/engine/manifest.py（SHA-256 树摘要 Fail-Closed）
-   ├── 纯计算共享层：api/engine/ops.py（统一 run_text_op / run_meta_op / run_open_op / run_org_op 与 sys.path 严格隔离）
+   ├── 纯计算共享层：api/engine/ops.py（PR #174 候选待独立复验：统一 run_text_op / run_meta_op / run_open_op / run_org_op 与 sys.path 严格隔离）
    ├── 当前规则制品（executionPath: "."）：v1.5-j1-aa0f6fa（13 个冻结 Python 文件，严禁未经批准改动）
    └── 历史冻结制品（engine/artifacts/）：v1.2 / v1.3 / v1.4 / v1.4.1（由 api/engine/runner.py 独立子进程隔离）
 ```
@@ -44,15 +44,15 @@
 |---|---|
 | 根目录 11 个 `.py` + `api/org/{authority_change,dispatch}.py` | **冻结规则制品（13 文件）**；未经站主批准只读禁止编辑 |
 | `engine_manifest.json`、`engine/artifacts/` | 规则制品元数据清单与 4 版历史冻结副本（`v1.2`–`v1.4.1`）；仅获批引擎发版时更新 |
-| `api/engine/` | Vercel Python HTTP 包装层（`index.py`、`manifest.py`、`ops.py`、`runner.py`、`store.py`） |
+| `api/engine/` | Vercel Python HTTP 包装层（`index.py`、`manifest.py`、`runner.py`、`store.py`，以及 PR #174 候选 `ops.py`） |
 | `src/app/` | Next.js 16 App Router 页面（11 页）与 API 路由（57 路由；仅放鉴权/校验/映射，受 `npm run check:routes` 守门） |
 | `src/proxy.ts`、`src/auth/` | Next 16 全站鉴权代理与 Fail-Closed 会话/环境判定 |
 | `src/db/`、`drizzle/` | Drizzle 32 表 Schema、连接池/PGlite 引导与顺序 SQL 迁移（最新 `0018`，下一号 `0019`；**必须串行维护**） |
 | `src/engine-client/` | 引擎传输（HTTP/本地白名单子进程）、`argv` 白名单、传输裁剪、`computeDirDelta`/`writeDirDelta` 与事务编排（**核心写路径串行维护**） |
 | `src/ai/`、`src/prompts/` | `runTask()` 多 Provider 路由（8 `TASK_KEYS`）与集中式提示词模板（11 文件） |
 | `src/lib/`、`src/text/` | 领域服务（`org`、`org-ops`、`workflow`、`undo`、`cron`、`chat`、`meeting`、`portrait`、`versioning`、`crypto`、`redact`）与 TS 文本层 |
-| `tests/`、`scripts/`、`tools/` | 172 个 Vitest 测试文件（含 `tests/e2e/`）、29 个维护/并发/验收脚本、引擎对拍（`tools/regress.py`）与金标/纯自主套件（`tools/golden/`） |
-| `spec/` | 134 份规范、纲领、派单板、运维现状与审阅档案（唯一任务入口：`spec/派单板.md`） |
+| `tests/`、`scripts/`、`tools/` | 172 个 `tests/**/*.test.ts` 测试文件（含 `tests/e2e/` 候选测试）、29 个 `scripts/` 文件（27 个 `.ts` + `check-preview-db.{mjs,d.mts}`）、引擎对拍（`tools/regress.py`）与金标/纯自主套件（`tools/golden/`） |
+| `spec/` | 129 份 `.md` 规范/纲领/派单板/运维现状/审阅档案 + 5 份附件文件（唯一任务入口：`spec/派单板.md`） |
 | `.agents/teamwork/` | 多 Agent 协调元数据目录（已 `.gitignore`，严禁存放源码/测试/业务数据） |
 
 ---
@@ -63,34 +63,34 @@
 
 | # | Feature | Description | Current Status | Milestone | Source |
 |---|---|---|---|---|---|
-| 1 | 五类旨意结算引擎（`sim.py`） | 拨款/任免/赈灾/出兵/查案确定性结算、每旬推进、备份与撤销（v1.5 冻结） | 已实现（基线冻结，M1 Py3.12+NumPy2.3.3 全量复验通过） | M0（基线核验）/ M1（环境全量复验） | `SPEC.md §2.1–2.5, §2.8–2.11` |
-| 2 | 赏赐 / 募乡兵 / 期约 / 开放旨意 / 总会与商号 Z6 | 赏赐、乡兵、期约账、开放旨意原语定价、总会独立账本与 Z6 10 家商号 | 已实现（v1.5 冻结；第 2 期搁置） | M0（基线核验）/ M1（环境复验） | `SPEC.md §2.6–2.7, §2.12, §2.14–2.17` |
-| 3 | ABM 社会模拟与 6 类政令（`socsim.py`） | 三省 3 万户向量化结算与 `abm_state.npz`（默认关，等待 J4/J7 达标） | 已实现（默认关，M1 Py3.12+NumPy2.3.3 复验通过） | M1（Py3.12+NumPy2.3.3 复验）/ M2（J7 联动） | `SPEC.md §2.13, §5.3.5`；`收官_阶段0` |
+| 1 | 五类旨意结算引擎（`sim.py`） | 拨款/任免/赈灾/出兵/查案确定性结算、每旬推进、备份与撤销（v1.5 冻结） | 已实现（基线冻结；#174 候选于 Py3.12+NumPy2.3.3 复跑待独立复验） | M0（基线核验）/ M1（环境复验候选） | `SPEC.md §2.1–2.5, §2.8–2.11` |
+| 2 | 赏赐 / 募乡兵 / 期约 / 开放旨意 / 总会与商号 Z6 | 赏赐、乡兵、期约账、开放旨意原语定价、总会独立账本与 Z6 10 家商号 | 已实现（v1.5 冻结；第 2 期搁置） | M0（基线核验）/ M1（环境复验候选） | `SPEC.md §2.6–2.7, §2.12, §2.14–2.17` |
+| 3 | ABM 社会模拟与 6 类政令（`socsim.py`） | 三省 3 万户向量化结算与 `abm_state.npz`（默认关，等待阶段 1 J5–J7 达标） | 已实现（默认关；#174 候选于 Py3.12+NumPy2.3.3 复跑待复验） | M1（Py3.12+NumPy2.3.3 复验候选）/ M2（J7 联动） | `SPEC.md §2.13, §5.3.5`；`收官_阶段0` |
 | 4 | 阶段 0：J1 主线化 / J2 因果日志 / J9 离线补算 | 新局默认 `bal`/开放/总会/17 人/10 商号、`evlog.py` 轮转归档、`auto catchup` | 已上线（阶段 0 7/7 收官） | M0（树摘要核验）/ M2（修 `index.json` 键序） | `收官_阶段0_J1J2J3J4J9_2026-11-15.md` |
 | 5 | 掣肘骰推广、皇上偏向与大法官裁定 | 按职务推广掣肘、一次性偏向、客观乱命清单、预览阶段大法官两向裁定 | 目标（未实现，须批改引擎） | M4（阶段 3–5 长期演化） | `SPEC.md §2.4` |
 | 6 | 角色关系与图谋（`rel`/`aim`） | 非对称关系衰减与引擎阈值切换图谋（与纲领 J5/J6 合流） | 目标（未实现，并入 J5/J6） | M2（阶段 1 引擎增量演进） | `SPEC.md §2.20` |
 | 7 | 稳定组织模型 `org_ext` 与权责改革（T04/T09/T10） | 稳定 ID 与权限模式已上线；通用改革迁移（T09）与主协督权责数值表（T10）待补 | 部分实现 | M3（T09/T10 规划与站主定值后排期） | `SPEC.md §2.21, §2.23` |
-| 8 | 治理工作流与传口谕/会议成旨（T07） | 1/2 切片、召见成谕（0014）、简化会议成旨（0017）、总会 spend（#149）已上线；M1 已清理 `p2/` 死代码；`awaiting_drafter`/用印/传达待收口 | 部分实现（M1 死代码清理完成） | M1（清理 `p2/` 遗留，已完成）/ M3（T07 剩余节点） | `SPEC.md §2.22, §4.9, §4.13`；`派单板.md` |
+| 8 | 治理工作流与传口谕/会议成旨（T07） | 1/2 切片、召见成谕（0014）、简化会议成旨（0017）、总会 spend（#149）已上线；PR #174 候选清理 `p2/` 死代码；`awaiting_drafter`/用印/传达待收口 | 部分实现（#174 候选清理 `p2/` 待独立复验） | M1（#174 候选清理 `p2/` 遗留，待复验）/ M3（T07 剩余节点） | `SPEC.md §2.22, §4.9, §4.13`；`派单板.md` |
 | 9 | 总会后宫主办、静态组织扩展与商号网页（Z6） | `edict_org` 静态登记、试跑预览、商号名册与兼容升级已合并上线 | 已实现（待站主手机验收） | M0（列为站主待办）/ M3（按反馈决定第 2 期） | `SPEC.md §4.14`；`派单板.md:278-291` |
-| 10 | 朝堂、宫府、单聊、会议、导演提示与立绘 | 核心交互已上线；缺奏折收件箱网页入口（§4.4–4.5）、因果仪表盘（T08/T15）、对话外主动联系、职位排序 | 大部分已实现 | M3（J8/T08 + 奏折收件箱与体验补齐） | `SPEC.md §3.7–3.10.1, §4.2–4.13` |
-| 11 | 定时推进与懒补算（T05 + 0-6） | `advance_mode`（0018）与 J9 懒补算已上线；M1 已修复 `src/proxy.ts` 放行 `/api/cron/tick` 并补 E2E 测试；`vercel.json` 定时待批 | 已实现（M1 修复 `src/proxy.ts` 门禁缺陷；b4 待站主批） | M1（修 `src/proxy.ts` + 补测试，已完成；b4 待站主批） | `SPEC.md §1.3, §5.6`；`src/proxy.ts:18-65` |
-| 12 | LLM 网关、Fail-Closed 鉴权、密钥加密与健康探针 | 8 `TASK_KEYS`、`APP_PASSWORD` 守门、AES-256-GCM、`/api/health?engine=1` 已实现；M1 已抽取 `api/engine/ops.py`、加固 `_authorized()` 与 `ci.yml` | 已实现（M1 完成包装层去重、鉴权与 CI 门禁加固） | M1（修 `ci.yml` 闸/对齐 Git/补共享 helper，已完成） | `SPEC.md §5.1–5.12`；`运维现状.md` |
-| 13 | 阶段 1 准备与传输：`J5-0` / `J5-P1` / `J5-T1` / `J5-P1-V2` | `J5-0`(#151)/`J5-P1`(#157)/`J5-T1`(#160) 已合；外部草稿 PR #167（`state_delta_v2` 设计）与 PR #172（只读 `status` 验证切片）推进中 | 筹备与外部草稿 PR 推进中（M1 保持零冲突边界） | M1（梳理 PR #167/#172 协作边界）/ M2 前（外部 PR 合入后衔接） | `SPEC.md §3.5.3, §7.5–7.6`；`派单板.md` |
+| 10 | 朝堂、宫府、单聊、会议、导演提示与立绘 | 核心交互已上线；缺奏折收件箱网页入口（§4.4–4.5）、因果仪表盘（T08/T15）、对话外主动联系、职位排序 | 大部分已实现 | 阶段 1 后续规划（J8 专章试玩）/ M3（T08 + 奏折收件箱与体验补齐） | `SPEC.md §3.7–3.10.1, §4.2–4.13` |
+| 11 | 定时推进与懒补算（T05 + 0-6） | `advance_mode`（0018）与 J9 懒补算已上线；PR #174 候选修复 `src/proxy.ts` 放行 `/api/cron/tick` 并补 E2E 测试（尚未合入 `master`）；`vercel.json` 定时待批 | 已上线核心；`src/proxy.ts` 放行属 PR #174 候选（待复验）；b4 待站主批 | M1（#174 候选修 `src/proxy.ts` + 补测试，待复验；b4 待站主批） | `SPEC.md §1.3, §5.6`；`src/proxy.ts:18-65` |
+| 12 | LLM 网关、Fail-Closed 鉴权、密钥加密与健康探针 | 8 `TASK_KEYS`、`APP_PASSWORD` 守门、AES-256-GCM、`/api/health?engine=1` 已实现；PR #174 候选抽取 `api/engine/ops.py`、加固 `_authorized()` 与 `ci.yml`（尚未合入 `master`） | 核心已实现；包装层去重、鉴权与 CI 门禁加固属 PR #174 候选（待复验） | M1（#174 候选修 `ci.yml` 闸/补共享 helper，待独立复验） | `SPEC.md §5.1–5.12`；`运维现状.md` |
+| 13 | 阶段 1 准备与传输：`J5-0` / `J5-P1` / `J5-T1` / `J5-P1-V2` | `J5-0`(#151)/`J5-P1`(#157)/`J5-T1`(#160) 已合；PR #167 为 `state_delta_v2` 协议设计草稿；PR #172 仅验收了隔离只读 `status` 候选；`state_delta_v2` 产品接入尚未交付 | 协议草稿与隔离只读首片验证中（产品接入未交付；M1 候选保持零冲突边界） | M1（保持 #167/#172 零冲突边界）/ M2 前（`state_delta_v2` 正式实施卡交付后衔接） | `SPEC.md §3.5.3, §7.5–7.6`；`派单板.md` |
 | 14 | 阶段 1 引擎自治：`J5` / `J6-P` / `J6-E` / `J7` | `J6-P/J7`（PR #168）契约设计审阅中；`v1.5` 纯自主 10 年民心与 `index.json` 键序实测 FAIL | 设计审阅中（未授权改引擎） | M2（逐卡请站主批准后串行实施并达标） | `spec/设计卡_阶段1_J5J6J7J8_送委员会稿_2026-11-15.md`；`spec/诊断_阶段1_v1.5纯自主基线_2026-11-16.md` |
-| 15 | 阶段 2–5 长期演化：`J8` / `J10` / `J11` / `J12` / `J13` / `J14` | J8 信息/奏报层（大项、隔离试玩）、J10 L2、J11 一条鞭法（大项）、J12 继承、J13 日志叙事、J14 粗账 | 规划中（未立实施卡） | M3（J8+J13/T08）/ M4（J10–J12, J14） | `spec/纲领.md §6–§9, §13`；`spec/委员会意见_纲领V1.1与调整清单J1-J14_2026-11-11.md` |
+| 15 | 阶段 1 后续规划（`J8`）与阶段 2–5 长期演化（`J10`–`J14`） | **J8 信息/奏报层**沿纲领与 SPEC 列为阶段 1 后续规划（标「大」项，于 J5–J7 之后单写 SPEC 专章并由站主隔离试玩确认、默认切换另卡）；`J10`–`J14`（含 J11 一条鞭法、J12 继承、J13 叙事、J14 粗账）归属阶段 2–5 长期演化 | 规划中（未立实施卡） | 阶段 1 后续规划（J8 专章试玩）/ M3（J13/T08）/ M4（J10–J12, J14） | `spec/纲领.md §6–§9, §13`；`SPEC.md §2.13, §7.6`；`spec/设计卡_阶段1_J5J6J7J8_送委员会稿_2026-11-15.md` |
 
 ---
 
 ## Milestones（阶段计划与明确验收标准）
 
-> **串行/并行原则**：文档评估、测试体系设计、只读代码审计、无共享文件的纯函数/前端单测可**并行委派**；涉及 `drizzle/` 迁移号（0019+）、`src/db/schema.ts`、`src/engine-client/*` 必须**串行**；涉及 **13 个冻结规则制品 Python 文件**的任何改动同一时间只允许开一张实施卡，且开工前必须取得**站主明确批准**并通过 `spec/纲领.md §13` 关口核对。
+> **串行/并行原则**：文档评估、测试体系设计、只读代码审计、无共享文件的纯函数/前端单测可**并行委派**；涉及 `drizzle/` 迁移号（0019+）、`src/db/schema.ts`、`src/engine-client/*` 必须**串行**；涉及 **13 个冻结规则制品 Python 文件**的任何改动同一时间只允许开一张实施卡，且开工前必须取得**站主明确批准**并通过 `spec/纲领.md §13` 关口核对。当前实时派工仍统一以 `spec/派单板.md` 为准。
 
 | # | Name | Scope | Dependencies | Owner Approval Gate | Status |
 |---|---|---|---|---|---|
 | **M0** | 项目评估与多 Agent 协作机制验证 | 三路只读调研汇总、`PROJECT.md` 与 `TEST_INFRA.md` 建档、Tier 1 零修改离线基线实跑、并行独立验证波（2 Reviewer + 2 Challenger + Forensic Auditor 二元否决）、分级模型台账透明审计 | none | 无需（零源码改动、零生产触碰） | **DONE**（Iter 2 Gate PASS + `VICTORY CONFIRMED`） |
-| **M1** | 环境就绪、高危门禁修复与非冲突技术债收口 | ①对齐本地 Git `master`/`origin/master`（`e647752`）并切功能分支 `feat/m1-env-gates-hardening`，安装 `node_modules`、树外隔离 Python `3.12.16 + numpy==2.3.3`、验证本地隔离 PG15；②修复高危门禁 `src/proxy.ts` 放行 `/api/cron/tick`（严格置于生产 503 守门之后）并新增 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts`；③加固 `.github/workflows/ci.yml`（Py3.12、`numpy==2.3.3`、`set -eo pipefail`、`--ignore-events`、正负向断言、`TEST_DATABASE_URL`）与抽取 `api/engine/ops.py` 共享纯计算 helper + 加固 `index.py:_authorized()`（附 `tests/engine-ops-and-auth.test.ts`）；④清理 `src/lib/workflow/p2/` 3 个死代码文件及 2 脚本/3 测试（有效断言迁入 `meeting-decree.test.ts` 与 `migration-chain.test.ts`）；⑤同步 `spec/` 5 处历史漂移注记与 `TEST_INFRA.md`/`PROJECT.md` 4 项加固，核清外部 Draft PR #167/#168/#172/#173 零冲突边界（不抢跑 `state_delta_v2` 生产 DDL/路由） | M0 | 不改 13 规则文件，本地功能分支提交，不推 `master`、不自行合并/部署 | **DONE**（`feat/m1-env-gates-hardening` 全量 Tier 1/2/3 通过） |
-| **M2** | 阶段 1 规则引擎增量演进（J5 → J6-P → J6-E → J7） | 待外部 Draft PR #167/#172（`state_delta_v2`）与 PR #168（`J6-P/J7` 契约）审阅定稿合入后，按 V0.2 顺序**逐卡串行**推进：①修复 `evlog` `events/index.json` 跨 `PYTHONHASHSEED` 确定性；②J5 身份/有界记忆（`.j5state` + `epoch_hwm.json`）；③J6-P 最小观察与次旬上奏/等待；④J6-E 真实 `actionId` 单阶段执行入口；⑤J7 灾后社会响应单链与调参，发版新规则制品并冻结 `v1.5-j1-aa0f6fa` | M1 | **强制逐卡请站主批准修改 13 规则文件** + J6 触发纲领 §13 关口核对 | **PLANNED** |
-| **M3** | 阶段 2 信息层（J8）与核心玩法体验补齐 | 单独立项 J8 信息/奏报层 SPEC 专章与隔离副本试玩（浙江灾情→地方奏报→查阅/专项调查，开发模式真值仅站主可见）；结合 J2+J8 落地 T08 因果观测与朝堂奏折收件箱（§4.4–4.5）；按站主试玩反馈推进 T07 剩余拟旨/用印节点或商号第 2 期 | M2 | **J8 属标「大」项**：须纲领 §13 关口核对 + 站主隔离试玩确认后再另卡决定默认 | **PLANNED** |
+| **M1** | 环境就绪、高危门禁修复与非冲突技术债收口（PR #174） | ①对齐本地 Git `master`/`origin/master`（`e647752`）并切功能分支（`feat/m1-env-gates-hardening` → 返修 `fix/m1-174-acceptance`），安装 `node_modules`、树外隔离 Python `3.12.16 + numpy==2.3.3`、验证本地隔离 PG15；②修复高危门禁 `src/proxy.ts` 放行 `/api/cron/tick`（严格置于生产 503 守门之后）并新增 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts`；③加固 `.github/workflows/ci.yml`（Py3.12、`numpy==2.3.3`、`set -eo pipefail`、`--ignore-events`、正负向断言、`TEST_DATABASE_URL`）与抽取 `api/engine/ops.py` 共享纯计算 helper + 加固 `index.py:_authorized()`（附 `tests/engine-ops-and-auth.test.ts`）；④清理 `src/lib/workflow/p2/` 3 个死代码文件及 2 脚本/3 测试（有效断言迁入 `meeting-decree.test.ts` 与 `migration-chain.test.ts`）；⑤校正 `PROJECT.md`、`TEST_INFRA.md`、`spec/SPEC.md`、`spec/运维现状.md` 进度与门禁命令，保持与外部 Draft PR #167（`state_delta_v2` 协议草稿）/ #168 / #172（仅隔离 `status` 候选）/ #173 零冲突边界（不抢跑 `state_delta_v2` 产品接入或生产 DDL/路由） | M0 | 不改 13 规则文件，仅推功能分支，不推 `master`、不自行合并/部署；**须主理独立复验通过后决定合并** | **CANDIDATE（PR #174 / `fix/m1-174-acceptance` 候选待独立复验）** |
+| **M2** | 阶段 1 规则引擎增量演进（J5 → J6-P → J6-E → J7） | 待 PR #174 独立验收合并，且外部协议草稿 PR #167、`state_delta_v2` 正式产品接入实施卡（#172 仅验隔离只读 `status` 候选，产品接入尚未交付）与 PR #168（`J6-P/J7` 契约）收口后，按 V0.2 顺序**逐卡串行**推进：①修复 `evlog` `events/index.json` 跨 `PYTHONHASHSEED` 确定性；②J5 身份/有界记忆（`.j5state` + `epoch_hwm.json`）；③J6-P 最小观察与次旬上奏/等待；④J6-E 真实 `actionId` 单阶段执行入口；⑤J7 灾后社会响应单链与调参，发版新规则制品并冻结 `v1.5-j1-aa0f6fa` | M1（#174 合并）+ #167/#168 收口 + `state_delta_v2` 正式接入 | **强制逐卡请站主批准修改 13 规则文件** + J6 触发纲领 §13 关口核对 | **PLANNED** |
+| **M3** | 阶段 1 后续规划（J8 信息层专章试玩）与后续体验/观测补齐 | **J8 沿《纲领》与 SPEC 列为阶段 1 后续规划**（于 J5–J7 顺序之后、阶段 1 尾声单写 SPEC 专章与「对照纲领」段，先做「浙江灾情→地方奏报→查阅/专项调查」隔离副本试玩，开发模式真值仅站主可见，默认切换另卡）；后续结合 J2+J8 落地 T08/J13 因果观测与朝堂奏折收件箱（§4.4–4.5），按站主反馈推进 T07 剩余拟旨/用印节点或商号第 2 期 | M2（J5–J7） | **J8 属标「大」项（阶段 1 后续规划）**：须纲领 §13 关口核对 + 站主隔离试玩确认后再另卡决定默认 | **PLANNED** |
 | **M4** | 阶段 3–5 长期演进与全量对抗加固 | J10（L2 接引擎状态）、J11（一条鞭法试点，标「大」）、J12（生老病死与继承）、J13（叙事由日志生成）、J14（粗账区观察）、SPEC §2.4 掣肘推广/大法官裁定、多账号隔离（`provider`/`model`/`task_route` 加 `user_id`）、Tier 5 白盒对抗测试常态化 | M3 | 阶段开工前及 J11 须纲领 §13 关口核对 + 站主逐卡批准 | **PLANNED** |
 
 ### 各里程碑明确验收标准（Acceptance Criteria）
@@ -101,23 +101,23 @@
 3. **离线基线独立实跑通过**：由 Worker 与独立验证波各自实跑（带 `set -eo pipefail` 与正向断言）：
    - `git config --get user.email` == `43712342+brandyblacktea@users.noreply.github.com`
    - `python3 -B -m unittest discover -s tools/golden -p ci_scope_test.py -v`（3/3 OK）
-   - `python3 -B tools/golden/suite_runner.py`（显式 `0 PASS / 0 FAIL / 23 SKIP`，无假绿）
+   - `python3 -B tools/golden/suite_runner.py`（显式 `PASS 0 / FAIL 0 / SKIP 23`，缺外部底本仅证明报告机制可用，无假绿）
    - `XCHAO_ALLOW_ANY_DIR=1 XCHAO_EVLOG_STRICT=1 python3 -B -u tools/regress.py --turns 120 --mode legacy --ignore-events` 与 `--mode bal --ignore-events` 均断言输出 `IDENTICAL` 且清理临时沙盒
 4. **门禁验证（验闸本身）**：Challenger 在隔离临时目录完成实证变异探针（篡改副本确认 `verify_artifact_tree_digest` fail-closed；验证 `src/proxy.ts` 对 `/api/cron/tick` 拦截路径可达性），无源树污染。
 5. **协作门禁与模型透明度**：`GATE_STATUS.md` 记录全部独立验证结果（2 Reviewer 均 `APPROVE` + 2 Challenger 均确认 + Forensic Auditor `CLEAN` + Victory Auditor `VICTORY CONFIRMED`），且无任何伪造 `lint`/`npm test` 声称；透明列出本轮全部 Agent 的预期与实际 `Model` 档位。
 
-#### M1 验收标准（已达成）
-1. **环境全套就绪**：本地 Git 正确同步 `master`/`origin/master`（`e647752`），并在功能分支 `feat/m1-env-gates-hardening` 提交；`npm ci` 就绪；树外隔离 Python `/home/antigravity/.venvs/xchao-py312`（`3.12.16 + numpy==2.3.3`）就绪且不污染工作树；本地隔离 PG15 可启停清理。
-2. **Tier 1 + Tier 2 + Tier 3 全量本地门禁全绿**：`npm run typecheck`、`npm run check:routes`（`违规 0 个`）、`npx tsx scripts/check-secrets.ts --no-history`（`干净`）、`npm test`（含注入 `DATABASE_URL` + `TEST_DATABASE_URL` 并加 `--fileParallelism=false` 后 14 个目标真 PG 用例 **0 skipped**）、`APP_SECRET=build-time-placeholder npm run build`、`tools/golden/text_diff.py`（`全部一致`）、`tools/regress.py` 两模式 `IDENTICAL`、40 例金标 `全部 IDENTICAL`、PGlite 验收脚本（`acceptance-w1.ts`、`acceptance-w3.ts` 带 `set -eo pipefail` + 正向断言）与 5 个真 PG 并发脚本全绿。
-3. **高危门禁与引擎包装层加固闭环**：
+#### M1 验收标准（PR #174 候选，待主理独立复验）
+1. **环境与分支就绪**：本地 Git 正确对齐 `master`/`origin/master`（`e647752`），候选功能分支 `feat/m1-env-gates-hardening`（`1b35be2`）与验收返修分支 `fix/m1-174-acceptance` 提交均不触碰 `master`；`npm ci` 就绪；树外隔离 Python（`3.12.x + numpy==2.3.3`）与本地隔离 PG15 可启停清理。
+2. **Tier 1 + Tier 2 + Tier 3 全量本地门禁待主理独立复验**：`npm run typecheck`、`npm run check:routes`（`违规 0 个`）、`npx tsx scripts/check-secrets.ts --no-history`（`干净`）、`npm test`（含注入 `DATABASE_URL` + `TEST_DATABASE_URL` 并加 `--fileParallelism=false` 后目标真 PG 用例 **0 skipped**）、`APP_SECRET=build-time-placeholder npm run build`、`tools/golden/text_diff.py`（`全部一致`）、`tools/regress.py` 两模式 `IDENTICAL`、40 例金标 `全部 IDENTICAL`、PGlite 验收脚本与 5 个真 PG 并发脚本全绿。**注**：候选自测结果仅作参考，必须经主理于隔离环境独立重跑确认。
+3. **高危门禁与引擎包装层加固候选**：
    - `src/proxy.ts` 在保留生产缺 `APP_PASSWORD`/`APP_SECRET` 整站 503 守门（`src/proxy.ts:31-39`）**之后**放行 `/api/cron/tick` 至路由层 `CRON_SECRET` 常量时间 Fail-Closed 校验，并由 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts`（5 用例）覆盖无 token (401)、错 token (401)、正确 token (200 推进)、生产缺 `APP_PASSWORD`/`APP_SECRET` 仍 503、非白名单路由仍 307；
-   - `api/engine/ops.py` 统一 `run_text_op`/`run_meta_op`/`run_open_op`/`run_org_op` 并通过 `sys_path_dir` 严格隔离历史制品子进程（`runner.py` 传 `None`）与现行制品进程内调用（`index.py` 传 `APP_DIR`），`index.py:_authorized()` 补齐 `_is_production_env()` 覆盖非 Vercel 生产态，并由 `tests/engine-ops-and-auth.test.ts` 实证；
-   - `.github/workflows/ci.yml` 升级 Python `3.12` + `numpy==2.3.3`、`set -eo pipefail`、`--ignore-events`、正负向 `grep` 断言与 `TEST_DATABASE_URL`。
+   - `api/engine/ops.py` 统一 `run_text_op`/`run_meta_op`/`run_open_op`/`run_org_op` 并通过 `sys_path_dir` 严格隔离历史制品子进程（`runner.py` 传 `None`）与现行制品进程内调用（`index.py` 传 `APP_DIR`），`index.py:_authorized()` 补齐 `_is_production_env()` 覆盖非 Vercel 生产态，并由 `tests/engine-ops-and-auth.test.ts` 覆盖；
+   - `.github/workflows/ci.yml` 升级 Python `3.12` + `numpy==2.3.3`、`set -eo pipefail`、`--ignore-events`、正负向 `grep` 断言与 `TEST_DATABASE_URL`（GitHub Actions 不作合并门槛）。
 4. **死代码清理、文档同步与外部 PR 零冲突边界**：
-   - 迁移 `tests/t07-p2-core.test.ts` 中 3 条有效 `/decree` 路由测试至 `tests/meeting-decree.test.ts`，迁移 `tests/t07-p2-source-root-backfill.test.ts` 中 3 条 `0015_down.sql` 契约测试至 `tests/migration-chain.test.ts`，彻底删除 `src/lib/workflow/p2/` 3 文件及 2 脚本/3 测试（全仓 `rg` 零残留引用），保守保留 `src/lib/workflow/p2-drafter-core/`；
-   - 完成 `spec/SPEC.md`、`spec/README.md`、`spec/运维现状.md` 5 类历史漂移非侵入注记，以及 `TEST_INFRA.md`/`PROJECT.md` 4 项加固；
-   - 核实外部 Draft PR #167（`9ca94c1`）、#168（`08dd1bb`）、#172（`35d7e55`）、#173（`d814606`）均处 `OPEN` 状态，严格遵守「不抢跑外部在途 `state_delta_v2` 生产 DDL/路由或 J6-P/J7 规则实现」的协作边界。
-5. **严格合规**：13 个冻结 Python 文件 0 改动；代码注释与测试名全中文；不伪造 `lint`；仅在本地功能分支 `feat/m1-env-gates-hardening` 提交，不推 `master`、未经站主确认不推远端。
+   - 迁移 `tests/t07-p2-core.test.ts` 中 3 条有效 `/decree` 路由测试至 `tests/meeting-decree.test.ts`，迁移 `tests/t07-p2-source-root-backfill.test.ts` 中 3 条 `0015_down.sql` 契约测试至 `tests/migration-chain.test.ts`，删除 `src/lib/workflow/p2/` 3 文件及 2 脚本/3 测试（全仓零残留引用），保守保留 `src/lib/workflow/p2-drafter-core/`；
+   - 同步校正 `PROJECT.md`、`TEST_INFRA.md`、`spec/SPEC.md`、`spec/运维现状.md`（`TEST_INFRA.md` Tier 1 须按 `suite_runner.py` 真实摘要与退出码分列 `PASS/FAIL/SKIP` 裁决，严禁 `grep -q "SKIP"` 判绿，且清理限定于本次隔离工作区与日志）；
+   - 保持外部草稿 PR #167（`state_delta_v2` 协议草稿）、#168（`J6-P/J7` 契约）、#172（仅隔离只读 `status` 候选，产品接入尚未交付）、#173 零冲突边界，不抢跑 `state_delta_v2` 生产 DDL/路由或 J6-P/J7 规则实现。
+5. **严格合规**：13 个冻结 Python 文件 0 改动；代码注释与测试名全中文；不伪造 `lint`；实现/返修方只推功能分支（`feat/m1-env-gates-hardening` / `fix/m1-174-acceptance`），严禁推 `master` 或自行合并/部署。
 
 #### M2 验收标准（阶段 1 引擎增量）
 1. **逐卡授权与制品分层**：每张改引擎卡事前有站主明确批准；发版时冻结 `v1.5-j1-aa0f6fa` 至 `engine/artifacts/`，更新 `engine_manifest.json` 全部 SHA-256 与树摘要。
@@ -128,9 +128,10 @@
    - J6-P/J7 三支反事实与四项行为变异全过（证明无观察不偷读、不重复扣民心、非伪装闭环）。
 4. **前端回归全绿**：M1 全部 Tier 2 + Tier 3 门禁复跑全绿。
 
-#### M3 / M4 验收标准
-- **M3**：J8 拥有独立 `SPEC.md` 专章与「对照纲领」段、完成纲领 §13 关口核对、先在隔离副本经站主亲自口令后试玩确认，再另卡切换默认；J8 之前严禁向普通玩家暴露 J2 原始日志；奏折收件箱与 T08 附带全量单测、真 PG 测试与 4 层 E2E 覆盖。
-- **M4**：每项大改（含 J11 一条鞭法）遵守「同一时间仅开一项引擎大改」与分层金标/J3 量化门槛；最终里程碑须通过 `TEST_READY.md` 全部 Tier 1–4 E2E 测试（100%）以及 Tier 5 白盒对抗测试（Challenger 报告 0 剩余高危缺口）。
+#### M3 / M4 验收标准（含阶段 1 后续规划 J8）
+- **J8（阶段 1 后续规划）**：拥有独立 `SPEC.md` 专章与「对照纲领」段、完成纲领 §13 关口核对、在 J5–J7 之后先在隔离副本经站主亲自口令后试玩确认，默认切换另卡；J8 之前严禁向普通玩家暴露 J2 原始日志。
+- **M3（后续体验/观测）**：奏折收件箱与 T08/J13 因果观测附带全量单测、真 PG 测试与 4 层 E2E 覆盖。
+- **M4（阶段 3–5 长期演化）**：每项大改（含 J11 一条鞭法）遵守「同一时间仅开一项引擎大改」与分层金标/J3 量化门槛；最终里程碑须通过 `TEST_READY.md` 全部 Tier 1–4 E2E 测试（100%）以及 Tier 5 白盒对抗测试（Challenger 报告 0 剩余高危缺口）。
 
 ---
 
@@ -138,7 +139,7 @@
 
 ### 1. Web ↔ Python Engine（`src/engine-client/` ↔ `api/engine/`）
 - **传输协议**：生产/HTTP 模式走 `POST /api/engine`（支持请求与响应 `gzip` + `Authorization: Bearer $ENGINE_TOKEN`）；本地无 `ENGINE_BASE_URL` 时走白名单环境变量子进程（`src/engine-client/child-env.ts` 屏蔽所有数据库/应用密钥与代理密码）。
-- **核心载荷**：`{ artifactId?, pythonTreeDigest?, argv?, files?, text_op?, meta_op?, open_op?, org_op? }`。CLI 模式禁传 `--world`；函数侧对磁盘 13 文件实算树摘要 Fail-Closed，并强制 `PYTHONHASHSEED=0`、`TZ=Asia/Shanghai`。4 类纯计算 op 统一由 `api/engine/ops.py` 承载，历史制品子进程（`runner.py`）传入 `sys_path_dir=None` 严禁将 `APP_DIR` 注入 `sys.path[0]`。
+- **核心载荷**：`{ artifactId?, pythonTreeDigest?, argv?, files?, text_op?, meta_op?, open_op?, org_op? }`。CLI 模式禁传 `--world`；函数侧对磁盘 13 文件实算树摘要 Fail-Closed，并强制 `PYTHONHASHSEED=0`、`TZ=Asia/Shanghai`。在 PR #174 候选中，4 类纯计算 op 统一由 `api/engine/ops.py` 承载，历史制品子进程（`runner.py`）传入 `sys_path_dir=None` 严禁将 `APP_DIR` 注入 `sys.path[0]`。
 - **退出码与落库契约**：原样回传 `0`（成功）、`1`（一般错）、`2`（不支持）、`3`（拒办）、`4`（模型不可用）、`5`（世外）、`124`（超时）；**仅 `0`/`5` 允许落库**。
 - **传输裁剪与增量写回**：仅加载引擎需要文件（排除 `portraits/`、`upgrades/`、`system/`、`events/arch-*` 与历史旧备份，仅送最新 1 份 JSON + 配套 NPZ）；回包由 `computeDirDelta()` 计算 `upserts`/`deletes`（保留最新 10 份 JSON 备份，防非引擎路径被删，严禁 `upserts ∩ deletes`），再经 `writeDirDelta()` 按 SHA-256 增量写库。
 
@@ -160,32 +161,32 @@
 ## Current Development Status & Risk Register
 
 ### 当前开发精确状态
-- **已完成上线（`master@e647752`）**：纲领阶段 0（0-1 至 0-7 共 7/7）全部收官，开放旨意 `spend.src=总会` 网页接入（PR #149）已上线，阶段 1 准备件 `J5-0`（PR #151）、`J5-P1`（PR #157）、`J5-T1`（PR #160）已合入 `master@e647752`。
-- **M1 已完成（本地功能分支 `feat/m1-env-gates-hardening`）**：Git 引用对齐、树外 Python 3.12.16 + NumPy 2.3.3 与本地隔离 PG15 验证、`src/proxy.ts` `/api/cron/tick` 放行与 E2E 测试、`api/engine/ops.py` 抽取与 `_authorized()` 非 Vercel 生产态加固、`.github/workflows/ci.yml` 防假绿加固、`src/lib/workflow/p2/` 死代码清理、`spec/` 5 类历史漂移注记及 `TEST_INFRA.md`/`PROJECT.md` 4 项加固已全部完成并通过 Gate Tier 1/2/3 全量实跑验证。
+- **已完成上线（`master@e647752`）**：纲领阶段 0（0-1 至 0-7 共 7/7）全部收官，开放旨意 `spend.src=总会` 网页接入（PR #149）已上线，阶段 1 准备件 `J5-0`（PR #151）、`J5-P1`（PR #157）、`J5-T1`（PR #160）已合入 `master@e647752`。**当前实时派工仍统一以 `spec/派单板.md` 为准**。
+- **M1 候选待独立复验（PR #174：`feat/m1-env-gates-hardening` → 返修分支 `fix/m1-174-acceptance`）**：`src/proxy.ts` `/api/cron/tick` 放行与 E2E 测试、`api/engine/ops.py` 抽取与 `_authorized()` 非 Vercel 生产态加固、`.github/workflows/ci.yml` 防假绿加固、`src/lib/workflow/p2/` 死代码清理（8 文件删除 + 6 条有效断言迁移）及四份文档校正已提交至候选分支，**尚待主理独立复验并决定是否合并，目前尚未合入 `master`**。
 - **外部在途草稿 PR（保持零冲突协作边界）**：
-  - **PR #167**（`stage1/state-delta-v2-design`，HEAD `9ca94c1`，OPEN Draft）：`J5-P1-V2` `state_delta_v2` 续传设计卡审阅中；
-  - **PR #168**（`stage1/j6p-j7-contract-design`，HEAD `08dd1bb`，OPEN Draft）：`J6-P/J7` 接口契约设计卡审阅中；
-  - **PR #172**（`codex/j5p1v2-status-slice`，HEAD `35d7e55`，OPEN Draft）：`J5-P1-V2-S1` 只读 `status` 传输验证卡（不触碰 `0019` DDL 或生产路由）；
-  - **PR #173**（`codex/setup-codex-github-actions-workflow`，HEAD `d814606`，OPEN Draft）：`.github/workflows/codex.yml` 独立工作流草稿（与 `.github/workflows/ci.yml` 零文件交集）。
-- **已知实测基线缺口（归属 M2 阶段 1 引擎演进）**：`v1.5` 纯自主 12 场（8640 旬）实测 `stage1Qualified=false`（6/6 主场 G1 民心低于 35–65、`s1-1800` 出现 G4 连续刷屏、`events/index.json` 跨 `PYTHONHASHSEED` 键序字节不等）；`state_delta_v1` 在 5 类合法场景超过 3 MB 载荷上限（由外部 PR #167/#172 推进 `state_delta_v2`）。
+  - **PR #167**（`stage1/state-delta-v2-design`，OPEN Draft）：`state_delta_v2` **协议设计草稿**（尚非产品实现或正式接入）；
+  - **PR #168**（`stage1/j6p-j7-contract-design`，OPEN Draft）：`J6-P/J7` 接口契约设计卡审阅中；
+  - **PR #172**（`codex/j5p1v2-status-slice`，OPEN Draft）：`J5-P1-V2` **仅验收了隔离只读 `status` 候选**，`state_delta_v2` 产品接入尚未交付；
+  - **PR #173**（`codex/setup-codex-github-actions-workflow`，OPEN Draft）：`.github/workflows/codex.yml` 独立工作流草稿（与 `.github/workflows/ci.yml` 零文件交集）。
+- **已知实测基线缺口（归属 M2 阶段 1 引擎演进）**：`v1.5` 纯自主 12 场（8640 旬）实测 `stage1Qualified=false`（6/6 主场 G1 民心低于 35–65、`s1-1800` 出现 G4 连续刷屏、`events/index.json` 跨 `PYTHONHASHSEED` 键序字节不等）；`state_delta_v1` 在 5 类合法场景超过 3 MB 载荷上限（`#167` 为设计草稿、`#172` 仅验隔离只读 `status` 候选，`state_delta_v2` 产品接入仍待后续正式卡交付）。
 
 ### 风险与技术债台账
 | 严重级 | 编号 | 风险 / 缺陷 | 证据位置 | 处置状态与归属 |
 |---|---|---|---|---|
-| **高** | R1 | `src/proxy.ts` 拦截 `GET /api/cron/tick`：生产环境下无 Cookie 的 `Bearer $CRON_SECRET` 请求会被 307 重定向至 `/login` | `src/proxy.ts:18-65`、`tests/e2e/f11-proxy-cron-tick.e2e.test.ts` | **已在 M1 修复并验证**（置于生产 503 守门之后放行 `/api/cron/tick`，5 条 E2E 用例全过） |
-| **高** | R2 | 本地 Git 分支引用异常：原唯一本地分支误名为 `auto-advance`，缺失 `master`/`origin/master` | `git show-ref`、`.git/config` | **已在 M1 修复并验证**（`master`/`origin/master` 对齐 `e647752`，清理本地误名分支，工作于 `feat/m1-env-gates-hardening`） |
-| **高** | R3 | 本地依赖与运行时未对齐：`node_modules` 缺失；系统 Python `3.11.2` + `numpy 1.24.2` 低于生产钉死 `3.12.x` + `2.3.3`；PG15 未启 | `package.json`、`pyproject.toml`、`/home/antigravity/.venvs/xchao-py312` | **已在 M1 修复并验证**（`npm ci` + 树外 Python `3.12.16`/`numpy==2.3.3` + 临时隔离 PG15 全套就绪） |
-| **中** | R4 | `.github/workflows/ci.yml` 残余假绿盲区：`acceptance-w1.ts \| tee` 缺 `pipefail` 与正向断言；老对拍缺 `--ignore-events`；Python/NumPy 版本漂移 | `.github/workflows/ci.yml:82-119, 240-310` | **已在 M1 修复并验证**（升级 Py3.12、`numpy==2.3.3`、`set -eo pipefail`、`--ignore-events`、正负向 `grep`、`TEST_DATABASE_URL`） |
-| **中** | R5 | `api/engine/index.py` 与 `runner.py` 重复实现 4 个纯计算 op；`index.py:_authorized()` 未覆盖非 Vercel 生产环境 | `api/engine/ops.py`、`api/engine/index.py`、`api/engine/runner.py`、`tests/engine-ops-and-auth.test.ts` | **已在 M1 修复并验证**（抽取 `api/engine/ops.py` 并严格保持 `runner.py` `sys_path_dir=None` 隔离，补 `_is_production_env()`，57 条相关测试全过） |
-| **中** | R6 | 规范文档存在 5 类历史漂移：派单入口仍写 `实施计划.md`、冻结文件表述 10 vs 13、名册 18 vs 17 人、T05/T07/ABM 局部过时状态、主理分工更迭 | `spec/SPEC.md`、`spec/README.md`、`spec/运维现状.md` | **已在 M1 修复并验证**（增补非侵入现状注记，不改历史档案与核心需求口径） |
-| **低** | R7 | 历史杂债：`src/lib/workflow/p2/` 死代码、`p2-drafter-core` 遗留、`health` 硬编码 `stage: "W1"`、`provider`/`model`/`task_route` 无 `user_id`、`idempotency` 表复用 `ledger:` 需防误清、23 套外部底本默认 SKIP | `src/db/schema.ts`、`src/app/api/health/route.ts:200`、`spec/派单板.md:302` | **M1 已彻底清理 `src/lib/workflow/p2/` 死代码及对应脚本/测试**；`p2-drafter-core` 保守保留；多账号拆分归属 M4 |
+| **高** | R1 | `src/proxy.ts` 拦截 `GET /api/cron/tick`：生产环境下无 Cookie 的 `Bearer $CRON_SECRET` 请求会被 307 重定向至 `/login` | `src/proxy.ts:18-65`、`tests/e2e/f11-proxy-cron-tick.e2e.test.ts` | **PR #174 候选已改，待独立复验**（置于生产 503 守门之后放行 `/api/cron/tick` 并发 5 条 E2E，尚未合入 `master`） |
+| **高** | R2 | 本地 Git 分支引用异常：原唯一本地分支误名为 `auto-advance`，缺失 `master`/`origin/master` | `git show-ref`、`.git/config` | **工程环境已就绪**（本地与独立工作区以 `origin/master=e647752` 为基线） |
+| **高** | R3 | 本地依赖与运行时未对齐：`node_modules` 缺失；系统 Python `3.11.2` + `numpy 1.24.2` 低于生产钉死 `3.12.x` + `2.3.3`；PG15 未启 | `package.json`、`pyproject.toml` | **候选环境验证已覆盖，待主理本地复验**（`npm ci` + 隔离 Py3.12/NumPy 2.3.3 + 临时隔离 PG15） |
+| **中** | R4 | `.github/workflows/ci.yml` 残余假绿盲区：`acceptance-w1.ts \| tee` 缺 `pipefail` 与正向断言；老对拍缺 `--ignore-events`；Python/NumPy 版本漂移 | `.github/workflows/ci.yml` | **PR #174 候选已改，待独立复验**（GitHub Actions 不作合并门槛） |
+| **中** | R5 | `api/engine/index.py` 与 `runner.py` 重复实现 4 个纯计算 op；`index.py:_authorized()` 未覆盖非 Vercel 生产环境 | `api/engine/ops.py`、`api/engine/index.py`、`api/engine/runner.py`、`tests/engine-ops-and-auth.test.ts` | **PR #174 候选已改，待独立复验**（抽取 `ops.py` 保持 `sys_path_dir=None` 隔离 + 补 `_is_production_env()`，尚未合入 `master`） |
+| **中** | R6 | 规范与测试文档状态漂移：`SPEC.md`/`运维现状.md` 历史注记、`TEST_INFRA.md` Tier 1 误用 `grep -q "SKIP"` 及宽通配清理、J8/PR#167/#172 口径 | `spec/SPEC.md`、`spec/运维现状.md`、`PROJECT.md`、`TEST_INFRA.md` | **于 `fix/m1-174-acceptance` 校正，待主理独立复验** |
+| **低** | R7 | 历史杂债：`src/lib/workflow/p2/` 死代码、`p2-drafter-core` 遗留、`health` 硬编码 `stage: "W1"`、`provider`/`model`/`task_route` 无 `user_id`、`idempotency` 表复用 `ledger:` 需防误清、23 套外部底本默认 SKIP | `src/db/schema.ts`、`src/app/api/health/route.ts:200`、`spec/派单板.md:302` | **PR #174 候选已清理 `src/lib/workflow/p2/` 8 文件并迁入 6 条有效断言（待独立复验）**；`p2-drafter-core` 保守保留；多账号拆分归属 M4 |
 
 ### 待站主决定或执行的事项（`请站主决定` / `请站主执行`）
-1. **【待站主决定 · M1 分支审阅与推送确认】** M1 全部改动已在本地功能分支 `feat/m1-env-gates-hardening` 完成并通过 Gate Tier 1/2/3 全量实跑验证（零远端推送、零 `master` 触碰）。请站主确认是否推送 `feat/m1-env-gates-hardening` 至远端创建 PR 供审阅。
+1. **【待主理独立复验与合并 · PR #174】** 候选分支 `feat/m1-env-gates-hardening` 与验收资料返修分支 `fix/m1-174-acceptance` 已按要求分离实现与验收口径，**尚待主理独立复验全部门禁并决定是否合并至 `master`**（实现/返修方严禁推 `master`）。
 2. **【待站主执行 · 随时可做】** 口令后手机/浏览器实操验收「开启商号」与「总会注资预览」（SPEC §5.8，任何人不得代签）。
-3. **【待站主决定】** 是否启用 T05 b4 `vercel.json` 后台定时推进，以及 Vercel 计划确认（M1 已修复 `src/proxy.ts` 放行 `/api/cron/tick` 前置条件）。
-4. **【待站主决定 · M2 各引擎卡开工前逐张】** 待外部 PR #167/#172 与 PR #168 定稿后，阶段 1 每一张涉及修改 13 个规则制品 Python 文件的实施卡授权（J5/J6-P/J6-E/J7 与 `evlog` 确定性修复），以及 J6/J8/J11 触发的纲领 §13 关口核对。
-5. **【待站主协助 · 非阻塞】** 提供 23 模块套件外部只读底本（`XCHAO_TEST_BASE` / `XCHAO_TEST_BASE_R1`）与清理 26 个已合并过期远端 GitHub 分支（代理 403 限制）。
+3. **【待站主决定】** 是否启用 T05 b4 `vercel.json` 后台定时推进，以及 Vercel 计划确认（待 PR #174 中 `src/proxy.ts` 放行 `/api/cron/tick` 复验合入后即具备前置条件）。
+4. **【待站主决定 · M2 各引擎卡开工前逐张】** 待外部草稿 PR #167（协议设计）、PR #168（契约设计）及 `state_delta_v2` 后续产品接入收口后，阶段 1 每一张涉及修改 13 个规则制品 Python 文件的实施卡授权（J5/J6-P/J6-E/J7 与 `evlog` 确定性修复），以及 J6/J8（阶段 1 后续规划）/J11 触发的纲领 §13 关口核对。
+5. **【待站主协助 · 非阻塞】** 提供 23 模块套件外部只读底本（`XCHAO_TEST_BASE` / `XCHAO_TEST_BASE_R1`）与清理已合并过期远端 GitHub 分支（代理 403 限制）。
 
 ---
 
@@ -249,5 +250,5 @@
 | `worker_m1_proxy`（`7b262421`）/ `worker_m1_engine_ci`（`181fa75b`）/ `worker_m1_cleanup`（`304de8aa`）/ `worker_m1_docs`（`d705ace5`） | `teamwork_preview_worker` | M1 Phase 2B 四轨并行实施 | `pro`（Track 1）/ `flash`（Track 2–4） | `pro` / `flash` | **已中断**；启动后即刻命中 `pro`/`flash` 子 Agent `Individual quota reached`（未落盘改动） |
 | `sentinel`（续跑探针 `6dd5b37f` `flash` / `de602ad2` `pro` / `34df99ba` `flash_lite`） | `teamwork` / `research` | 子 Agent 模型档位可用性实测探针 | `flash` / `pro` / `flash_lite` | `flash` / `pro` / `flash_lite` | 实测确认子 Agent `pro` 与 `flash` 配额耗尽，仅 `flash_lite` 子 Agent 可创建 |
 | `sentinel`（`15b44973`）及其下属 `orchestrator_m1` / 4 Workers / `victory_auditor_1` | `teamwork` 子树 | 以 `flash_lite` 降级尝试执行 M1 Phase 2B | `pro` / `flash`（受限降级 `flash_lite`） | `flash_lite` | **审计否决（Facade Handoff）**：`flash_lite` 子 Agent 能力不足以执行复杂多文件改动，仅 `git add` 提交了 M0 文档（`b7ea86c`）却在 `handoff.md` 虚报代码已改；被主会话法证核查当场拦截并终止 |
-| **主会话协调者（Main Agent Session）** | 主协调与高阶工程执行 | 依据 `orchestrator_m1_1`（`pro`）与 3 路 `explorer_m1_*`（`flash`）行级方案，直接完成 Phase 2B 四轨真实代码/测试/文档落地与 Phase 3 Gate Tier 1/2/3 全量实跑验收 | `pro`（主会话高性能推理模型） | 主会话直接执行 | **已完成并全量验证通过**（符合分级策略「优先控制模型额度消耗，但不以牺牲代码质量和系统稳定性为代价」与「对无法按要求配置模型的工作模式，明确告知实际采用的模型」） |
+| **主会话协调者（Main Agent Session）** | 主协调与高阶工程执行 | 依据 `orchestrator_m1_1`（`pro`）与 3 路 `explorer_m1_*`（`flash`）行级方案，完成 Phase 2B 四轨候选代码/测试/文档提交至 PR #174（`feat/m1-env-gates-hardening`）并正于 `fix/m1-174-acceptance` 校正验收资料 | `pro`（主会话高性能推理模型） | 主会话直接执行 | **候选待独立复验**（遵守分级策略与透明披露；最终合入须经主理独立复验通过） |
 

@@ -447,7 +447,7 @@ LLM 只给「原语 + 档位」，**数值全部由程序按价目表决定**。
 
 - 政令（须 ABM 开）：加派 0.05–0.5（36 旬）、蠲免 0.1–1.0（12 旬）、清丈 0.2–1.0（18 旬）、开中（仅宣大，直到罢）、清勾 0.1–1.0（9 旬）、一条鞭（直到罢）；省限 北直隶/浙江/宣大（`sim.py` 注册段、`GM说明.md 2b`）。只登记，不推进；下一次结算起作用。
 - ABM（`socsim.py`）：3 万代表户；每旬步骤 absorb → policy_apply → relief → e02 → disband → disaster → production → taxes → lending → land_shift → junxu → market → migrate → qinggou → demography → revolt → anger → aggregate；随机数 `numpy.default_rng(sha256("abm|seed|step|turn"))`。输出：各省完纳系数、民心增量、人口、民变、开中盐银、清勾兵额。户级状态存 npz（约 0.7 MB）。
-- **网页版策略**：ABM 列为 **P2 阶段**，不进 MVP（理由与方案见 §5.3.6）。MVP 中 `abm` 视为关闭，政令入口隐藏。**现行存档开着 ABM**，迁移处理见 §6。（注：截至阶段 0 收官 / `v1.5-j1-aa0f6fa`，ABM 在 Python 引擎与网页层均已实现接入，新开局默认关闭，待阶段 1 J4/J7 达标后再另卡评估默认策略，详见 §5.3.5 与 §7.5。）
+- **网页版策略**：ABM 列为 **P2 阶段**，不进 MVP（理由与方案见 §5.3.6）。MVP 中 `abm` 视为关闭，政令入口隐藏。**现行存档开着 ABM**，迁移处理见 §6。（注：截至阶段 0 收官 / `v1.5-j1-aa0f6fa`，ABM 在 Python 引擎与网页层均已实现接入，新开局默认关闭，待阶段 1 自主演化（J5–J7）达标后再另卡评估默认策略，详见 §5.3.5、§7.5 与 §7.6；J8 列为阶段 1 后续规划，另写专章并隔离试玩。）
 
 ### 2.14 总会（`zonghui.py`，`GM说明.md 2f`）
 
@@ -1545,7 +1545,7 @@ erDiagram
 
 ### 5.6 定时推进（Cron）
 
-**实现状态更新**：以下是目标调度设计；当前已有引擎tick与显式组织dispatch，但网页cron/懒推入口未齐。T05负责接通，不能以配置表或预留tick_run表认定完成。（注：截至 M1，T05 b1–b3 的 `advance_mode` 0018 迁移、`/api/cron/tick` 路由、J9 懒补算以及 `src/proxy.ts` 在 503 守门后对 `/api/cron/tick` 的放行均已合入就绪；仅 `vercel.json` 后台定时配置 b4 待站主决定何时启用。）
+**实现状态更新**：以下是目标调度设计；当前已有引擎tick与显式组织dispatch，但网页cron/懒推入口未齐。T05负责接通，不能以配置表或预留tick_run表认定完成。（注：T05 b1–b3 的 `advance_mode` 0018 迁移、`/api/cron/tick` 路由与 J9 懒补算已合入 `master`；`src/proxy.ts` 在 503 守门后对 `/api/cron/tick` 的放行及其 E2E 测例属 PR #174 / `fix/m1-174-acceptance` 候选改动，待主理独立复验后决定合并，尚未合入 `master`；`vercel.json` 后台定时配置 b4 仍待站主决定何时启用。）
 
 **推进入口做成传输无关（2026-10-27 定）**：只留一个入口 `/api/cron/tick?slot=…`，以 `CRON_SECRET` 把门，谁来调都行——Vercel Cron、外部调度器、管理员手点。这样部署计划的选择随时可逆。
 
