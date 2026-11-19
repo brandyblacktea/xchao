@@ -1,8 +1,8 @@
 # TEST_INFRA.md — `xchao-sim` 不透明盒 4 层 E2E 测试架构与四级本地门禁蓝图
 
-> **文档状态**：M0/M1 测试基础设施架构蓝图与四级本地门禁规范（PR #174 / `fix/m1-174-acceptance` 包含首批 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts` 与 `tests/engine-ops-and-auth.test.ts` 等候选改动，**待主理独立复验后合并，尚未进入 `master`**；`TEST_READY.md` 仅在阶段 1 全量 Tier 1–4 E2E 套件齐备后发布；当前派工以 `spec/派单板.md` 为准）。
+> **文档状态**：M0/M1 测试基础设施架构蓝图与四级本地门禁规范（PR #174 已合并至 `master@2636fc3`，落地首批 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts` 与 `tests/engine-ops-and-auth.test.ts` 并实跑通过 Gate Tier 1–3 与 5 项隔离变异探针；`TEST_READY.md` 仅在阶段 1 全量 Tier 1–4 E2E 套件齐备后发布；当前派工以 `spec/派单板.md` 为准）。
 > **治理依据**：**站主 > `spec/纲领.md`（V1.2.2）> `spec/SPEC.md` 与项目主理/委员会决定**；严格遵守 `CLAUDE.md`、`AGENTS.md`、`.agents/teamwork/ORIGINAL_REQUEST.md` 与 `PROJECT.md` 全部硬红线。
-> **基线快照**：`master = e647752`（PR #171）｜PR #174 候选返修分支：`fix/m1-174-acceptance`（承接 `feat/m1-env-gates-hardening`）｜当前规则制品：`v1.5-j1-aa0f6fa`（13 个冻结 Python 文件）｜DB 迁移：`0018`（下一号 `0019`）｜测试基线：172 个 `tests/**/*.test.ts`（PR #174 候选清理 3 个 `t07-p2-*` 死代码测试并迁出有效断言、新增 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts` 与 `tests/engine-ops-and-auth.test.ts`）+ 29 个 `scripts/` 文件（27 个 `.ts` + `check-preview-db.{mjs,d.mts}`）+ `tools/` 对拍/金标/纯自主/反事实套件。
+> **基线快照**：`master = 2636fc3`（PR #174，2026-11-19）｜当前规则制品：`v1.5-j1-aa0f6fa`（13 个冻结 Python 文件）｜DB 迁移：`0018`（下一号 `0019`）｜测试基线：172 个 `tests/**/*.test.ts`（已清理 3 个 `t07-p2-*` 死代码测试并迁出 6 条有效断言、新增 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts` 与 `tests/engine-ops-and-auth.test.ts`）+ 29 个 `scripts/` 文件（27 个 `.ts` + `check-preview-db.{mjs,d.mts}`）+ `tools/` 对拍/金标/纯自主/反事实套件。
 
 ---
 
@@ -382,7 +382,7 @@ if ! grep -qE "[1-9][0-9]* passed" "$PG_LOG_DIR/vitest_pg.log"; then echo "门�
 ```
 
 > **说明 1（PR #174 P2 遗留清理 8 文件核对表与迁入测试实测摘要）**：
-> PR #174（`feat/m1-env-gates-hardening` → `fix/m1-174-acceptance`，**待主理独立复验**）清理了 `src/lib/workflow/p2/` 等 8 个已退役文件，并将其中尚有现行保护对象的 6 条有效断言迁入 `tests/meeting-decree.test.ts` 与 `tests/migration-chain.test.ts`；`src/lib/workflow/p2-drafter-core/` 及其 2 份需 `T07_P2_A2_DRAFTER_PG=1` 的测试（`tests/p2-drafter-core-pg*.test.ts`）因耦合 `src/db/schema.ts` 且含 T07 拟旨核心原语而保守保留，单独列账，不混入上述 14 个常规真 PG 文件清单。
+> PR #174（最终受测 HEAD `1226f66`，已独立复验并合并至 `master@2636fc3`）清理了 `src/lib/workflow/p2/` 等 8 个已退役文件，并将其中尚有现行保护对象的 6 条有效断言迁入 `tests/meeting-decree.test.ts` 与 `tests/migration-chain.test.ts`；`src/lib/workflow/p2-drafter-core/` 及其 2 份需 `T07_P2_A2_DRAFTER_PG=1` 的测试（`tests/p2-drafter-core-pg*.test.ts`）因耦合 `src/db/schema.ts` 且含 T07 拟旨核心原语而保守保留，单独列账，不混入上述 14 个常规真 PG 文件清单。
 >
 > | # | 已删文件 | 原用途 | `master@e647752` 现行引用 / 历史用途 | 被删行为去向与现行覆盖断言（或无需迁移依据） |
 > |---|---|---|---|---|
