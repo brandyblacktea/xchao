@@ -1,7 +1,7 @@
 # TEST_INFRA.md — `xchao-sim` 不透明盒 4 层 E2E 测试架构与四级本地门禁蓝图
 
-> **文档状态**：M0/M1 测试基础设施架构蓝图与四级本地门禁规范（PR #174 / `fix/m1-174-acceptance` 包含首批 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts` 与 `tests/engine-ops-and-auth.test.ts` 等候选改动，**待主理独立复验后合并，尚未进入 `master`**；`TEST_READY.md` 仅在阶段 1 全量 Tier 1–4 E2E 套件齐备后发布；当前派工以 `spec/派单板.md` 为准）。  
-> **治理依据**：**站主 > `spec/纲领.md`（V1.2.2）> `spec/SPEC.md` 与项目主理/委员会决定**；严格遵守 `CLAUDE.md`、`AGENTS.md`、`.agents/teamwork/ORIGINAL_REQUEST.md` 与 `PROJECT.md` 全部硬红线。  
+> **文档状态**：M0/M1 测试基础设施架构蓝图与四级本地门禁规范（PR #174 / `fix/m1-174-acceptance` 包含首批 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts` 与 `tests/engine-ops-and-auth.test.ts` 等候选改动，**待主理独立复验后合并，尚未进入 `master`**；`TEST_READY.md` 仅在阶段 1 全量 Tier 1–4 E2E 套件齐备后发布；当前派工以 `spec/派单板.md` 为准）。
+> **治理依据**：**站主 > `spec/纲领.md`（V1.2.2）> `spec/SPEC.md` 与项目主理/委员会决定**；严格遵守 `CLAUDE.md`、`AGENTS.md`、`.agents/teamwork/ORIGINAL_REQUEST.md` 与 `PROJECT.md` 全部硬红线。
 > **基线快照**：`master = e647752`（PR #171）｜PR #174 候选返修分支：`fix/m1-174-acceptance`（承接 `feat/m1-env-gates-hardening`）｜当前规则制品：`v1.5-j1-aa0f6fa`（13 个冻结 Python 文件）｜DB 迁移：`0018`（下一号 `0019`）｜测试基线：172 个 `tests/**/*.test.ts`（PR #174 候选清理 3 个 `t07-p2-*` 死代码测试并迁出有效断言、新增 `tests/e2e/f11-proxy-cron-tick.e2e.test.ts` 与 `tests/engine-ops-and-auth.test.ts`）+ 29 个 `scripts/` 文件（27 个 `.ts` + `check-preview-db.{mjs,d.mts}`）+ `tools/` 对拍/金标/纯自主/反事实套件。
 
 ---
@@ -23,7 +23,7 @@
 
 ### 1.3 反假绿与合规铁律（Anti-False-Green Principles）
 对照 `CLAUDE.md:50-51, 67, 74-103` 与历史事故复盘，所有 E2E 与本地门禁强制执行以下五条红线：
-1. **管道必带 `set -eo pipefail` 与正向断言**：凡使用 `cmd | tee <log>` 的门禁命令，一律必须先设 `set -eo pipefail`，并在之后跟正向断言（如 `grep -q "IDENTICAL"`、`grep -q "全部 IDENTICAL"`、`grep -q "全部一致"`、`grep -q "违规 0 个"`、`grep -q "干净"`、`grep -qE "^PASS "` 且 `! grep -qE "^FAIL "`），杜绝子进程失败被 `tee` 吞掉而报绿。
+1. **管道必带 `set -eo pipefail` 与显式失败出口**：凡使用 `cmd | tee <log>` 的门禁命令，一律必须先设 `set -eo pipefail`，并用显式 `if ! grep ...; then exit 1; fi` 与 `if grep ...; then exit 1; fi` 做正/负向校验——**禁止直接写裸 `! grep` 或 `grep && ! grep`**（Bash 的 `set -e` 不会因 `!` 取反命令或 `&&` 左侧/取反分支返回非零而中止，后续成功命令会掩盖失败导致假绿）。
 2. **严禁伪造 `lint` 通过**：本仓库根目录无 `.eslintrc*`、`eslint.config*`、`biome.json`、`.prettierrc*`（`package.json` 亦无 `lint` 脚本）；任何报告、脚本与门禁不得宣称不存在的 `lint` 已通过，静态类型与路由审计以 `npm run typecheck` + `npm run check:routes` 为准。
 3. **严禁将 `SKIP` 计为 `PASS`**：
    - `tools/golden/suite_runner.py` 必须解析真实摘要行（`小结：PASS X / FAIL Y / SKIP Z（共 N）`）与真实退出码，并分列 `PASS` / `FAIL` / `SKIP`：零跳过全通过时成立；存在跳过时如实记为**部分验证**；缺外部底本报 `PASS 0 / FAIL 0 / SKIP 23` **只说明报告机制可用**（外部 23 套件未验证），严禁折算通过率或靠 `grep -q "SKIP"` 判绿；`FAIL > 0`、非零退出或缺失摘要必须失败退出。
@@ -35,7 +35,7 @@
 
 ## 2. Feature Inventory & 4-Tier Coverage Matrix（15 项功能全量 4 层 E2E 覆盖矩阵）
 
-> 对齐 `PROJECT.md § Feature Inventory` **全部 15 项功能（#1–#15，0 遗漏）**。  
+> 对齐 `PROJECT.md § Feature Inventory` **全部 15 项功能（#1–#15，0 遗漏）**。
 > 为避免与既有 **172 个 Vitest 文件（约 2081 处 `it`/`test` 声明，实测参数化展开 >2300 用例）** 及 **`tools/` 既有 Python 检查脚本**重复建设，矩阵中明确区分「既有测试已覆盖面（不重复造轮子）」与「待补齐的不透明盒 E2E 场景边界」。
 
 ### 2.1 四层结构定义
@@ -264,11 +264,11 @@ git archive HEAD | tar -x -C "$TIER2_REPO"
   # 1. TypeScript 严格类型检查与 Next 路由导出静态审计（替代缺失的 lint 与 Turbopack 盲区）
   npm run typecheck
   npm run check:routes | tee "$TIER2_LOGS/routes.log"
-  grep -q "违规 0 个" "$TIER2_LOGS/routes.log"
+  if ! grep -q "违规 0 个" "$TIER2_LOGS/routes.log"; then echo "门禁失败：routes.log 存在路由违规" >&2; exit 1; fi
 
   # 2. 凭证泄漏零静默扫描（PR 级用 --no-history；发版前移除 --no-history 做全历史扫）
   npx tsx scripts/check-secrets.ts --no-history | tee "$TIER2_LOGS/secrets.log"
-  grep -q "干净" "$TIER2_LOGS/secrets.log"
+  if ! grep -q "干净" "$TIER2_LOGS/secrets.log"; then echo "门禁失败：secrets.log 存在泄漏或未完成扫描" >&2; exit 1; fi
 
   # 3. Vitest 全量单测/集成（注：未注入真 PG 前仅验证非真 PG 用例，真 PG 用例在 Tier 3 清零 skip）
   npm test
@@ -278,22 +278,24 @@ git archive HEAD | tar -x -C "$TIER2_REPO"
 
   # 5. Python ⇄ TS 文本层 401+ 例差分（以脚本实测输出为准，必须全部一致，严禁 SKIP）
   python3 -B tools/golden/text_diff.py | tee "$TIER2_LOGS/textdiff.log"
-  grep -q "全部一致" "$TIER2_LOGS/textdiff.log"
+  if ! grep -q "全部一致" "$TIER2_LOGS/textdiff.log"; then echo "门禁失败：textdiff.log 未全部一致" >&2; exit 1; fi
 
   # 6. 40 例金标生成与函数级对拍（20 种子 × legacy/bal × 120 旬；仅写 $TIER2_REPO/_golden，随 $TIER2_WS 清理）
   XCHAO_EVLOG_STRICT=1 python3 -B tools/golden/gen.py --gen --check --ignore-events --seeds 1-20 --turns 120 | tee "$TIER2_LOGS/golden.log"
-  grep -q "全部 IDENTICAL" "$TIER2_LOGS/golden.log"
+  if ! grep -q "全部 IDENTICAL" "$TIER2_LOGS/golden.log"; then echo "门禁失败：golden.log 未全部 IDENTICAL" >&2; exit 1; fi
 
-  # 7. PGlite 落盘层与文本层验收脚本（独立数据目录均置于 $TIER2_WS 内，绝不用通配符清理）
+  # 7. PGlite 落盘层与文本层验收脚本（允许未配 ENGINE_BASE_URL/--llm 的既定 SKIP，禁止任何 FAIL；显式失败出口防 ! grep / && 漏判）
   PGLITE_DIR="$TIER2_WS/pglite-w1" npm run db:local
   PGLITE_DIR="$TIER2_WS/pglite-w1" npx tsx scripts/acceptance-w1.ts | tee "$TIER2_LOGS/w1.log"
-  grep -qE "^PASS " "$TIER2_LOGS/w1.log" && ! grep -qE "^FAIL " "$TIER2_LOGS/w1.log"
-  grep -qE "^[0-9]+/[0-9]+ 通过$" "$TIER2_LOGS/w1.log"
+  if ! grep -qE "^PASS " "$TIER2_LOGS/w1.log"; then echo "门禁失败：w1.log 缺少 PASS 正向证据" >&2; exit 1; fi
+  if grep -qE "^FAIL " "$TIER2_LOGS/w1.log"; then echo "门禁失败：w1.log 命中 FAIL" >&2; exit 1; fi
+  if ! grep -qE "^[1-9][0-9]*/[1-9][0-9]* 通过$" "$TIER2_LOGS/w1.log"; then echo "门禁失败：w1.log 缺少通过汇总" >&2; exit 1; fi
 
   PGLITE_DIR="$TIER2_WS/pglite-w3" npm run db:local --silent >/dev/null
   PGLITE_DIR="$TIER2_WS/pglite-w3" APP_SECRET=build-time-placeholder npx tsx scripts/acceptance-w3.ts | tee "$TIER2_LOGS/w3.log"
-  grep -qE "^PASS " "$TIER2_LOGS/w3.log" && ! grep -qE "^FAIL " "$TIER2_LOGS/w3.log"
-  grep -qE "^[0-9]+/[0-9]+ 通过$" "$TIER2_LOGS/w3.log"
+  if ! grep -qE "^PASS " "$TIER2_LOGS/w3.log"; then echo "门禁失败：w3.log 缺少 PASS 正向证据" >&2; exit 1; fi
+  if grep -qE "^FAIL " "$TIER2_LOGS/w3.log"; then echo "门禁失败：w3.log 命中 FAIL" >&2; exit 1; fi
+  if ! grep -qE "^[1-9][0-9]*/[1-9][0-9]* 通过$" "$TIER2_LOGS/w3.log"; then echo "门禁失败：w3.log 缺少通过汇总" >&2; exit 1; fi
 
   # 8. 阶段 1 纯自主工具与 ABM/因果自检
   python3 -B -m unittest discover -s tools/golden -p "test_pure_auto.py" -v
@@ -330,29 +332,34 @@ export TEST_DATABASE_URL="$DATABASE_URL"
 # 注：仅在 db:migrate 命令级注入 DATABASE_URL_UNPOOLED，不导出至全局，以免遮蔽 tests/db-migrate-0016.test.ts 对不可达 DATABASE_URL 的子进程负例测试
 DATABASE_URL_UNPOOLED="$DATABASE_URL" npm run db:migrate
 
-# 3. 真 PG 并发与行锁压测脚本（全量 0018+ 适配；零 DROP SCHEMA；必须 0 FAIL 且正向断言）
+# 3. 真 PG 并发与行锁压测脚本（全量 0018+ 适配；零 DROP SCHEMA；必须 0 FAIL、0 SKIP 且 N/N 全项通过）
 npx tsx scripts/check-postgres-concurrency.ts | tee "$PG_LOG_DIR/pgconc.log"
-grep -qE "^PASS " "$PG_LOG_DIR/pgconc.log" && ! grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/pgconc.log"
-grep -qE "^[0-9]+/[0-9]+ 通过$" "$PG_LOG_DIR/pgconc.log"
+if ! grep -qE "^PASS " "$PG_LOG_DIR/pgconc.log"; then echo "门禁失败：pgconc.log 缺少 PASS 正向证据" >&2; exit 1; fi
+if grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/pgconc.log"; then echo "门禁失败：pgconc.log 命中 FAIL 或禁止 SKIP" >&2; exit 1; fi
+if ! grep -qE "^([1-9][0-9]*)/\1 通过$" "$PG_LOG_DIR/pgconc.log"; then echo "门禁失败：pgconc.log 非 N/N 全项通过或缺少汇总" >&2; exit 1; fi
 
-# 4. 适配 0018+ 基线的专项真 PG 并发与原子提交脚本（均不执行 DROP SCHEMA）
+# 4. 适配 0018+ 基线的专项真 PG 并发与原子提交脚本（均不执行 DROP SCHEMA；同样 0 FAIL、0 SKIP）
 npx tsx scripts/check-t01-postgres.ts | tee "$PG_LOG_DIR/t01pg.log"
-grep -qE "^PASS " "$PG_LOG_DIR/t01pg.log" && ! grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/t01pg.log"
-grep -qE "^[0-9]+/[0-9]+ 通过$" "$PG_LOG_DIR/t01pg.log"
+if ! grep -qE "^PASS " "$PG_LOG_DIR/t01pg.log"; then echo "门禁失败：t01pg.log 缺少 PASS 正向证据" >&2; exit 1; fi
+if grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/t01pg.log"; then echo "门禁失败：t01pg.log 命中 FAIL 或禁止 SKIP" >&2; exit 1; fi
+if ! grep -qE "^([1-9][0-9]*)/\1 通过$" "$PG_LOG_DIR/t01pg.log"; then echo "门禁失败：t01pg.log 非 N/N 全项通过或缺少汇总" >&2; exit 1; fi
 
 npx tsx scripts/check-t07-postgres-concurrency.ts | tee "$PG_LOG_DIR/t07pg.log"
-grep -qE "^PASS " "$PG_LOG_DIR/t07pg.log" && ! grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/t07pg.log"
-grep -qE "^[0-9]+/[0-9]+ 通过$" "$PG_LOG_DIR/t07pg.log"
+if ! grep -qE "^PASS " "$PG_LOG_DIR/t07pg.log"; then echo "门禁失败：t07pg.log 缺少 PASS 正向证据" >&2; exit 1; fi
+if grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/t07pg.log"; then echo "门禁失败：t07pg.log 命中 FAIL 或禁止 SKIP" >&2; exit 1; fi
+if ! grep -qE "^([1-9][0-9]*)/\1 通过$" "$PG_LOG_DIR/t07pg.log"; then echo "门禁失败：t07pg.log 非 N/N 全项通过或缺少汇总" >&2; exit 1; fi
 
 # xchao_test 库名不含 director/a9/t07，显式传 DIRECTOR_PG_ALLOW=1 放行安全闸（该脚本不 DROP SCHEMA）
 DIRECTOR_PG_ALLOW=1 npx tsx scripts/check-director-postgres-concurrency.ts | tee "$PG_LOG_DIR/directorpg.log"
-grep -qE "^PASS " "$PG_LOG_DIR/directorpg.log" && ! grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/directorpg.log"
-grep -qE "^[0-9]+/[0-9]+ 通过$" "$PG_LOG_DIR/directorpg.log"
+if ! grep -qE "^PASS " "$PG_LOG_DIR/directorpg.log"; then echo "门禁失败：directorpg.log 缺少 PASS 正向证据" >&2; exit 1; fi
+if grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/directorpg.log"; then echo "门禁失败：directorpg.log 命中 FAIL 或禁止 SKIP" >&2; exit 1; fi
+if ! grep -qE "^([1-9][0-9]*)/\1 通过$" "$PG_LOG_DIR/directorpg.log"; then echo "门禁失败：directorpg.log 非 N/N 全项通过或缺少汇总" >&2; exit 1; fi
 
 npx tsx scripts/check-import-commit-pg.ts | tee "$PG_LOG_DIR/importpg.log"
-grep -qE "^PASS R17-4 真实 PG 一次性提交检查$" "$PG_LOG_DIR/importpg.log" && ! grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/importpg.log"
+if ! grep -qE "^PASS R17-4 真实 PG 一次性提交检查$" "$PG_LOG_DIR/importpg.log"; then echo "门禁失败：importpg.log 缺少 R17-4 PASS 摘要" >&2; exit 1; fi
+if grep -qE "^(FAIL|SKIP)" "$PG_LOG_DIR/importpg.log"; then echo "门禁失败：importpg.log 命中 FAIL 或禁止 SKIP" >&2; exit 1; fi
 
-# 5. 运行 14 个目标真 PG Vitest 测试文件并核查 0 skipped + 正向 passed 断言
+# 5. 运行 14 个目标真 PG Vitest 测试文件并核查 0 skipped + 正向 passed 断言（显式失败出口）
 # 注：14 个文件共享同一真 PG 实例与 7 组固定测试 UUID（如 00000000-0000-0000-0000-000000000001）且执行全表 DELETE FROM save，
 # 必须加 --fileParallelism=false 串行跑文件，防止跨文件并发互删测试存档行。
 npx vitest run --fileParallelism=false --reporter=verbose \
@@ -370,16 +377,33 @@ npx vitest run --fileParallelism=false --reporter=verbose \
   tests/org-ops-workflow.test.ts \
   tests/trial-run-transport.test.ts \
   tests/workflow-read.test.ts | tee "$PG_LOG_DIR/vitest_pg.log"
-! grep -qiE "\bskipped\b" "$PG_LOG_DIR/vitest_pg.log"
-grep -qE "[0-9]+ passed" "$PG_LOG_DIR/vitest_pg.log"
+if grep -qiE "\b(skipped|failed)\b" "$PG_LOG_DIR/vitest_pg.log"; then echo "门禁失败：vitest_pg.log 命中禁止 skipped 或 failed" >&2; exit 1; fi
+if ! grep -qE "[1-9][0-9]* passed" "$PG_LOG_DIR/vitest_pg.log"; then echo "门禁失败：vitest_pg.log 缺少 passed 正向证据" >&2; exit 1; fi
 ```
 
-> **说明 1（遗留测试隔离）**：PR #174（`feat/m1-env-gates-hardening` → `fix/m1-174-acceptance`，**待主理独立复验**）候选清理了 `src/lib/workflow/p2/` 下的 3 个死代码文件及对应的 3 份 `tests/t07-p2-*.test.ts` 与 2 份 `scripts/*p2*.ts`（并将有效 `/decree` 与 `0015_down.sql` 断言迁入 `tests/meeting-decree.test.ts` 与 `tests/migration-chain.test.ts`）；`src/lib/workflow/p2-drafter-core/` 及其 2 份需 `T07_P2_A2_DRAFTER_PG=1` 的测试（`tests/p2-drafter-core-pg*.test.ts`）因耦合 `src/db/schema.ts` 且含 T07 拟旨核心原语而保守保留，单独列账，不混入上述 14 个常规真 PG 文件清单。  
-> **说明 2（历史 0014 一次性迁移演练脚本 — 不纳入常规 Tier 3）**：  
-> `scripts/check-t07-migration.ts`、`scripts/check-t07-summon-migration.ts` 与 `scripts/check-director-migration.ts` 为 **历史 0014 阶段的一次性迁移演练脚本**，存在三项与常规 `0018+` 单库门禁不兼容的特征：  
-> 1. 均在开跑前执行 `DROP SCHEMA drizzle CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public;` 且不调用 `seedDefaultUser()`，会摧毁 `npm run db:migrate` 建立的基线表与默认用户种子；  
-> 2. 均校验库名关键字（或 `T07_MIGRATION_DB=1` / `T07_SUMMON_MIGRATION_DB=1` / `DIRECTOR_MIGRATION_DB=1`）；  
-> 3. 均硬编码断言迁移总数为 `15`（`check-t07-migration.ts:358`、`check-t07-summon-migration.ts:110,201,214`、`check-director-migration.ts:158,233,247`），而当前 `drizzle/meta/_journal.json` 已含 **19** 条迁移（`0000`–`0018`），因此直接运行会确定性失败。  
+> **说明 1（PR #174 P2 遗留清理 8 文件核对表与迁入测试实测摘要）**：
+> PR #174（`feat/m1-env-gates-hardening` → `fix/m1-174-acceptance`，**待主理独立复验**）清理了 `src/lib/workflow/p2/` 等 8 个已退役文件，并将其中尚有现行保护对象的 6 条有效断言迁入 `tests/meeting-decree.test.ts` 与 `tests/migration-chain.test.ts`；`src/lib/workflow/p2-drafter-core/` 及其 2 份需 `T07_P2_A2_DRAFTER_PG=1` 的测试（`tests/p2-drafter-core-pg*.test.ts`）因耦合 `src/db/schema.ts` 且含 T07 拟旨核心原语而保守保留，单独列账，不混入上述 14 个常规真 PG 文件清单。
+>
+> | # | 已删文件 | 原用途 | `master@e647752` 现行引用 / 历史用途 | 被删行为去向与现行覆盖断言（或无需迁移依据） |
+> |---|---|---|---|---|
+> | 1 | `src/lib/workflow/p2/legacy-root-conflicts.ts` | `0015` 时期 `workflow_source_root` 冲突检测与状态派生（R18–R34 纯函数：`detectLegacyGroupConflict` / `deriveLegacyCurrentWorkflowId` / `deriveLegacyRootState` 等） | 仅被已删的 `source-root-backfill.ts` 与 `tests/t07-p2-core.test.ts` 引用；`drizzle/0016_drop_p2_triggers.sql` 删触发器且 `0017` 改用单行模型后已无运行时调用 | 专为 `workflow_source_root` 回填状态机服务，随 `0016` 废止失去可达路径；现行修订链/驳回继承/执行版本约束由 `tests/t07-slice1-workflow-draft.test.ts`、`tests/t07-slice3-summon.test.ts` 与 `tests/db-migrate-0016.test.ts` 覆盖，**无迁移必要** |
+> | 2 | `src/lib/workflow/p2/oral-row-map.ts` | 将裸 `postgres` 查询行映射为回填类型并校验 `created_at`（`parseOralWorkflowCreatedAt` / `mapRawOralWorkflowRow`） | 仅被已删的 `scripts/reconcile-t07-p2-source-roots.ts` 与 `tests/t07-p2-oral-row-map.test.ts` 引用 | 现行全部工作流经 `src/db/schema.ts` Drizzle schema 直接映射，不再使用裸 SQL 对账脚本；由 `tests/t07-slice1-workflow-draft.test.ts`、`tests/t07-slice3-summon.test.ts`、`tests/meeting-decree.test.ts` 覆盖，**无迁移必要** |
+> | 3 | `src/lib/workflow/p2/source-root-backfill.ts` | `0015` 迁移期间生成来源根回填与增量计划（`planOralSourceRootBackfill` / `planOralSourceRootBackfillIncremental` / 成员签名等） | 仅被已删 `oral-row-map.ts`、对账脚本与 `t07-p2-source-root-backfill.test.ts` 引用；`scripts/db-migrate.ts` 已在 `0016` 移除回填 | 现行系统严禁迁移期回填 `workflow_source_root`，由 `tests/db-migrate-0016.test.ts`（源码契约 + 真 PG 零新增根）反向锁定；其余旧回填计划函数随 `0016` 淘汰，**无迁移必要** |
+> | 4 | `scripts/reconcile-t07-p2-source-roots.ts` | `0015` 触发器期 `advisory lock(150015) + xmin CAS` 对账修复 CLI | `package.json`、`.github/workflows/ci.yml`、`src/`、`tests/` **均零引用**；`0016` 后 `workflow_source_root` 仅作只读留档表 | 一次性迁移对账 CLI 已无现行写入来源，由 `tests/db-migrate-0016.test.ts` 锁定 `db:migrate` 不再写入来源根，**无需补回** |
+> | 5 | `scripts/t07-pg-controlled-barrier.ts` | 真 PG 双连接受控屏障辅助模块（`startHolder` / `waitUntilBlockedBy` / `probe`） | 全仓**零 import / 零调用** | 同源受控屏障原语已内联服役于 `scripts/check-t07-postgres-concurrency.ts:270-335`，会议真 PG 多连接并发由 `tests/meeting-decree.test.ts:718-775` 直接覆盖，**无迁移必要** |
+> | 6 | `tests/t07-p2-core.test.ts` | L1–764 测 `legacy-root-conflicts.ts`（26 条 R18–R34 用例）；L765–825 测 `/api/save/[id]/meetings/[meetingId]/decree` 门禁（3 条） | 前 764 行仅测死代码；后 3 条覆盖现行生产会议成旨路由 | **后 3 条（401/400/404 门禁）已迁入 `tests/meeting-decree.test.ts:955-1021`**；前 26 条测已废 R18–R34 来源根冻结状态机，现行工作流修订/并发由 `t07-slice1-workflow-draft.test.ts`、`t07-slice3-summon.test.ts` 与 `meeting-decree.test.ts` 覆盖，前段无迁移必要 |
+> | 7 | `tests/t07-p2-oral-row-map.test.ts` | 3 条单测（ISO 时间解析、无效时间 fail-closed、`mapRawOralWorkflowRow`） | 仅测已删 `oral-row-map.ts`，无现行生产或脚本调用 | 现行 Drizzle schema 映射由 `tests/t07-slice1-workflow-draft.test.ts` 与 `tests/meeting-decree.test.ts` 覆盖，**无迁移必要** |
+> | 8 | `tests/t07-p2-source-root-backfill.test.ts` | L1–131 测 `source-root-backfill.ts`（9 条回填计划用例）；L133–163 测 `drizzle/0015_down.sql`（3 条） | 前 131 行仅测死代码；后 3 条约束 `0015_down.sql` legacy 索引与 0015 对象清理 | **后 3 条 `0015_down.sql` 契约已迁入 `tests/migration-chain.test.ts:157-184`**；前 9 条回填计划随 `0016` 停止回填而作废（由 `tests/db-migrate-0016.test.ts` 反向约束），前段无迁移必要 |
+>
+> **迁入测试隔离复跑原始摘要**（命令：`npx vitest run --reporter=verbose tests/meeting-decree.test.ts tests/migration-chain.test.ts`）：
+> - **隔离 PGlite（无 `DATABASE_URL`）**：`Test Files  2 passed (2)`｜`Tests  24 passed | 2 skipped (26)`｜退出码 `0`（其中 `meeting-decree.test.ts` 17 项过 15、条件跳过 2 条真 PG 并发；`migration-chain.test.ts` 9 项全过，含 3 条 `0015_down.sql` 契约）。
+> - **隔离 PG15 真库（`127.0.0.1:55432`）**：`Test Files  2 passed (2)`｜`Tests  26 passed (26)`（**`0 skipped`**，耗时 `27.44s`）｜退出码 `0`（含 `/decree` 401/400/404 门禁、10 连接真 PG 并发、与 `0015_down.sql` 契约全部实测通过）。
+>
+> **说明 2（历史 0014 一次性迁移演练脚本 — 不纳入常规 Tier 3）**：
+> `scripts/check-t07-migration.ts`、`scripts/check-t07-summon-migration.ts` 与 `scripts/check-director-migration.ts` 为 **历史 0014 阶段的一次性迁移演练脚本**，存在三项与常规 `0018+` 单库门禁不兼容的特征：
+> 1. 均在开跑前执行 `DROP SCHEMA drizzle CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public;` 且不调用 `seedDefaultUser()`，会摧毁 `npm run db:migrate` 建立的基线表与默认用户种子；
+> 2. 均校验库名关键字（或 `T07_MIGRATION_DB=1` / `T07_SUMMON_MIGRATION_DB=1` / `DIRECTOR_MIGRATION_DB=1`）；
+> 3. 均硬编码断言迁移总数为 `15`（`check-t07-migration.ts:358`、`check-t07-summon-migration.ts:110,201,214`、`check-director-migration.ts:158,233,247`），而当前 `drizzle/meta/_journal.json` 已含 **19** 条迁移（`0000`–`0018`），因此直接运行会确定性失败。
 > 若未来 M1/M2 需要复测此类升级迁移演练，必须先将其改造为动态读取 `_journal.json` 条数，并在**独立一次性数据库**（如 `xchao_t07_mig`、`xchao_director_mig`）中运行，严禁与 `xchao_test` 常规并发/Vitest 门禁混跑。
 
 ---

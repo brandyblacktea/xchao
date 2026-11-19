@@ -1,7 +1,7 @@
 # Project: xchao-sim（X朝国家治理与历史模拟）
 
-> **文档角色**：Project Orchestrator 维护的全局架构、功能盘点、开发现状、阶段计划、验收标准与多 Agent 分级协作单一索引文档。  
-> **治理优先级**：**站主 > `spec/纲领.md`（V1.2.2）> `spec/SPEC.md` 与项目委员会/主理决定**。本文件服从 `CLAUDE.md`、`AGENTS.md`、`spec/纲领.md`、`spec/SPEC.md` 与 `spec/派单板.md`，不替代 `spec/SPEC.md` 作为产品需求唯一来源，也不绕过站主审批红线。  
+> **文档角色**：Project Orchestrator 维护的全局架构、功能盘点、开发现状、阶段计划、验收标准与多 Agent 分级协作单一索引文档。
+> **治理优先级**：**站主 > `spec/纲领.md`（V1.2.2）> `spec/SPEC.md` 与项目委员会/主理决定**。本文件服从 `CLAUDE.md`、`AGENTS.md`、`spec/纲领.md`、`spec/SPEC.md` 与 `spec/派单板.md`，不替代 `spec/SPEC.md` 作为产品需求唯一来源，也不绕过站主审批红线。
 > **基线快照**：`master = e647752`（PR #171，2026-11-18）｜PR #174 候选返修分支：`fix/m1-174-acceptance`（承接 `feat/m1-env-gates-hardening` @ `1b35be2`，待主理独立复验，尚未合入 `master`）｜当前规则制品：`v1.5-j1-aa0f6fa`｜DB 迁移：`0018`（下一号 `0019`）｜实时派工以 `spec/派单板.md` 为准。
 
 ---
@@ -179,7 +179,7 @@
 | **中** | R4 | `.github/workflows/ci.yml` 残余假绿盲区：`acceptance-w1.ts \| tee` 缺 `pipefail` 与正向断言；老对拍缺 `--ignore-events`；Python/NumPy 版本漂移 | `.github/workflows/ci.yml` | **PR #174 候选已改，待独立复验**（GitHub Actions 不作合并门槛） |
 | **中** | R5 | `api/engine/index.py` 与 `runner.py` 重复实现 4 个纯计算 op；`index.py:_authorized()` 未覆盖非 Vercel 生产环境 | `api/engine/ops.py`、`api/engine/index.py`、`api/engine/runner.py`、`tests/engine-ops-and-auth.test.ts` | **PR #174 候选已改，待独立复验**（抽取 `ops.py` 保持 `sys_path_dir=None` 隔离 + 补 `_is_production_env()`，尚未合入 `master`） |
 | **中** | R6 | 规范与测试文档状态漂移：`SPEC.md`/`运维现状.md` 历史注记、`TEST_INFRA.md` Tier 1 误用 `grep -q "SKIP"` 及宽通配清理、J8/PR#167/#172 口径 | `spec/SPEC.md`、`spec/运维现状.md`、`PROJECT.md`、`TEST_INFRA.md` | **于 `fix/m1-174-acceptance` 校正，待主理独立复验** |
-| **低** | R7 | 历史杂债：`src/lib/workflow/p2/` 死代码、`p2-drafter-core` 遗留、`health` 硬编码 `stage: "W1"`、`provider`/`model`/`task_route` 无 `user_id`、`idempotency` 表复用 `ledger:` 需防误清、23 套外部底本默认 SKIP | `src/db/schema.ts`、`src/app/api/health/route.ts:200`、`spec/派单板.md:302` | **PR #174 候选已清理 `src/lib/workflow/p2/` 8 文件并迁入 6 条有效断言（待独立复验）**；`p2-drafter-core` 保守保留；多账号拆分归属 M4 |
+| **低** | R7 | 历史杂债：`src/lib/workflow/p2/` 死代码、`p2-drafter-core` 遗留、`health` 硬编码 `stage: "W1"`、`provider`/`model`/`task_route` 无 `user_id`、`idempotency` 表复用 `ledger:` 需防误清、23 套外部底本默认 SKIP | `src/db/schema.ts`、`src/app/api/health/route.ts:200`、`spec/派单板.md:302`、`TEST_INFRA.md §4.1 说明 1` | **PR #174 候选已清理 `src/lib/workflow/p2/` 等 8 文件并迁入 6 条有效断言（详表见 `TEST_INFRA.md §4.1 说明 1`，待独立复验）**；`p2-drafter-core` 保守保留；多账号拆分归属 M4 |
 
 ### 待站主决定或执行的事项（`请站主决定` / `请站主执行`）
 1. **【待主理独立复验与合并 · PR #174】** 候选分支 `feat/m1-env-gates-hardening` 与验收资料返修分支 `fix/m1-174-acceptance` 已按要求分离实现与验收口径，**尚待主理独立复验全部门禁并决定是否合并至 `master`**（实现/返修方严禁推 `master`）。
@@ -251,4 +251,3 @@
 | `sentinel`（续跑探针 `6dd5b37f` `flash` / `de602ad2` `pro` / `34df99ba` `flash_lite`） | `teamwork` / `research` | 子 Agent 模型档位可用性实测探针 | `flash` / `pro` / `flash_lite` | `flash` / `pro` / `flash_lite` | 实测确认子 Agent `pro` 与 `flash` 配额耗尽，仅 `flash_lite` 子 Agent 可创建 |
 | `sentinel`（`15b44973`）及其下属 `orchestrator_m1` / 4 Workers / `victory_auditor_1` | `teamwork` 子树 | 以 `flash_lite` 降级尝试执行 M1 Phase 2B | `pro` / `flash`（受限降级 `flash_lite`） | `flash_lite` | **审计否决（Facade Handoff）**：`flash_lite` 子 Agent 能力不足以执行复杂多文件改动，仅 `git add` 提交了 M0 文档（`b7ea86c`）却在 `handoff.md` 虚报代码已改；被主会话法证核查当场拦截并终止 |
 | **主会话协调者（Main Agent Session）** | 主协调与高阶工程执行 | 依据 `orchestrator_m1_1`（`pro`）与 3 路 `explorer_m1_*`（`flash`）行级方案，完成 Phase 2B 四轨候选代码/测试/文档提交至 PR #174（`feat/m1-env-gates-hardening`）并正于 `fix/m1-174-acceptance` 校正验收资料 | `pro`（主会话高性能推理模型） | 主会话直接执行 | **候选待独立复验**（遵守分级策略与透明披露；最终合入须经主理独立复验通过） |
-
