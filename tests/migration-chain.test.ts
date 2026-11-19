@@ -153,3 +153,32 @@ describe("迁移链：从零建库必须成功", () => {
     }
   });
 });
+
+describe("迁移链：0015 down 回滚契约（迁自已清理的 t07-p2-source-root-backfill.test.ts）", () => {
+  const downSql = readFileSync(path.join(DRIZZLE, "0015_down.sql"), "utf8");
+
+  it("down 不 drop 0015 保留的 legacy 唯一索引（R1 分阶段）", () => {
+    expect(downSql).not.toMatch(/DROP\s+INDEX[^;]*gov_workflow_oral_decree_unique/i);
+    expect(downSql).not.toMatch(/DROP\s+INDEX[^;]*gov_workflow_summon_unique/i);
+  });
+
+  it("down 以 IF NOT EXISTS 恢复 legacy 索引（防重复的闸门在索引本身，不在 down）", () => {
+    const restore = downSql
+      .split("\n")
+      .filter((l) => l.includes("gov_workflow_oral_decree_unique"));
+    expect(restore).toHaveLength(1);
+    expect(restore[0]).toMatch(/CREATE UNIQUE INDEX IF NOT EXISTS/);
+  });
+
+  it("down 清理 0015 新建对象", () => {
+    for (const idx of [
+      "gov_workflow_p2_active_unique",
+      "gov_workflow_parent_unique",
+      "gov_workflow_source_root_revision_unique",
+    ]) {
+      expect(downSql).toMatch(new RegExp(`DROP INDEX IF EXISTS "${idx}"`));
+    }
+    expect(downSql).toMatch(/DROP TABLE IF EXISTS "workflow_source_root"/);
+    expect(downSql).toMatch(/DROP COLUMN IF EXISTS "source_root_id"/);
+  });
+});

@@ -79,40 +79,43 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.12"
 
       - name: 安装 numpy（p4_checks 与 ABM 需要）
         working-directory: xchao-sim-dev
-        run: python3 -m pip install --upgrade pip numpy
+        run: |
+          set -eo pipefail
+          python3 -m pip install --upgrade pip -r requirements.txt
+          python3 -c 'import sys, numpy; assert sys.version_info[:2] == (3, 12) and numpy.__version__ == "2.3.3"'
 
       - name: 引擎自检
         working-directory: xchao-sim-dev
         run: |
-          set -e
-          python3 sim.py --world /tmp/w.json init --force
-          python3 sim.py --world /tmp/w.json status
-          python3 sim.py --world /tmp/w.json act --type 拨款 --target E04 --amount 30 --actor 秦惊鸿 --note "试"
+          set -eo pipefail
+          python3 -B sim.py --world /tmp/w.json init --force
+          python3 -B sim.py --world /tmp/w.json status
+          python3 -B sim.py --world /tmp/w.json act --type 拨款 --target E04 --amount 30 --actor 秦惊鸿 --note "试"
 
       - name: 对拍 · legacy
         working-directory: xchao-sim-dev
         run: |
-          set -e
-          python3 tools/regress.py --turns 120 --mode legacy | tee /tmp/legacy.txt
+          set -eo pipefail
+          XCHAO_EVLOG_STRICT=1 python3 -B -u tools/regress.py --turns 120 --mode legacy --ignore-events | tee /tmp/legacy.txt
           grep -q "IDENTICAL" /tmp/legacy.txt
 
       - name: 对拍 · bal
         working-directory: xchao-sim-dev
         run: |
-          set -e
-          python3 tools/regress.py --turns 120 --mode bal | tee /tmp/bal.txt
+          set -eo pipefail
+          XCHAO_EVLOG_STRICT=1 python3 -B -u tools/regress.py --turns 120 --mode bal --ignore-events | tee /tmp/bal.txt
           grep -q "IDENTICAL" /tmp/bal.txt
 
       - name: 自洽检查 o1 / p4
         working-directory: xchao-sim-dev
         run: |
-          set -e
-          python3 tools/o1_checks.py
-          python3 tools/p4_checks.py
+          set -eo pipefail
+          python3 -B tools/o1_checks.py
+          python3 -B tools/p4_checks.py
 
       # W3 文本层差分：Python play.py ⇄ TS src/text/，401 例逐字段比。
       # 要 Node 与依赖，所以在 engine job 里补一次 setup-node 与 npm ci。
@@ -133,7 +136,7 @@ jobs:
           # 跑不起来时脚本会显式 SKIP（例如没有 npx），那时 grep 不到"全部一致"，本步会红——
           # 这是刻意的：CI 里依赖是齐的，跑不起来就是真出事，不该算通过。
           set -eo pipefail
-          python3 tools/golden/text_diff.py | tee /tmp/textdiff.txt
+          python3 -B tools/golden/text_diff.py | tee /tmp/textdiff.txt
           grep -q "全部一致" /tmp/textdiff.txt
 
       # W2 金标：同串命令「根目录 Python」与「网页引擎」逐字节比。
@@ -146,7 +149,7 @@ jobs:
           # `cmd | tee` 的退出码取 tee，对拍失败会被吃掉、CI 报绿。
           # 再跟一条 grep 兜底，与上面两条老对拍步骤同一口径。
           set -eo pipefail
-          python3 tools/golden/gen.py --gen --check --seeds 1-20 --turns 120 | tee /tmp/golden.txt
+          XCHAO_EVLOG_STRICT=1 python3 -B tools/golden/gen.py --gen --check --ignore-events --seeds 1-20 --turns 120 | tee /tmp/golden.txt
           grep -q "全部 IDENTICAL" /tmp/golden.txt
 
       - name: T03 只读分析器 × 26 份真实引擎底本矩阵校验
@@ -191,18 +194,23 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.12"
 
       - name: 安装 numpy
         working-directory: xchao-sim-dev
-        run: python3 -m pip install --upgrade pip numpy
+        run: |
+          set -eo pipefail
+          python3 -m pip install --upgrade pip -r requirements.txt
+          python3 -c 'import sys, numpy; assert sys.version_info[:2] == (3, 12) and numpy.__version__ == "2.3.3"'
 
       - name: 模块套件接线
         working-directory: xchao-sim-dev
         run: |
           # 同上：不开 pipefail 的话，底本到位后套件真 FAIL 了也会报绿。
           set -eo pipefail
-          python3 tools/golden/suite_runner.py | tee /tmp/suites.txt
+          python3 -B tools/golden/suite_runner.py | tee /tmp/suites.txt
+          grep -qE "^小结：PASS [0-9]+ / FAIL 0 / SKIP [0-9]+" /tmp/suites.txt
+          ! grep -qE "^  FAIL " /tmp/suites.txt
 
       - name: 把套件结果贴进 Job Summary
         if: always()
@@ -233,7 +241,7 @@ jobs:
       - name: 类型检查
         run: npm run typecheck
 
-      - name: 单元测试（会话四函数）
+      - name: 全量单元测试（Vitest）
         run: npm test
 
       # 凭证泄漏检查（SPEC §5.12；产品方 2026-10-29 第 1 项要求）。
@@ -252,9 +260,12 @@ jobs:
         env:
           PGLITE_DIR: .pglite
         run: |
-          set -e
-          npm run db:local
+          set -eo pipefail
+          npm run db:local --silent >/dev/null
           npx tsx scripts/acceptance-w1.ts | tee /tmp/w1.txt
+          grep -qE "^PASS " /tmp/w1.txt
+          ! grep -qE "^FAIL " /tmp/w1.txt
+          grep -qE "^[0-9]+/[0-9]+ 通过$" /tmp/w1.txt
 
       # W3 验收：本地快路径、手填下旨、模板旬报、数字校验、凭证加密。
       # 需要真模型的三条会显式 SKIP 并写明原因（CI 里没有玩家的 key）。
@@ -280,11 +291,13 @@ jobs:
       - name: 真 Postgres 并发检查（行锁 / 并发递增 / seq）
         run: |
           set -eo pipefail
-          sudo systemctl start postgresql || sudo pg_ctlcluster 16 main start
-          sudo -u postgres psql -c "create database xchao_ci"
-          sudo -u postgres psql -c "create user xchao with password 'xchao' superuser"
+          sudo systemctl start postgresql || sudo pg_ctlcluster 16 main start || sudo pg_ctlcluster 15 main start
+          for _ in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 5432 && break; sleep 1; done
+          sudo -u postgres psql -c "create database xchao_ci" || true
+          sudo -u postgres psql -c "create user xchao with password 'xchao' superuser" || true
           export DATABASE_URL="postgres://xchao:xchao@127.0.0.1:5432/xchao_ci"
           export DATABASE_URL_UNPOOLED="$DATABASE_URL"
+          export TEST_DATABASE_URL="$DATABASE_URL"
           npm run db:migrate
           npx tsx scripts/check-postgres-concurrency.ts | tee /tmp/pgconc.txt
           grep -qE "^PASS " /tmp/pgconc.txt
@@ -306,12 +319,20 @@ jobs:
           APP_SECRET: build-time-placeholder
         run: npm run build
 
-      - name: 把 W3 验收结果贴进 Job Summary
+      - name: 把 W1 / W3 / 真 PG 验收结果贴进 Job Summary
         if: always()
         run: |
           {
+            echo "## W1 落盘层验收"
+            echo '```'
+            cat /tmp/w1.txt 2>/dev/null || echo "W1 验收未产出"
+            echo '```'
             echo "## W3 验收"
             echo '```'
             cat /tmp/w3.txt 2>/dev/null || echo "W3 验收未产出"
+            echo '```'
+            echo "## 真 Postgres 并发检查"
+            echo '```'
+            cat /tmp/pgconc.txt 2>/dev/null || echo "真 PG 并发检查未产出"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

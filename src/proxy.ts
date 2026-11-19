@@ -7,10 +7,11 @@ import { SESSION_COOKIE, verifySession } from "@/auth/session";
 /**
  * 站门口（Next 16 的 proxy，即原来的 middleware）。
  *
- * 只做三件事，业务判断一律留给页面/接口：
+ * 只做四件事，业务判断一律留给页面/接口：
  * 1. 线上缺 `APP_PASSWORD` 或 `APP_SECRET` → 整站 503（SPEC §5.8 硬要求）。
- * 2. 没有有效会话 → 跳登录页，并把原地址放进 `?next=`（经白名单校验）。
- * 3. 其余放行。
+ * 2. `/api/cron/tick` 在通过整站 503 守门后放行，交由路由层 `CRON_SECRET` Bearer 常量时间校验（Fail-Closed）。
+ * 3. 没有有效会话 → 跳登录页，并把原地址放进 `?next=`（经白名单校验）。
+ * 4. 其余放行。
  *
  * 注意：Proxy 默认跑 Node.js 运行时（Next 16），所以 `node:crypto` 可用。
  */
@@ -42,6 +43,11 @@ export async function proxy(request: NextRequest) {
   if (isAuthDisabled()) return NextResponse.next();
 
   if (isPublic(pathname)) return NextResponse.next();
+
+  // Cron 定时推进接口自带 CRON_SECRET Bearer 常量时间鉴权（Fail-Closed，见 src/lib/cron/tick.ts）。
+  // 必须放在生产环境 503 守门之后：缺失 APP_PASSWORD / APP_SECRET 时整站（含 Cron）仍须 503 拒绝服务；
+  // 放在 Cookie 会话校验之前：外部定时调度器不带浏览器 Cookie，否则会被 307 重定向到 /login。
+  if (pathname === "/api/cron/tick") return NextResponse.next();
 
   const secret = resolveSessionSecret();
   const token = request.cookies.get(SESSION_COOKIE)?.value;

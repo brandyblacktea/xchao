@@ -42,6 +42,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import store  # noqa: E402  同目录模块
 import manifest as engine_manifest  # noqa: E402  制品清单模块
+import ops as engine_ops  # noqa: E402  共享纯计算操作核心
 
 # /var/task/api/engine/index.py → /var/task（引擎源码所在，部署根）
 APP_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -54,254 +55,19 @@ def _engine_env(artifact_dir: str | None = None) -> dict:
     return engine_manifest.build_engine_env(artifact_dir)
 
 
-
 def text_op(payload: dict) -> dict:
-    """不调模型的纯文本 op：`normalize` 与 `numbers_in`（W3）。
-
-    为什么留在这里、不在 TS 里另写一份（工单 §1.1）：`openedict.py:205,221` 的
-    `_amt()` / `_amt_in_edict()` 直接 `import play` 用 `play.normalize` 与
-    `play.numbers_in` 来判「模型给的数额见不见于原旨」。若 TS 另写一份，两边对同一句
-    原旨的规范化结果可能不同，**开放旨意的缓存键就对不上了**——同一句话在
-    「TS 算出的键」与「Python 算出的键」下落进两个缓存槽，重下会重复扣钱。
-
-    所以 TS 侧一律调这个 op。它只读文本、不读档、不起子进程、不碰模型。
-
-        {"text_op": "normalize", "args": ["朕欲开海禁，许浙闽通商。"]}
-        → {"code": 0, "result": ["开海许浙闽通商"], "ms": 3}
-
-        {"text_op": "numbers_in", "args": ["拨银三十万两"]}
-        → {"code": 0, "result": [[30.0]], "ms": 1}
-
-    `play.py` 是**惰性导入**的（模块头注明「旧命令永不触及本模块与模型」），
-    这里显式导入它只用到两个纯函数，不触发任何模型调用。
-    """
-    started = time.time()
-    name = payload.get("text_op")
-    args = payload.get("args") or []
-    if name not in ("normalize", "numbers_in"):
-        return {"code": 2, "stderr": "未知的 text_op：%r（只认 normalize / numbers_in）" % (name,),
-                "result": None, "ms": 0}
-    if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
-        return {"code": 2, "stderr": "args 必须是字符串数组", "result": None, "ms": 0}
-
-    sys.path.insert(0, APP_DIR)
-    try:
-        import play  # noqa: PLC0415  只用纯文本函数，不调模型
-    except Exception as exc:  # noqa: BLE001
-        return {"code": 1, "stderr": "导入 play.py 失败：%r" % (exc,), "result": None,
-                "ms": int((time.time() - started) * 1000)}
-
-    try:
-        if name == "normalize":
-            result = [play.normalize(x) for x in args]
-        else:
-            # set 不是 JSON 类型，排好序交出去，便于逐字节对拍
-            result = [sorted(play.numbers_in(x)) for x in args]
-    except Exception as exc:  # noqa: BLE001
-        return {"code": 1, "stderr": "text_op 失败：%r" % (exc,), "result": None,
-                "ms": int((time.time() - started) * 1000)}
-    return {"code": 0, "stderr": "", "result": result, "ms": int((time.time() - started) * 1000)}
+    """不调模型的纯文本 op：`normalize` 与 `numbers_in`（W3），委托给共享 `ops.py`。"""
+    return engine_ops.run_text_op(payload, sys_path_dir=APP_DIR)
 
 
 def meta_op(payload: dict) -> dict:
-    """规则元数据（W3 提示词与校验要用）。
-
-    为什么要由引擎吐、而不在 TS 里抄一份：`ACT_ARGS` / `EDICTS` / `PROVS` / 名册
-    都是**规则数据**，会随引擎迭代。抄进 TS 就等于给同一份规则留了两个源，
-    迟早对不上（W3 的提示词里连「哪些类别可用哪些参数」都是从这里推出来的）。
-
-        {"meta_op": true}
-        → {"code": 0, "meta": {actArgs, edicts, types, provs, roster, duty, policies}, "ms": 2}
-
-    这是纯读操作：不读档、不写档、不起子进程、不调模型。
-    """
-    started = time.time()
-    sys.path.insert(0, APP_DIR)
-    try:
-        import sim  # noqa: PLC0415
-        import auto as auto_engine  # noqa: PLC0415  只读规则表
-    except Exception as exc:  # noqa: BLE001
-        return {"code": 1, "stderr": "导入 sim.py/auto.py 失败：%r" % (exc,), "meta": None, "ms": 0}
-
-    act_args = []
-    for flags, kw, used in sim.ACT_ARGS:
-        flag = flags[0][2:]                       # 提示词里用旗标名（如 on-done）
-        name = flag.replace("-", "_")             # 校验时按 dest 名匹配（如 on_done）
-        item = {"name": name, "flag": flag, "used": sorted(used) if used else []}
-        if kw.get("help"):
-            item["help"] = kw["help"]
-        act_args.append(item)
-
-    edicts = [{"name": e["name"], "doc": e.get("doc", "")} for e in sim.EDICTS if e["cat"] == "旨意"]
-    policies = [
-        {"name": e["name"], "provs": list(e.get("provs") or []), "rng": list(e.get("rng") or [0, 0]),
-         "turns": e.get("turns", 0), "doc": e.get("doc", "")}
-        for e in sim.EDICTS if e["cat"] == "政令"
-    ]
-    # 旧提示词契约保持不变；组织页单独读取引擎预设的归属/分管，浏览不物化存档。
-    roster_pairs = sim.roster_map(None)
-    roster = {n: v[0] for n, v in roster_pairs.items()}
-    roster_facs = {n: v[1] for n, v in roster_pairs.items()}
-    # 缺名册的旧档启用组织扩展时用什么？
-    #
-    # **必须用「当前世界实际生效的那份」**，也就是 `sim.roster_map(w)` 在缺字段时
-    # 返回的 `sim.ROSTER`。不能套 `ROSTER_FIX`：那是 `zonghui.materialize` 在
-    # 「首次物化名册」这个显式动作里做的更正（谢昭宁 言官→次辅·内阁、
-    # 沈知微 内廷→德妃·总会 COO）。技术启用只该保全旧语义，**不顺带做另一次更正**——
-    # 否则启用这一步就静默改了两个人的官职，人数没变也照样是语义变了。
-    #
-    # `org` / `fen`（所属与分管）仍从 `ROSTER_META` 补：那是「归属」不是「官职」，
-    # 旧档本来就没有这两个字段，不补则无法建组织。
-    roster_defaults = [
-        {"name": n, "post": p, "fac": f,
-         "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
-         "fen": sim.ROSTER_META.get(n, (None, p))[1],
-         "since": 0,
-         "by": "ROSTER 常量"}
-        for n, (p, f) in sim.ROSTER.items()
-    ]
-    # 若要用「更正后的新局剧本」（`roster init` 物化的那份），单独给出来。
-    # 技术启用**不用**它；要采用必须先列出业务差异与依据（审阅 R1 的要求）。
-    roster_corrected = [
-        {"name": n, "post": p, "fac": f,
-         "org": sim.ROSTER_META.get(n, ("朝廷", p))[0],
-         "fen": sim.ROSTER_META.get(n, (None, p))[1],
-         "since": 0,
-         "by": "ROSTER 常量（更正 10:50）"}
-        for n, (p, f) in ((n, sim.ROSTER_FIX.get(n, pf)) for n, pf in sim.ROSTER.items())
-    ]
-    # 流程参数的默认值/上下限也由引擎吐，TS 不抄一份——F04 的越界校验要用。
-    def _cfg_type(value):
-        # JSON 会把 10.0 与 10 都写成数字；显式带类型，TS 才知道该不该要求整数。
-        if isinstance(value, bool):
-            return "bool"
-        if isinstance(value, int):
-            return "int"
-        if isinstance(value, float):
-            return "float"
-        if isinstance(value, list):
-            return "list"
-        if isinstance(value, dict):
-            return "dict"
-        return "str"
-
-    cfg_spec = [
-        {"name": k, "default": v[0], "min": v[1], "max": v[2], "doc": v[3],
-         "type": _cfg_type(v[0])}
-        for k, v in auto_engine.CFG_SPEC.items()
-    ]
-    return {
-        "code": 0,
-        "stderr": "",
-        "meta": {
-            "actArgs": act_args,
-            "edicts": edicts,
-            "types": list(sim.TYPES),
-            "provs": list(sim.PROVS),
-            "roster": roster,
-            # 新增：派系。旧档没有存档名册时，网页端靠它兜底组织视图的派系显示。
-            "rosterFacs": roster_facs,
-            "rosterDefaults": roster_defaults,
-            # 「更正后的新局剧本」：技术启用不采用，只作对照。要采用须单列业务差异。
-            "rosterCorrected": roster_corrected,
-            # 事件路由初值：TS 校验新类目是否已存在时用（不在 TS 抄 ROUTE0）。
-            "route0": auto_engine.ROUTE0,
-            # 流程参数表：键、默认值、上下限、说明（F04 越界校验的唯一来源）。
-            "cfgSpec": cfg_spec,
-            "policies": policies,
-        },
-        "ms": int((time.time() - started) * 1000),
-    }
+    """规则元数据（W3 提示词与校验要用），委托给共享 `ops.py`。"""
+    return engine_ops.run_meta_op(payload, sys_path_dir=APP_DIR)
 
 
 def open_op(payload: dict) -> dict:
-    """开放旨意的纯计算：提示词、校验/定价、缓存键（W3）。
-
-    为什么这些不搬去 TS：`openedict.py` 的 `validate` / `cards` / `price` 是**价目表与
-    规矩**本身（档位→数值、守恒折减、6 旬递减、事项上限），搬一份就等于给同一套平衡
-    留了两个源。TS 只负责「调模型、按 hint 重试、把缓存放进存档目录」。
-
-    三条子操作：
-
-        {"open_op": "prompt",    "edict": "…", "hint": "", "world": {...}}
-          → {"sys": OPEN_SYS, "prompt": "…"}
-
-        {"open_op": "check",     "edict": "…", "plan": {...}, "world": {...}}
-          → {"ok": true,  "estimate": {cost, benefit, factor, verdict, dc, dc_parts, pays, …}}
-          → {"ok": false, "error": "此旨只有好处而无任何代价…", "fatal": bool}
-
-        {"open_op": "cache_key", "edict": "…"}
-          → {"key": "a1b2…", "norm": "开海许浙闽通商"}
-
-    **缓存键必须在这里算。** 它用的是 `opennorm.normalize_edict`（不是 `play.normalize`）；
-    TS 若自己规范化，同一句话会算出两个键、落进两个缓存槽，重下就重复扣钱。
-
-    `world` 由调用方直接传（只读）。这些子操作不写档、不起子进程、不调模型。
-    """
-    started = time.time()
-    op = payload.get("open_op")
-    if op not in ("prompt", "check", "cache_key"):
-        return {"code": 2, "stderr": "未知的 open_op：%r（只认 prompt / check / cache_key）" % (op,),
-                "ms": 0}
-
-    sys.path.insert(0, APP_DIR)
-    try:
-        import openedict as om  # noqa: PLC0415
-        import sim  # noqa: PLC0415
-    except Exception as exc:  # noqa: BLE001
-        return {"code": 1, "stderr": "导入 openedict/sim 失败：%r" % (exc,), "ms": 0}
-
-    edict = payload.get("edict") or ""
-
-    if op == "cache_key":
-        try:
-            return {"code": 0, "stderr": "", "key": om.cache_key(edict), "norm": om.norm(edict),
-                    "ms": int((time.time() - started) * 1000)}
-        except Exception as exc:  # noqa: BLE001
-            return {"code": 1, "stderr": "算缓存键失败：%r" % (exc,), "ms": 0}
-
-    w = payload.get("world") or {}
-    if not isinstance(w, dict) or "active" not in w:
-        return {"code": 2, "stderr": "world 不合法（至少要含 active）", "ms": 0}
-
-    if op == "prompt":
-        try:
-            return {
-                "code": 0, "stderr": "",
-                "sys": om.OPEN_SYS,
-                "prompt": om.open_prompt(sim, w, edict, payload.get("hint") or ""),
-                "ms": int((time.time() - started) * 1000),
-            }
-        except Exception as exc:  # noqa: BLE001
-            return {"code": 1, "stderr": "生成开放提示词失败：%r" % (exc,), "ms": 0}
-
-    # check：validate → cards → price，与 play.open_parse 同序
-    plan = payload.get("plan")
-    if not isinstance(plan, dict):
-        return {"code": 2, "stderr": "plan 必须是对象", "ms": 0}
-    try:
-        P = om.validate(sim, w, plan, edict)
-        om.cards(w, P)
-        pr = om.price(sim, w, P)
-    except om.OpenError as exc:
-        msg = str(exc)
-        # 与 play.open_parse 同一条判别：规矩性拒办不再重拆
-        fatal = any(x in msg for x in ("白得之利", "至多", "已在办", "总会账本铁律"))
-        return {"code": 3, "stderr": "", "ok": False, "error": msg, "fatal": fatal,
-                "ms": int((time.time() - started) * 1000)}
-    except Exception as exc:  # noqa: BLE001
-        return {"code": 1, "stderr": "校验异常：%r" % (exc,), "ms": 0}
-
-    return {
-        "code": 0, "stderr": "", "ok": True,
-        "estimate": {
-            "cost": pr["cost"], "benefit": pr["benefit"], "factor": pr["factor"],
-            "verdict": pr["verdict"], "dc": pr["dc"], "dc_parts": pr["dc_parts"],
-            "pays": pr["pays"], "hurt": pr["hurt"], "repeat": pr.get("repeat", 0),
-        },
-        "projectCount": len(P["projects"]), "decreeCount": len(P["decrees"]),
-        "ms": int((time.time() - started) * 1000),
-    }
+    """开放旨意的纯计算：提示词、校验/定价、缓存键（W3），委托给共享 `ops.py`。"""
+    return engine_ops.run_open_op(payload, sys_path_dir=APP_DIR)
 
 
 def _run_subprocess_op(artifact_dir: str, payload: dict) -> dict:
@@ -376,21 +142,7 @@ def run(payload: dict) -> dict:
     if payload.get("open_op"):
         return open_op(payload) if is_current_artifact else _run_subprocess_op(artifact_dir, payload)
     if payload.get("org_op"):
-        if is_current_artifact:
-            org_dir = os.path.join(APP_DIR, "api", "org")
-            if org_dir not in sys.path:
-                sys.path.insert(0, org_dir)
-            kind = payload.get("org_op")
-            try:
-                if kind in ("extract", "route_of"):
-                    import dispatch as disp_mod  # noqa: PLC0415
-                    return disp_mod.op(payload)
-                else:
-                    import authority_change as auth_mod  # noqa: PLC0415
-                    return auth_mod.op(payload)
-            except Exception as exc:  # noqa: BLE001
-                return {"code": 1, "stderr": "执行 org_op 失败：%r" % (exc,), "ms": int((time.time() - started) * 1000)}
-        return _run_subprocess_op(artifact_dir, payload)
+        return engine_ops.run_org_op(payload, sys_path_dir=APP_DIR) if is_current_artifact else _run_subprocess_op(artifact_dir, payload)
 
     argv = payload.get("argv") or []
     if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
@@ -513,6 +265,18 @@ def diag() -> dict:
     }
 
 
+def _is_production_env(env: dict[str, str] | None = None) -> bool:
+    """判定当前是否处于线上/生产部署态（Fail-Closed，与 src/auth/env.ts 同口径）。"""
+    target = os.environ if env is None else env
+    if target.get("NODE_ENV") == "production":
+        return True
+    if target.get("XCHAO_ENV") == "production":
+        return True
+    if target.get("VERCEL") or target.get("VERCEL_ENV"):
+        return True
+    return False
+
+
 class handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -520,8 +284,8 @@ class handler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         expected = os.environ.get("ENGINE_TOKEN", "")
         if not expected:
-            # 没配 token：线上直接拒绝服务，本地（非 Vercel）放行
-            return not os.environ.get("VERCEL")
+            # 没配 token：任意生产态（Vercel、NODE_ENV=production、XCHAO_ENV=production）一律 Fail-Closed
+            return not _is_production_env()
         got = self.headers.get("authorization", "")
         # 恒定时间比较：与 src/auth/session.ts、password.ts 的口径一致。
         # 用 `==` 比 token 会按首个不同字节短路，理论上可被计时探测，而且与本项目
