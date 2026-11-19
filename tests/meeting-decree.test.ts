@@ -948,4 +948,75 @@ describe("T07-P2 A⑫ 会议成旨（0017）", () => {
       60_000,
     );
   });
+
+  // ────────────────────────────────────────────────────────────────
+  // 5. 路由门禁基础校验（迁自已清理的 t07-p2-core.test.ts）
+  // ────────────────────────────────────────────────────────────────
+  describe("会议决议成旨路由基础门禁校验（401 / 400 / 404）", () => {
+    it("未登录时返回 401", async () => {
+      vi.resetModules();
+      vi.doMock("@/lib/api", async () => {
+        const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+        return {
+          ...actual,
+          apiUser: async () => ({ response: actual.fail(401, "未登录", 401) }),
+        };
+      });
+      const { POST } = await import(
+        "@/app/api/saves/[id]/meetings/[meetingId]/resolutions/[resolutionId]/decree/route"
+      );
+      const res = await POST(new Request("http://local/x", { method: "POST" }), {
+        params: Promise.resolve({ id: "s", meetingId: "m", resolutionId: "r" }),
+      });
+      expect(res.status).toBe(401);
+    });
+
+    it("缺少 Idempotency-Key 请求头时返回 400", async () => {
+      vi.resetModules();
+      vi.doMock("@/lib/api", async () => {
+        const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+        return {
+          ...actual,
+          apiUser: async () => ({ user: { id: "u" } }),
+        };
+      });
+      const { POST } = await import(
+        "@/app/api/saves/[id]/meetings/[meetingId]/resolutions/[resolutionId]/decree/route"
+      );
+      const res = await POST(new Request("http://local/x", { method: "POST" }), {
+        params: Promise.resolve({ id: "s", meetingId: "m", resolutionId: "r" }),
+      });
+      expect(res.status).toBe(400);
+    });
+
+    it("决议草稿不存在时返回 404", async () => {
+      const client = new PGlite();
+      clients.push(client);
+      const db = drizzle(client, { schema });
+      await migrate(db, { migrationsFolder: drizzleFolder });
+      state.db = db;
+
+      vi.resetModules();
+      vi.doMock("@/lib/api", async () => {
+        const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+        return {
+          ...actual,
+          apiUser: async () => ({ user: { id: "00000000-0000-0000-0000-000000000001" } }),
+        };
+      });
+      const { POST } = await import(
+        "@/app/api/saves/[id]/meetings/[meetingId]/resolutions/[resolutionId]/decree/route"
+      );
+      const res = await POST(
+        new Request("http://local/x", {
+          method: "POST",
+          headers: { "Idempotency-Key": "k" },
+        }),
+        { params: Promise.resolve({ id: "s", meetingId: "m", resolutionId: "r" }) },
+      );
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toContain("决议草稿不存在");
+    });
+  });
 });
