@@ -319,7 +319,7 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
     expect(artifactIds).toContain("v1.3-z6-210cda4");
     expect(artifactIds).toContain("v1.4-j2-4f3cf19");
     expect(artifactIds).toContain("v1.4.1-j9-f1bfc0f");
-    expect(m.currentArtifactId).toMatch(/^v1\.5-j1-[0-9a-f]{7}$/);
+    expect(m.currentArtifactId).toMatch(/^v1\.5\.1-evlog-[0-9a-f]{7}$/);
     for (const aid of artifactIds) {
       expect(
         diag.artifactsChecked[aid]?.valid,
@@ -364,11 +364,12 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
   it("compatibleFrom 字段格式与校验支持（TS 与 Python 侧双重校验）", () => {
     const m = loadEngineManifest();
     const current = m.artifacts[m.currentArtifactId]!;
-    expect(Array.isArray(current.compatibleFrom)).toBe(true);
-    expect(current.compatibleFrom).toContain("v1.2-s0-a2f4c0c");
+    // 事件索引修复改变了既有 JSON 键序字节，未满足逐字节兼容门槛时不声明兼容来源。
+    expect(current.compatibleFrom).toBeUndefined();
 
     // 校验 TS 侧非法格式拒绝
     const invalidManifest = JSON.parse(JSON.stringify(m));
+    invalidManifest.artifacts[m.currentArtifactId].compatibleFrom = ["v1.5-j1-aa0f6fa"];
     invalidManifest.artifacts[m.currentArtifactId].compatibleFrom = "not-an-array";
     const tempFile = path.join(ROOT, "_golden", "_sandbox", `invalid-manifest-${Date.now()}.json`);
     fs.mkdirSync(path.dirname(tempFile), { recursive: true });
