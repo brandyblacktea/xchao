@@ -1,6 +1,7 @@
 {
   "schemaVersion": "v1",
-  "currentArtifactId": "v1.5.1-evlog-9b72bec",
+  "currentArtifactId": "v1.5-j1-aa0f6fa",
+  "newSaveArtifactId": "v1.5.1-evlog-9b72bec",
   "artifacts": {
     "v1.2-s0-a2f4c0c": {
       "artifactId": "v1.2-s0-a2f4c0c",

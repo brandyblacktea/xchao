@@ -1438,6 +1438,8 @@ drizzle/                 迁移
 2. **接缝是「结构化动作进，结算 JSON 出」。** 网页端把旨意解析成结构化动作后，调 `sim.py act …` 等既有子命令；引擎只做确定性结算。§4.3 本就如此设计（「编辑后以结构化动作提交，不再调模型」），开放旨意的既有测试也早已喂固定 plan、不调模型。
 3. **硬性要求「结果与 Python 版一致」由构造保证**，不需要兼容层对拍。
 
+规则制品选择：`engine_manifest.json.currentArtifactId` 是未绑定存档的回落制品及旧档显式兼容升级基准；`newSaveArtifactId` 是服务端固定的新局制品选择，玩家请求不得指定任意 `artifactId`。新局必须在同一建档事务中先以该制品运行 `init`，再根据落库后的 `world.json` 与 `abm_state.npz` 写入 `originKind: "system_init"` 版本绑定；初始化或绑定失败时整笔建档回滚。后续普通推进、撤销与补算均按绑定选择制品。显式开启商号时，新局制品绑定档原地执行；其他旧绑定仍按 current 制品的 `compatibleFrom` 校验并沿已批准路径升级到 current。规则行为或原始字节不一致的制品不得仅为放行商号而声明兼容。
+
 #### 5.3.2 模型调用全部移出 Python
 
 现引擎中**只有 `play.py` 调模型**，且它仅由 `sim.py play` 惰性导入（`sim.py:1189`，其文件头注明「旧命令永不触及本模块与模型」）。`auto.py`、`zonghui.py`、`shangci.py`、`xiangbing.py`、`qi.py` 零模型调用；`openedict.py` 只向 `play` 借 `normalize` 与 `numbers_in` 两个纯文本函数（`openedict.py:205,221`）。

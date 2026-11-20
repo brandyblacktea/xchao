@@ -25,9 +25,12 @@ vi.mock("@/lib/api", async (original) => ({
 import * as schema from "@/db/schema";
 import { appUser, eventLog, governanceWorkflow, save, saveFile } from "@/db/schema";
 import { loadDir, loadFiles, writeDir } from "@/engine-client/dir";
+import * as engineRun from "@/engine-client/run";
+import { createSave } from "@/engine-client/saves";
 import { listActions, readAction, recordAction } from "@/lib/org/changes/undo-ledger";
 import { resolveUndoSource } from "@/engine-client/run";
 import { readVersionBindingFromDir } from "@/lib/versioning/gate";
+import { createSystemInitBinding } from "@/lib/versioning/binding";
 import { getEngineManifest } from "@/lib/versioning/manifest";
 import type { VersionBindingRecord } from "@/lib/versioning/schema";
 import { parseZhArgvStrict, ZH_FIXED_BY } from "@/engine-client/argv-whitelist";
@@ -35,6 +38,7 @@ import { zonghuiModule, summarizeZonghui } from "@/lib/org-ops/zonghui";
 import { buildExecutablePayload, describeOrgArgv } from "@/lib/workflow/payload";
 import { GET as getCos, POST as postCos } from "@/app/api/saves/[id]/org/zonghui/cos/route";
 import { POST as postUndo } from "@/app/api/saves/[id]/undo/route";
+import { POST as postNewSave } from "@/app/api/saves/route";
 
 const clients: PGlite[] = [];
 afterEach(async () => {
@@ -383,6 +387,145 @@ describe("总会开启商号路由 POST 与 GET 契约测试", () => {
       })
       .returning();
     saveId = s!.id;
+  });
+
+  it("网页新局由服务端选择并事务绑定v1.5.1，客户端不能指定其他制品", async () => {
+    const result = await postNewSave(
+      jsonRequest("http://local/api/saves", { name: "新制品测试", artifactId: "v1.5-j1-aa0f6fa" }, "new-save-v151"),
+    );
+    expect(result.status).toBe(200);
+    const body = (await result.json()) as any;
+    expect(body.ok).toBe(true);
+    const createdId = body.data.id as string;
+    const files = await loadFiles(db, createdId, ["world.json", "abm_state.npz", "system/version_binding.json"]);
+    const binding = readVersionBindingFromDir(files);
+    expect(binding?.originKind).toBe("system_init");
+    expect(binding?.artifactId).toBe("v1.5.1-evlog-9b72bec");
+    expect(binding?.boundAtSaveVersion).toBe(body.data.version);
+    expect(binding?.boundStateDigest).toBe(
+      createSystemInitBinding({
+        saveId: createdId,
+        userId,
+        saveVersion: body.data.version,
+        worldBytes: files["world.json"]!,
+        npzBytes: files["abm_state.npz"],
+        artifact: getEngineManifest().artifacts["v1.5.1-evlog-9b72bec"]!,
+      }).boundStateDigest,
+    );
+    expect(binding?.signature).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    const replay = await postNewSave(
+      jsonRequest("http://local/api/saves", { name: "新制品测试", artifactId: "v1.5-j1-aa0f6fa" }, "new-save-v151"),
+    );
+    expect(replay.status).toBe(200);
+    const replayBody = (await replay.json()) as any;
+    expect(replayBody.data.replayed).toBe(true);
+    expect(replayBody.data.id).toBe(createdId);
+  });
+
+  it("无外部事务的新局在init结果缺失world时整体回滚", async () => {
+    const run = vi.spyOn(engineRun, "runInSave").mockResolvedValue({
+      code: 0,
+      stdout: "{}",
+      stderr: "",
+      version: 2,
+      persisted: true,
+      ms: 1,
+      artifactId: "v1.5.1-evlog-9b72bec",
+      logLine: undefined,
+      dirtyOnError: false,
+    });
+    try {
+      await expect(createSave(userId, { name: "应回滚的隔离建档" })).rejects.toThrow("初始化结果缺少 world.json");
+      const rows = await db.select().from(save).where(eq(save.userId, userId));
+      expect(rows.map((row) => row.name)).toEqual(["商号测试存档"]);
+    } finally {
+      run.mockRestore();
+    }
+  });
+
+  it("绑定v1.5.1的存档由自身制品显示并开启商号，不改写绑定", async () => {
+    const artifact = getEngineManifest().artifacts["v1.5.1-evlog-9b72bec"]!;
+    const worldBytes = Buffer.from(JSON.stringify(baseWorldWithZh, null, 2), "utf8");
+    const binding = createSystemInitBinding({
+      saveId,
+      userId,
+      saveVersion: 1,
+      worldBytes,
+      artifact,
+    });
+    const bindingBytes = Buffer.from(JSON.stringify(binding, null, 2), "utf8");
+    await db.transaction((tx) => writeDir(tx, saveId, {
+      "world.json": worldBytes,
+      "log.md": Buffer.from("# 嘉靖三十五年\n- 登极\n", "utf8"),
+      "system/version_binding.json": bindingBytes,
+    }));
+
+    const getRes = await getCos(getRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`), idParams(saveId));
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as any;
+    expect(getBody.data.upgradeRequired).toBe(false);
+    expect(getBody.data.boundArtifactId).toBe(artifact.artifactId);
+    expect(getBody.data.enabled).toBe(false);
+
+    const postRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-v151-open"),
+      idParams(saveId),
+    );
+    expect(postRes.status).toBe(200);
+    const after = await loadFiles(db, saveId, ["system/version_binding.json", "world.json"]);
+    expect(after["system/version_binding.json"]!.equals(bindingBytes)).toBe(true);
+    const action = await readAction(db, saveId, 2);
+    expect(action?.artifactId).toBe(artifact.artifactId);
+    expect(JSON.parse(after["world.json"]!.toString("utf8")).cos.list).toHaveLength(10);
+
+    const undoRes = await postUndo(
+      jsonRequest(`http://local/api/saves/${saveId}/undo`, {}, "k-v151-undo"),
+      idParams(saveId),
+    );
+    expect(undoRes.status).toBe(200);
+    const afterUndo = await loadFiles(db, saveId, ["system/version_binding.json", "world.json"]);
+    expect(afterUndo["system/version_binding.json"]!.equals(bindingBytes)).toBe(true);
+    expect(JSON.parse(afterUndo["world.json"]!.toString("utf8")).cos).toBeUndefined();
+    expect((await readAction(db, saveId, 3))?.artifactId).toBe(artifact.artifactId);
+
+    const getAfterUndoRes = await getCos(getRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`), idParams(saveId));
+    const getAfterUndoBody = (await getAfterUndoRes.json()) as any;
+    expect(getAfterUndoBody.data.enabled).toBe(false);
+    const reOpenRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-v151-reopen"),
+      idParams(saveId),
+    );
+    expect(reOpenRes.status).toBe(200);
+    const getReopened = await getCos(getRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`), idParams(saveId));
+    const getReopenedBody = (await getReopened.json()) as any;
+    expect(getReopenedBody.data.enabled).toBe(true);
+    expect(getReopenedBody.data.upgradeRequired).toBe(false);
+    expect(getReopenedBody.data.boundArtifactId).toBe(artifact.artifactId);
+  });
+
+  it("绑定现行v1.5的存档继续原地使用v1.5开启商号", async () => {
+    const artifact = getEngineManifest().artifacts["v1.5-j1-aa0f6fa"]!;
+    const worldBytes = Buffer.from(JSON.stringify(baseWorldWithZh, null, 2), "utf8");
+    const binding = createSystemInitBinding({ saveId, userId, saveVersion: 1, worldBytes, artifact });
+    const bindingBytes = Buffer.from(JSON.stringify(binding, null, 2), "utf8");
+    await db.transaction((tx) => writeDir(tx, saveId, {
+      "world.json": worldBytes,
+      "log.md": Buffer.from("# 嘉靖三十五年\n- 登极\n", "utf8"),
+      "system/version_binding.json": bindingBytes,
+    }));
+
+    const getRes = await getCos(getRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`), idParams(saveId));
+    const getBody = (await getRes.json()) as any;
+    expect(getBody.data.upgradeRequired).toBe(false);
+    const postRes = await postCos(
+      jsonRequest(`http://local/api/saves/${saveId}/org/zonghui/cos`, {}, "k-v15-open"),
+      idParams(saveId),
+    );
+    expect(postRes.status).toBe(200);
+    const files = await loadFiles(db, saveId, ["system/version_binding.json"]);
+    expect(files["system/version_binding.json"]!.equals(bindingBytes)).toBe(true);
+    expect((await readAction(db, saveId, 2))?.artifactId).toBe(artifact.artifactId);
   });
 
   it("场景一：绑定旧制品 v1.2-s0-a2f4c0c 升级为当前制品并成功开启商号", async () => {

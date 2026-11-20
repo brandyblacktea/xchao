@@ -226,6 +226,8 @@ export interface EngineManifestArtifact {
 export interface EngineManifest {
   schemaVersion: "v1";
   currentArtifactId: string;
+  /** 服务端新建存档显式绑定的制品；没有时新建流程必须拒绝而非猜测。 */
+  newSaveArtifactId?: string;
   artifacts: Record<string, EngineManifestArtifact>;
 }
 

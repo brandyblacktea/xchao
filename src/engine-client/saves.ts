@@ -2,8 +2,10 @@ import { and, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { save } from "@/db/schema";
-import { loadDir, loadFiles, writeDir, type Tx } from "@/engine-client/dir";
+import { loadDir, loadFiles, writeDir, writeDirDelta, type Tx } from "@/engine-client/dir";
 import { runInSave } from "@/engine-client/run";
+import { createSystemInitBinding } from "@/lib/versioning/binding";
+import { getNewSaveArtifact } from "@/lib/versioning/manifest";
 
 /**
  * 存档的开、导、取。开一朝 = 落一行 `save` + 让引擎跑一次 `init`，
@@ -19,9 +21,17 @@ export interface CreateSaveInput {
   preset?: "none" | "daily" | "tri";
 }
 
-export async function createSave(userId: string, input: CreateSaveInput, existingTx?: Tx) {
-  const db = existingTx ?? getDb();
+export async function createSave(
+  userId: string,
+  input: CreateSaveInput,
+  existingTx?: Tx,
+): Promise<{ id: string; name: string; version: number }> {
+  if (!existingTx) {
+    return getDb().transaction((tx) => createSave(userId, input, tx));
+  }
+  const db = existingTx;
   const name = input.name?.trim() || "新朝";
+  const artifact = getNewSaveArtifact();
 
   const [row] = await db
     .insert(save)
@@ -33,22 +43,39 @@ export async function createSave(userId: string, input: CreateSaveInput, existin
     .returning();
   if (!row) throw new Error("建档失败：save 表没有返回行");
 
-  try {
-    // `init` 会自己写 world.json / log.md；目录是空的，正好验证「引擎造档」这条路
-    const out = await runInSave({ saveId: row.id, userId, argv: ["init"], kind: "admin" }, existingTx);
-    if (out.code !== 0) throw new Error(`初始化失败（退出码 ${out.code}）：${out.stdout || out.stderr}`);
+  // `init` 会自己写 world.json / log.md；目录是空的，正好验证「引擎造档」这条路。
+  const out = await runInSave({
+    saveId: row.id,
+    userId,
+    argv: ["init"],
+    kind: "admin",
+    artifactId: artifact.artifactId,
+  }, existingTx);
+  if (out.code !== 0) throw new Error(`初始化失败（退出码 ${out.code}）：${out.stdout || out.stderr}`);
 
-    if (input.diff && input.diff !== "常例") {
-      // 难度只能靠 init 之后的 act/参数改；W1 先如实记下来，W3 的向导再落成引擎参数
-      await db.update(save).set({ name }).where(eq(save.id, row.id));
-    }
-    return { id: row.id, name, version: out.version };
-  } catch (err) {
-    if (!existingTx) {
-      await db.delete(save).where(eq(save.id, row.id)); // 建不起来就别留半截存档
-    }
-    throw err;
+  const initializedFiles = await loadFiles(db, row.id, ["world.json", "abm_state.npz"]);
+  const worldBytes = initializedFiles["world.json"];
+  if (!worldBytes) throw new Error("初始化结果缺少 world.json，不能建立规则版本绑定");
+  const binding = createSystemInitBinding({
+    saveId: row.id,
+    userId,
+    saveVersion: out.version,
+    worldBytes,
+    npzBytes: initializedFiles["abm_state.npz"],
+    artifact,
+  });
+  await writeDirDelta(existingTx, row.id, {
+    upserts: {
+      "system/version_binding.json": Buffer.from(JSON.stringify(binding, null, 2), "utf8"),
+    },
+    deletes: [],
+  });
+
+  if (input.diff && input.diff !== "常例") {
+    // 难度只能靠 init 之后的 act/参数改；W1 先如实记下来，W3 的向导再落成引擎参数
+    await db.update(save).set({ name }).where(eq(save.id, row.id));
   }
+  return { id: row.id, name, version: out.version };
 }
 
 /** 规则版本 = 引擎源码的 git 提交，冻结后才知道一档是按哪版规则跑的。 */
