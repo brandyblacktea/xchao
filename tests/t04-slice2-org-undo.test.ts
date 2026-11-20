@@ -42,6 +42,8 @@ import { GET as getAnnals } from "@/app/api/saves/[id]/annals/route";
 import { readAction } from "@/lib/org/changes/undo-ledger";
 import { seedOrgExt } from "@/lib/org/seed";
 import type { OrgExt } from "@/lib/org/schema";
+import { createSystemInitBinding } from "@/lib/versioning/binding";
+import { getEngineManifest } from "@/lib/versioning/manifest";
 
 const client = new PGlite();
 const db = drizzle(client, { schema });
@@ -167,6 +169,38 @@ async function versionOf(saveId: string): Promise<number> {
 }
 
 describe("T04 切片二验收场景（§7.2 核心验收与并发收敛）", () => {
+  it("真实派单路由按锁内v1.5.1绑定执行并记录制品，不回落current", async () => {
+    const f = await createSaveFixture(true);
+    const files = await loadDir(db, f.id);
+    const worldBytes = files["world.json"]!;
+    const binding = createSystemInitBinding({
+      saveId: f.id,
+      userId: ownerId,
+      saveVersion: 1,
+      worldBytes,
+      artifact: getEngineManifest().artifacts["v1.5.1-evlog-9b72bec"]!,
+    });
+    await db.transaction((tx) => writeDir(tx, f.id, {
+      "world.json": worldBytes,
+      "log.md": files["log.md"]!,
+      "system/version_binding.json": Buffer.from(JSON.stringify(binding), "utf8"),
+    }));
+
+    const response = await postOrgDispatch(
+      jsonRequest(
+        `http://local/api/saves/${f.id}/organization/dispatch`,
+        { mode: "event", seed: 42, expectedVersion: 1 },
+        crypto.randomUUID(),
+      ),
+      idParams(f.id),
+    );
+
+    expect(response.status).toBe(200);
+    expect((await response.json()).ok).toBe(true);
+    expect(await versionOf(f.id)).toBe(2);
+    expect((await readAction(db, f.id, 2))?.artifactId).toBe("v1.5.1-evlog-9b72bec");
+  });
+
   it("场景 1: edicts、apply、dispatch 多步交错执行后连续 POST /undo，每一步对应的 idempotency 回执与 event_log 行均精确按实际恢复的备份标记 voided: true", async () => {
     const f = await createSaveFixture(true);
     expect(await versionOf(f.id)).toBe(1);

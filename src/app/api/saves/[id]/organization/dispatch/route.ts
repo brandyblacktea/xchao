@@ -7,10 +7,6 @@ import {
   withIdempotencyTx,
 } from "@/engine-client/run";
 import {
-  resolveArtifactExecutionRef,
-  type ExecutionEnvelope,
-} from "@/engine-client/envelope";
-import {
   dispatchInSaveTx,
   type DispatchContext,
   InvalidSlotError,
@@ -79,7 +75,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
   const dispatchContext: DispatchContext = {};
   try {
-    const artifactRef = resolveArtifactExecutionRef(row);
     const scopedKey = scopedIdempotencyKey("dispatch", auth.user.id, id, key);
     const fingerprint = payloadFingerprint({
       saveId: id,
@@ -90,44 +85,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       expectedSaveVersion: expectedVersion ?? null,
     });
 
-    const envelope: ExecutionEnvelope<{
-      type: "org-dispatch";
-      mode: "event" | "tick";
-      slot?: string;
-      seed?: number;
-    }> = {
-      envelopeVersion: "t04-v1",
-      source: "ui-org-dispatch",
-      domain: "dispatch",
-      userId: auth.user.id,
-      userRole: auth.user.role,
-      saveId: id,
-      actor: {
-        kind: "system",
-        engineName: null,
-        characterId: null,
-        appointmentId: null,
-        positionId: null,
-      },
-      action: {
-        type: "org-dispatch",
-        mode,
-        ...(slot ? { slot } : {}),
-        ...(seed !== undefined ? { seed } : {}),
-      },
-      expectedSaveVersion: expectedVersion ?? null,
-      artifactRef,
-      rawIdempotencyKey: key,
-      scopedKey,
-      payloadFingerprint: fingerprint,
-    };
-
     // 幂等记录与派单写档同一事务：崩溃一起回滚，不留 pending/半份。
     // 锁内先查 withIdempotencyTx 回放，只在新执行时才校验 expectedVersion（修 D-06）
     const { replayed, value } = await getDb().transaction(async (tx) =>
       withIdempotencyTx(
         tx,
-        envelope.scopedKey,
+        scopedKey,
         auth.user.id,
         async () =>
           dispatchInSaveTx(tx, {
@@ -137,11 +100,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             slot,
             seed,
             expectedVersion,
-            idempotencyKey: envelope.scopedKey,
-            artifactId: envelope.artifactRef.artifactId,
+            idempotencyKey: scopedKey,
             context: dispatchContext,
           }),
-        envelope.payloadFingerprint,
+        fingerprint,
         key,
       ),
     );
