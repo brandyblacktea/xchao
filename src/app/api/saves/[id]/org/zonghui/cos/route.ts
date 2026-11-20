@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import { and, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
@@ -20,7 +19,12 @@ import {
   withIdempotencyTx,
 } from "@/engine-client/run";
 import { readVersionBindingFromDir } from "@/lib/versioning/gate";
-import { getEngineManifest } from "@/lib/versioning/manifest";
+import {
+  getEngineManifest,
+  isZonghuiArtifactCompatible,
+  resolveZonghuiArtifact,
+} from "@/lib/versioning/manifest";
+import { computeBoundStateDigest, signVersionBinding } from "@/lib/versioning/binding";
 import type { VersionBindingRecord } from "@/lib/versioning/schema";
 import { appendEventLogTx } from "@/ai/edict";
 import { updateActionRecord } from "@/lib/org/changes/undo-ledger";
@@ -39,38 +43,13 @@ class SaveNotFoundError extends Error {
 }
 
 /**
- * 重新计算世界+社会模拟状态摘要 (boundStateDigest)。
- */
-function computeBoundStateDigest(
-  worldBytes: Buffer | Uint8Array,
-  npzBytes?: Buffer | Uint8Array | null,
-): string {
-  const h = crypto.createHash("sha256");
-  h.update(worldBytes);
-  if (npzBytes) {
-    h.update(npzBytes);
-  }
-  return `sha256:${h.digest("hex")}`;
-}
-
-/**
- * 签署版本绑定记录。
- */
-function computeBindingSignature(
-  binding: Omit<VersionBindingRecord, "signature">,
-): string {
-  const json = JSON.stringify(binding);
-  return `sha256:${crypto.createHash("sha256").update(json).digest("hex")}`;
-}
-
-/**
  * GET /api/saves/:id/org/zonghui/cos：读取商号名册与持股状态（只读）。
  *
  * 契约：
  * - 验证归属，无效 UUID 或非所属存档返回 404；
  * - 返回 { enabled, upgradeRequired, boundArtifactId?, list, stakes }；
  * - list 剔除 hist 等内部历史字段；
- * - boundArtifactId 不在当前基准制品 compatibleFrom 内时 upgradeRequired 为 true。
+ * - 新局绑定制品原地使用；其他绑定按当前基准制品的 compatibleFrom 判定显式升级。
  */
 export async function GET(
   request: Request,
@@ -111,16 +90,11 @@ export async function GET(
 
     const binding = readVersionBindingFromDir(files);
     const manifest = getEngineManifest();
-    const currentArtifact = manifest.artifacts[manifest.currentArtifactId];
+    const targetArtifact = resolveZonghuiArtifact(binding?.artifactId, manifest);
 
     let upgradeRequired = false;
     if (binding) {
-      if (binding.artifactId !== manifest.currentArtifactId) {
-        const isCompatible = currentArtifact?.compatibleFrom?.includes(binding.artifactId);
-        if (!isCompatible) {
-          upgradeRequired = true;
-        }
-      }
+      upgradeRequired = !isZonghuiArtifactCompatible(binding.artifactId, targetArtifact);
     }
 
     const enabled = Boolean(world?.zh && world?.cos);
@@ -171,14 +145,12 @@ export async function GET(
  * 3. 单存档锁事务：
  *    ① world.zh 不存在时拒绝（"总会尚未开启，需先开启总会"）；
  *    ② world.cos 已开启时幂等返回当前状态；
- *    ③ 绑定校验与改写：绑定的 artifactId 必须在 newArtifact.compatibleFrom 内，否则拒绝（"需要规则版本升级"）；
- *       在兼容列表内则同事务改写 system/version_binding.json 为新制品（explicit_upgrade，保留 priorDeclaredRef）；
+ *    ③ 新局制品原地开启商号；其他绑定必须在 current.compatibleFrom 内，否则拒绝；通过后同事务显式升级到 current；
  *       无绑定记录的旧档保持 unbound；
  *    ④ 用新制品执行 `zh co on --by 圣裁（网页开启商号）`；
  *    ⑤ 写入操作台账与起居注 event_log；
  *    ⑥ 任何一步失败整体回滚，不留脏绑定与脏世界；
- * 4. 撤销语义：撤销 zh co on 将世界还原为无 cos 状态，但绑定保持新制品（因 compatibleFrom 保证两制品无 cos 时等价），
- *    撤销后继续推进/下旨正常。
+ * 4. 撤销语义：撤销 zh co on 将世界还原为无 cos 状态，绑定保持开启商号前所选的执行制品。
  */
 export async function POST(
   request: Request,
@@ -279,10 +251,7 @@ export async function POST(
           // ③ 规则制品兼容性校验与绑定改写
           const oldBinding = readVersionBindingFromDir(loadedFiles);
           const manifest = getEngineManifest();
-          const currentArtifact = manifest.artifacts[manifest.currentArtifactId];
-          if (!currentArtifact) {
-            throw new Error(`当前基准制品 ${manifest.currentArtifactId} 在清单中不存在`);
-          }
+          const targetArtifact = resolveZonghuiArtifact(oldBinding?.artifactId, manifest);
 
           let upgradeFromArtifactId: string | undefined;
           let bindingUpgrade: {
@@ -293,10 +262,8 @@ export async function POST(
 
           if (oldBinding) {
             // 必须在兼容列表内
-            const isCurrent = oldBinding.artifactId === currentArtifact.artifactId;
-            const isCompatible =
-              isCurrent ||
-              Boolean(currentArtifact.compatibleFrom?.includes(oldBinding.artifactId));
+            const isCurrent = oldBinding.artifactId === targetArtifact.artifactId;
+            const isCompatible = isZonghuiArtifactCompatible(oldBinding.artifactId, targetArtifact);
 
             if (!isCompatible) {
               throw new PlayerFacingError("需要规则版本升级");
@@ -317,22 +284,22 @@ export async function POST(
                 boundAtSaveVersion: saveRow.version,
                 boundAtTurn: Number(world.turn ?? 0),
                 priorDeclaredRef,
-                artifactId: currentArtifact.artifactId,
-                commitSha: currentArtifact.commitSha,
-                pythonTreeDigest: currentArtifact.pythonTreeDigest,
-                tsAdapterId: currentArtifact.tsAdapter.id,
-                tsAdapterDigest: currentArtifact.tsAdapter.digest,
-                configDigest: currentArtifact.configDigest,
+                artifactId: targetArtifact.artifactId,
+                commitSha: targetArtifact.commitSha,
+                pythonTreeDigest: targetArtifact.pythonTreeDigest,
+                tsAdapterId: targetArtifact.tsAdapter.id,
+                tsAdapterDigest: targetArtifact.tsAdapter.digest,
+                configDigest: targetArtifact.configDigest,
                 boundStateDigest,
-                dataFormatVersions: currentArtifact.dataFormatVersions,
-                rngSpec: currentArtifact.rngSpec,
+                dataFormatVersions: targetArtifact.dataFormatVersions,
+                rngSpec: targetArtifact.rngSpec,
               };
-              newBinding.signature = computeBindingSignature(newBinding);
+              const signedBinding = signVersionBinding(newBinding);
 
               await writeDirDelta(tx, id, {
                 upserts: {
                   "system/version_binding.json": Buffer.from(
-                    JSON.stringify(newBinding, null, 2),
+                    JSON.stringify(signedBinding, null, 2),
                     "utf8",
                   ),
                 },
@@ -342,7 +309,7 @@ export async function POST(
               upgradeFromArtifactId = oldBinding.artifactId;
               bindingUpgrade = {
                 fromArtifactId: oldBinding.artifactId,
-                toArtifactId: currentArtifact.artifactId,
+                toArtifactId: targetArtifact.artifactId,
                 priorDeclaredRef,
               };
             }
@@ -354,7 +321,7 @@ export async function POST(
             userId: auth.user.id,
             kind: "admin",
             argv: ["zh", "co", "on", "--by", "圣裁（网页开启商号）"],
-            artifactId: currentArtifact.artifactId,
+            artifactId: targetArtifact.artifactId,
             idempotencyKey: scopedKey,
           });
 

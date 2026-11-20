@@ -203,17 +203,27 @@ export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchRes
 }
 
 /** 同事务版本：调用方已开事务（幂等记录与派单结果必须一起提交）。 */
-export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<DispatchResult> {
+export async function dispatchInSaveTx(
+  tx: Tx,
+  opts: DispatchOptions,
+  /** 仅可传入由当前事务以 FOR UPDATE 锁定的存档行。 */
+  lockedRow?: typeof save.$inferSelect,
+): Promise<DispatchResult> {
     const owner = opts.userId
       ? and(eq(save.id, opts.saveId), eq(save.userId, opts.userId))
       : eq(save.id, opts.saveId);
-    const [row] = await tx
-      .select()
-      .from(save)
-      .where(owner)
-      .for("update")
-      .limit(1);
-    if (!row) throw new Error("存档不存在：" + opts.saveId);
+    const [selectedRow] = lockedRow
+      ? [lockedRow]
+      : await tx
+          .select()
+          .from(save)
+          .where(owner)
+          .for("update")
+          .limit(1);
+    const row = selectedRow;
+    if (!row || row.id !== opts.saveId || (opts.userId && row.userId !== opts.userId)) {
+      throw new Error("存档不存在：" + opts.saveId);
+    }
     if (opts.expectedVersion !== undefined && row.version !== opts.expectedVersion) {
       const err = new Error(`版本不匹配：库中 ${row.version}，请求 ${opts.expectedVersion}`);
       err.name = "VersionConflict";
