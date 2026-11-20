@@ -4473,6 +4473,38 @@
           "notNull": true,
           "default": "'{}'::jsonb"
         },
+        "input_manifest_sha256": {
+          "name": "input_manifest_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "full_directory_sha256": {
+          "name": "full_directory_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "attempt_count": {
+          "name": "attempt_count",
+          "type": "smallint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "retryable": {
+          "name": "retryable",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "result_summary": {
+          "name": "result_summary",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "reserved_bytes": {
           "name": "reserved_bytes",
           "type": "bigint",
@@ -4586,11 +4618,15 @@
       "checkConstraints": {
         "state_delta_v2_session_generation_check": {
           "name": "state_delta_v2_session_generation_check",
-          "value": "\"state_delta_v2_session\".\"generation\" > 0"
+          "value": "\"state_delta_v2_session\".\"generation\" >= 1 and \"state_delta_v2_session\".\"generation\" <= 2"
         },
         "state_delta_v2_session_status_check": {
           "name": "state_delta_v2_session_status_check",
-          "value": "\"state_delta_v2_session\".\"status\" in ('prepared','running','staged','completed','conflict')"
+          "value": "\"state_delta_v2_session\".\"status\" in ('prepared','running','staged','failed','completed','conflict')"
+        },
+        "state_delta_v2_session_attempt_check": {
+          "name": "state_delta_v2_session_attempt_check",
+          "value": "\"state_delta_v2_session\".\"attempt_count\" >= 1 and \"state_delta_v2_session\".\"attempt_count\" <= 2"
         },
         "state_delta_v2_session_metadata_check": {
           "name": "state_delta_v2_session_metadata_check",
@@ -4598,7 +4634,7 @@
         },
         "state_delta_v2_session_reserved_check": {
           "name": "state_delta_v2_session_reserved_check",
-          "value": "\"state_delta_v2_session\".\"reserved_bytes\" = 134217728"
+          "value": "\"state_delta_v2_session\".\"reserved_bytes\" >= 0 and \"state_delta_v2_session\".\"reserved_bytes\" <= 134217728"
         },
         "state_delta_v2_session_logical_check": {
           "name": "state_delta_v2_session_logical_check",

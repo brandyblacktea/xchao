@@ -11,6 +11,8 @@ import {
   advanceStateDeltaV2Generation,
   cleanExpiredStateDeltaV2Staging,
   createStateDeltaV2Session,
+  completeReadOnlyStateDeltaV2Session,
+  markStateDeltaV2AttemptFailed,
   readStateDeltaV2Session,
   writeStateDeltaV2Chunk,
   writeStateDeltaV2FileManifest,
@@ -44,6 +46,22 @@ function 拆分SQL(source: string): string[] {
   return source.split(/-->\s*statement-breakpoint/).map((part) => part.trim()).filter(Boolean);
 }
 
+function 打包目录(files: Record<string, Buffer>): Buffer {
+  const paths = Object.keys(files).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  const count = Buffer.alloc(4);
+  count.writeUInt32BE(paths.length);
+  const parts: Buffer<ArrayBufferLike>[] = [Buffer.from("XCHAO_V2"), count];
+  for (const path of paths) {
+    const pathBytes = Buffer.from(path, "utf8");
+    const pathLength = Buffer.alloc(4);
+    pathLength.writeUInt32BE(pathBytes.length);
+    const dataLength = Buffer.alloc(8);
+    dataLength.writeBigUInt64BE(BigInt(files[path]!.length));
+    parts.push(pathLength, pathBytes, dataLength, files[path]!);
+  }
+  return Buffer.concat(parts);
+}
+
 async function 执行迁移(source: string): Promise<void> {
   const { sql: client } = 要求PG();
   for (const statement of 拆分SQL(source)) await client.unsafe(statement);
@@ -75,6 +93,41 @@ function 新会话输入(owner: { userId: string; saveId: string }, overrides: P
     metadata: { selector: "现行传输目录" },
     ...overrides,
   };
+}
+
+async function 锁行并等待(table: "state_delta_v2_quota" | "state_delta_v2_session", id?: string) {
+  const { sql: client } = 要求PG();
+  if (table === "state_delta_v2_quota") {
+    await client.unsafe("insert into state_delta_v2_quota (id) values (1) on conflict (id) do nothing");
+  }
+  let 已持锁!: () => void;
+  let 放锁!: () => void;
+  const 持锁完成 = new Promise<void>((resolve) => { 已持锁 = resolve; });
+  const 解锁许可 = new Promise<void>((resolve) => { 放锁 = resolve; });
+  const 持锁任务 = client.begin(async (tx) => {
+    if (table === "state_delta_v2_quota") await tx`select id from state_delta_v2_quota where id = 1 for update`;
+    else await tx`select id from state_delta_v2_session where id = ${id!}::uuid for update`;
+    已持锁();
+    await 解锁许可;
+  });
+  await 持锁完成;
+  return { 放锁, 持锁任务 };
+}
+
+async function 等待真实PG锁等待(timeoutMs = 2_000): Promise<void> {
+  const { sql: client } = 要求PG();
+  const started = Date.now();
+  let last: unknown;
+  while (Date.now() - started < timeoutMs) {
+    const rows = await client<{ pid: number; state: string; wait_event_type: string | null; query: string }[]>`
+      select pid, state, wait_event_type, query from pg_stat_activity
+      where datname = current_database() and pid <> pg_backend_pid()
+    `;
+    last = rows;
+    if (rows.some((row) => row.wait_event_type === "Lock")) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`未在第二条 PostgreSQL 连接观察到真实 Lock 等待：${JSON.stringify(last)}`);
 }
 
 async function 查询配额() {
@@ -166,10 +219,168 @@ PG描述("state_delta_v2 隔离 PostgreSQL 暂存", () => {
     expect(await 查询配额()).toEqual({ bytes: STATE_DELTA_V2_LIMITS.reserveBytesPerSession, rows: 1 });
   });
 
+  it("同一用户以不同 requestKey 不能开启第二个活跃会话，且封存版本必须匹配存档", async () => {
+    const { orm } = 要求PG();
+    const results = await Promise.allSettled([
+      createStateDeltaV2Session(orm, 新会话输入(owner)),
+      createStateDeltaV2Session(orm, 新会话输入(owner)),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(results.find((result) => result.status === "rejected")).toMatchObject({
+      status: "rejected", reason: { code: "CAPACITY_BUSY", status: 429 },
+    });
+    await expect(createStateDeltaV2Session(orm, 新会话输入(owner, { sealedVersion: "999" })))
+      .rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+  });
+
+  it("准备态不能换代，只有可重试失败能显式进入第二代且不能进入第三代", async () => {
+    const { orm } = 要求PG();
+    const session = (await createStateDeltaV2Session(orm, 新会话输入(owner))).session;
+    const expiresAt = session.expiresAt;
+    await expect(advanceStateDeltaV2Generation(orm, { userId: owner.userId, sessionId: session.id, expectedGeneration: 1 }))
+      .rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    await markStateDeltaV2AttemptFailed(orm, { userId: owner.userId, sessionId: session.id, generation: 1, retryable: true });
+    expect(await advanceStateDeltaV2Generation(orm, { userId: owner.userId, sessionId: session.id, expectedGeneration: 1 })).toBe(2);
+    expect((await readStateDeltaV2Session(orm, { userId: owner.userId, sessionId: session.id })).expiresAt).toEqual(expiresAt);
+    await expect(advanceStateDeltaV2Generation(orm, { userId: owner.userId, sessionId: session.id, expectedGeneration: 2 }))
+      .rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+  });
+
+  it("prepare、push、retry、finalize 的双连接等锁均受绝对截止约束", async () => {
+    const { orm, sql: client } = 要求PG();
+    const 等锁后越过截止 = async (start: () => Promise<unknown>, unlock: { 放锁: () => void; 持锁任务: Promise<unknown> }) => {
+      let attemptFinished = false;
+      const attempt = start().then(() => ({ ok: true as const }), (error: unknown) => ({
+        ok: false as const, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      })).finally(() => { attemptFinished = true; });
+      let observed = true;
+      try {
+        try { await 等待真实PG锁等待(); } catch { observed = false; }
+      await new Promise((resolve) => setTimeout(resolve, 1_400));
+        expect(attemptFinished).toBe(true);
+      } finally {
+        unlock.放锁();
+        await unlock.持锁任务;
+      }
+      const result = await attempt;
+      if (!observed) throw new Error(`测试操作未进入真实锁等待：${JSON.stringify(result)}`);
+      expect(result).toMatchObject({ ok: false });
+    };
+
+    const prepareLock = await 锁行并等待("state_delta_v2_quota");
+    await 等锁后越过截止(() => createStateDeltaV2Session(orm, 新会话输入(owner, {
+      monotonicDeadlineMs: performance.now() + 1_200, monotonicNow: () => performance.now(),
+    })), prepareLock);
+    expect(await 查询配额()).toEqual({ bytes: 0, rows: 0 });
+
+    const pushOwner = await 建测试身份(client);
+    const pushSession = (await createStateDeltaV2Session(orm, 新会话输入(pushOwner))).session;
+    const pushLock = await 锁行并等待("state_delta_v2_session", pushSession.id);
+    const pushBody = Buffer.from("push 截止");
+    await 等锁后越过截止(() => writeStateDeltaV2Chunk(orm, {
+      userId: pushOwner.userId, sessionId: pushSession.id, generation: 1, direction: "output", index: 0,
+      body: pushBody, sha256: sha256Hex(pushBody), monotonicDeadlineMs: performance.now() + 1_200,
+      monotonicNow: () => performance.now(),
+    }), pushLock);
+    const afterPush = await client<{ count: number }[]>`select count(*)::int as count from state_delta_v2_chunk where session_id = ${pushSession.id}::uuid and direction = 'output'`;
+    expect(afterPush[0]?.count).toBe(0);
+    await markStateDeltaV2AttemptFailed(orm, { userId: pushOwner.userId, sessionId: pushSession.id, generation: 1, retryable: true });
+    const retryLock = await 锁行并等待("state_delta_v2_quota");
+    await 等锁后越过截止(() => advanceStateDeltaV2Generation(orm, {
+      userId: pushOwner.userId, sessionId: pushSession.id, expectedGeneration: 1,
+      monotonicDeadlineMs: performance.now() + 1_200, monotonicNow: () => performance.now(),
+    }), retryLock);
+    expect((await readStateDeltaV2Session(orm, { userId: pushOwner.userId, sessionId: pushSession.id })).generation).toBe(1);
+    expect(await advanceStateDeltaV2Generation(orm, {
+      userId: pushOwner.userId, sessionId: pushSession.id, expectedGeneration: 1,
+    })).toBe(2);
+    const emptyDirectoryBody = Buffer.from("XCHAO_V2\0\0\0\0");
+    await writeStateDeltaV2Chunk(orm, {
+      userId: pushOwner.userId, sessionId: pushSession.id, generation: 2, direction: "output", index: 0,
+      body: emptyDirectoryBody, sha256: sha256Hex(emptyDirectoryBody),
+    });
+    await writeStateDeltaV2FileManifest(orm, {
+      userId: pushOwner.userId, sessionId: pushSession.id, generation: 2, direction: "output", entries: [],
+    });
+    const finalizeLock = await 锁行并等待("state_delta_v2_quota");
+    await 等锁后越过截止(() => completeReadOnlyStateDeltaV2Session(orm, {
+      userId: pushOwner.userId, sessionId: pushSession.id, expectedGeneration: 2,
+      statusStdout: "finalize 截止", actualInputFiles: {}, outputFiles: {},
+      monotonicDeadlineMs: performance.now() + 1_200, monotonicNow: () => performance.now(),
+    }), finalizeLock);
+    expect((await readStateDeltaV2Session(orm, { userId: pushOwner.userId, sessionId: pushSession.id })).status).toBe("staged");
+  }, 15_000);
+
+  it("只读 finalize 绑定会话封存目录，完成态 stdout 计量并在 TTL 清除正文", async () => {
+    const { orm, sql: client } = 要求PG();
+    const at = new Date("2026-11-20T00:00:00.000Z");
+    const created = await createStateDeltaV2Session(orm, 新会话输入(owner, { now: at }));
+    const emptyDirectoryBody = Buffer.from("XCHAO_V2\0\0\0\0");
+    await writeStateDeltaV2Chunk(orm, {
+      userId: owner.userId, sessionId: created.session.id, generation: 1,
+      direction: "output", index: 0, body: emptyDirectoryBody, sha256: sha256Hex(emptyDirectoryBody), now: at,
+    });
+    await writeStateDeltaV2FileManifest(orm, {
+      userId: owner.userId, sessionId: created.session.id, generation: 1, direction: "output", entries: [], now: at,
+    });
+    const completed = await completeReadOnlyStateDeltaV2Session(orm, {
+      userId: owner.userId, sessionId: created.session.id, expectedGeneration: 1,
+      statusStdout: "只读 status", actualInputFiles: {}, outputFiles: {}, now: at,
+    });
+    expect(completed.status).toBe("completed");
+    expect(completed.resultSummary).toMatchObject({ stdout: "只读 status" });
+    expect(completed.reservedBytes).toBe(completed.logicalBytes);
+    const expiredAt = new Date(at.getTime() + STATE_DELTA_V2_LIMITS.absoluteTtlMs + 1);
+    const cleaned = await cleanExpiredStateDeltaV2Staging(orm, { now: expiredAt });
+    expect(cleaned.sessionsExpired).toBe(1);
+    const rows = await client<{ result_summary: unknown }[]>`select result_summary from state_delta_v2_session where id = ${created.session.id}::uuid`;
+    expect(rows).toHaveLength(0);
+    const tombstoneColumns = await client<{ column_name: string }[]>`
+      select column_name from information_schema.columns where table_name = 'state_delta_v2_tombstone'
+    `;
+    expect(tombstoneColumns.map((row) => row.column_name)).not.toContain("result_summary");
+  });
+
+  it("拒绝伪造的加载字节，并在封存版本竞争时持久化 conflict 而不 completed", async () => {
+    const { orm, sql: client } = 要求PG();
+    const archiveOwner = await 建测试身份(client);
+    const archived = Buffer.from("封存 world.json 原始字节");
+    await orm.insert(schema.saveFile).values({
+      saveId: archiveOwner.saveId, path: "world.json", content: archived, size: archived.length, sha256: sha256Hex(archived),
+    });
+    const created = await createStateDeltaV2Session(orm, 新会话输入(archiveOwner));
+    const entry = { path: "world.json", byteLength: archived.length, sha256: sha256Hex(archived) };
+    const packed = 打包目录({ "world.json": archived });
+    await writeStateDeltaV2Chunk(orm, {
+      userId: archiveOwner.userId, sessionId: created.session.id, generation: 1, direction: "output", index: 0,
+      body: packed, sha256: sha256Hex(packed),
+    });
+    await writeStateDeltaV2FileManifest(orm, {
+      userId: archiveOwner.userId, sessionId: created.session.id, generation: 1, direction: "output", entries: [entry],
+    });
+    await expect(completeReadOnlyStateDeltaV2Session(orm, {
+      userId: archiveOwner.userId, sessionId: created.session.id, expectedGeneration: 1, statusStdout: "status",
+      actualInputFiles: { "world.json": Buffer.from("另一个请求者塞入的伪造输入") }, outputFiles: { "world.json": archived },
+    })).rejects.toMatchObject({ code: "SHA_MISMATCH", status: 400 });
+    expect((await readStateDeltaV2Session(orm, { userId: archiveOwner.userId, sessionId: created.session.id })).status).toBe("staged");
+
+    await client`update public.save set version = 1 where id = ${archiveOwner.saveId}::uuid`;
+    await expect(completeReadOnlyStateDeltaV2Session(orm, {
+      userId: archiveOwner.userId, sessionId: created.session.id, expectedGeneration: 1, statusStdout: "status",
+      actualInputFiles: { "world.json": archived }, outputFiles: { "world.json": archived },
+    })).rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    const conflict = await readStateDeltaV2Session(orm, { userId: archiveOwner.userId, sessionId: created.session.id });
+    expect(conflict).toMatchObject({ status: "conflict", reservedBytes: 0, resultSummary: null });
+    expect(await 查询配额()).toEqual({ bytes: 0, rows: 1 });
+    await client`update public.save set version = 0 where id = ${archiveOwner.saveId}::uuid`;
+  });
+
   it("迟到的旧代分片被代次隔离拒绝", async () => {
     const { orm } = 要求PG();
     const input = 新会话输入(owner);
     const session = (await createStateDeltaV2Session(orm, input)).session;
+    await markStateDeltaV2AttemptFailed(orm, { userId: owner.userId, sessionId: session.id, generation: 1, retryable: true });
     const generation = await advanceStateDeltaV2Generation(orm, {
       userId: owner.userId,
       sessionId: session.id,
@@ -246,7 +457,7 @@ PG描述("state_delta_v2 隔离 PostgreSQL 暂存", () => {
       userId: owner.userId,
       sessionId: created.session.id,
       generation: 1,
-      direction: "input",
+      direction: "output",
       entries,
     });
     expect(result).toMatchObject({ inserted: true, fileCount: 4_096 });
@@ -269,7 +480,7 @@ PG描述("state_delta_v2 隔离 PostgreSQL 暂存", () => {
       userId: owner.userId,
       sessionId: created.session.id,
       generation: 1,
-      direction: "input",
+      direction: "output",
       index: 0,
       body: payload,
       sha256: sha256Hex(payload),
