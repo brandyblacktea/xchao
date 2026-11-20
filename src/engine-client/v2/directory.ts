@@ -71,21 +71,21 @@ export function sealStateDeltaV2Directory(directory: DirMap): StateDeltaV2Direct
   };
 }
 
-/** 以存档路径摘要和正文双重核对封存目录，不能由缺失文件推导删除。 */
+/** 以选集路径摘要和正文双重核对宿主回传；未发送文件不属于宿主返回集。 */
 export function assertStateDeltaV2DirectoryUnchanged(
   seal: StateDeltaV2DirectorySeal,
   returnedFiles: DirMap,
 ): void {
-  const expected = new Map(seal.fullDirectoryFiles.map((entry) => [entry.path, entry]));
+  const expected = new Map(seal.selectedFiles.map((entry) => [entry.path, entry]));
   const returnedPaths = Object.keys(returnedFiles);
   if (returnedPaths.length !== expected.size) {
-    throw new StateDeltaV2Error("INVALID_REQUEST", "回传目录文件数变化，拒绝解释为目录差分");
+    throw new StateDeltaV2Error("INVALID_REQUEST", "回传文件集与本次传输选集不符");
   }
   for (const path of returnedPaths) {
     const before = expected.get(path);
     const content = returnedFiles[path]!;
     if (!before || before.byteLength !== content.length || before.sha256 !== sha256Hex(content)) {
-      throw new StateDeltaV2Error("SHA_MISMATCH", `回传目录内容与封存摘要不符：${path}`);
+      throw new StateDeltaV2Error("SHA_MISMATCH", `回传选中文件与封存字节不符：${path}`);
     }
   }
 }

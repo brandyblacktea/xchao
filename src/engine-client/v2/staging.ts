@@ -89,8 +89,16 @@ async function readSessionDeadline(db: Db, userId: string, sessionId: string): P
   const [row] = await db.select({ expiresAt: stateDeltaV2Session.expiresAt }).from(stateDeltaV2Session).where(and(
     eq(stateDeltaV2Session.id, sessionId), eq(stateDeltaV2Session.userId, userId),
   ));
-  if (!row) throw new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
+  if (!row) throw await missingSessionError(db, userId, sessionId);
   return row.expiresAt;
+}
+
+async function missingSessionError(db: Db | Tx, userId: string, sessionId: string): Promise<StateDeltaV2Error> {
+  const [tombstone] = await db.select({ id: stateDeltaV2Tombstone.id }).from(stateDeltaV2Tombstone).where(and(
+    eq(stateDeltaV2Tombstone.id, sessionId), eq(stateDeltaV2Tombstone.userId, userId),
+  ));
+  if (tombstone) return new StateDeltaV2Error("SESSION_EXPIRED", "会话已到期并转入墓碑");
+  return new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
 }
 
 function assertDeadline(input: { monotonicDeadlineMs?: number; monotonicNow?: () => number }): void {
@@ -287,6 +295,7 @@ export async function createStateDeltaV2Session(
       eq(stateDeltaV2Session.requestKey, input.requestKey),
     )).for("update");
     if (existing) {
+      if (existing.expiresAt <= now) throw new StateDeltaV2Error("SESSION_EXPIRED", "幂等键对应会话已过期");
       if (
         existing.artifactId !== input.artifactId ||
         existing.sealedVersion !== input.sealedVersion ||
@@ -389,7 +398,7 @@ export async function writeStateDeltaV2Chunk(db: Db, input: WriteStateDeltaV2Chu
       eq(stateDeltaV2Session.id, input.sessionId),
       eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
+    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.expiresAt <= now) throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
     if (session.generation !== input.generation) throw new StateDeltaV2Error("GENERATION_CONFLICT", "分片属于已失效代次");
@@ -492,7 +501,7 @@ export async function writeStateDeltaV2FileManifest(
       eq(stateDeltaV2Session.id, input.sessionId),
       eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
+    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.expiresAt <= now) throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
     if (session.generation !== input.generation) throw new StateDeltaV2Error("GENERATION_CONFLICT", "文件清单属于已失效代次");
@@ -562,7 +571,7 @@ export async function advanceStateDeltaV2Generation(
       eq(stateDeltaV2Session.id, input.sessionId),
       eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
+    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.expiresAt <= now) throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
     if (session.generation !== input.expectedGeneration) throw new StateDeltaV2Error("GENERATION_CONFLICT", "会话代次已经变化");
@@ -617,7 +626,7 @@ export async function markStateDeltaV2AttemptFailed(
     const [session] = await tx.select().from(stateDeltaV2Session).where(and(
       eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
+    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.generation !== input.generation) throw new StateDeltaV2Error("GENERATION_CONFLICT", "仅当前代次可标记失败");
     if (!(["prepared", "running", "staged"] as string[]).includes(session.status)) {
@@ -641,7 +650,7 @@ export async function completeReadOnlyStateDeltaV2Session(
   const [meta] = await db.select({ saveId: stateDeltaV2Session.saveId, expiresAt: stateDeltaV2Session.expiresAt }).from(stateDeltaV2Session).where(and(
     eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId),
   ));
-  if (!meta) throw new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
+  if (!meta) throw await missingSessionError(db, input.userId, input.sessionId);
 
   const outcome = await db.transaction(async (tx) => {
     await boundLockWait(tx, input, meta.expiresAt);
@@ -652,7 +661,7 @@ export async function completeReadOnlyStateDeltaV2Session(
     const [session] = await tx.select().from(stateDeltaV2Session).where(and(
       eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
+    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.generation !== input.expectedGeneration) throw new StateDeltaV2Error("GENERATION_CONFLICT", "finalize 代次与当前代次不符");
     if (session.status !== "staged") throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "只允许 staged 会话 finalize");
@@ -753,7 +762,7 @@ export async function completeReadOnlyStateDeltaV2Session(
   });
   if (outcome.conflict) throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "finalize 时存档版本已变化，拒绝 completed");
   const [completed] = await db.select().from(stateDeltaV2Session).where(eq(stateDeltaV2Session.id, outcome.id));
-  if (!completed) throw new Error("finalize 后会话行消失");
+  if (!completed) throw await missingSessionError(db, input.userId, input.sessionId);
   return completed;
 }
 
@@ -770,14 +779,7 @@ export async function readStateDeltaV2Session(
     if (session.expiresAt <= (input.now ?? new Date())) throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
     return session;
   }
-  const [tombstone] = await db.select({ id: stateDeltaV2Tombstone.id })
-    .from(stateDeltaV2Tombstone)
-    .where(and(
-      eq(stateDeltaV2Tombstone.id, input.sessionId),
-      eq(stateDeltaV2Tombstone.userId, input.userId),
-    ));
-  if (tombstone) throw new StateDeltaV2Error("SESSION_EXPIRED", "会话已到期并转入墓碑");
-  throw new StateDeltaV2Error("FORBIDDEN", "会话不存在或不属于当前用户");
+  throw await missingSessionError(db, input.userId, input.sessionId);
 }
 
 /** 墓碑保留期内相同租户与幂等键被拒绝重放。 */

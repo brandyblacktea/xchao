@@ -170,7 +170,7 @@ describe("state_delta_v2 协议与分片上限", () => {
 });
 
 describe("state_delta_v2 目录封存与预算", () => {
-  it("复用现行路径选择器保留 world、HWM、观察及完整未送文件摘要", () => {
+  it("宿主只回传原样选中文件，未发送归档不构成删除", () => {
     const directory = {
       "world.json": Buffer.from("世界"),
       "system/version_binding.json": Buffer.from("绑定"),
@@ -193,10 +193,18 @@ describe("state_delta_v2 目录封存与预算", () => {
     expect(seal.latestBackup).toEqual({ jsonPath: "backups/world-20261102-t3.json", npzPath: "backups/world-20261102-t3.npz" });
     expect(seal.fullDirectoryFiles.map((file) => file.path)).toContain("system/version_binding.json");
     expect(seal.fullDirectoryFiles.map((file) => file.path)).toContain("events/arch-001.jsonl");
-    expect(() => assertStateDeltaV2DirectoryUnchanged(seal, directory)).not.toThrow();
-    const missingUnsent = { ...directory };
-    delete (missingUnsent as Record<string, Buffer>)["backups/world-20261101-t2.json"];
-    expect(捕获协议错误(() => assertStateDeltaV2DirectoryUnchanged(seal, missingUnsent)).status).toBe(400);
+    const returnedSelection: Record<string, Buffer> = Object.fromEntries(
+      seal.selectedPaths.map((path) => [path, (directory as Record<string, Buffer>)[path]!]),
+    );
+    // 未发送的 events/backups/system/ 不属于宿主回传集，也不代表存档被删除。
+    expect(() => assertStateDeltaV2DirectoryUnchanged(seal, returnedSelection)).not.toThrow();
+    const missingSelected = { ...returnedSelection };
+    delete missingSelected[seal.selectedPaths[0]!];
+    expect(捕获协议错误(() => assertStateDeltaV2DirectoryUnchanged(seal, missingSelected)).status).toBe(400);
+    const changedSelected = { ...returnedSelection, [seal.selectedPaths[0]!]: Buffer.from("被修改的选中文件") };
+    expect(捕获协议错误(() => assertStateDeltaV2DirectoryUnchanged(seal, changedSelected)).code).toBe("SHA_MISMATCH");
+    const extraUnsent = { ...returnedSelection, "events/arch-001.jsonl": directory["events/arch-001.jsonl"] };
+    expect(捕获协议错误(() => assertStateDeltaV2DirectoryUnchanged(seal, extraUnsent)).status).toBe(400);
   });
 
   it("绝对预算固定使用候选端到端 40 秒，余量只递减", () => {

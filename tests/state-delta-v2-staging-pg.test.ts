@@ -595,6 +595,20 @@ PG描述("state_delta_v2 隔离 PostgreSQL 暂存", () => {
     await expect(createStateDeltaV2Session(orm, input)).rejects.toMatchObject({ code: "TOMBSTONE_REPLAY", status: 410 });
     await expect(readStateDeltaV2Session(orm, { userId: owner.userId, sessionId: created.session.id, now: expireAt }))
       .rejects.toMatchObject({ code: "SESSION_EXPIRED", status: 410 });
+    await expect(writeStateDeltaV2Chunk(orm, {
+      userId: owner.userId, sessionId: created.session.id, generation: 1, direction: "output", index: 1,
+      body: payload, sha256: sha256Hex(payload), now: expireAt,
+    })).rejects.toMatchObject({ code: "SESSION_EXPIRED", status: 410 });
+    await expect(writeStateDeltaV2FileManifest(orm, {
+      userId: owner.userId, sessionId: created.session.id, generation: 1, direction: "output", entries: [], now: expireAt,
+    })).rejects.toMatchObject({ code: "SESSION_EXPIRED", status: 410 });
+    const other = await 建测试身份(client);
+    await expect(readStateDeltaV2Session(orm, { userId: other.userId, sessionId: created.session.id, now: expireAt }))
+      .rejects.toMatchObject({ code: "FORBIDDEN", status: 404 });
+    await expect(writeStateDeltaV2Chunk(orm, {
+      userId: other.userId, sessionId: created.session.id, generation: 1, direction: "output", index: 1,
+      body: payload, sha256: sha256Hex(payload), now: expireAt,
+    })).rejects.toMatchObject({ code: "FORBIDDEN", status: 404 });
     const afterRetention = new Date(expireAt.getTime() + STATE_DELTA_V2_LIMITS.tombstoneRetentionMs + 1);
     const purged = await cleanExpiredStateDeltaV2Staging(orm, { now: afterRetention });
     expect(purged.tombstonesRemoved).toBe(1);
