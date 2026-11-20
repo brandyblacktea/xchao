@@ -132,6 +132,120 @@ export const saveFile = pgTable(
   (t) => [primaryKey({ columns: [t.saveId, t.path] })],
 );
 
+/** state_delta_v2 全局逻辑暂存配额；单行锁用于原子预留与回收。 */
+export const stateDeltaV2Quota = pgTable(
+  "state_delta_v2_quota",
+  {
+    id: smallint("id").primaryKey().default(1),
+    reservedBytes: bigint("reserved_bytes", { mode: "number" }).notNull().default(0),
+    rowCount: smallint("row_count").notNull().default(0),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check("state_delta_v2_quota_singleton_check", sql`${t.id} = 1`),
+    check("state_delta_v2_quota_bytes_check", sql`${t.reservedBytes} >= 0 and ${t.reservedBytes} <= 268435456`),
+    check("state_delta_v2_quota_rows_check", sql`${t.rowCount} >= 0 and ${t.rowCount} <= 128`),
+  ],
+);
+
+/** 活跃暂存会话。墓碑拆入独立表，但共用 128 行配额计数。 */
+export const stateDeltaV2Session = pgTable(
+  "state_delta_v2_session",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").notNull().references(() => appUser.id),
+    saveId: uuid("save_id").notNull().references(() => save.id),
+    requestKey: uuid("request_key").notNull(),
+    generation: integer("generation").notNull().default(1),
+    status: text("status").notNull().default("prepared"),
+    artifactId: text("artifact_id").notNull(),
+    sealedVersion: text("sealed_version").notNull(),
+    metadata: jsonb("metadata").notNull().default({}),
+    reservedBytes: bigint("reserved_bytes", { mode: "number" }).notNull().default(134217728),
+    logicalBytes: bigint("logical_bytes", { mode: "number" }).notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    uniqueIndex("state_delta_v2_session_idempotency_unique").on(t.userId, t.saveId, t.requestKey),
+    index("state_delta_v2_session_expiry_idx").on(t.expiresAt),
+    check("state_delta_v2_session_generation_check", sql`${t.generation} > 0`),
+    check("state_delta_v2_session_status_check", sql`${t.status} in ('prepared','running','staged','completed','conflict')`),
+    check("state_delta_v2_session_metadata_check", sql`octet_length(${t.metadata}::text) <= 16384`),
+    check("state_delta_v2_session_reserved_check", sql`${t.reservedBytes} = 134217728`),
+    check("state_delta_v2_session_logical_check", sql`${t.logicalBytes} >= 0 and ${t.logicalBytes} <= 134217728`),
+  ],
+);
+
+/** 分片只存一份正文；generation 是迟到写入的 fencing token。 */
+export const stateDeltaV2Chunk = pgTable(
+  "state_delta_v2_chunk",
+  {
+    sessionId: uuid("session_id").notNull().references(() => stateDeltaV2Session.id, { onDelete: "cascade" }),
+    generation: integer("generation").notNull(),
+    direction: text("direction").notNull(),
+    chunkIndex: integer("chunk_index").notNull(),
+    body: bytea("body").notNull(),
+    byteLength: integer("byte_length").notNull(),
+    sha256: text("sha256").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.sessionId, t.generation, t.direction, t.chunkIndex] }),
+    check("state_delta_v2_chunk_generation_check", sql`${t.generation} > 0`),
+    check("state_delta_v2_chunk_direction_check", sql`${t.direction} in ('input','output')`),
+    check("state_delta_v2_chunk_index_check", sql`${t.chunkIndex} >= 0 and ${t.chunkIndex} < 43`),
+    check("state_delta_v2_chunk_length_check", sql`${t.byteLength} >= 0 and ${t.byteLength} <= 1572864 and octet_length(${t.body}) = ${t.byteLength}`),
+    check("state_delta_v2_chunk_sha_check", sql`${t.sha256} ~ '^[a-f0-9]{64}$'`),
+  ],
+);
+
+/** 文件目录清单与会话元数据分表，4096 条路径不挤进 16 KiB 会话行。 */
+export const stateDeltaV2File = pgTable(
+  "state_delta_v2_file",
+  {
+    sessionId: uuid("session_id").notNull().references(() => stateDeltaV2Session.id, { onDelete: "cascade" }),
+    generation: integer("generation").notNull(),
+    direction: text("direction").notNull(),
+    manifestIndex: integer("manifest_index").notNull(),
+    path: text("path").notNull(),
+    byteLength: bigint("byte_length", { mode: "number" }).notNull(),
+    sha256: text("sha256").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.sessionId, t.generation, t.direction, t.manifestIndex] }),
+    uniqueIndex("state_delta_v2_file_path_unique").on(t.sessionId, t.generation, t.direction, t.path),
+    check("state_delta_v2_file_generation_check", sql`${t.generation} > 0`),
+    check("state_delta_v2_file_direction_check", sql`${t.direction} in ('input','output')`),
+    check("state_delta_v2_file_index_check", sql`${t.manifestIndex} >= 0 and ${t.manifestIndex} < 4096`),
+    check("state_delta_v2_file_path_check", sql`length(${t.path}) > 0 and octet_length(${t.path}) <= 4096`),
+    check("state_delta_v2_file_length_check", sql`${t.byteLength} >= 0`),
+    check("state_delta_v2_file_sha_check", sql`${t.sha256} ~ '^[a-f0-9]{64}$'`),
+  ],
+);
+
+/** 墓碑保留幂等键与代次，正文已释放且至少保留 24 小时。 */
+export const stateDeltaV2Tombstone = pgTable(
+  "state_delta_v2_tombstone",
+  {
+    id: uuid("id").primaryKey(),
+    userId: uuid("user_id").notNull().references(() => appUser.id),
+    saveId: uuid("save_id").notNull().references(() => save.id),
+    requestKey: uuid("request_key").notNull(),
+    generation: integer("generation").notNull(),
+    expiredAt: timestamp("expired_at", { withTimezone: true }).notNull(),
+    retainUntil: timestamp("retain_until", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("state_delta_v2_tombstone_idempotency_unique").on(t.userId, t.saveId, t.requestKey),
+    index("state_delta_v2_tombstone_retention_idx").on(t.retainUntil),
+    check("state_delta_v2_tombstone_generation_check", sql`${t.generation} > 0`),
+    check("state_delta_v2_tombstone_retention_check", sql`${t.retainUntil} >= ${t.expiredAt} + interval '24 hours'`),
+  ],
+);
+
 export const snapshot = pgTable("snapshot",
   {
     id: bigserial("id", { mode: "number" }).primaryKey(),
