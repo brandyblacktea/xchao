@@ -220,7 +220,7 @@ export const stateDeltaV2File = pgTable(
     sha256: text("sha256").notNull(),
   },
   (t) => [
-    primaryKey({ columns: [t.sessionId, t.generation, t.direction, t.manifestIndex] }),
+    primaryKey({ name: "state_delta_v2_file_pk", columns: [t.sessionId, t.generation, t.direction, t.manifestIndex] }),
     uniqueIndex("state_delta_v2_file_path_unique").on(t.sessionId, t.generation, t.direction, t.path),
     check("state_delta_v2_file_generation_check", sql`${t.generation} > 0`),
     check("state_delta_v2_file_direction_check", sql`${t.direction} in ('input','output')`),

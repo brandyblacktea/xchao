@@ -4317,8 +4317,8 @@
         }
       },
       "compositePrimaryKeys": {
-        "state_delta_v2_file_session_id_generation_direction_manifest_index_pk": {
-          "name": "state_delta_v2_file_session_id_generation_direction_manifest_index_pk",
+        "state_delta_v2_file_pk": {
+          "name": "state_delta_v2_file_pk",
           "columns": [
             "session_id",
             "generation",
