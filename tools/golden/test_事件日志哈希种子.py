@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -105,6 +106,12 @@ class 跨哈希种子事件字节测试(unittest.TestCase):
                     self.assertEqual(基准["index.json"], 实际["index.json"], "index.json 原始字节一致")
                     for 路径 in sorted(基准):
                         self.assertEqual(基准[路径], 实际[路径], f"事件文件 {路径} 原始字节一致")
+            for 哈希种子 in 哈希种子组:
+                文件证据 = ", ".join(
+                    f"{路径}={len(内容)}B/sha256:{hashlib.sha256(内容).hexdigest()}"
+                    for 路径, 内容 in sorted(结果组[哈希种子].items())
+                )
+                print(f"PASS PYTHONHASHSEED={哈希种子} 子进程退出码=0；events/ 文件数={len(结果组[哈希种子])}；{文件证据}")
         finally:
             shutil.rmtree(临时根目录, ignore_errors=True)
 
