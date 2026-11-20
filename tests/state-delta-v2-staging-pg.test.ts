@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres, { type Sql } from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -373,7 +374,103 @@ PG描述("state_delta_v2 隔离 PostgreSQL 暂存", () => {
     const conflict = await readStateDeltaV2Session(orm, { userId: archiveOwner.userId, sessionId: created.session.id });
     expect(conflict).toMatchObject({ status: "conflict", reservedBytes: 0, resultSummary: null });
     expect(await 查询配额()).toEqual({ bytes: 0, rows: 1 });
+    const lateBody = Buffer.from("冲突终态后的迟到输出");
+    const lateEntry = { path: "world.json", byteLength: archived.length, sha256: sha256Hex(archived) };
+    await expect(writeStateDeltaV2FileManifest(orm, {
+      userId: archiveOwner.userId, sessionId: created.session.id, generation: 1, direction: "output", entries: [lateEntry],
+    })).rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    await expect(writeStateDeltaV2FileManifest(orm, {
+      userId: archiveOwner.userId, sessionId: created.session.id, generation: 1, direction: "output", entries: [],
+    })).rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    await expect(writeStateDeltaV2Chunk(orm, {
+      userId: archiveOwner.userId, sessionId: created.session.id, generation: 1, direction: "output", index: 0,
+      body: lateBody, sha256: sha256Hex(lateBody),
+    })).rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    const [lateState] = await orm.select().from(schema.stateDeltaV2Session).where(eq(schema.stateDeltaV2Session.id, created.session.id));
+    const lateChunks = await orm.select().from(schema.stateDeltaV2Chunk).where(eq(schema.stateDeltaV2Chunk.sessionId, created.session.id));
+    const lateFiles = await orm.select().from(schema.stateDeltaV2File).where(eq(schema.stateDeltaV2File.sessionId, created.session.id));
+    expect(lateState).toMatchObject({ status: "conflict", reservedBytes: 0, logicalBytes: 0, resultSummary: null });
+    expect(lateChunks).toHaveLength(0);
+    expect(lateFiles).toHaveLength(0);
+    expect(await 查询配额()).toEqual({ bytes: 0, rows: 1 });
     await client`update public.save set version = 0 where id = ${archiveOwner.saveId}::uuid`;
+  });
+
+  it("宿主只需原样返回本次选中文件，未发送归档不算删除", async () => {
+    const { orm, sql: client } = 要求PG();
+    const ownerWithArchives = await 建测试身份(client);
+    const world = Buffer.from("当前世界原字节");
+    const archive = Buffer.from("未发送的历史事件归档");
+    for (const [filePath, content] of [["world.json", world], ["events/arch-0-1.jsonl", archive]] as const) {
+      await orm.insert(schema.saveFile).values({
+        saveId: ownerWithArchives.saveId, path: filePath, content, size: content.length, sha256: sha256Hex(content),
+      });
+    }
+    const created = await createStateDeltaV2Session(orm, 新会话输入(ownerWithArchives));
+    const inputRows = await orm.select().from(schema.stateDeltaV2File).where(and(
+      eq(schema.stateDeltaV2File.sessionId, created.session.id), eq(schema.stateDeltaV2File.direction, "input"),
+    ));
+    expect(inputRows.map((row) => row.path)).toEqual(["world.json"]);
+    const selected = { "world.json": world };
+    const outputChunk = 打包目录(selected);
+    await writeStateDeltaV2Chunk(orm, {
+      userId: ownerWithArchives.userId, sessionId: created.session.id, generation: 1, direction: "output", index: 0,
+      body: outputChunk, sha256: sha256Hex(outputChunk),
+    });
+    await writeStateDeltaV2FileManifest(orm, {
+      userId: ownerWithArchives.userId, sessionId: created.session.id, generation: 1, direction: "output",
+      entries: [{ path: "world.json", byteLength: world.length, sha256: sha256Hex(world) }],
+    });
+    expect(await writeStateDeltaV2Chunk(orm, {
+      userId: ownerWithArchives.userId, sessionId: created.session.id, generation: 1, direction: "output", index: 0,
+      body: outputChunk, sha256: sha256Hex(outputChunk),
+    })).toEqual({ inserted: false });
+    expect(await writeStateDeltaV2FileManifest(orm, {
+      userId: ownerWithArchives.userId, sessionId: created.session.id, generation: 1, direction: "output",
+      entries: [{ path: "world.json", byteLength: world.length, sha256: sha256Hex(world) }],
+    })).toEqual({ inserted: false, fileCount: 1 });
+    const invalidOutputs: Record<string, Buffer>[] = [
+      { "world.json": Buffer.from("改写的选中文件") },
+      { "world.json": world, "events/arch-0-1.jsonl": archive },
+      {},
+    ];
+    for (const outputFiles of invalidOutputs) {
+      await expect(completeReadOnlyStateDeltaV2Session(orm, {
+        userId: ownerWithArchives.userId, sessionId: created.session.id, expectedGeneration: 1, statusStdout: "status",
+        actualInputFiles: selected, outputFiles,
+      })).rejects.toMatchObject({ code: "SHA_MISMATCH", status: 400 });
+    }
+    const completed = await completeReadOnlyStateDeltaV2Session(orm, {
+      userId: ownerWithArchives.userId, sessionId: created.session.id, expectedGeneration: 1, statusStdout: "status",
+      actualInputFiles: selected, outputFiles: selected,
+    });
+    expect(completed.status).toBe("completed");
+    const filesRemain = await client<{ path: string; content: Buffer }[]>`
+      select path, content from public.save_file where save_id = ${ownerWithArchives.saveId}::uuid order by path
+    `;
+    expect(filesRemain.map((row) => row.path)).toEqual(["events/arch-0-1.jsonl", "world.json"]);
+    expect(filesRemain.find((row) => row.path === "events/arch-0-1.jsonl")?.content).toEqual(archive);
+  });
+
+  it("失败代次不能被迟到清单或分片重新打开", async () => {
+    const { orm } = 要求PG();
+    const input = 新会话输入(owner);
+    const session = (await createStateDeltaV2Session(orm, input)).session;
+    await markStateDeltaV2AttemptFailed(orm, { userId: owner.userId, sessionId: session.id, generation: 1, retryable: true });
+    const failed = await readStateDeltaV2Session(orm, { userId: owner.userId, sessionId: session.id });
+    const quota = await 查询配额();
+    const payload = Buffer.from("迟到的失败代次输出");
+    await expect(writeStateDeltaV2FileManifest(orm, {
+      userId: owner.userId, sessionId: session.id, generation: 1, direction: "output", entries: [],
+    })).rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    await expect(writeStateDeltaV2Chunk(orm, {
+      userId: owner.userId, sessionId: session.id, generation: 1, direction: "output", index: 0,
+      body: payload, sha256: sha256Hex(payload),
+    })).rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    expect(await readStateDeltaV2Session(orm, { userId: owner.userId, sessionId: session.id })).toMatchObject({
+      status: "failed", reservedBytes: failed.reservedBytes, logicalBytes: failed.logicalBytes,
+    });
+    expect(await 查询配额()).toEqual(quota);
   });
 
   it("迟到的旧代分片被代次隔离拒绝", async () => {

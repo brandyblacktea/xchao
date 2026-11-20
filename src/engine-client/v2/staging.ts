@@ -409,6 +409,9 @@ export async function writeStateDeltaV2Chunk(db: Db, input: WriteStateDeltaV2Chu
       }
       return { inserted: false };
     }
+    if (session.status === "staged") {
+      throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "已封存代次不接受新的输出分片");
+    }
     if (input.direction === "input") {
       throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "输入分片在会话封存事务中已固定，不接受后续替换或追加");
     }
@@ -493,6 +496,9 @@ export async function writeStateDeltaV2FileManifest(
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.expiresAt <= now) throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
     if (session.generation !== input.generation) throw new StateDeltaV2Error("GENERATION_CONFLICT", "文件清单属于已失效代次");
+    if (session.status !== "prepared" && session.status !== "running" && session.status !== "staged") {
+      throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "当前会话状态不接受文件清单");
+    }
     const existing = await tx.select().from(stateDeltaV2File).where(and(
       eq(stateDeltaV2File.sessionId, input.sessionId),
       eq(stateDeltaV2File.generation, input.generation),
@@ -504,6 +510,14 @@ export async function writeStateDeltaV2FileManifest(
         return entry !== undefined && row.path === entry.path && row.byteLength === entry.byteLength && row.sha256 === entry.sha256;
       });
       if (!same) throw new StateDeltaV2Error("SHA_MISMATCH", "同代文件清单重复提交但内容不同");
+      return { inserted: false, fileCount: existing.length };
+    }
+    if (session.status === "staged") {
+      const same = existing.length === entries.length && existing.every((row, index) => {
+        const entry = entries[index];
+        return entry !== undefined && row.path === entry.path && row.byteLength === entry.byteLength && row.sha256 === entry.sha256;
+      });
+      if (!same) throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "已封存代次只接受内容完全一致的清单重试");
       return { inserted: false, fileCount: existing.length };
     }
     if (existing.length > 0) {
@@ -683,8 +697,16 @@ export async function completeReadOnlyStateDeltaV2Session(
       const outputEntries = Object.keys(input.outputFiles).map((path) => ({
         path, byteLength: input.outputFiles[path]!.length, sha256: sha256Hex(input.outputFiles[path]!),
       }));
-      if (sha256Hex(encodeStateDeltaV2Manifest(outputEntries)) !== session.fullDirectorySha256) {
-        throw new StateDeltaV2Error("SHA_MISMATCH", "只读 status 输出目录与封存目录不一致");
+      const outputPaths = Object.keys(input.outputFiles).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+      if (outputPaths.length !== selectedPaths.length || outputPaths.some((path, index) => path !== selectedPaths[index])) {
+        throw new StateDeltaV2Error("SHA_MISMATCH", "只读 status 输出路径与本次传输选集不一致");
+      }
+      for (const entry of inputManifest) {
+        const actual = actualArchiveFiles[entry.path];
+        const output = input.outputFiles[entry.path];
+        if (!actual || !output || output.length !== actual.length || !output.equals(actual)) {
+          throw new StateDeltaV2Error("SHA_MISMATCH", `只读 status 输出字节与本次传输选集不一致：${entry.path}`);
+        }
       }
       const outputManifest = await tx.select().from(stateDeltaV2File).where(and(
         eq(stateDeltaV2File.sessionId, session.id), eq(stateDeltaV2File.generation, input.expectedGeneration), eq(stateDeltaV2File.direction, "output"),
