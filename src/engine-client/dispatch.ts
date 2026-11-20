@@ -206,7 +206,7 @@ export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchRes
 export async function dispatchInSaveTx(
   tx: Tx,
   opts: DispatchOptions,
-  /** Optional row already selected FOR UPDATE by this transaction. */
+  /** 仅可传入由当前事务以 FOR UPDATE 锁定的存档行。 */
   lockedRow?: typeof save.$inferSelect,
 ): Promise<DispatchResult> {
     const owner = opts.userId
