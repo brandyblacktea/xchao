@@ -241,6 +241,17 @@ jobs:
       - name: 类型检查
         run: npm run typecheck
 
+      # Vitest 会在本 Runner 直接启动 python3，真实 ABM 用例依赖 NumPy。
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装真实引擎测试的 Python 依赖
+        run: |
+          set -eo pipefail
+          python3 -m pip install -r requirements.txt
+          python3 -c 'import numpy; print("NumPy", numpy.__version__)'
+
       - name: 全量单元测试（Vitest）
         run: npm test
 
