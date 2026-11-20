@@ -97,6 +97,8 @@ export interface DispatchOptions {
   idempotencyKey?: string | null;
   timeout?: number;
   artifactId?: string;
+  /** 仅调用方指定时，在锁内 binding 缺失后作为执行与台账回落制品。 */
+  fallbackArtifactId?: string;
   /** 调度执行上下文（记录锁内解析槽与抢占状态，供异常回滚后可靠补记） */
   context?: DispatchContext;
   /** 网页推进门禁：若为 true 且存档 cadence 为 slots，前置拒绝推进 */
@@ -225,7 +227,8 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       isUndo: false,
       artifactId: opts.artifactId,
     });
-    const { existingEntries, pathsToSend, latestBackup, loadedFiles, artifactId, payload } = transport;
+    const { existingEntries, pathsToSend, latestBackup, loadedFiles, payload } = transport;
+    const artifactId = transport.artifactId ?? opts.fallbackArtifactId;
 
     const beforeWorld = loadedFiles["world.json"]
       ? JSON.parse(loadedFiles["world.json"].toString("utf8")) as { org_ext?: unknown; turn?: number }

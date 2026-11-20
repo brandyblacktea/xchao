@@ -18,6 +18,7 @@ import { replayVerdict } from "@/lib/org/changes/replay-guard";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
 import { makeReadOnlyVersionGateResponse, ReadOnlyVersionGateError } from "@/lib/versioning/gate";
+import { getEngineManifest } from "@/lib/versioning/manifest";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -102,6 +103,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             expectedVersion,
             idempotencyKey: scopedKey,
             context: dispatchContext,
+            fallbackArtifactId: getEngineManifest().currentArtifactId,
           }),
         fingerprint,
         key,

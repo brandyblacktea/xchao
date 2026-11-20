@@ -201,6 +201,23 @@ describe("T04 切片二验收场景（§7.2 核心验收与并发收敛）", () 
     expect((await readAction(db, f.id, 2))?.artifactId).toBe("v1.5.1-evlog-9b72bec");
   });
 
+  it("真实无绑定派单路由继续记录current制品", async () => {
+    const f = await createSaveFixture(true);
+    const response = await postOrgDispatch(
+      jsonRequest(
+        `http://local/api/saves/${f.id}/organization/dispatch`,
+        { mode: "event", seed: 42, expectedVersion: 1 },
+        crypto.randomUUID(),
+      ),
+      idParams(f.id),
+    );
+
+    expect(response.status).toBe(200);
+    expect((await response.json()).ok).toBe(true);
+    expect(await versionOf(f.id)).toBe(2);
+    expect((await readAction(db, f.id, 2))?.artifactId).toBe(getEngineManifest().currentArtifactId);
+  });
+
   it("场景 1: edicts、apply、dispatch 多步交错执行后连续 POST /undo，每一步对应的 idempotency 回执与 event_log 行均精确按实际恢复的备份标记 voided: true", async () => {
     const f = await createSaveFixture(true);
     expect(await versionOf(f.id)).toBe(1);
