@@ -97,8 +97,6 @@ export interface DispatchOptions {
   idempotencyKey?: string | null;
   timeout?: number;
   artifactId?: string;
-  /** 仅调用方指定时，在锁内 binding 缺失后作为执行与台账回落制品。 */
-  fallbackArtifactId?: string;
   /** 调度执行上下文（记录锁内解析槽与抢占状态，供异常回滚后可靠补记） */
   context?: DispatchContext;
   /** 网页推进门禁：若为 true 且存档 cadence 为 slots，前置拒绝推进 */
@@ -205,17 +203,27 @@ export async function dispatchInSave(opts: DispatchOptions): Promise<DispatchRes
 }
 
 /** 同事务版本：调用方已开事务（幂等记录与派单结果必须一起提交）。 */
-export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<DispatchResult> {
+export async function dispatchInSaveTx(
+  tx: Tx,
+  opts: DispatchOptions,
+  /** Optional row already selected FOR UPDATE by this transaction. */
+  lockedRow?: typeof save.$inferSelect,
+): Promise<DispatchResult> {
     const owner = opts.userId
       ? and(eq(save.id, opts.saveId), eq(save.userId, opts.userId))
       : eq(save.id, opts.saveId);
-    const [row] = await tx
-      .select()
-      .from(save)
-      .where(owner)
-      .for("update")
-      .limit(1);
-    if (!row) throw new Error("存档不存在：" + opts.saveId);
+    const [selectedRow] = lockedRow
+      ? [lockedRow]
+      : await tx
+          .select()
+          .from(save)
+          .where(owner)
+          .for("update")
+          .limit(1);
+    const row = selectedRow;
+    if (!row || row.id !== opts.saveId || (opts.userId && row.userId !== opts.userId)) {
+      throw new Error("存档不存在：" + opts.saveId);
+    }
     if (opts.expectedVersion !== undefined && row.version !== opts.expectedVersion) {
       const err = new Error(`版本不匹配：库中 ${row.version}，请求 ${opts.expectedVersion}`);
       err.name = "VersionConflict";
@@ -227,8 +235,7 @@ export async function dispatchInSaveTx(tx: Tx, opts: DispatchOptions): Promise<D
       isUndo: false,
       artifactId: opts.artifactId,
     });
-    const { existingEntries, pathsToSend, latestBackup, loadedFiles, payload } = transport;
-    const artifactId = transport.artifactId ?? opts.fallbackArtifactId;
+    const { existingEntries, pathsToSend, latestBackup, loadedFiles, artifactId, payload } = transport;
 
     const beforeWorld = loadedFiles["world.json"]
       ? JSON.parse(loadedFiles["world.json"].toString("utf8")) as { org_ext?: unknown; turn?: number }
