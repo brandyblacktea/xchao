@@ -115,7 +115,6 @@ export async function executeUndo(input: ExecuteUndoInput): Promise<ExecuteUndoR
           userId: input.userId,
           argv,
           kind: "admin",
-          artifactId: envelope.artifactRef.artifactId,
           undoPreflight: async (ctx) => {
             await assertUnknownUndoHasNoExecutedWorkflows(tx, ctx);
           },

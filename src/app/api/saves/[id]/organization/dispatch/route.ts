@@ -1,15 +1,15 @@
+import { and, eq } from "drizzle-orm";
+
 import { getSave } from "@/engine-client/saves";
 import { getDb } from "@/db";
+import { save } from "@/db/schema";
 import {
   IdempotencyConflict,
   IdempotencyPending,
   scopedIdempotencyKey,
   withIdempotencyTx,
 } from "@/engine-client/run";
-import {
-  resolveArtifactExecutionRef,
-  type ExecutionEnvelope,
-} from "@/engine-client/envelope";
+import { resolveArtifactExecutionRef, type ExecutionEnvelope } from "@/engine-client/envelope";
 import {
   dispatchInSaveTx,
   type DispatchContext,
@@ -21,7 +21,12 @@ import { readOrg } from "@/lib/org/load";
 import { replayVerdict } from "@/lib/org/changes/replay-guard";
 import { apiUser, fail, idempotencyKey, ok, payloadFingerprint } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
-import { makeReadOnlyVersionGateResponse, ReadOnlyVersionGateError } from "@/lib/versioning/gate";
+import {
+  assertReadOnlyVersionGate,
+  makeReadOnlyVersionGateResponse,
+  ReadOnlyVersionGateError,
+} from "@/lib/versioning/gate";
+import { loadFiles } from "@/engine-client/dir";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -79,7 +84,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
   const dispatchContext: DispatchContext = {};
   try {
-    const artifactRef = resolveArtifactExecutionRef(row);
     const scopedKey = scopedIdempotencyKey("dispatch", auth.user.id, id, key);
     const fingerprint = payloadFingerprint({
       saveId: id,
@@ -90,58 +94,76 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       expectedSaveVersion: expectedVersion ?? null,
     });
 
-    const envelope: ExecutionEnvelope<{
-      type: "org-dispatch";
-      mode: "event" | "tick";
-      slot?: string;
-      seed?: number;
-    }> = {
-      envelopeVersion: "t04-v1",
-      source: "ui-org-dispatch",
-      domain: "dispatch",
-      userId: auth.user.id,
-      userRole: auth.user.role,
-      saveId: id,
-      actor: {
-        kind: "system",
-        engineName: null,
-        characterId: null,
-        appointmentId: null,
-        positionId: null,
-      },
-      action: {
-        type: "org-dispatch",
-        mode,
-        ...(slot ? { slot } : {}),
-        ...(seed !== undefined ? { seed } : {}),
-      },
-      expectedSaveVersion: expectedVersion ?? null,
-      artifactRef,
-      rawIdempotencyKey: key,
-      scopedKey,
-      payloadFingerprint: fingerprint,
-    };
-
     // 幂等记录与派单写档同一事务：崩溃一起回滚，不留 pending/半份。
     // 锁内先查 withIdempotencyTx 回放，只在新执行时才校验 expectedVersion（修 D-06）
     const { replayed, value } = await getDb().transaction(async (tx) =>
       withIdempotencyTx(
         tx,
-        envelope.scopedKey,
+        scopedKey,
         auth.user.id,
-        async () =>
-          dispatchInSaveTx(tx, {
+        async () => {
+          const [lockedRow] = await tx
+            .select()
+            .from(save)
+            .where(and(eq(save.id, id), eq(save.userId, auth.user.id)))
+            .for("update")
+            .limit(1);
+          if (!lockedRow) throw new Error("存档不存在：" + id);
+          if (expectedVersion !== undefined && lockedRow.version !== expectedVersion) {
+            const err = new Error(`版本不匹配：库中 ${lockedRow.version}，请求 ${expectedVersion}`);
+            err.name = "VersionConflict";
+            throw err;
+          }
+
+          // 幂等新执行先锁存档，再从同一事务内读取绑定构造真实制品引用。
+          const lockedFiles = await loadFiles(tx, id, ["system/version_binding.json"]);
+          assertReadOnlyVersionGate(lockedFiles);
+          const artifactRef = resolveArtifactExecutionRef(lockedRow, lockedFiles);
+          const envelope: ExecutionEnvelope<{
+            type: "org-dispatch";
+            mode: "event" | "tick";
+            slot?: string;
+            seed?: number;
+          }> = {
+            envelopeVersion: "t04-v1",
+            source: "ui-org-dispatch",
+            domain: "dispatch",
+            userId: auth.user.id,
+            userRole: auth.user.role,
+            saveId: id,
+            actor: {
+              kind: "system",
+              engineName: null,
+              characterId: null,
+              appointmentId: null,
+              positionId: null,
+            },
+            action: {
+              type: "org-dispatch",
+              mode,
+              ...(slot ? { slot } : {}),
+              ...(seed !== undefined ? { seed } : {}),
+            },
+            expectedSaveVersion: expectedVersion ?? null,
+            artifactRef,
+            rawIdempotencyKey: key,
+            scopedKey,
+            payloadFingerprint: fingerprint,
+          };
+
+          return dispatchInSaveTx(tx, {
             saveId: id,
             userId: auth.user.id,
             mode,
             slot,
             seed,
             expectedVersion,
-            idempotencyKey: envelope.scopedKey,
-            artifactId: envelope.artifactRef.artifactId,
+            idempotencyKey: scopedKey,
             context: dispatchContext,
-          }),
-        envelope.payloadFingerprint,
+            artifactId: envelope.artifactRef.artifactId,
+          }, lockedRow);
+        },
+        fingerprint,
         key,
       ),
     );

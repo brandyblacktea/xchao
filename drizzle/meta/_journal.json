@@ -134,6 +134,13 @@
       "when": 1793900000000,
       "tag": "0018_save_advance_mode",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1795146566132,
+      "tag": "0019_state_delta_v2_staging",
+      "breakpoints": true
     }
   ]
 }

@@ -97,6 +97,13 @@ export function loadEngineManifest(manifestPath?: string): EngineManifest {
     }
   }
 
+  if (parsed.newSaveArtifactId !== undefined) {
+    const newSaveArtifact = parsed.artifacts[parsed.newSaveArtifactId];
+    if (!newSaveArtifact || newSaveArtifact.status !== "active") {
+      throw new Error("newSaveArtifactId 必须指向已登记且 active 的规则制品");
+    }
+  }
+
   return parsed;
 }
 
@@ -129,6 +136,47 @@ export function getEngineArtifact(
   const m = manifest ?? getEngineManifest();
   const id = artifactId ?? m.currentArtifactId;
   return m.artifacts[id] ?? null;
+}
+
+/** 返回明确登记的新局制品；未配置时拒绝建档，不回退到current或按版本号猜测。 */
+export function getNewSaveArtifact(
+  manifest?: EngineManifest,
+): EngineManifestArtifact {
+  const m = manifest ?? getEngineManifest();
+  const artifactId = m.newSaveArtifactId;
+  const artifact = artifactId ? m.artifacts[artifactId] : undefined;
+  if (!artifact || artifact.status !== "active") {
+    throw new Error("规则制品清单没有登记有效的 newSaveArtifactId");
+  }
+  return artifact;
+}
+
+/** 商号动作对新局绑定制品原地执行；其他绑定档沿current制品的既有升级路径。 */
+export function resolveZonghuiArtifact(
+  bindingArtifactId?: string | null,
+  manifest?: EngineManifest,
+): EngineManifestArtifact {
+  const m = manifest ?? getEngineManifest();
+  const current = m.artifacts[m.currentArtifactId];
+  if (!current || current.status !== "active") {
+    throw new Error(`当前基准制品 ${m.currentArtifactId} 不可执行`);
+  }
+  if (bindingArtifactId && bindingArtifactId === m.newSaveArtifactId) {
+    const bound = m.artifacts[bindingArtifactId];
+    if (!bound || bound.status !== "active") {
+      throw new Error(`新局绑定制品 ${bindingArtifactId} 不可执行`);
+    }
+    return bound;
+  }
+  return current;
+}
+
+/** 判断指定绑定能否在商号入口升级/原地执行。 */
+export function isZonghuiArtifactCompatible(
+  bindingArtifactId: string,
+  target: EngineManifestArtifact,
+): boolean {
+  return bindingArtifactId === target.artifactId || Boolean(target.compatibleFrom?.includes(bindingArtifactId));
 }
 
 /**
