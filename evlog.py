@@ -190,7 +190,7 @@ def delta(a, b):
     lists_b = getattr(sb, "_lists", {})
 
     whole_lists = set()
-    for lp in set(lists_a) & set(lists_b):
+    for lp in sorted(set(lists_a) & set(lists_b)):
         if len(lists_a[lp]) != len(lists_b[lp]):
             whole_lists.add(lp)
 
@@ -200,7 +200,7 @@ def delta(a, b):
 
     for k in keys:
         matched_lp = None
-        for lp in whole_lists:
+        for lp in sorted(whole_lists):
             if k == lp or k.startswith(lp + "."):
                 matched_lp = lp
                 break
@@ -991,7 +991,7 @@ def commit_save(st, old_bytes, new_w, backup=True):
         orig_anchors = _TX["orig_anchors"]
         cur_anchors = _TX["anchors"]
         prev_anchors = {}
-        for k in set(orig_anchors) | set(cur_anchors):
+        for k in sorted(set(orig_anchors) | set(cur_anchors)):
             if orig_anchors.get(k) != cur_anchors.get(k):
                 prev_anchors[k] = orig_anchors.get(k)
 
