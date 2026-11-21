@@ -141,6 +141,25 @@ describe("引擎 V1 原始 HTTP 长响应", () => {
       expect(requests).toBe(1);
     });
 
+    requests = 0;
+    await withServer((_request, response) => {
+      requests += 1;
+      response.writeHead(413);
+      response.write("诊断正文迟迟未结束");
+      // 保持正文打开直到调用预算耗尽；已知状态必须胜过正文超时。
+    }, async (url) => {
+      process.env.ENGINE_BASE_URL = url;
+      let caught: Error | undefined;
+      try {
+        await callEngine({ argv: ["status"], files: {}, timeout: -14 });
+      } catch (error) {
+        caught = error as Error;
+      }
+      expect(caught?.message).toBe("引擎函数返回 413：");
+      expect(caught?.name).not.toBe("TimeoutError");
+      expect(requests).toBe(1);
+    });
+
     await withServer((_request, response) => {
       response.writeHead(413, { "content-encoding": "gzip", "content-length": 100 });
       response.write(Buffer.from([0x1f, 0x8b, 0x00]));

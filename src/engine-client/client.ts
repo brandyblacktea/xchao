@@ -110,6 +110,7 @@ function requestRawResponse(url: URL, body: Buffer, token: string, timeoutMs: nu
       return;
     }
     let settled = false;
+    let responseStatusCode: number | undefined;
     const finish = (error?: Error, response?: RawHttpResponse) => {
       if (settled) return;
       settled = true;
@@ -127,6 +128,7 @@ function requestRawResponse(url: URL, body: Buffer, token: string, timeoutMs: nu
         ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
     }, (response) => {
+      responseStatusCode = response.statusCode;
       const chunks: Buffer[] = [];
       response.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
       response.once("aborted", () => {
@@ -151,8 +153,10 @@ function requestRawResponse(url: URL, body: Buffer, token: string, timeoutMs: nu
       });
     });
     const timer = setTimeout(() => {
-      const error = new Error("引擎函数请求超时");
-      error.name = "TimeoutError";
+      const statusCode = responseStatusCode;
+      const error = statusCode !== undefined && (statusCode < 200 || statusCode >= 300)
+        ? engineHttpError(statusCode, Buffer.alloc(0))
+        : Object.assign(new Error("引擎函数请求超时"), { name: "TimeoutError" });
       finish(error);
       request.destroy(error);
     }, timeoutMs);
