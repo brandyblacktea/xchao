@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import http from "node:http";
+import https from "node:https";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -63,28 +65,25 @@ export async function callEngine(call: EngineCall): Promise<EngineResult> {
 async function callHttp(base: string, call: EngineCall): Promise<EngineResult> {
   const body = gzipSync(Buffer.from(JSON.stringify(call), "utf8"));
   const token = process.env.ENGINE_TOKEN ?? "";
-  const res = await fetch(`${base}/api/engine`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "content-encoding": "gzip",
-      "accept-encoding": "gzip",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-    },
-    body,
-    // 引擎自己会超时（默认 60s），这里多给一点余量，避免客户端先断开
-    signal: AbortSignal.timeout(((call.timeout ?? DEFAULT_TIMEOUT) + 15) * 1000),
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`引擎函数返回 ${res.status}：${text.slice(0, 300)}`);
+  const url = new URL(`${base}/api/engine`);
+  if (url.username || url.password) throw new Error("引擎地址不得包含用户信息");
+  const rawResponse = await requestRawResponse(url, body, token, ((call.timeout ?? DEFAULT_TIMEOUT) + 15) * 1000);
+  const raw = rawResponse.body;
+  // Node 原始响应不会自动解压；同时兼容未声明编码但正文确为 gzip 的既有代理回包。
+  let decoded = raw;
+  if (raw[0] === 0x1f && raw[1] === 0x8b) {
+    try {
+      decoded = gunzipSync(raw);
+    } catch (error) {
+      if (rawResponse.statusCode < 200 || rawResponse.statusCode >= 300) {
+        throw engineHttpError(rawResponse.statusCode, Buffer.alloc(0));
+      }
+      throw new Error(`引擎函数 gzip 响应无法解压：${error instanceof Error ? error.message : String(error)}`);
+    }
   }
-
-  const raw = Buffer.from(await res.arrayBuffer());
-  // 不认 `content-encoding` 头：undici 有时自己解了 gzip 却仍留着那个头，
-  // 按魔数判断才不会在「已解压的正文」上再解一次。
-  const decoded = raw[0] === 0x1f && raw[1] === 0x8b ? gunzipSync(raw) : raw;
+  if (rawResponse.statusCode < 200 || rawResponse.statusCode >= 300) {
+    throw engineHttpError(rawResponse.statusCode, decoded);
+  }
   const json = JSON.parse(decoded.toString("utf8")) as EngineResult & { ok?: boolean };
   return {
     code: json.code,
@@ -95,6 +94,76 @@ async function callHttp(base: string, call: EngineCall): Promise<EngineResult> {
     ms: json.ms ?? 0,
     timedOut: json.timedOut,
   };
+}
+
+interface RawHttpResponse {
+  statusCode: number;
+  body: Buffer;
+}
+
+/** 单次原始 HTTP 请求；绝对计时器覆盖建连、等响应头与完整读取正文。 */
+function requestRawResponse(url: URL, body: Buffer, token: string, timeoutMs: number): Promise<RawHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const transport = url.protocol === "https:" ? https : url.protocol === "http:" ? http : null;
+    if (!transport) {
+      reject(new Error(`不支持的引擎协议：${url.protocol}`));
+      return;
+    }
+    let settled = false;
+    const finish = (error?: Error, response?: RawHttpResponse) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(response!);
+    };
+    const request = transport.request(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "accept-encoding": "gzip",
+        "content-length": body.length,
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+    }, (response) => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      response.once("aborted", () => {
+        if (response.statusCode && (response.statusCode < 200 || response.statusCode >= 300)) {
+          finish(engineHttpError(response.statusCode, Buffer.concat(chunks)));
+        } else finish(new Error("引擎函数响应未完整接收（连接中断）"));
+      });
+      response.once("error", (error) => {
+        if (response.statusCode && (response.statusCode < 200 || response.statusCode >= 300)) {
+          finish(engineHttpError(response.statusCode, Buffer.concat(chunks)));
+        } else finish(new Error(`引擎函数响应读取失败：${error.message}`));
+      });
+      response.once("end", () => {
+        if (!response.complete) {
+          finish(new Error("引擎函数响应未完整接收"));
+          return;
+        }
+        finish(undefined, {
+          statusCode: response.statusCode ?? 0,
+          body: Buffer.concat(chunks),
+        });
+      });
+    });
+    const timer = setTimeout(() => {
+      const error = new Error("引擎函数请求超时");
+      error.name = "TimeoutError";
+      finish(error);
+      request.destroy(error);
+    }, timeoutMs);
+    request.once("error", (error) => finish(error.name === "TimeoutError" ? error : new Error(`引擎函数请求失败：${error.message}`)));
+    request.end(body);
+  });
+}
+
+function engineHttpError(statusCode: number, body: Buffer): Error {
+  const diagnostic = body[0] === 0x1f && body[1] === 0x8b ? "" : body.toString("utf8").slice(0, 300);
+  return new Error(`引擎函数返回 ${statusCode}：${diagnostic}`);
 }
 
 /** 本地直跑：临时目录 + 子进程，做法与 `tools/z_common.py` 一致。 */
