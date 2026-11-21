@@ -39,7 +39,7 @@ describe("引擎 V1 原始 HTTP 长响应", () => {
     await withServer((request, response) => {
       requests += 1;
       expect(request.url).toBe("/api/engine");
-      expect(request.headers.authorization).toBe("Bearer test-token");
+      expect(request.headers.authorization).toBe("Bearer TEST_TOKEN");
       expect(request.headers["content-encoding"]).toBe("gzip");
       expect(request.headers["accept-encoding"]).toBe("gzip");
       const chunks: Buffer[] = [];
@@ -53,7 +53,7 @@ describe("引擎 V1 原始 HTTP 长响应", () => {
       });
     }, async (url) => {
       process.env.ENGINE_BASE_URL = url;
-      process.env.ENGINE_TOKEN = "test-token";
+      process.env.ENGINE_TOKEN = "TEST_TOKEN";
       const gzipResult = await callEngine({ argv: ["status"], files: {} });
       expect(gzipResult.stdout).toBe("已完成");
 
