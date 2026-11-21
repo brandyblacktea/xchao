@@ -145,14 +145,21 @@ export function verifyReadOnlyStatusBinding(
     throw new StateDeltaV2Error("INVALID_BINDING", "版本绑定签名校验失败");
   }
 
-  if (input.provenanceVerifier) {
-    const trusted = input.provenanceVerifier(binding, {
+  // R1：无密钥 SHA-256 仅证完整性；新执行与换代必须经受信来源验证器同步返回严格布尔 true。
+  if (typeof input.provenanceVerifier !== "function") {
+    throw new StateDeltaV2Error("INVALID_BINDING", "缺少可信来源验证器，拒绝接受未验证版本绑定");
+  }
+  let provenanceResult: unknown;
+  try {
+    provenanceResult = input.provenanceVerifier(binding, {
       saveId: input.saveId,
       userId: input.userId,
     });
-    if (!trusted) {
-      throw new StateDeltaV2Error("INVALID_BINDING", "版本绑定未通过可信来源核验");
-    }
+  } catch {
+    throw new StateDeltaV2Error("INVALID_BINDING", "版本绑定可信来源验证器执行异常");
+  }
+  if (provenanceResult !== true) {
+    throw new StateDeltaV2Error("INVALID_BINDING", "版本绑定未通过可信来源核验（必须同步返回布尔 true）");
   }
 
   const manifest = input.manifest ?? getEngineManifest();

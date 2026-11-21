@@ -25,14 +25,13 @@ import {
   type StateDeltaV2Status,
 } from "./protocol";
 import {
-  advanceStateDeltaV2Generation,
-  claimStateDeltaV2Execution,
   cleanExpiredStateDeltaV2Staging,
   completeReadOnlyStateDeltaV2Session,
   markStateDeltaV2AttemptFailed,
   prepareReadOnlyStatusSession,
   readStateDeltaV2InputPayload,
   readStateDeltaV2Session,
+  retryAndClaimReadOnlyStatusSession,
   writeStateDeltaV2Chunk,
   writeStateDeltaV2FileManifest,
   type StateDeltaV2CleanupResult,
@@ -374,7 +373,11 @@ export class ReadOnlyStatusService {
     };
   }
 
-  /** 对可重试失败的会话显式换代（最多 2 次尝试）并在短事务内原子抢占第二代执行权。 */
+  /**
+   * 对可重试失败的会话显式换代（最多 2 次尝试）。
+   * R2：在同一短事务（quota → save FOR UPDATE → session FOR UPDATE）内先重查归属、当前版本、
+   * 绑定原始字节、可信来源验证器与双侧能力，通过后才原子换代并认领新代次执行权。
+   */
   async retryStatusSession(
     actor: TrustedStatusActor | null | undefined,
     input: { sessionId: string; expectedGeneration: number },
@@ -388,52 +391,42 @@ export class ReadOnlyStatusService {
     const budget = createStateDeltaV2DeadlineBudget(this.monotonicNow(), this.budgetLimits);
     const deadlineMonotonicMs = budget.deadlineMonotonicMs;
 
-    // 换代前先校验会话归属、本地制品解析与双侧能力。
-    const before = await readStateDeltaV2Session(this.db, {
-      userId,
-      sessionId: input.sessionId,
-      now: this.clockNow(),
-    });
-    assertReadOnlyStatusCapabilities({
-      artifactId: before.artifactId,
-      hostCapabilities: this.transport?.hostCapabilities,
-      artifactCapabilities: this.artifactCapabilities,
-    });
-    const bindingFiles = await this.resolveArtifactDirForSession(before.artifactId);
-
-    const nextGeneration = await advanceStateDeltaV2Generation(this.db, {
+    const claimed = await retryAndClaimReadOnlyStatusSession(this.db, {
       userId,
       sessionId: input.sessionId,
       expectedGeneration: input.expectedGeneration,
       now: this.clockNow(),
-      monotonicDeadlineMs: deadlineMonotonicMs,
-      monotonicNow: this.monotonicNow,
-    });
-
-    const claimed = await claimStateDeltaV2Execution(this.db, {
-      userId,
-      sessionId: input.sessionId,
-      expectedGeneration: nextGeneration,
-      now: this.clockNow(),
-      monotonicDeadlineMs: deadlineMonotonicMs,
-      monotonicNow: this.monotonicNow,
       clockNow: this.clockNow,
+      monotonicDeadlineMs: deadlineMonotonicMs,
+      monotonicNow: this.monotonicNow,
+      verifyBindingAndCapabilities: ({ saveId, userId: ownerId, saveVersion, bindingBytes }) => {
+        const verified = verifyReadOnlyStatusBinding({
+          saveId,
+          userId: ownerId,
+          saveVersion,
+          bindingBytes,
+          manifest: this.manifest,
+          rootDir: this.rootDir,
+          provenanceVerifier: this.provenanceVerifier,
+        });
+        assertReadOnlyStatusCapabilities({
+          artifactId: verified.artifact.artifactId,
+          hostCapabilities: this.transport?.hostCapabilities,
+          artifactCapabilities: this.artifactCapabilities,
+        });
+        return {
+          artifactId: verified.artifact.artifactId,
+          artifactDir: verified.artifactDir,
+          bindingSha256: verified.bindingSha256,
+        };
+      },
     });
-
-    if (!claimed.claimed) {
-      throw new StateDeltaV2Error(
-        "SESSION_STATE_CONFLICT",
-        `第二代执行权已被占用或状态变化（status=${claimed.session.status}）`,
-      );
-    }
-
-    const expectedBindingSha256 = extractBindingSha256(claimed.session);
 
     return this.runClaimedAttempt({
       userId,
       session: claimed.session,
-      artifactDir: bindingFiles.artifactDir,
-      expectedBindingSha256,
+      artifactDir: claimed.artifactDir,
+      expectedBindingSha256: claimed.bindingSha256,
       deadlineMonotonicMs,
     });
   }
@@ -441,20 +434,6 @@ export class ReadOnlyStatusService {
   /** 执行有界过期清理与墓碑回收。 */
   async cleanExpiredSessions(now?: Date): Promise<StateDeltaV2CleanupResult> {
     return cleanExpiredStateDeltaV2Staging(this.db, { now: now ?? this.clockNow() });
-  }
-
-  private async resolveArtifactDirForSession(artifactId: string): Promise<{ artifactDir: string }> {
-    const { resolveArtifactExecution, getEngineManifest } = await import("@/lib/versioning/manifest");
-    const manifest = this.manifest ?? getEngineManifest();
-    try {
-      const resolved = resolveArtifactExecution(artifactId, this.rootDir, manifest);
-      return { artifactDir: resolved.artifactDir };
-    } catch (err) {
-      throw new StateDeltaV2Error(
-        "INVALID_BINDING",
-        `规则制品不可解析：${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
   }
 
   private async runClaimedAttempt(ctx: {
@@ -699,8 +678,12 @@ export class ReadOnlyStatusService {
       }
       return result;
     } catch (error) {
-      // 模拟进程突然崩溃时保留 PG 内真实 running 状态，不做本地善后，等待明确失败或 TTL 过期。
-      if (!committed && !isProcessLossSimulation(error)) {
+      // R4：模拟进程崩溃或绝对单调预算已耗尽时不再追加 PG 等待；预算尚余时失败标记同样服从同一绝对截止。
+      if (
+        !committed &&
+        !isProcessLossSimulation(error) &&
+        deadlineMonotonicMs - this.monotonicNow() > 0
+      ) {
         try {
           await markStateDeltaV2AttemptFailed(this.db, {
             userId,
@@ -708,9 +691,12 @@ export class ReadOnlyStatusService {
             generation: session.generation,
             retryable: isRetryableAttemptFailure(error),
             now: this.clockNow(),
+            clockNow: this.clockNow,
+            monotonicDeadlineMs: deadlineMonotonicMs,
+            monotonicNow: this.monotonicNow,
           });
         } catch {
-          // 若会话已提交 completed / conflict 或已过期/换代，忽略失败标记异常，保留原始错误。
+          // 若会话已提交 completed / conflict 或已超截止/过期/换代，忽略失败标记异常，保留原始错误。
         }
       }
       throw error;

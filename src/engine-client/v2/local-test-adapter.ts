@@ -86,6 +86,8 @@ export interface LocalTestHostFaults {
   oversizeControlResponse?: boolean;
   /** 人为拖延执行时长（毫秒），用于测试单调截止超时。 */
   delayMs?: number;
+  /** 模拟持续分段慢速输出合法 JSON 正文（验证 R4 绝对单调截止不被空闲计时器重置）。 */
+  trickleExecuteResponse?: { chunks: number; intervalMs: number };
 }
 
 export interface LocalTestHostOptions {
@@ -390,6 +392,15 @@ export function createLoopbackReadOnlyStatusTransport(input: {
     }
 
     const response = await new Promise<{ statusCode: number; rawBody: Buffer }>((resolve, reject) => {
+      let settled = false;
+      let activeRes: http.IncomingMessage | null = null;
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadlineTimer);
+        cb();
+      };
+
       const req = http.request(
         `${origin}${pathname}`,
         {
@@ -400,43 +411,77 @@ export function createLoopbackReadOnlyStatusTransport(input: {
                 "content-length": String(encodedBody.byteLength),
               }
             : undefined,
-          timeout: Math.max(1, remainingMs),
         },
         (res) => {
+          activeRes = res;
           const chunks: Buffer[] = [];
           let received = 0;
           res.on("data", (chunk: Buffer) => {
-            received += chunk.byteLength;
-            if (received >= STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive) {
-              req.destroy();
-              reject(
-                new StateDeltaV2Error(
-                  "LIMIT_EXCEEDED",
-                  "回环 HTTP 响应 JSON 正文达到或超过 3,000,000 B 上限",
+            if (settled) return;
+            if (monotonicNow() >= deadlineMonotonicMs) {
+              finish(() =>
+                reject(
+                  new StateDeltaV2Error("ATTEMPT_DEADLINE", "回环 HTTP 持续收包达到绝对单调截止时间"),
                 ),
               );
+              req.destroy();
+              res.destroy();
+              return;
+            }
+            received += chunk.byteLength;
+            if (received >= STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive) {
+              finish(() =>
+                reject(
+                  new StateDeltaV2Error(
+                    "LIMIT_EXCEEDED",
+                    "回环 HTTP 响应 JSON 正文达到或超过 3,000,000 B 上限",
+                  ),
+                ),
+              );
+              req.destroy();
+              res.destroy();
               return;
             }
             chunks.push(chunk);
           });
           res.on("aborted", () => {
-            reject(new StateDeltaV2Error("ENGINE_FAILED", "回环 HTTP 宿主连接在响应完成前中断"));
+            finish(() =>
+              reject(new StateDeltaV2Error("ENGINE_FAILED", "回环 HTTP 宿主连接在响应完成前中断")),
+            );
           });
           res.on("end", () => {
-            resolve({
-              statusCode: res.statusCode ?? 500,
-              rawBody: Buffer.concat(chunks),
-            });
+            if (monotonicNow() >= deadlineMonotonicMs) {
+              finish(() =>
+                reject(
+                  new StateDeltaV2Error("ATTEMPT_DEADLINE", "回环 HTTP 响应完成时已超过绝对单调截止"),
+                ),
+              );
+              return;
+            }
+            finish(() =>
+              resolve({
+                statusCode: res.statusCode ?? 500,
+                rawBody: Buffer.concat(chunks),
+              }),
+            );
           });
         },
       );
 
-      req.on("timeout", () => {
+      // R4：使用绝对单调截止计时器而非 Node 空闲 socket timeout，持续收包不会重置截止时间。
+      // 先结算 ATTEMPT_DEADLINE 再销毁套接字，避免 destroy 同步触发 aborted 覆盖超时错误码。
+      const deadlineTimer = setTimeout(() => {
+        finish(() =>
+          reject(new StateDeltaV2Error("ATTEMPT_DEADLINE", "回环 HTTP 请求超过绝对单调截止时间")),
+        );
         req.destroy();
-        reject(new StateDeltaV2Error("ATTEMPT_DEADLINE", "回环 HTTP 请求超过单调截止时间"));
-      });
+        activeRes?.destroy();
+      }, Math.max(1, remainingMs));
+
       req.on("error", (err) => {
-        reject(new StateDeltaV2Error("ENGINE_FAILED", `回环 HTTP 宿主通信失败：${err.message}`));
+        finish(() =>
+          reject(new StateDeltaV2Error("ENGINE_FAILED", `回环 HTTP 宿主通信失败：${err.message}`)),
+        );
       });
       if (encodedBody) req.write(encodedBody);
       req.end();
@@ -569,14 +614,14 @@ export function createLoopbackReadOnlyStatusTransport(input: {
           httpJsonBodyBytes,
         };
       } finally {
-        if (jobId) {
+        // R4：清理必须严格服从同一绝对单调预算，预算耗尽时立即返回不续长用户等待。
+        if (jobId && reqInput.deadlineMonotonicMs - reqInput.monotonicNow() > 0) {
           try {
-            const cleanupDeadline = reqInput.monotonicNow() + 2_000;
             await requestJson(
               "DELETE",
               `/v2/test-host/jobs/${encodeURIComponent(jobId)}`,
               undefined,
-              cleanupDeadline,
+              reqInput.deadlineMonotonicMs,
               reqInput.monotonicNow,
               [],
             );
@@ -698,6 +743,7 @@ export async function startLocalReadOnlyStatusTestHost(
           STATE_DELTA_V2_LIMITS.candidateEndToEndMs,
           Math.max(1, Number(rec.timeoutMs ?? STATE_DELTA_V2_LIMITS.candidateEndToEndMs)),
         );
+        const execDeadlineMs = performance.now() + timeoutMs;
 
         const orderedInput = Array.from({ length: job.inputChunkCount }, (_, i) => {
           const item = job.inputChunks.get(i);
@@ -726,7 +772,25 @@ export async function startLocalReadOnlyStatusTestHost(
           await faults.onBeforeHostSpawn();
         }
         if (faults.delayMs && faults.delayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, faults.delayMs));
+          const waitBudget = Math.max(0, Math.floor(execDeadlineMs - performance.now()));
+          const sleepMs = Math.min(faults.delayMs, waitBudget);
+          if (sleepMs > 0) {
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, sleepMs);
+              res.once("close", () => {
+                clearTimeout(t);
+                resolve();
+              });
+            });
+          }
+          if (res.destroyed || performance.now() >= execDeadlineMs) {
+            throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "宿主执行前已达到单调截止时间");
+          }
+        }
+
+        const remainingForChild = Math.floor(execDeadlineMs - performance.now());
+        if (remainingForChild <= 0) {
+          throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "宿主启动子进程前单调截止已到");
         }
 
         const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "xchao-v2-status-"));
@@ -739,7 +803,7 @@ export async function startLocalReadOnlyStatusTestHost(
             pythonBin,
             artifactDir: job.artifactDir,
             workDir,
-            timeoutMs,
+            timeoutMs: remainingForChild,
             onDuringHostRun: faults.onDuringHostRun,
           });
           outputFiles = walkDirectoryFiles(workDir);
@@ -789,6 +853,32 @@ export async function startLocalReadOnlyStatusTestHost(
         };
         if (faults.oversizeControlResponse) {
           payload.padding = "x".repeat(STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive);
+        }
+        if (faults.trickleExecuteResponse) {
+          const body = serializeStateDeltaV2Json(payload);
+          trackResp(body.byteLength);
+          res.writeHead(200, {
+            "content-type": "application/json; charset=utf-8",
+            "content-length": String(body.byteLength),
+          });
+          const count = Math.max(2, faults.trickleExecuteResponse.chunks);
+          const intervalMs = Math.max(1, faults.trickleExecuteResponse.intervalMs);
+          const sliceSize = Math.max(1, Math.ceil(body.byteLength / count));
+          for (let offset = 0; offset < body.byteLength; offset += sliceSize) {
+            if (res.destroyed || res.writableEnded) return;
+            res.write(body.subarray(offset, Math.min(body.byteLength, offset + sliceSize)));
+            if (offset + sliceSize < body.byteLength) {
+              await new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, intervalMs);
+                res.once("close", () => {
+                  clearTimeout(t);
+                  resolve();
+                });
+              });
+            }
+          }
+          if (!res.destroyed && !res.writableEnded) res.end();
+          return;
         }
         writeJsonResponse(res, 200, payload, trackResp);
         return;
@@ -1016,6 +1106,12 @@ export async function verifyAuthorizedLongFixtureStatus(input: {
       artifactCapabilities: { [artifactId]: [STATE_DELTA_V2_STATUS_CAPABILITY] },
       manifest,
       rootDir,
+      provenanceVerifier: (record, ctx) =>
+        record.saveId === saveId &&
+        record.userId === userId &&
+        ctx.saveId === saveId &&
+        ctx.userId === userId &&
+        record.signature === binding.signature,
     });
 
     const started = performance.now();

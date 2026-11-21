@@ -617,10 +617,21 @@ export async function advanceStateDeltaV2Generation(
 /** 只将调用方明确报告的可重试失败标记为失败；完成态和冲突态不能进入重试。 */
 export async function markStateDeltaV2AttemptFailed(
   db: Db,
-  input: { userId: string; sessionId: string; generation: number; retryable: boolean; now?: Date; monotonicDeadlineMs?: number; monotonicNow?: () => number },
+  input: {
+    userId: string;
+    sessionId: string;
+    generation: number;
+    retryable: boolean;
+    now?: Date;
+    clockNow?: () => Date;
+    monotonicDeadlineMs?: number;
+    monotonicNow?: () => number;
+  },
 ): Promise<void> {
-  const now = input.now ?? new Date();
+  assertDeadline(input);
+  const now = wallNow(input);
   const absoluteDeadlineAt = await readSessionDeadline(db, input.userId, input.sessionId);
+  assertDeadline(input);
   await db.transaction(async (tx) => {
     await boundLockWait(tx, input, absoluteDeadlineAt);
     await lockQuota(tx);
@@ -882,25 +893,6 @@ export async function prepareReadOnlyStatusSession(
     if (!ownedSave) throw new StateDeltaV2Error("FORBIDDEN", "存档不存在或不属于当前用户");
     assertDeadline(input);
 
-    const bindingMap = await loadFiles(tx, input.saveId, [VERSION_BINDING_PATH]);
-    const bindingBytes = bindingMap[VERSION_BINDING_PATH] ?? null;
-    const verified = input.verifyBindingAndCapabilities({
-      saveId: ownedSave.id,
-      userId: input.userId,
-      saveVersion: ownedSave.version,
-      bindingBytes,
-    });
-    assertDeadline(input);
-
-    const metadata = {
-      action: "status",
-      bindingSha256: verified.bindingSha256,
-      capability: STATE_DELTA_V2_STATUS_CAPABILITY,
-      protocol: STATE_DELTA_V2_PROTOCOL,
-    };
-    validateMetadata(metadata);
-    const normalizedMetadata = JSON.parse(stableJson(metadata)) as Record<string, unknown>;
-
     const [existing] = await tx.select().from(stateDeltaV2Session).where(and(
       eq(stateDeltaV2Session.userId, input.userId),
       eq(stateDeltaV2Session.saveId, input.saveId),
@@ -910,17 +902,47 @@ export async function prepareReadOnlyStatusSession(
       if (existing.expiresAt <= now) {
         throw new StateDeltaV2Error("SESSION_EXPIRED", "幂等键对应会话已过期");
       }
+      const existingMeta =
+        existing.metadata && typeof existing.metadata === "object" && !Array.isArray(existing.metadata)
+          ? (existing.metadata as Record<string, unknown>)
+          : null;
+      if (
+        !existingMeta ||
+        existingMeta.protocol !== STATE_DELTA_V2_PROTOCOL ||
+        existingMeta.capability !== STATE_DELTA_V2_STATUS_CAPABILITY ||
+        existingMeta.action !== "status"
+      ) {
+        throw new StateDeltaV2Error("IDEMPOTENCY_CONFLICT", "同幂等键不属于只读 status 原协议会话");
+      }
       if (existing.status === "completed") {
-        // 已完成会话直接按原封存版本和原结果返回，不重新启动宿主。
+        // R3：已完成且未过期的原会话按当前所有权与原协议边界直接复取，不依赖当前宿主、绑定或能力。
         return {
           created: false,
           claimed: false,
           session: existing,
-          artifactDir: verified.artifactDir,
-          bindingSha256: verified.bindingSha256,
+          artifactDir: "",
+          bindingSha256: typeof existingMeta.bindingSha256 === "string" ? existingMeta.bindingSha256 : "",
         };
       }
       if (existing.status === "prepared" && claimImmediately) {
+        // 真正启动新执行前，仍须严格执行 R1 绑定/可信来源/双侧能力核验。
+        const bindingMap = await loadFiles(tx, input.saveId, [VERSION_BINDING_PATH]);
+        const bindingBytes = bindingMap[VERSION_BINDING_PATH] ?? null;
+        const verified = input.verifyBindingAndCapabilities({
+          saveId: ownedSave.id,
+          userId: input.userId,
+          saveVersion: ownedSave.version,
+          bindingBytes,
+        });
+        assertDeadline(input);
+        const metadata = {
+          action: "status",
+          bindingSha256: verified.bindingSha256,
+          capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+          protocol: STATE_DELTA_V2_PROTOCOL,
+        };
+        validateMetadata(metadata);
+        const normalizedMetadata = JSON.parse(stableJson(metadata)) as Record<string, unknown>;
         if (
           existing.artifactId !== verified.artifactId ||
           existing.sealedVersion !== String(ownedSave.version) ||
@@ -947,8 +969,8 @@ export async function prepareReadOnlyStatusSession(
         created: false,
         claimed: false,
         session: existing,
-        artifactDir: verified.artifactDir,
-        bindingSha256: verified.bindingSha256,
+        artifactDir: "",
+        bindingSha256: typeof existingMeta.bindingSha256 === "string" ? existingMeta.bindingSha256 : "",
       };
     }
 
@@ -960,6 +982,26 @@ export async function prepareReadOnlyStatusSession(
         eq(stateDeltaV2Tombstone.requestKey, input.requestKey),
       ));
     if (tombstone) throw new StateDeltaV2Error("TOMBSTONE_REPLAY", "幂等键仍在墓碑保留期内");
+
+    // R1：新建执行在预留配额与建会话前，必须通过版本绑定完整性、可信来源验证器与双侧能力门槛。
+    const bindingMap = await loadFiles(tx, input.saveId, [VERSION_BINDING_PATH]);
+    const bindingBytes = bindingMap[VERSION_BINDING_PATH] ?? null;
+    const verified = input.verifyBindingAndCapabilities({
+      saveId: ownedSave.id,
+      userId: input.userId,
+      saveVersion: ownedSave.version,
+      bindingBytes,
+    });
+    assertDeadline(input);
+
+    const metadata = {
+      action: "status",
+      bindingSha256: verified.bindingSha256,
+      capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+      protocol: STATE_DELTA_V2_PROTOCOL,
+    };
+    validateMetadata(metadata);
+    const normalizedMetadata = JSON.parse(stableJson(metadata)) as Record<string, unknown>;
 
     if (
       quota.reservedBytes + STATE_DELTA_V2_LIMITS.reserveBytesPerSession > STATE_DELTA_V2_LIMITS.stagingBytesGlobalInclusive ||
@@ -1167,4 +1209,167 @@ export async function readStateDeltaV2InputPayload(
   }
 
   return { session, manifest, chunks };
+}
+
+export interface RetryAndClaimReadOnlyStatusSessionInput {
+  userId: string;
+  sessionId: string;
+  expectedGeneration: number;
+  /** 锁内同步复查版本绑定完整性、可信来源与双侧能力（禁止网络或子进程等待）。 */
+  verifyBindingAndCapabilities: (ctx: {
+    saveId: string;
+    userId: string;
+    saveVersion: number;
+    bindingBytes: Buffer | null;
+    session: typeof stateDeltaV2Session.$inferSelect;
+  }) => {
+    artifactId: string;
+    artifactDir: string;
+    bindingSha256: string;
+  };
+  now?: Date;
+  clockNow?: () => Date;
+  monotonicDeadlineMs?: number;
+  monotonicNow?: () => number;
+}
+
+export interface RetryAndClaimReadOnlyStatusSessionResult {
+  session: typeof stateDeltaV2Session.$inferSelect;
+  artifactDir: string;
+  bindingSha256: string;
+}
+
+/**
+ * R2：显式换代并原子认领执行权（单一短事务，沿用 quota → save FOR UPDATE → session FOR UPDATE 锁顺序）。
+ * 在改写代次或清理旧输出前，先锁内重查归属、当前版本、绑定原始字节、可信来源、制品树与双侧能力；
+ * 任一不通过即事务回滚，原代次与状态保持不变，宿主零启动。
+ */
+export async function retryAndClaimReadOnlyStatusSession(
+  db: Db,
+  input: RetryAndClaimReadOnlyStatusSessionInput,
+): Promise<RetryAndClaimReadOnlyStatusSessionResult> {
+  assertDeadline(input);
+  const now = wallNow(input);
+  const [meta] = await db
+    .select({ saveId: stateDeltaV2Session.saveId, expiresAt: stateDeltaV2Session.expiresAt })
+    .from(stateDeltaV2Session)
+    .where(and(eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId)));
+  if (!meta) throw await missingSessionError(db, input.userId, input.sessionId);
+  assertDeadline(input);
+
+  return db.transaction(async (tx) => {
+    await boundLockWait(tx, input, meta.expiresAt);
+    await lockQuota(tx);
+    const [ownedSave] = await tx
+      .select({ id: save.id, version: save.version })
+      .from(save)
+      .where(and(eq(save.id, meta.saveId), eq(save.userId, input.userId)))
+      .for("update");
+    if (!ownedSave) throw new StateDeltaV2Error("FORBIDDEN", "存档不存在或不属于当前用户");
+
+    const [session] = await tx
+      .select()
+      .from(stateDeltaV2Session)
+      .where(and(eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId)))
+      .for("update");
+    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
+
+    assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
+    if (session.expiresAt <= now) throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
+    if (session.generation !== input.expectedGeneration) {
+      throw new StateDeltaV2Error("GENERATION_CONFLICT", "会话代次已经变化");
+    }
+    if (session.status !== "failed" || !session.retryable || session.attemptCount >= 2) {
+      throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "仅可重试失败允许显式进入第二代");
+    }
+    if (String(ownedSave.version) !== session.sealedVersion) {
+      throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "重试前存档版本已变化，拒绝换代");
+    }
+
+    const expectedBindingSha256 =
+      session.metadata && typeof session.metadata === "object" && !Array.isArray(session.metadata)
+        ? (session.metadata as Record<string, unknown>).bindingSha256
+        : null;
+    const bindingMap = await loadFiles(tx, session.saveId, [VERSION_BINDING_PATH]);
+    const bindingBytes = bindingMap[VERSION_BINDING_PATH] ?? null;
+    if (
+      typeof expectedBindingSha256 !== "string" ||
+      !bindingBytes ||
+      sha256Hex(bindingBytes) !== expectedBindingSha256
+    ) {
+      throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "重试前版本绑定字节已变化，拒绝换代");
+    }
+
+    const verified = input.verifyBindingAndCapabilities({
+      saveId: ownedSave.id,
+      userId: input.userId,
+      saveVersion: ownedSave.version,
+      bindingBytes,
+      session,
+    });
+    if (verified.artifactId !== session.artifactId) {
+      throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "重试前绑定制品标识与会话封存不一致");
+    }
+    assertDeadline(input);
+
+    const activeCounts = await tx
+      .select({
+        global: sql<number>`count(*)::int`,
+        user: sql<number>`count(*) filter (where ${stateDeltaV2Session.userId} = ${input.userId})::int`,
+      })
+      .from(stateDeltaV2Session)
+      .where(
+        and(
+          sql`${stateDeltaV2Session.status} in ('prepared','running','staged')`,
+          sql`${stateDeltaV2Session.id} <> ${session.id}`,
+        ),
+      );
+    if ((activeCounts[0]?.global ?? 0) >= 2 || (activeCounts[0]?.user ?? 0) >= 1) {
+      throw new StateDeltaV2Error("CAPACITY_BUSY", "活跃会话达到单用户 1 个或全局 2 个上限");
+    }
+
+    const nextGeneration = session.generation + 1;
+    if (nextGeneration > 2) {
+      throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "总尝试次数不得超过 2");
+    }
+
+    await tx.delete(stateDeltaV2Chunk).where(and(
+      eq(stateDeltaV2Chunk.sessionId, session.id),
+      eq(stateDeltaV2Chunk.generation, session.generation),
+      eq(stateDeltaV2Chunk.direction, "output"),
+    ));
+    await tx.delete(stateDeltaV2File).where(and(
+      eq(stateDeltaV2File.sessionId, session.id),
+      eq(stateDeltaV2File.generation, session.generation),
+      eq(stateDeltaV2File.direction, "output"),
+    ));
+    const inputBytes = await tx
+      .select({ bytes: sql<number>`coalesce(sum(${stateDeltaV2Chunk.byteLength}), 0)::bigint` })
+      .from(stateDeltaV2Chunk)
+      .where(and(
+        eq(stateDeltaV2Chunk.sessionId, session.id),
+        eq(stateDeltaV2Chunk.direction, "input"),
+      ));
+
+    const [claimed] = await tx
+      .update(stateDeltaV2Session)
+      .set({
+        generation: nextGeneration,
+        status: "running",
+        retryable: false,
+        attemptCount: session.attemptCount + 1,
+        logicalBytes: Number(inputBytes[0]?.bytes ?? 0),
+        updatedAt: now,
+      })
+      .where(eq(stateDeltaV2Session.id, session.id))
+      .returning();
+    if (!claimed) throw new Error("更新 state_delta_v2 重试代次与执行权失败");
+    assertStillBeforeDeadline(input, claimed.expiresAt, wallNow(input));
+
+    return {
+      session: claimed,
+      artifactDir: verified.artifactDir,
+      bindingSha256: verified.bindingSha256,
+    };
+  });
 }

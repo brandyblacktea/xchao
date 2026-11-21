@@ -23,6 +23,7 @@ import {
 import {
   assertLoopbackHttpUrl,
   assertLoopbackTestDatabaseUrl,
+  createLoopbackReadOnlyStatusTransport,
   runFrozenStatusProcess,
   startLocalReadOnlyStatusTestHost,
   verifyAuthorizedLongFixtureStatus,
@@ -39,9 +40,11 @@ import { writeStateDeltaV2Chunk } from "@/engine-client/v2/staging";
 import {
   createReadOnlyStatusService,
   parseReadOnlyStatusRequest,
+  type ReadOnlyStatusServiceOptions,
 } from "@/engine-client/v2/status-service";
 import { createSystemInitBinding, signVersionBinding } from "@/lib/versioning/binding";
 import { getEngineManifest, resolveArtifactExecution } from "@/lib/versioning/manifest";
+import type { ProvenanceVerifier } from "@/lib/versioning/schema";
 
 const DATABASE_URL = process.env.TEST_DATABASE_URL;
 const LOOPBACK_DATABASE_URL = DATABASE_URL
@@ -237,6 +240,13 @@ describe("state_delta_v2 只读 status 服务纯契约与离线核验", () => {
     });
     const validBytes = Buffer.from(JSON.stringify(validBinding), "utf8");
 
+    const okVerifier: ProvenanceVerifier = (record, ctx) =>
+      record.saveId === saveId &&
+      record.userId === userId &&
+      ctx.saveId === saveId &&
+      ctx.userId === userId &&
+      record.signature === validBinding.signature;
+
     // 合法绑定即使存档版本号推进（历史 boundStateDigest）也应通过核验。
     const ok = verifyReadOnlyStatusBinding({
       saveId,
@@ -244,14 +254,54 @@ describe("state_delta_v2 只读 status 服务纯契约与离线核验", () => {
       saveVersion: 5,
       bindingBytes: validBytes,
       manifest,
+      provenanceVerifier: okVerifier,
     });
     expect(ok.artifact.artifactId).toBe(DEFAULT_ARTIFACT_ID);
     expect(ok.bindingSha256).toBe(sha256Hex(validBytes));
 
+    // R1：缺验证器、返回 false、返回 Promise/字符串/数字/对象或抛异常均必须 409 INVALID_BINDING 拒绝
+    expect(
+      捕获错误(() =>
+        verifyReadOnlyStatusBinding({ saveId, userId, saveVersion: 0, bindingBytes: validBytes, manifest }),
+      ),
+    ).toMatchObject({ code: "INVALID_BINDING", status: 409 });
+
+    const invalidVerifiers: ProvenanceVerifier[] = [
+      () => false,
+      (() => Promise.resolve(true)) as unknown as ProvenanceVerifier,
+      (() => "true") as unknown as ProvenanceVerifier,
+      (() => 1) as unknown as ProvenanceVerifier,
+      (() => ({ ok: true })) as unknown as ProvenanceVerifier,
+      () => {
+        throw new Error("来源验证器异常");
+      },
+    ];
+    for (const badVerifier of invalidVerifiers) {
+      expect(
+        捕获错误(() =>
+          verifyReadOnlyStatusBinding({
+            saveId,
+            userId,
+            saveVersion: 0,
+            bindingBytes: validBytes,
+            manifest,
+            provenanceVerifier: badVerifier,
+          }),
+        ),
+      ).toMatchObject({ code: "INVALID_BINDING", status: 409 });
+    }
+
     // 缺绑定
     expect(
       捕获错误(() =>
-        verifyReadOnlyStatusBinding({ saveId, userId, saveVersion: 0, bindingBytes: null, manifest }),
+        verifyReadOnlyStatusBinding({
+          saveId,
+          userId,
+          saveVersion: 0,
+          bindingBytes: null,
+          manifest,
+          provenanceVerifier: okVerifier,
+        }),
       ),
     ).toMatchObject({ code: "INVALID_BINDING", status: 409 });
 
@@ -262,7 +312,14 @@ describe("state_delta_v2 只读 status 服务纯契约与离线核验", () => {
     );
     expect(
       捕获错误(() =>
-        verifyReadOnlyStatusBinding({ saveId, userId, saveVersion: 0, bindingBytes: badSig, manifest }),
+        verifyReadOnlyStatusBinding({
+          saveId,
+          userId,
+          saveVersion: 0,
+          bindingBytes: badSig,
+          manifest,
+          provenanceVerifier: okVerifier,
+        }),
       ),
     ).toMatchObject({ code: "INVALID_BINDING", status: 409 });
 
@@ -275,20 +332,7 @@ describe("state_delta_v2 只读 status 服务纯契约与离线核验", () => {
           saveVersion: 0,
           bindingBytes: validBytes,
           manifest,
-        }),
-      ),
-    ).toMatchObject({ code: "INVALID_BINDING", status: 409 });
-
-    // provenanceVerifier 拒绝
-    expect(
-      捕获错误(() =>
-        verifyReadOnlyStatusBinding({
-          saveId,
-          userId,
-          saveVersion: 0,
-          bindingBytes: validBytes,
-          manifest,
-          provenanceVerifier: () => false,
+          provenanceVerifier: okVerifier,
         }),
       ),
     ).toMatchObject({ code: "INVALID_BINDING", status: 409 });
@@ -308,6 +352,7 @@ describe("state_delta_v2 只读 status 服务纯契约与离线核验", () => {
           saveVersion: 0,
           bindingBytes: Buffer.from(JSON.stringify(resigned), "utf8"),
           manifest: tamperedManifest,
+          provenanceVerifier: (r) => r.signature === resigned.signature,
         }),
       ),
     ).toMatchObject({ code: "INVALID_BINDING", status: 409 });
@@ -342,8 +387,27 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
   let synthFixture: { files: Record<string, Buffer>; directStdout: string };
   let userIds: string[] = [];
   let saveIds: string[] = [];
+  const trustedBindingSignatures = new Map<string, string>();
 
   const ARTIFACT_CAPS = { [DEFAULT_ARTIFACT_ID]: [STATE_DELTA_V2_STATUS_CAPABILITY] };
+
+  /** 测试入口显式提供的同步布尔可信来源验证器（绑定到建档时登记的签名与归属）。 */
+  const 测试可信来源核验: ProvenanceVerifier = (binding, ctx) => {
+    if (!ctx.saveId || !ctx.userId) return false;
+    if (binding.saveId !== ctx.saveId || binding.userId !== ctx.userId) return false;
+    return trustedBindingSignatures.get(`${ctx.saveId}:${ctx.userId}`) === binding.signature;
+  };
+
+  function 建测试服务(overrides: Partial<ReadOnlyStatusServiceOptions> = {}) {
+    const { orm } = 要求PG();
+    return createReadOnlyStatusService({
+      db: orm,
+      transport: host!.transport,
+      artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
+      ...overrides,
+    });
+  }
 
   function 要求PG(): { sql: Sql; orm: NonNullable<typeof db> } {
     if (!scoped || !db) throw new Error("本地隔离 PG15 尚未就绪");
@@ -395,6 +459,9 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
         npzBytes,
         artifact,
       });
+      if (!options.corruptBinding && binding.signature) {
+        trustedBindingSignatures.set(`${saveId}:${userId}`, binding.signature);
+      }
       bindingBytes = options.corruptBinding
         ? Buffer.from(JSON.stringify({ ...binding, signature: `sha256:${"0".repeat(64)}` }), "utf8")
         : Buffer.from(JSON.stringify(binding), "utf8");
@@ -519,11 +586,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
     const noBinding = await 建绑定存档({ withBinding: false });
     const badBinding = await 建绑定存档({ corruptBinding: true });
 
-    const service = createReadOnlyStatusService({
-      db: orm,
-      transport: host!.transport,
-      artifactCapabilities: ARTIFACT_CAPS,
-    });
+    const service = 建测试服务();
 
     const beforeSpawns = host!.getStats().hostSpawnCount;
 
@@ -559,11 +622,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
     ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
 
     // 4. 制品侧缺能力 -> 409 CAPABILITY_UNSUPPORTED
-    const noArtifactCapSvc = createReadOnlyStatusService({
-      db: orm,
-      transport: host!.transport,
-      artifactCapabilities: {},
-    });
+    const noArtifactCapSvc = 建测试服务({ artifactCapabilities: {} });
     await expect(
       noArtifactCapSvc.executeReadOnlyStatus(
         { userId: owner.userId },
@@ -572,13 +631,11 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
     ).rejects.toMatchObject({ code: "CAPABILITY_UNSUPPORTED", status: 409 });
 
     // 5. 宿主侧缺能力（含未注入传输适配器默认封闭）-> 409 CAPABILITY_UNSUPPORTED
-    const noHostCapSvc = createReadOnlyStatusService({
-      db: orm,
+    const noHostCapSvc = 建测试服务({
       transport: {
         hostCapabilities: [],
         executeReadOnlyStatus: host!.transport.executeReadOnlyStatus,
       },
-      artifactCapabilities: ARTIFACT_CAPS,
     });
     await expect(
       noHostCapSvc.executeReadOnlyStatus(
@@ -587,13 +644,26 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       ),
     ).rejects.toMatchObject({ code: "CAPABILITY_UNSUPPORTED", status: 409 });
 
+    const noTransportSvc = createReadOnlyStatusService({
+      db: orm,
+      artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
+    });
+    await expect(
+      noTransportSvc.executeReadOnlyStatus(
+        { userId: owner.userId },
+        { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+      ),
+    ).rejects.toMatchObject({ code: "CAPABILITY_UNSUPPORTED", status: 409 });
+
+    // 默认完全无注入的服务（缺可信来源验证器与宿主）同样封闭拒绝（409）
     const defaultClosedSvc = createReadOnlyStatusService({ db: orm });
     await expect(
       defaultClosedSvc.executeReadOnlyStatus(
         { userId: owner.userId },
         { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
       ),
-    ).rejects.toMatchObject({ code: "CAPABILITY_UNSUPPORTED", status: 409 });
+    ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
 
     expect(host!.getStats().hostSpawnCount).toBe(beforeSpawns);
     expect(await 查询配额()).toEqual({ bytes: 0, rows: 0 });
@@ -618,6 +688,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
     const result = await service.executeReadOnlyStatus(
       { userId: owner.userId },
@@ -725,6 +796,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
     await expect(
       service.executeReadOnlyStatus(
@@ -757,11 +829,13 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
     const svcB = createReadOnlyStatusService({
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
 
     const req = { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey };
@@ -782,6 +856,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
     const replayed = await svcC.executeReadOnlyStatus({ userId: owner.userId }, req);
     expect(replayed.replayed).toBe(true);
@@ -799,6 +874,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
         db: orm,
         transport: host!.transport,
         artifactCapabilities: ARTIFACT_CAPS,
+        provenanceVerifier: 测试可信来源核验,
       }),
     );
     const raceOutcomes = await Promise.allSettled(
@@ -865,6 +941,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
 
     // 1. 提交前断线 -> 502 ENGINE_FAILED，无 completed 终态
@@ -947,6 +1024,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
       onPhase: (phase, info) => {
         if (phase === "committed") {
           committedSessionId = info.sessionId;
@@ -971,6 +1049,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
 
     // 按原 sessionId 查询 -> 返回原 sealedVersion="0" 与原 stdout
@@ -1002,6 +1081,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
       onPhase: (phase, info) => {
         if (phase === "claimed") {
           lostSessionId = info.sessionId;
@@ -1022,6 +1102,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
     const view = await freshSvc.getStatusSession({ userId: owner.userId }, lostSessionId);
     expect(view.status).toBe("running");
@@ -1046,6 +1127,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
       onPhase: async (phase, info) => {
         if (phase === "staged") {
           sessionA = info.sessionId;
@@ -1073,6 +1155,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
       onPhase: async (phase, info) => {
         if (phase === "staged") {
           sessionB = info.sessionId;
@@ -1150,6 +1233,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
       clockNow: () => fakeNow,
     });
 
@@ -1215,6 +1299,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
         db: orm,
         transport: host!.transport,
         artifactCapabilities: ARTIFACT_CAPS,
+        provenanceVerifier: 测试可信来源核验,
       });
       const result = await service.executeReadOnlyStatus(
         { userId: owner.userId },
@@ -1236,6 +1321,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
     });
 
     const cases: Array<{
@@ -1330,6 +1416,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       db: orm,
       transport: host!.transport,
       artifactCapabilities: ARTIFACT_CAPS,
+      provenanceVerifier: 测试可信来源核验,
       budgetLimits: { candidateMs: 120 },
     });
     await expect(
@@ -1338,6 +1425,359 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
         { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
       ),
     ).rejects.toMatchObject({ code: "ATTEMPT_DEADLINE", status: 504 });
+    expect(await 采样业务五表(owner.saveId)).toBe(beforeTables);
+  });
+
+  it("R1 回归：新执行缺少可信来源验证器、返回非同步布尔 true 或抛异常均在认领与宿主前 409 拒绝且宿主启动数为零", async () => {
+    const { orm } = 要求PG();
+    const owner = await 建绑定存档();
+    const beforeSpawns = host!.getStats().hostSpawnCount;
+
+    // 即使绑定完整且双侧能力俱备，未提供 provenanceVerifier 仍必须 409 INVALID_BINDING 拒绝
+    const noVerifierSvc = createReadOnlyStatusService({
+      db: orm,
+      transport: host!.transport,
+      artifactCapabilities: ARTIFACT_CAPS,
+    });
+    await expect(
+      noVerifierSvc.executeReadOnlyStatus(
+        { userId: owner.userId },
+        { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
+
+    const rejectedVerifiers: Array<{ label: string; verifier: ProvenanceVerifier }> = [
+      { label: "返回 false", verifier: () => false },
+      {
+        label: "返回 Promise.resolve(true)",
+        verifier: (() => Promise.resolve(true)) as unknown as ProvenanceVerifier,
+      },
+      {
+        label: "返回字符串 'true'",
+        verifier: (() => "true") as unknown as ProvenanceVerifier,
+      },
+      {
+        label: "返回数字 1",
+        verifier: (() => 1) as unknown as ProvenanceVerifier,
+      },
+      {
+        label: "验证器抛出异常",
+        verifier: () => {
+          throw new Error("来源校验异常");
+        },
+      },
+    ];
+
+    for (const item of rejectedVerifiers) {
+      const svc = createReadOnlyStatusService({
+        db: orm,
+        transport: host!.transport,
+        artifactCapabilities: ARTIFACT_CAPS,
+        provenanceVerifier: item.verifier,
+      });
+      await expect(
+        svc.executeReadOnlyStatus(
+          { userId: owner.userId },
+          { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+        ),
+        item.label,
+      ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
+    }
+
+    expect(host!.getStats().hostSpawnCount - beforeSpawns).toBe(0);
+    expect(await 查询配额()).toEqual({ bytes: 0, rows: 0 });
+  });
+
+  it("R2 回归：显式重试在单短事务锁内先重查归属/版本/绑定字节/可信来源/能力；撤销来源、推进版本、绑定漂移或失能力时原代次保持且宿主零启动", async () => {
+    const { orm, sql: client } = 要求PG();
+    const owner = await 建绑定存档();
+    const other = await 建绑定存档();
+    let provenanceAllowed = true;
+
+    const svc = 建测试服务({
+      provenanceVerifier: (binding, ctx) => provenanceAllowed && 测试可信来源核验(binding, ctx),
+    });
+
+    // 第一代断线进入可重试 failed（generation=1）
+    host!.setFaults({ abortBeforeExecuteResponse: true });
+    await expect(
+      svc.executeReadOnlyStatus(
+        { userId: owner.userId },
+        { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+      ),
+    ).rejects.toMatchObject({ code: "ENGINE_FAILED", status: 502 });
+    host!.setFaults({});
+
+    const [failedRow] = await orm
+      .select()
+      .from(schema.stateDeltaV2Session)
+      .where(eq(schema.stateDeltaV2Session.saveId, owner.saveId));
+    expect(failedRow).toMatchObject({ status: "failed", generation: 1, retryable: true });
+    const sessionId = failedRow!.id;
+    const spawnsAfterGen1 = host!.getStats().hostSpawnCount;
+
+    // 负例 0：跨用户重试 -> 404 FORBIDDEN，代次与宿主计数保持原值
+    await expect(
+      svc.retryStatusSession({ userId: other.userId }, { sessionId, expectedGeneration: 1 }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", status: 404 });
+
+    // 负例 1：撤销可信来源 -> 409 INVALID_BINDING，代次保持 1，宿主零启动
+    provenanceAllowed = false;
+    await expect(
+      svc.retryStatusSession({ userId: owner.userId }, { sessionId, expectedGeneration: 1 }),
+    ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
+    provenanceAllowed = true;
+
+    // 负例 2：存档版本推进 -> 409 SESSION_STATE_CONFLICT，代次保持 1，宿主零启动
+    await client`update public.save set version = 1 where id = ${owner.saveId}::uuid`;
+    await expect(
+      svc.retryStatusSession({ userId: owner.userId }, { sessionId, expectedGeneration: 1 }),
+    ).rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    await client`update public.save set version = 0 where id = ${owner.saveId}::uuid`;
+
+    // 负例 3：版本绑定字节漂移 -> 409 SESSION_STATE_CONFLICT，代次保持 1，宿主零启动
+    const drifted = Buffer.from(
+      JSON.stringify({
+        ...JSON.parse(owner.bindingBytes!.toString("utf8")),
+        priorDeclaredRef: "tampered-drift",
+      }),
+      "utf8",
+    );
+    await client`
+      update public.save_file
+      set content = ${drifted}, size = ${drifted.byteLength}, sha256 = ${sha256Hex(drifted)}
+      where save_id = ${owner.saveId}::uuid and path = 'system/version_binding.json'
+    `;
+    await expect(
+      svc.retryStatusSession({ userId: owner.userId }, { sessionId, expectedGeneration: 1 }),
+    ).rejects.toMatchObject({ code: "SESSION_STATE_CONFLICT", status: 409 });
+    await client`
+      update public.save_file
+      set content = ${owner.bindingBytes!}, size = ${owner.bindingBytes!.byteLength}, sha256 = ${sha256Hex(owner.bindingBytes!)}
+      where save_id = ${owner.saveId}::uuid and path = 'system/version_binding.json'
+    `;
+
+    // 负例 4：宿主侧缺失能力 -> 409 CAPABILITY_UNSUPPORTED，代次保持 1，宿主零启动
+    const noHostCapRetrySvc = 建测试服务({
+      transport: {
+        hostCapabilities: [],
+        executeReadOnlyStatus: host!.transport.executeReadOnlyStatus,
+      },
+    });
+    await expect(
+      noHostCapRetrySvc.retryStatusSession({ userId: owner.userId }, { sessionId, expectedGeneration: 1 }),
+    ).rejects.toMatchObject({ code: "CAPABILITY_UNSUPPORTED", status: 409 });
+
+    // 验证上述全部负例后，数据库内原代次仍为 1、状态仍为 failed/retryable，且宿主零启动
+    const [stillGen1] = await orm
+      .select()
+      .from(schema.stateDeltaV2Session)
+      .where(eq(schema.stateDeltaV2Session.id, sessionId));
+    expect(stillGen1).toMatchObject({ status: "failed", generation: 1, retryable: true, attemptCount: 1 });
+    expect(host!.getStats().hostSpawnCount).toBe(spawnsAfterGen1);
+
+    // 恢复全部前置条件后，显式重试成功进入 generation=2 并完成
+    const retried = await svc.retryStatusSession(
+      { userId: owner.userId },
+      { sessionId, expectedGeneration: 1 },
+    );
+    expect(retried.status).toBe("completed");
+    expect(retried.generation).toBe(2);
+    expect(retried.stdout).toBe(synthFixture.directStdout);
+    expect(host!.getStats().hostSpawnCount).toBe(spawnsAfterGen1 + 1);
+  });
+
+  it("R3 回归：已完成且未过期的原会话在无宿主/无能力/绑定变化的新实例上按同键与同会话直接复取同一结果，且不重跑、跨用户拒绝", async () => {
+    const { orm, sql: client } = 要求PG();
+    const owner = await 建绑定存档();
+    const other = await 建绑定存档();
+    const requestKey = randomUUID();
+    const beforeSpawns = host!.getStats().hostSpawnCount;
+
+    const svc = 建测试服务();
+    const completed = await svc.executeReadOnlyStatus(
+      { userId: owner.userId },
+      { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey },
+    );
+    expect(completed.status).toBe("completed");
+    expect(completed.sealedVersion).toBe("0");
+    expect(host!.getStats().hostSpawnCount - beforeSpawns).toBe(1);
+
+    // 模拟完成后宿主不可用、存档推进版本且绑定文件已被改写/删除
+    await client`update public.save set version = 2 where id = ${owner.saveId}::uuid`;
+    await client`delete from public.save_file where save_id = ${owner.saveId}::uuid and path = 'system/version_binding.json'`;
+
+    // 全新无宿主、无能力表、无来源验证器的服务实例
+    const hostlessRestartedSvc = createReadOnlyStatusService({ db: orm });
+
+    // 同一拥有者按 sessionId 与按原 requestKey 均直接复取完全一致的原封存版本与结果
+    const byId = await hostlessRestartedSvc.getStatusSession({ userId: owner.userId }, completed.sessionId);
+    const byKey = await hostlessRestartedSvc.executeReadOnlyStatus(
+      { userId: owner.userId },
+      { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey },
+    );
+    expect(byId.status).toBe("completed");
+    expect(byId.result).toEqual(byKey);
+    expect(byKey.replayed).toBe(true);
+    expect(byKey.sessionId).toBe(completed.sessionId);
+    expect(byKey.sealedVersion).toBe("0");
+    expect(byKey.stdout).toBe(synthFixture.directStdout);
+    expect(host!.getStats().hostSpawnCount - beforeSpawns).toBe(1);
+
+    // 跨用户按 sessionId 与原 requestKey 均被 404 FORBIDDEN 拒绝
+    await expect(
+      hostlessRestartedSvc.getStatusSession({ userId: other.userId }, completed.sessionId),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", status: 404 });
+    await expect(
+      hostlessRestartedSvc.executeReadOnlyStatus(
+        { userId: other.userId },
+        { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey },
+      ),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", status: 404 });
+
+    // 同一无宿主/无来源验证器实例发起新 requestKey 仍严格受 R1 拦截（409），绝不放行新执行
+    await expect(
+      hostlessRestartedSvc.executeReadOnlyStatus(
+        { userId: owner.userId },
+        { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
+    expect(host!.getStats().hostSpawnCount - beforeSpawns).toBe(1);
+  });
+
+  it("R4 回归：回环持续分段收包在绝对单调预算处主动取消并返回 504 ATTEMPT_DEADLINE，清理不续时且不提交 completed", async () => {
+    const { orm } = 要求PG();
+    const owner = await 建绑定存档();
+    const beforeTables = await 采样业务五表(owner.saveId);
+
+    // 场景 1：独立原生回环 HTTP 探针，在 250ms 总预算下以 45ms 间隔持续发送合法 JSON 片段（总计 ~630ms），
+    // 若客户端错误使用空闲超时会拖到 ~630ms+；绝对单调截止必须在 ~250ms 主动取消。
+    const probeServer = http.createServer((req, res) => {
+      const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
+      req.resume();
+      req.on("end", () => {
+        if (req.method === "POST" && urlPath === "/v2/test-host/jobs") {
+          const b = Buffer.from(JSON.stringify({ protocol: STATE_DELTA_V2_PROTOCOL, jobId: "probe-1" }), "utf8");
+          res.writeHead(200, { "content-type": "application/json", "content-length": String(b.byteLength) });
+          res.end(b);
+          return;
+        }
+        if (req.method === "PUT" && urlPath.includes("/input/")) {
+          const b = Buffer.from(JSON.stringify({ protocol: STATE_DELTA_V2_PROTOCOL, accepted: true }), "utf8");
+          res.writeHead(200, { "content-type": "application/json", "content-length": String(b.byteLength) });
+          res.end(b);
+          return;
+        }
+        if (req.method === "POST" && urlPath.endsWith("/execute")) {
+          const payload = Buffer.from(
+            JSON.stringify({
+              protocol: STATE_DELTA_V2_PROTOCOL,
+              exitCode: 0,
+              stdoutBase64: Buffer.from("trickle-status", "utf8").toString("base64"),
+              stderrBase64: "",
+              outputChunkCount: 0,
+              outputManifest: [],
+            }),
+            "utf8",
+          );
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "content-length": String(payload.byteLength),
+          });
+          const pieces = 14;
+          const step = Math.max(1, Math.ceil(payload.byteLength / pieces));
+          let idx = 0;
+          const writeNext = () => {
+            if (res.destroyed || res.writableEnded) return;
+            const start = idx * step;
+            if (start >= payload.byteLength) {
+              res.end();
+              return;
+            }
+            res.write(payload.subarray(start, Math.min(payload.byteLength, start + step)));
+            idx += 1;
+            if (idx * step < payload.byteLength) {
+              const t = setTimeout(writeNext, 45);
+              res.once("close", () => clearTimeout(t));
+            } else {
+              res.end();
+            }
+          };
+          writeNext();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ protocol: STATE_DELTA_V2_PROTOCOL, deleted: true }));
+      });
+    });
+
+    await new Promise<void>((resolve) => probeServer.listen(0, "127.0.0.1", resolve));
+    const probeAddr = probeServer.address();
+    if (!probeAddr || typeof probeAddr === "string") throw new Error("无法获取探针端口");
+    const probeTransport = createLoopbackReadOnlyStatusTransport({
+      baseUrl: `http://127.0.0.1:${probeAddr.port}`,
+      hostCapabilities: [STATE_DELTA_V2_STATUS_CAPABILITY],
+    });
+
+    try {
+      const probeSvc = createReadOnlyStatusService({
+        db: orm,
+        transport: probeTransport,
+        artifactCapabilities: ARTIFACT_CAPS,
+        provenanceVerifier: 测试可信来源核验,
+        budgetLimits: { candidateMs: 250 },
+      });
+
+      const t0 = performance.now();
+      await expect(
+        probeSvc.executeReadOnlyStatus(
+          { userId: owner.userId },
+          { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+        ),
+      ).rejects.toMatchObject({ code: "ATTEMPT_DEADLINE", status: 504 });
+      const elapsedMs = performance.now() - t0;
+
+      // 250ms 总预算必须准时收口（远小于分段总时长 ~630ms 与旧 2000ms 清理超时）
+      expect(elapsedMs).toBeGreaterThanOrEqual(220);
+      expect(elapsedMs).toBeLessThan(430);
+
+      const sessions = await orm
+        .select()
+        .from(schema.stateDeltaV2Session)
+        .where(eq(schema.stateDeltaV2Session.saveId, owner.saveId));
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]!.status).not.toBe("completed");
+      expect(sessions[0]!.resultSummary).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => probeServer.close(() => resolve()));
+    }
+
+    // 场景 2：真实测试宿主持续分段回包（trickleExecuteResponse），同样在 250ms 预算内主动取消且零写业务表
+    await 要求PG().sql.unsafe(
+      "truncate table state_delta_v2_chunk, state_delta_v2_file, state_delta_v2_session, state_delta_v2_tombstone",
+    );
+    await 要求PG().sql.unsafe("update state_delta_v2_quota set reserved_bytes = 0, row_count = 0 where id = 1");
+
+    host!.setFaults({ trickleExecuteResponse: { chunks: 14, intervalMs: 45 } });
+    const trickleSvc = 建测试服务({ budgetLimits: { candidateMs: 250 } });
+    const t1 = performance.now();
+    await expect(
+      trickleSvc.executeReadOnlyStatus(
+        { userId: owner.userId },
+        { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+      ),
+    ).rejects.toMatchObject({ code: "ATTEMPT_DEADLINE", status: 504 });
+    const elapsedHostMs = performance.now() - t1;
+    expect(elapsedHostMs).toBeGreaterThanOrEqual(220);
+    expect(elapsedHostMs).toBeLessThan(430);
+
+    const hostSessions = await orm
+      .select()
+      .from(schema.stateDeltaV2Session)
+      .where(eq(schema.stateDeltaV2Session.saveId, owner.saveId));
+    expect(hostSessions).toHaveLength(1);
+    expect(hostSessions[0]!.status).not.toBe("completed");
+    expect(hostSessions[0]!.resultSummary).toBeNull();
     expect(await 采样业务五表(owner.saveId)).toBe(beforeTables);
   });
 
