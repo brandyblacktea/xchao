@@ -6,6 +6,7 @@
 2. 日志记录中不含任何墙钟时间（可重现：同输入必出逐字节相同日志）。
 3. 内部异常一律捕获并写入 events/errors.jsonl，绝不中断主命令（STRICT 模式除外）。
 """
+import contextlib
 import copy
 import glob
 import hashlib
@@ -484,6 +485,37 @@ def rotate_if_needed(ev_dir, current_turn=None):
 
 # ---------------- 步作用域与事务状态 ----------------
 class _StepScope:
+    # 受控隔离验证能力开关：默认 None（关闭），仅由隔离运行器显式开启并在退出时闭合
+    _j7_fact_sink = None
+
+    @classmethod
+    @contextlib.contextmanager
+    def j7_probe_session(cls, sink):
+        if not callable(sink):
+            raise ValueError("j7_probe_session 需要可调用的 sink")
+        prev = cls._j7_fact_sink
+        cls._j7_fact_sink = sink
+        try:
+            yield
+        finally:
+            cls._j7_fact_sink = prev
+
+    @classmethod
+    def record_random_fact(cls, kind, province):
+        if cls._j7_fact_sink is None:
+            return
+        if _TX is None:
+            raise RuntimeError("J7 事实接缝缺少活动事务")
+        stack = _TX.get("scope_stack") or []
+        if not stack or not isinstance(stack[-1], cls) or stack[-1].k != "random":
+            _TX["j7_probe_failed"] = True
+            raise RuntimeError("J7 事实接缝只能关联当前 J2 随机步")
+        top = stack[-1]
+        if top._j7_fact is not None:
+            _TX["j7_probe_failed"] = True
+            raise RuntimeError("当前 J2 随机步已录入 J7 事实")
+        top._j7_fact = {"kind": str(kind), "province": str(province)}
+
     def __init__(self, w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None, always_emit=False):
         self.w = w
         self.k = k
@@ -507,6 +539,7 @@ class _StepScope:
         self._dice_start = 0
         self._pre_anchors = {}
         self._emitted_count = 0
+        self._j7_fact = None
 
     def set_rk(self, ev_name_or_code):
         if not ev_name_or_code or ev_name_or_code in ("无", "无事"):
@@ -625,6 +658,28 @@ class _StepScope:
         self.d = seg_d
         self.after_snap = cur_snap
         self._emitted_count += 1
+        if self._j7_fact is not None:
+            fact = self._j7_fact
+            self._j7_fact = None
+            sink = _StepScope._j7_fact_sink
+            if sink is not None:
+                try:
+                    sink({
+                        "j2_tx_step": stp_id,
+                        "tx": tx_id,
+                        "seq": seq,
+                        "turn": self.turn,
+                        "date": self.date,
+                        "k": self.k,
+                        "rk": seg_rk,
+                        "kind": fact["kind"],
+                        "province": fact["province"],
+                        "record": rec_obj.to_record(),
+                    })
+                except Exception:
+                    if _TX is not None:
+                        _TX["j7_probe_failed"] = True
+                    raise
         return rec_obj
 
     def _pause_for_child(self):
@@ -682,6 +737,9 @@ class _StepScope:
             if stack:
                 stack[-1]._resume_from_child()
         except Exception as exc:
+            if _TX is not None and _TX.get("j7_probe_failed"):
+                _TX = None
+                raise
             _handle_error(_TX["ev_dir"] if _TX else None, "step_exit", exc)
         return False
 
