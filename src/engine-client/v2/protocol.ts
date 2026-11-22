@@ -3,6 +3,12 @@ import { createHash } from "node:crypto";
 /** state_delta_v2 的冻结协议标识。未知标识必须拒绝，不能退回 v1。 */
 export const STATE_DELTA_V2_PROTOCOL = "state_delta_v2" as const;
 
+/** state_delta_v2 只读 status 的双侧显式能力标识。 */
+export const STATE_DELTA_V2_STATUS_CAPABILITY = "state_delta_v2.status_read" as const;
+
+export const STATE_DELTA_V2_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export const STATE_DELTA_V2_LIMITS = Object.freeze({
   httpJsonBodyBytesExclusive: 3_000_000,
   chunkBytesInclusive: 1_572_864,
@@ -28,11 +34,16 @@ export const STATE_DELTA_V2_ERROR_STATUS = Object.freeze({
   MISSING_CHUNK: 400,
   SHA_MISMATCH: 400,
   LENGTH_MISMATCH: 400,
+  UNAUTHORIZED: 401,
   LIMIT_EXCEEDED: 413,
   GENERATION_CONFLICT: 409,
   IDEMPOTENCY_CONFLICT: 409,
   SESSION_STATE_CONFLICT: 409,
+  CAPABILITY_UNSUPPORTED: 409,
+  INVALID_BINDING: 409,
+  READ_ONLY_VIOLATION: 422,
   ATTEMPT_DEADLINE: 504,
+  ENGINE_FAILED: 502,
   SESSION_EXPIRED: 410,
   TOMBSTONE_REPLAY: 410,
   SESSION_UNKNOWN: 404,
@@ -45,6 +56,7 @@ export type StateDeltaV2Status =
   | "prepared"
   | "running"
   | "staged"
+  | "failed"
   | "completed"
   | "conflict"
   | "expired"
@@ -135,4 +147,11 @@ export function sha256Hex(bytes: Uint8Array): string {
 
 export function emptySha256Hex(): string {
   return sha256Hex(Buffer.alloc(0));
+}
+
+/** 校验 UUID 字段格式，防止畸形标识穿透到数据库层。 */
+export function assertStateDeltaV2Uuid(value: unknown, fieldName: string): asserts value is string {
+  if (typeof value !== "string" || !STATE_DELTA_V2_UUID_RE.test(value)) {
+    throw new StateDeltaV2Error("INVALID_REQUEST", `${fieldName} 必须是合法 UUID`);
+  }
 }
