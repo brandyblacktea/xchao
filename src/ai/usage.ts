@@ -18,6 +18,7 @@ export interface UsageRecord {
   model: string;
   tokensIn?: number | null;
   tokensOut?: number | null;
+  /** 历史预留字段：玩家自带 key 后不计美元费用（SPEC §5.7），未传时固定落 "0" */
   costUsd?: number | null;
   ms: number;
   ok: boolean;
@@ -43,7 +44,10 @@ export async function recordUsage(rec: UsageRecord): Promise<void> {
   }
 }
 
-/** 今日（上海时区）已用调用次数，供每档每日上限判定。 */
+/**
+ * 预留辅助函数：计算上海时区当日零点（供后续若启用每档每日调用次数上限时使用；
+ * 当前每日次数限额已后置，见 SPEC §5.9）。
+ */
 export function shanghaiDayStart(now = new Date()): Date {
   // Asia/Shanghai 恒为 UTC+8，且无夏令时——直接减 8 小时再取当日零点即可，
   // 不引时区库（本项目其他地方的日期也是这个口径）。

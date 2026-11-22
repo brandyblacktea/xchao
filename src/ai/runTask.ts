@@ -20,7 +20,7 @@ import { recordUsage } from "./usage";
  * 1. 从 `task_route` 查该 taskKey 的主模型与备用模型（模型 ID 一律来自数据库，
  *    不在代码里写死）。
  * 2. 主模型失败**自动切备用**。
- * 3. 每次调用记 `llm_usage`。
+ * 3. 每次调用记 `llm_usage`（玩家自带 key 后不按美元计费或预算拦截，`cost_usd` 为预留字段，固定落 `"0"`，见 SPEC §5.7、§5.9）。
  * 4. 没配路由时抛 `ModelUnavailableError`（对应退出码 4）——调用方据此降级：
  *    解析退回本地正则、旬报退回模板。**无 key 时整条链仍要能下旨**（§1.4）。
  */

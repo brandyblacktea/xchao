@@ -19,15 +19,16 @@ import { SESSION_COOKIE, verifySession } from "@/auth/session";
 const PUBLIC_PATHS = ["/login"];
 
 function isPublic(pathname: string): boolean {
-  if (pathname.startsWith("/api/health")) return true;
+  if (pathname === "/api/health") return true;
   return PUBLIC_PATHS.includes(pathname);
 }
 
 export async function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
 
-  // 健康检查要能回答「为什么不可用」，所以放在拒绝服务之前
-  if (pathname.startsWith("/api/health")) return NextResponse.next();
+  // 健康检查要能回答「为什么不可用」，所以放在拒绝服务之前；仅精确放行 /api/health，
+  // 且 ?db=1 / ?engine=1 真实探活在路由内按登录态或运维 Bearer 令牌二次鉴权（SPEC §5.8）。
+  if (pathname === "/api/health") return NextResponse.next();
 
   if (isProduction() && (getAppPassword().length === 0 || resolveSessionSecret() === null)) {
     return new NextResponse(

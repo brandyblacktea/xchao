@@ -14,6 +14,7 @@
  * portraits 原样保存，导出→导入仍逐字节可比。
  */
 
+import { randomUUID } from "node:crypto";
 import { and, eq, lt, sql } from "drizzle-orm";
 
 import { getDb, type Db } from "@/db";
@@ -116,35 +117,35 @@ export async function createExportSession(
     const worldSha256 = sha256(worldBytes);
     const expiresAt = new Date(Date.now() + EXPORT_SESSION_TTL_MS);
 
-    const [row] = await tx
-      .insert(exportSession)
-      .values({
-        userId,
-        saveId,
-        status: "ready",
-        archiveFormat: "archive-v1",
-        payload,
-        totalBytes: payload.length,
-        chunkSize,
-        chunkCount: chunks.length,
-        archiveSha256,
-        worldSha256,
-        chunkHashes: chunks.map((c) => c.sha256),
-        expiresAt,
-      })
-      .returning();
-    if (!row) throw new ExportSessionError("建立导出会话失败", 1);
+    const sessionId = randomUUID();
+    const chunkHashes = chunks.map((c) => c.sha256);
+
+    await tx.insert(exportSession).values({
+      id: sessionId,
+      userId,
+      saveId,
+      status: "ready",
+      archiveFormat: "archive-v1",
+      payload,
+      totalBytes: payload.length,
+      chunkSize,
+      chunkCount: chunks.length,
+      archiveSha256,
+      worldSha256,
+      chunkHashes,
+      expiresAt,
+    });
 
     return manifestOf({
-      id: row.id,
-      saveId: row.saveId,
-      archiveSha256: row.archiveSha256,
-      worldSha256: row.worldSha256,
-      totalBytes: row.totalBytes,
-      chunkSize: row.chunkSize,
-      chunkCount: row.chunkCount,
-      chunkHashes: row.chunkHashes as string[],
-      expiresAt: row.expiresAt,
+      id: sessionId,
+      saveId,
+      archiveSha256,
+      worldSha256,
+      totalBytes: payload.length,
+      chunkSize,
+      chunkCount: chunks.length,
+      chunkHashes,
+      expiresAt,
       warnings: archive.warnings,
     });
   }, { isolationLevel: "repeatable read" });
@@ -189,9 +190,22 @@ function manifestOf(row: ManifestRow): ExportManifest {
   };
 }
 
-async function getRow(saveId: string, userId: string, sessionId: string, db: Db) {
+/** 仅查元数据列（刻意不拉最高 64 MB 的 `payload` 大字段）。 */
+async function getMetaRow(saveId: string, userId: string, sessionId: string, db: Db) {
   const [row] = await db
-    .select()
+    .select({
+      id: exportSession.id,
+      saveId: exportSession.saveId,
+      status: exportSession.status,
+      archiveFormat: exportSession.archiveFormat,
+      totalBytes: exportSession.totalBytes,
+      chunkSize: exportSession.chunkSize,
+      chunkCount: exportSession.chunkCount,
+      archiveSha256: exportSession.archiveSha256,
+      worldSha256: exportSession.worldSha256,
+      chunkHashes: exportSession.chunkHashes,
+      expiresAt: exportSession.expiresAt,
+    })
     .from(exportSession)
     .where(and(
       eq(exportSession.id, sessionId),
@@ -202,7 +216,17 @@ async function getRow(saveId: string, userId: string, sessionId: string, db: Db)
   return row ?? null;
 }
 
-function assertUsable(row: NonNullable<Awaited<ReturnType<typeof getRow>>>): void {
+/** 兼容 postgres-js 与 PGlite 返回的 bytea 切片。 */
+function toByteaBuffer(value: unknown): Buffer {
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  if (typeof value === "string") {
+    return value.startsWith("\\x") ? Buffer.from(value.slice(2), "hex") : Buffer.from(value, "utf8");
+  }
+  throw new ExportSessionError("导出分片字节格式异常", 1, 500);
+}
+
+function assertUsable(row: NonNullable<Awaited<ReturnType<typeof getMetaRow>>>): void {
   if (row.status === "cancelled") throw new ExportSessionError("导出会话已取消", 410, 410);
   if (row.status === "expired" || row.expiresAt.getTime() <= Date.now()) {
     throw new ExportSessionError("导出会话已过期，请重新导出", 410, 410);
@@ -216,13 +240,13 @@ export async function getExportManifest(
   sessionId: string,
   db: Db = getDb(),
 ): Promise<ExportManifest> {
-  const row = await getRow(saveId, userId, sessionId, db);
+  const row = await getMetaRow(saveId, userId, sessionId, db);
   if (!row) throw new ExportSessionError("导出会话不存在", 404, 404);
   assertUsable(row);
   return manifestOf({ ...row, chunkHashes: row.chunkHashes as string[] });
 }
 
-/** 取一片原始字节。 */
+/** 取一片原始字节（SQL 端直接按偏移切片，不拉回整份 payload）。 */
 export async function readExportChunk(
   saveId: string,
   userId: string,
@@ -230,7 +254,7 @@ export async function readExportChunk(
   index: number,
   db: Db = getDb(),
 ): Promise<{ bytes: Buffer; sha256: string; archiveSha256: string; index: number }> {
-  const row = await getRow(saveId, userId, sessionId, db);
+  const row = await getMetaRow(saveId, userId, sessionId, db);
   if (!row) throw new ExportSessionError("导出会话不存在", 404, 404);
   assertUsable(row);
   if (!Number.isInteger(index) || index < 0 || index >= row.chunkCount) {
@@ -239,8 +263,27 @@ export async function readExportChunk(
   const offset = index * row.chunkSize;
   const length = Math.min(row.chunkSize, row.totalBytes - offset);
   if (length <= 0) throw new ExportSessionError("分片不存在", 404, 404);
-  const payload = Buffer.from(row.payload);
-  const bytes = payload.subarray(offset, offset + length);
+
+  const [sliceRow] = await db
+    .select({
+      status: exportSession.status,
+      expiresAt: exportSession.expiresAt,
+      chunk: sql<Buffer>`substring(${exportSession.payload} from ${offset + 1} for ${length})`,
+    })
+    .from(exportSession)
+    .where(and(
+      eq(exportSession.id, sessionId),
+      eq(exportSession.saveId, saveId),
+      eq(exportSession.userId, userId),
+    ))
+    .limit(1);
+  if (!sliceRow) throw new ExportSessionError("导出会话不存在", 404, 404);
+  if (sliceRow.status === "cancelled") throw new ExportSessionError("导出会话已取消", 410, 410);
+  if (sliceRow.status === "expired" || sliceRow.expiresAt.getTime() <= Date.now()) {
+    throw new ExportSessionError("导出会话已过期，请重新导出", 410, 410);
+  }
+
+  const bytes = toByteaBuffer(sliceRow.chunk);
   const hashes = (row.chunkHashes as string[] | null) ?? [];
   return {
     bytes,
@@ -257,13 +300,17 @@ export async function cancelExportSession(
   sessionId: string,
   db: Db = getDb(),
 ): Promise<{ cancelled: boolean }> {
-  const row = await getRow(saveId, userId, sessionId, db);
+  const row = await getMetaRow(saveId, userId, sessionId, db);
   if (!row) throw new ExportSessionError("导出会话不存在", 404, 404);
   if (row.status === "cancelled") return { cancelled: true };
   await db
     .update(exportSession)
     .set({ status: "cancelled", payload: Buffer.alloc(0), cancelledAt: sql`now()` })
-    .where(eq(exportSession.id, sessionId));
+    .where(and(
+      eq(exportSession.id, sessionId),
+      eq(exportSession.saveId, saveId),
+      eq(exportSession.userId, userId),
+    ));
   return { cancelled: true };
 }
 
@@ -274,10 +321,25 @@ export async function readExportPayload(
   sessionId: string,
   db: Db = getDb(),
 ): Promise<Buffer> {
-  const row = await getRow(saveId, userId, sessionId, db);
+  const [row] = await db
+    .select({
+      status: exportSession.status,
+      expiresAt: exportSession.expiresAt,
+      payload: exportSession.payload,
+    })
+    .from(exportSession)
+    .where(and(
+      eq(exportSession.id, sessionId),
+      eq(exportSession.saveId, saveId),
+      eq(exportSession.userId, userId),
+    ))
+    .limit(1);
   if (!row) throw new ExportSessionError("导出会话不存在", 404, 404);
-  assertUsable(row);
-  return Buffer.from(row.payload);
+  if (row.status === "cancelled") throw new ExportSessionError("导出会话已取消", 410, 410);
+  if (row.status === "expired" || row.expiresAt.getTime() <= Date.now()) {
+    throw new ExportSessionError("导出会话已过期，请重新导出", 410, 410);
+  }
+  return toByteaBuffer(row.payload);
 }
 
 void (undefined as unknown as Tx);

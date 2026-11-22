@@ -91,9 +91,9 @@ async function viaLocal(): Promise<RawMeta> {
   return JSON.parse(out) as RawMeta;
 }
 
-/** 取元数据（带缓存）。 */
+/** 取元数据（带缓存，每次返回浅拷贝防止调用方覆写存档字段污染并发请求）。 */
 export async function fetchEngineMeta(force = false): Promise<EngineMeta> {
-  if (!force && cached && Date.now() - cached.at < TTL_MS) return cached.meta;
+  if (!force && cached && Date.now() - cached.at < TTL_MS) return { ...cached.meta };
 
   const raw = engineTransport() === "http" ? await viaHttp() : await viaLocal();
   const meta: EngineMeta = {
@@ -112,7 +112,7 @@ export async function fetchEngineMeta(force = false): Promise<EngineMeta> {
     policies: raw.policies,
   };
   cached = { meta, at: Date.now() };
-  return meta;
+  return { ...meta };
 }
 
 /** 测试与脚本用：清缓存。 */

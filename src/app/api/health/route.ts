@@ -1,9 +1,76 @@
-import { isAuthDisabled, isProduction } from "@/auth/env";
+import { createHash, timingSafeEqual } from "node:crypto";
+
+import { getCurrentUser } from "@/auth/current-user";
+import { isAuthDisabled, isProduction, resolveSessionSecret } from "@/auth/env";
+import { SESSION_COOKIE, verifySession } from "@/auth/session";
 import { logInternalError, newInternalErrorId } from "@/lib/api-error";
 
+/** 定长 SHA-256 常量时间比对：不泄露令牌长度与首字节差异。 */
+function constantTimeTokenMatch(given: string, expected: string): boolean {
+  if (!given || !expected) return false;
+  const a = createHash("sha256").update(given, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+/** 从 Cookie 请求头里取出指定键的值（供无 next/headers 上下文时直接验签）。 */
+function readCookieValue(cookieHeader: string | null, name: string): string | undefined {
+  if (!cookieHeader) return undefined;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const raw = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
- * 探针失败对外的 reason 只给「粗分类 + 编号」：这是**公开**接口（proxy 放行
- * /api/health，无需登录），原始异常 message 可能带内部主机名、库名、SQL 片段。
+ * 校验 `?db=1` / `?engine=1` 真实探活权限（SPEC §5.8）：
+ * - 本地免鉴权开发态：放行；
+ * - 生产态（或开启口令态）：允许已登录会话 Cookie，或 `Authorization: Bearer <HEALTH_PROBE_TOKEN | CRON_SECRET>`；
+ * - 两者皆无则 Fail-Closed 拒绝，防止匿名刷库/刷引擎与内部计数暴露。
+ */
+async function isProbeAuthorized(request: Request): Promise<boolean> {
+  if (isAuthDisabled()) return true;
+
+  // 1. 运维探活 Bearer 令牌（优先专用 HEALTH_PROBE_TOKEN，兼容复用 CRON_SECRET）
+  const authHeader = request.headers.get("authorization") ?? "";
+  if (authHeader.startsWith("Bearer ")) {
+    const token = authHeader.slice("Bearer ".length).trim();
+    const candidates = [process.env.HEALTH_PROBE_TOKEN ?? "", process.env.CRON_SECRET ?? ""]
+      .map((v) => v.trim())
+      .filter((v) => v.length > 0);
+    for (const expected of candidates) {
+      if (constantTimeTokenMatch(token, expected)) return true;
+    }
+  }
+
+  // 2. 已登录有效会话 Cookie（先直接从请求头验签，再回退 Next 请求上下文）
+  const secret = resolveSessionSecret();
+  if (secret) {
+    const cookieToken = readCookieValue(request.headers.get("cookie"), SESSION_COOKIE);
+    if (cookieToken && verifySession(cookieToken, secret, Date.now())) return true;
+  }
+  try {
+    const user = await getCurrentUser();
+    if (user) return true;
+  } catch {
+    // 非 Next 请求上下文（如部分纯单测）直接视为无会话
+  }
+
+  return false;
+}
+
+/**
+ * 探针失败对外的 reason 只给「粗分类 + 编号」：原始异常 message 可能带内部主机名、库名、SQL 片段。
  * 原始错误经 redactLog 脱敏后带同一编号写服务端日志，排查靠编号对上号。
  */
 function probeFailureReason(err: unknown, area: string, category: string): string {
@@ -37,7 +104,6 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
   try {
     const { getDb } = await import("@/db");
     const { sql } = await import("drizzle-orm");
-    const { createHash } = await import("node:crypto");
     const db = getDb();
 
     const run = async (q: ReturnType<typeof sql>): Promise<Record<string, unknown>> => {
@@ -109,8 +175,7 @@ async function probeDb(timeoutMs = 8000): Promise<Record<string, unknown>> {
  * 生产部署里根本没有 `api/engine`，而且还被 Vercel 的鉴权墙挡着——两个独立的断点，
  * 健康检查却照报 `ok:true`，因为它只看环境变量「设没设」，不看对端「通不通」。
  *
- * 所以加一次真实往返。默认不探（这个端点是公开的，每次都探等于给引擎开了一个
- * 免费调用入口）；要探就显式 `?engine=1`，部署后手点一次。
+ * 所以加一次真实往返。默认不探；带 `?engine=1` 且通过探活鉴权才做一次真实往返。
  */
 async function probeEngine(timeoutMs = 5000) {
   const base = (process.env.ENGINE_BASE_URL ?? "").replace(/\/+$/, "");
@@ -166,10 +231,22 @@ async function probeEngine(timeoutMs = 5000) {
 }
 
 /**
- * 健康检查：只回答「配置齐不齐」，绝不回显任何密钥的值。
- * 部署后第一件事就是打开它，比看 503 页面快。
+ * 健康检查：
+ * - 不带参数：公开回答「配置齐不齐」，绝不回显任何密钥的值，也不连库/不触引擎。
+ * - 带 `?db=1` 或 `?engine=1`：生产态须已登录会话或携带有效探活 Bearer 令牌，未授权直接 401。
  */
 export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const wantProbe = url.searchParams.get("engine") === "1";
+  const wantDb = url.searchParams.get("db") === "1";
+
+  if ((wantProbe || wantDb) && !(await isProbeAuthorized(request))) {
+    return Response.json(
+      { ok: false, error: "探针鉴权失败：请登录后或携带探活凭据访问" },
+      { status: 401, headers: { "cache-control": "no-store" } },
+    );
+  }
+
   const checks = {
     appPassword: (process.env.APP_PASSWORD ?? "").length > 0,
     appSecret: (process.env.APP_SECRET ?? "").length > 0,
@@ -182,10 +259,8 @@ export async function GET(request: Request) {
   };
 
   // 默认不探引擎；`?engine=1` 才做一次真实往返
-  const wantProbe = new URL(request.url).searchParams.get("engine") === "1";
   const engineProbe = wantProbe ? await probeEngine() : null;
-  // 库指纹同样按需（要连库，不该被随便刷）；`?db=1` 才探
-  const wantDb = new URL(request.url).searchParams.get("db") === "1";
+  // 库指纹同样按需；`?db=1` 才探
   const dbProbe = wantDb ? await probeDb() : null;
 
   const ready =

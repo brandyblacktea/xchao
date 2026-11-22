@@ -37,7 +37,7 @@ import { and, eq, inArray } from "drizzle-orm";
 
 import { getDb, type Db } from "@/db";
 import { portrait, save, saveFile } from "@/db/schema";
-import { listDirPaths, loadDir, sha256, writeDir, type Tx } from "@/engine-client/dir";
+import { listDirPaths, loadFiles, sha256, writeDir, type Tx } from "@/engine-client/dir";
 import { readOrgExt, type OrgExt } from "@/lib/org/schema";
 
 /** 归档格式标识。改结构要升版本并保留旧版的读路径。 */
@@ -99,7 +99,8 @@ export function isArchive(parsed: unknown): parsed is Archive {
 /**
  * 导出：把这份存档打成完整归档。
  *
- * 只读，不改库。媒体从 `save_file` 取（与引擎目录同一份），所以导出的是**真实字节**。
+ * 只读，不改库。媒体从 `save_file` 按需读取（只读 `world.json` 与当前立绘路径，
+ * 不拖出 `backups/`、`abm_state.npz` 等历史大文件），所以导出的是**真实字节**。
  */
 export async function exportArchive(
   saveId: string,
@@ -107,7 +108,13 @@ export async function exportArchive(
   db: Db | Tx = getDb(),
 ): Promise<Archive> {
   void userId;
-  const dir = await loadDir(db, saveId);
+  const rows = await db
+    .select()
+    .from(portrait)
+    .where(eq(portrait.saveId, saveId));
+
+  const neededPaths = ["world.json", ...new Set(rows.map((r) => r.path))];
+  const dir = await loadFiles(db, saveId, neededPaths);
   const rawWorld = dir["world.json"];
   if (!rawWorld) throw new Error("该存档还没有 world.json");
   const world = JSON.parse(rawWorld.toString("utf8")) as Record<string, unknown>;
@@ -115,11 +122,6 @@ export async function exportArchive(
   const ext = readOrgExt(world);
   const nameOf = new Map<string, string>();
   if (ext) for (const c of ext.characters) nameOf.set(c.id, c.engineName);
-
-  const rows = await db
-    .select()
-    .from(portrait)
-    .where(eq(portrait.saveId, saveId));
 
   const files: Record<string, string> = {};
   const portraits: ArchivePortrait[] = [];

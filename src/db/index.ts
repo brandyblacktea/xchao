@@ -25,7 +25,14 @@ export function getDb(): Db {
 
   const url = process.env.DATABASE_URL;
   if (url && url.length > 0) {
-    const client = postgres(url, { max: 3, prepare: false });
+    const client = postgres(url, {
+      max: 3,
+      prepare: false,
+      // Serverless + Neon pooler 场景：主动回收空闲连接，避免半开连接悬停与建连过久阻塞。
+      idle_timeout: 20,
+      max_lifetime: 60 * 5,
+      connect_timeout: 10,
+    });
     cached = drizzlePostgres(client, { schema });
   } else {
     const client = new PGlite(process.env.PGLITE_DIR ?? ".pglite");

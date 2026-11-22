@@ -1,6 +1,6 @@
 import { getDb } from "@/db";
 import { openCache } from "@/db/schema";
-import { engineTransport } from "@/engine-client/client";
+import { engineTransport, postEngineJson } from "@/engine-client/client";
 import { engineChildEnv } from "@/engine-client/child-env";
 import { parseJsonWithRaw } from "@/text/jsonraw";
 import { ModelUnavailableError } from "@/ai/openai-compatible";
@@ -56,16 +56,10 @@ export interface OpenPlan {
 /** 引擎侧的纯计算调用（本地子进程或线上函数）。 */
 async function engineOpen(payload: Record<string, unknown>): Promise<Record<string, any>> {
   if (engineTransport() === "http") {
-    const base = (process.env.ENGINE_BASE_URL ?? "").replace(/\/+$/, "");
-    const token = process.env.ENGINE_TOKEN ?? "";
-    const res = await fetch(`${base}/api/engine`, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(20_000),
+    return postEngineJson<Record<string, any>>(payload, {
+      timeoutMs: 20_000,
+      errorPrefix: "引擎返回",
     });
-    if (!res.ok) throw new Error(`引擎返回 ${res.status}`);
-    return (await res.json()) as Record<string, any>;
   }
 
   // 本地：起一次 Python 算（与 meta.ts 同一手法）
