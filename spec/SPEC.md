@@ -1655,7 +1655,7 @@ erDiagram
 > 这两条都只影响生产接线、不影响任何本机验收，所以**部署后必须跑一次
 > `GET /api/health?engine=1` 做真实往返**，光看 `checks` 全绿不算验过。
 >
-> **健康检查访问边界（2026-11-22 站主确认）**：基础 `GET /api/health`（不带查询参数）保持公开，仅回答环境变量配置是否齐全，不连库也不触引擎；带 `?db=1` 或 `?engine=1` 的真实探活在生产态须已登录有效会话，或携带 `Authorization: Bearer <HEALTH_PROBE_TOKEN 或 CRON_SECRET>`（常量时间比对），未授权返回 `401` 且不执行任何库查询或引擎往返，避免未认证刷库/刷引擎与内部计数暴露。
+> **健康检查访问边界（2026-11-22 站主确认）**：基础 `GET /api/health`（不带查询参数）保持公开，仅回答环境变量配置是否齐全，不连库也不触引擎；带 `?db=1` 或 `?engine=1` 的真实探活在生产态须已登录有效会话，或携带 `Authorization: Bearer <HEALTH_PROBE_TOKEN 或 CRON_SECRET>`（常量时间比对），未授权返回 `401` 且不执行任何库查询或引擎往返，避免未认证刷库/刷引擎与内部计数暴露。库隔离核查脚本 `scripts/check-preview-db.mjs` 必须为两目标分别通过独立环境变量（`XCHAO_PROD_PROBE_TOKEN` / `XCHAO_PREVIEW_PROBE_TOKEN` 或 `*_COOKIE`）或受限凭据文件（`--*-token-file` / `--*-cookie-file`）注入凭据，禁止明文命令行传参，并在输出中脱敏不打印凭据原文。
 
 **验收边界**：口令只有站主有，线上环境变量清单里读不出它的值。所以「登录进去点一遍」这类验收只能由站主本人做；审阅方不得写成自己跑过了。
 
