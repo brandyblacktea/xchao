@@ -1,0 +1,1642 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
+import type http from "node:http";
+import https from "node:https";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  getEngineManifest,
+  resolveArtifactExecution,
+  verifyArtifactTreeDigest,
+} from "@/lib/versioning/manifest";
+import type { EngineManifest } from "@/lib/versioning/schema";
+
+import type { DirMap } from "../dir";
+import { reassembleStateDeltaV2Body, splitStateDeltaV2Body } from "./chunks";
+import {
+  decodeStateDeltaV2SealedPayload,
+  encodeStateDeltaV2Manifest,
+  encodeStateDeltaV2SealedPayload,
+} from "./directory";
+import {
+  runFrozenStatusProcess,
+  type LocalTestHostFaults,
+  type LocalTestHostStats,
+} from "./local-test-adapter";
+import {
+  STATE_DELTA_V2_LIMITS,
+  STATE_DELTA_V2_PROTOCOL,
+  STATE_DELTA_V2_STATUS_CAPABILITY,
+  StateDeltaV2Error,
+  assertHttpJsonBodyWithinLimit,
+  assertStateDeltaV2Protocol,
+  assertStateDeltaV2Uuid,
+  serializeStateDeltaV2Json,
+  sha256Hex,
+  type StateDeltaV2ErrorCode,
+} from "./protocol";
+import type { StateDeltaV2FileManifestEntry } from "./staging";
+import type {
+  ReadOnlyStatusHostTransport,
+  ReadOnlyStatusTransportChunk,
+  ReadOnlyStatusTransportInput,
+  ReadOnlyStatusTransportOutput,
+} from "./status-service";
+
+export type HostOperationUsage = "input:upload" | "job:execute" | "output:read" | "job:cleanup";
+
+export interface EphemeralLoopbackTlsMaterial {
+  caCertPem: string;
+  serverCertPem: string;
+  serverKeyPem: string;
+}
+
+export interface HostAuditEntry {
+  atIso: string;
+  method: string;
+  route: string;
+  status: number;
+  outcome: "ok" | "rejected";
+  errorCode?: StateDeltaV2ErrorCode;
+  peerId?: string;
+  sessionId?: string;
+  userId?: string;
+  saveId?: string;
+  sealedVersion?: string;
+  artifactId?: string;
+  generation?: number;
+  usage?: HostOperationUsage | "service:create_job";
+  jobId?: string;
+  requestBytes?: number;
+  responseBytes?: number;
+}
+
+export interface AuthenticatedHostOptions {
+  /** 本次启动生成的宿主 TLS 私钥与服务端证书（由本次专用 CA 签发）。 */
+  tls: { serverCertPem: string; serverKeyPem: string };
+  /** 允许建立作业的唯一对端标识与随机调用方凭据的 SHA-256 摘要。 */
+  peerId: string;
+  serviceTokenSha256: string;
+  /** 宿主显式允许的制品标识列表与能力映射（不修改 engine_manifest.json）。 */
+  allowedArtifactIds: readonly string[];
+  artifactCapabilities: Readonly<Record<string, readonly string[]>>;
+  hostCapabilities?: readonly string[];
+  /** 仅归本次宿主启动使用的隔离临时工作根目录。 */
+  workRootDir?: string;
+  pythonBin?: string;
+  rootDir?: string;
+  manifest?: EngineManifest;
+  /** 单次执行绝对预算上限（默认取 40,000 ms，绝不超过冻结上限）。 */
+  maxAttemptMs?: number;
+  /** 操作凭据有效期上限（默认 40,000 ms，与单调预算双取紧）。 */
+  opTokenTtlMs?: number;
+  monotonicNow?: () => number;
+  faults?: LocalTestHostFaults;
+}
+
+export interface AuthenticatedReadOnlyStatusHost {
+  readonly baseUrl: string;
+  readonly workRootDir: string;
+  readonly hostCapabilities: readonly string[];
+  setFaults(faults: LocalTestHostFaults): void;
+  getStats(): LocalTestHostStats;
+  getAuditLogs(): readonly HostAuditEntry[];
+  close(): Promise<void>;
+}
+
+interface ScopedOperationTokenRecord {
+  tokenSha256: string;
+  usage: HostOperationUsage;
+  jobId: string;
+  sessionId: string;
+  userId: string;
+  saveId: string;
+  sealedVersion: string;
+  artifactId: string;
+  generation: number;
+  expiresAtMonotonicMs: number;
+  revokedByGeneration: boolean;
+}
+
+interface AuthenticatedJobState {
+  id: string;
+  sessionId: string;
+  userId: string;
+  saveId: string;
+  sealedVersion: string;
+  generation: number;
+  artifactId: string;
+  artifactDir: string;
+  inputChunkCount: number;
+  inputManifestSha256: string;
+  inputManifest: StateDeltaV2FileManifestEntry[];
+  deadlineMonotonicMs: number;
+  inputChunks: Map<number, { index: number; rawLength: number; sha256: string; data: Buffer }>;
+  outputChunks: Map<number, { index: number; rawLength: number; sha256: string; data: Buffer }>;
+  inFlightExecution: Promise<Record<string, unknown>> | null;
+  completedExecutePayload: Record<string, unknown> | null;
+  issuedTokens: {
+    inputUpload: string;
+    execute: string;
+    outputRead: string;
+    cleanup: string;
+  };
+}
+
+const ALLOWED_JOB_CREATE_KEYS = new Set([
+  "protocol",
+  "capability",
+  "sessionId",
+  "userId",
+  "saveId",
+  "sealedVersion",
+  "generation",
+  "artifactId",
+  "inputChunkCount",
+  "inputManifestSha256",
+  "inputManifest",
+  "remainingBudgetMs",
+]);
+
+const ALLOWED_CHUNK_PUT_KEYS = new Set(["protocol", "index", "byteLength", "sha256", "bodyBase64"]);
+const ALLOWED_EXECUTE_KEYS = new Set(["protocol", "timeoutMs"]);
+
+/** 宿主进程允许保留的最小环境白名单：绝不包含任何数据库连接串、应用密钥或 LLM 凭据。 */
+const HOST_ENV_WHITELIST = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "PYTHONNOUSERSITE",
+  "PYTHONUTF8",
+  "PYTHONIOENCODING",
+  "XCHAO_PYTHON_BIN",
+  "PYTHON_BIN",
+  "VIRTUAL_ENV",
+  "LD_LIBRARY_PATH",
+] as const;
+
+const SUSPICIOUS_HOST_ENV_RE =
+  /(DATABASE|DB_|POSTGRES|PGHOST|PGPORT|PGUSER|PGPASSWORD|PGDATABASE|SECRET|TOKEN|API_KEY|PASSWORD|CREDENTIAL|LLM|OPENAI|ANTHROPIC|VERCEL)/i;
+
+const TLS_CERT_REJECTION_CODES = new Set([
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_REVOKED",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "INVALID_PURPOSE",
+]);
+
+function safeTextEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+/** 构造仅包含运行 Python 冻结制品所需最小白名单变量的宿主子进程环境（绝对剔除 DB 连接与密钥）。 */
+export function buildSanitizedHostEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    NODE_ENV: source.NODE_ENV ?? "test",
+    PYTHONNOUSERSITE: "1",
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
+  };
+  for (const key of HOST_ENV_WHITELIST) {
+    const val = source[key];
+    if (typeof val === "string" && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  return env;
+}
+
+/** 检测环境字典中是否混入数据库或业务敏感变量名，用于跨进程隔离自检。 */
+export function findSensitiveEnvKeys(env: Readonly<Record<string, string | undefined>>): string[] {
+  return Object.keys(env).filter((key) => SUSPICIOUS_HOST_ENV_RE.test(key) && env[key] !== undefined);
+}
+
+/** 生成随机高熵不透明凭据（可用于服务凭据与操作凭据）。 */
+export function generateOpaqueCredential(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+/** 生成仅当次测试使用的真实自签 CA 与绑死 127.0.0.1/localhost SAN 的宿主服务端 TLS 证书。 */
+export function generateEphemeralLoopbackTlsMaterial(): EphemeralLoopbackTlsMaterial {
+  const certDir = fs.mkdtempSync(path.join(os.tmpdir(), "xchao-v2-tls-"));
+  try {
+    const caKeyPath = path.join(certDir, "ca.key.pem");
+    const caCertPath = path.join(certDir, "ca.cert.pem");
+    const caExtPath = path.join(certDir, "ca.ext.cnf");
+    const srvKeyPath = path.join(certDir, "srv.key.pem");
+    const srvCsrPath = path.join(certDir, "srv.csr.pem");
+    const srvCertPath = path.join(certDir, "srv.cert.pem");
+    const srvExtPath = path.join(certDir, "srv.ext.cnf");
+
+    fs.writeFileSync(
+      caExtPath,
+      [
+        "[v3_ca]",
+        "basicConstraints = critical,CA:TRUE,pathlen:0",
+        "keyUsage = critical,keyCertSign,cRLSign",
+        "subjectKeyIdentifier = hash",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      srvExtPath,
+      [
+        "[v3_srv]",
+        "basicConstraints = critical,CA:FALSE",
+        "keyUsage = critical,digitalSignature,keyEncipherment",
+        "extendedKeyUsage = serverAuth",
+        "subjectAltName = IP:127.0.0.1,DNS:localhost",
+      ].join("\n"),
+      "utf8",
+    );
+
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        `/CN=xchao-v2-ephemeral-ca-${randomUUID().slice(0, 8)}`,
+        "-keyout",
+        caKeyPath,
+        "-out",
+        caCertPath,
+        "-config",
+        caExtPath,
+        "-extensions",
+        "v3_ca",
+      ],
+      { stdio: "pipe" },
+    );
+
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-subj",
+        "/CN=127.0.0.1",
+        "-keyout",
+        srvKeyPath,
+        "-out",
+        srvCsrPath,
+      ],
+      { stdio: "pipe" },
+    );
+
+    execFileSync(
+      "openssl",
+      [
+        "x509",
+        "-req",
+        "-in",
+        srvCsrPath,
+        "-CA",
+        caCertPath,
+        "-CAkey",
+        caKeyPath,
+        "-CAcreateserial",
+        "-out",
+        srvCertPath,
+        "-days",
+        "1",
+        "-extfile",
+        srvExtPath,
+        "-extensions",
+        "v3_srv",
+      ],
+      { stdio: "pipe" },
+    );
+
+    return {
+      caCertPem: fs.readFileSync(caCertPath, "utf8"),
+      serverCertPem: fs.readFileSync(srvCertPath, "utf8"),
+      serverKeyPem: fs.readFileSync(srvKeyPath, "utf8"),
+    };
+  } finally {
+    fs.rmSync(certDir, { recursive: true, force: true });
+  }
+}
+
+/** 校验固定回环 HTTPS 连接目标：拒绝 http://、非 127.0.0.1 主机、URL 凭据与自定义路径。 */
+export function assertLoopbackHttpsUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读宿主 TLS 目标 URL 格式无效");
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname !== "127.0.0.1" ||
+    !parsed.port ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    (parsed.pathname !== "/" && parsed.pathname !== "") ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    throw new StateDeltaV2Error(
+      "INVALID_REQUEST",
+      `只读宿主传输仅允许固定回环 https://127.0.0.1:<port>，拒绝目标：${rawUrl}`,
+    );
+  }
+  return parsed;
+}
+
+function defaultPythonBin(): string {
+  return process.env.XCHAO_PYTHON_BIN || process.env.PYTHON_BIN || "python3";
+}
+
+function assertAllowedKeys(obj: unknown, allowed: ReadonlySet<string>, label: string): Record<string, unknown> {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    throw new StateDeltaV2Error("INVALID_REQUEST", `${label} 必须是 JSON 对象`);
+  }
+  const rec = obj as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (!allowed.has(key)) {
+      throw new StateDeltaV2Error("INVALID_REQUEST", `${label} 包含未允许字段：${key}`);
+    }
+  }
+  return rec;
+}
+
+async function readBoundedJsonBody(req: http.IncomingMessage): Promise<{ parsed: unknown; rawBytes: number }> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      total += chunk.byteLength;
+      if (total >= STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive) {
+        settled = true;
+        reject(new StateDeltaV2Error("LIMIT_EXCEEDED", "HTTPS 请求 JSON 正文达到或超过 3,000,000 B 上限"));
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks);
+      if (raw.byteLength === 0) {
+        resolve({ parsed: {}, rawBytes: 0 });
+        return;
+      }
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+        resolve({ parsed: JSON.parse(text), rawBytes: raw.byteLength });
+      } catch {
+        reject(new StateDeltaV2Error("INVALID_REQUEST", "HTTPS 请求正文不是合法 UTF-8 JSON"));
+      }
+    });
+  });
+}
+
+function writeJsonResponse(
+  res: http.ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  onResponseBytes: (bytes: number) => void,
+): void {
+  const body = serializeStateDeltaV2Json(payload);
+  onResponseBytes(body.byteLength);
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": String(body.byteLength),
+  });
+  res.end(body);
+}
+
+function writeErrorResponse(
+  res: http.ServerResponse,
+  error: unknown,
+  onResponseBytes: (bytes: number) => void,
+): StateDeltaV2Error {
+  const err =
+    error instanceof StateDeltaV2Error
+      ? error
+      : new StateDeltaV2Error("ENGINE_FAILED", error instanceof Error ? error.message : String(error));
+  const body = serializeStateDeltaV2Json({
+    protocol: STATE_DELTA_V2_PROTOCOL,
+    error: {
+      code: err.code,
+      message: err.message,
+      retryable: false,
+    },
+  });
+  onResponseBytes(body.byteLength);
+  res.writeHead(err.status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": String(body.byteLength),
+  });
+  res.end(body);
+  return err;
+}
+
+function walkDirectoryFiles(rootDir: string, prefix = ""): DirMap {
+  const out: DirMap = {};
+  const entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = path.join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      Object.assign(out, walkDirectoryFiles(full, rel));
+    } else if (entry.isFile()) {
+      out[rel] = fs.readFileSync(full);
+    }
+  }
+  return out;
+}
+
+function writeFilesToWorkDir(workDir: string, files: DirMap): void {
+  for (const [relPath, content] of Object.entries(files)) {
+    const dest = path.resolve(workDir, ...relPath.split("/"));
+    const relative = path.relative(workDir, dest);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+      throw new StateDeltaV2Error("INVALID_REQUEST", `拒绝越界写入工作区路径：${relPath}`);
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, content);
+  }
+}
+
+function extractBearerToken(headerValue: string | string[] | undefined): string | null {
+  if (typeof headerValue !== "string") return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(headerValue.trim());
+  return match?.[1] ?? null;
+}
+
+function readSingleHeader(headerValue: string | string[] | undefined): string | null {
+  if (typeof headerValue !== "string") return null;
+  const trimmed = headerValue.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function isTlsCertificateError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const rec = error as { code?: unknown; message?: unknown };
+  if (typeof rec.code === "string" && TLS_CERT_REJECTION_CODES.has(rec.code)) {
+    return true;
+  }
+  if (typeof rec.message === "string") {
+    return /certificate|self[- ]signed|unable to verify|altnames|hostname\/ip does not match/i.test(rec.message);
+  }
+  return false;
+}
+
+/** 启动仅监听 127.0.0.1 随机端口、启用真实 TLS 与分权短效凭据校验的只读 status 宿主服务。 */
+export async function startAuthenticatedReadOnlyStatusHost(
+  options: AuthenticatedHostOptions,
+): Promise<AuthenticatedReadOnlyStatusHost> {
+  const pythonBin = options.pythonBin ?? defaultPythonBin();
+  const rootDir = options.rootDir ?? process.cwd();
+  const manifest = options.manifest ?? getEngineManifest();
+  const hostCapabilities = [...(options.hostCapabilities ?? [STATE_DELTA_V2_STATUS_CAPABILITY])];
+  const allowedArtifacts = new Set(options.allowedArtifactIds);
+  const maxAttemptMs = Math.min(
+    STATE_DELTA_V2_LIMITS.candidateEndToEndMs,
+    Math.max(1, options.maxAttemptMs ?? STATE_DELTA_V2_LIMITS.candidateEndToEndMs),
+  );
+  const opTokenTtlMs = Math.max(1, options.opTokenTtlMs ?? STATE_DELTA_V2_LIMITS.candidateEndToEndMs);
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  const workRootDir = options.workRootDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "xchao-v2-host-root-"));
+  const ownWorkRoot = options.workRootDir === undefined;
+  fs.mkdirSync(workRootDir, { recursive: true });
+
+  let faults: LocalTestHostFaults = { ...(options.faults ?? {}) };
+  const jobs = new Map<string, AuthenticatedJobState>();
+  const tokenRecords = new Map<string, ScopedOperationTokenRecord>();
+  const sessionWatermarks = new Map<string, number>();
+  const executedGenerations = new Set<string>();
+  const auditLogs: HostAuditEntry[] = [];
+  const stats: LocalTestHostStats = {
+    hostSpawnCount: 0,
+    requestsCount: 0,
+    maxRequestJsonBytes: 0,
+    maxResponseJsonBytes: 0,
+  };
+
+  const trackReq = (bytes: number) => {
+    stats.requestsCount += 1;
+    if (bytes > stats.maxRequestJsonBytes) stats.maxRequestJsonBytes = bytes;
+  };
+  const trackResp = (bytes: number) => {
+    if (bytes > stats.maxResponseJsonBytes) stats.maxResponseJsonBytes = bytes;
+  };
+
+  const recordAudit = (entry: Omit<HostAuditEntry, "atIso">) => {
+    auditLogs.push({
+      atIso: new Date().toISOString(),
+      ...entry,
+    });
+  };
+
+  function mintScopedToken(params: {
+    usage: HostOperationUsage;
+    jobId: string;
+    sessionId: string;
+    userId: string;
+    saveId: string;
+    sealedVersion: string;
+    artifactId: string;
+    generation: number;
+    expiresAtMonotonicMs: number;
+  }): string {
+    const rawToken = generateOpaqueCredential();
+    const tokenSha256 = sha256Hex(Buffer.from(rawToken, "utf8"));
+    tokenRecords.set(tokenSha256, {
+      tokenSha256,
+      usage: params.usage,
+      jobId: params.jobId,
+      sessionId: params.sessionId,
+      userId: params.userId,
+      saveId: params.saveId,
+      sealedVersion: params.sealedVersion,
+      artifactId: params.artifactId,
+      generation: params.generation,
+      expiresAtMonotonicMs: params.expiresAtMonotonicMs,
+      revokedByGeneration: false,
+    });
+    return rawToken;
+  }
+
+  function revokeSessionGenerationTokens(sessionId: string, beforeGeneration: number): void {
+    for (const rec of tokenRecords.values()) {
+      if (rec.sessionId === sessionId && rec.generation < beforeGeneration) {
+        rec.revokedByGeneration = true;
+      }
+    }
+    for (const [id, job] of jobs.entries()) {
+      if (job.sessionId === sessionId && job.generation < beforeGeneration) {
+        jobs.delete(id);
+      }
+    }
+  }
+
+  function authorizeOperationRequest(
+    req: http.IncomingMessage,
+    routeJobId: string,
+    expectedUsage: HostOperationUsage,
+  ): { job: AuthenticatedJobState; token: ScopedOperationTokenRecord } {
+    const rawToken = extractBearerToken(req.headers.authorization);
+    if (!rawToken) {
+      throw new StateDeltaV2Error("UNAUTHORIZED", "缺少操作凭据");
+    }
+    const tokenSha256 = sha256Hex(Buffer.from(rawToken, "utf8"));
+    const record = tokenRecords.get(tokenSha256);
+    if (!record) {
+      throw new StateDeltaV2Error("UNAUTHORIZED", "操作凭据无效或未知");
+    }
+    if (record.revokedByGeneration) {
+      throw new StateDeltaV2Error("GENERATION_CONFLICT", "旧代操作凭据已因换代失效");
+    }
+    const watermark = sessionWatermarks.get(record.sessionId) ?? 0;
+    if (record.generation < watermark) {
+      throw new StateDeltaV2Error("GENERATION_CONFLICT", "操作凭据所属代次已被新代取代");
+    }
+    if (record.usage !== expectedUsage) {
+      throw new StateDeltaV2Error("UNAUTHORIZED", `操作凭据权限不匹配：期望 ${expectedUsage}`);
+    }
+    if (record.jobId !== routeJobId) {
+      throw new StateDeltaV2Error("FORBIDDEN", "操作凭据与目标作业会话不匹配（禁止跨会话访问）");
+    }
+    const hdrSession = readSingleHeader(req.headers["x-xchao-session-id"]);
+    const hdrUser = readSingleHeader(req.headers["x-xchao-user-id"]);
+    const hdrSave = readSingleHeader(req.headers["x-xchao-save-id"]);
+    const hdrVersion = readSingleHeader(req.headers["x-xchao-sealed-version"]);
+    const hdrArtifact = readSingleHeader(req.headers["x-xchao-artifact-id"]);
+    const hdrGenRaw = readSingleHeader(req.headers["x-xchao-generation"]);
+    if (!hdrSession || !hdrUser || !hdrSave || !hdrVersion || !hdrArtifact || !hdrGenRaw) {
+      throw new StateDeltaV2Error("UNAUTHORIZED", "缺少操作凭据绑定上下文声明头");
+    }
+    if (hdrSession !== record.sessionId || hdrUser !== record.userId || hdrSave !== record.saveId) {
+      throw new StateDeltaV2Error("FORBIDDEN", "会话、用户或档案声明与操作凭据绑定不符");
+    }
+    const hdrGen = Number(hdrGenRaw);
+    if (!Number.isInteger(hdrGen) || hdrGen !== record.generation || hdrGen < watermark) {
+      throw new StateDeltaV2Error("GENERATION_CONFLICT", "请求代次与操作凭据绑定代次不符");
+    }
+    if (hdrVersion !== record.sealedVersion || hdrArtifact !== record.artifactId) {
+      throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "封存版本或规则制品与操作凭据绑定不符");
+    }
+
+    const nowMs = monotonicNow();
+    if (nowMs >= record.expiresAtMonotonicMs) {
+      throw new StateDeltaV2Error("UNAUTHORIZED", "短效操作凭据已过期");
+    }
+    const job = jobs.get(routeJobId);
+    if (!job) {
+      throw new StateDeltaV2Error("SESSION_UNKNOWN", "目标只读作业不存在或已释放");
+    }
+    if (nowMs >= job.deadlineMonotonicMs) {
+      throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "作业已超过宿主单调绝对截止");
+    }
+    return { job, token: record };
+  }
+
+  async function executeJobSingleFlight(
+    job: AuthenticatedJobState,
+    res: http.ServerResponse,
+    requestTimeoutMs: number,
+  ): Promise<Record<string, unknown>> {
+    if (job.completedExecutePayload) {
+      return job.completedExecutePayload;
+    }
+    if (job.inFlightExecution) {
+      return job.inFlightExecution;
+    }
+    const genKey = `${job.sessionId}:${job.generation}`;
+    if (executedGenerations.has(genKey)) {
+      throw new StateDeltaV2Error("GENERATION_CONFLICT", "该代次已完成唯一执行，拒绝重复启动");
+    }
+
+    const execution = (async (): Promise<Record<string, unknown>> => {
+      const remaining = Math.min(
+        requestTimeoutMs,
+        Math.floor(job.deadlineMonotonicMs - monotonicNow()),
+      );
+      if (remaining <= 0) {
+        throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "宿主执行前单调截止已到");
+      }
+      const execDeadlineMs = monotonicNow() + remaining;
+
+      const orderedInput = Array.from({ length: job.inputChunkCount }, (_, i) => {
+        const item = job.inputChunks.get(i);
+        if (!item) throw new StateDeltaV2Error("MISSING_CHUNK", `缺少输入分片 ${i}`);
+        return item;
+      });
+      const expectedTotalBytes = orderedInput.reduce((sum, item) => sum + item.rawLength, 0);
+      const packedInput = reassembleStateDeltaV2Body(orderedInput, {
+        byteLength: expectedTotalBytes,
+        sha256: sha256Hex(Buffer.concat(orderedInput.map((item) => item.data))),
+      });
+      const inputFiles = decodeStateDeltaV2SealedPayload(packedInput);
+      const actualInputManifest = Object.keys(inputFiles)
+        .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+        .map((relPath) => ({
+          path: relPath,
+          byteLength: inputFiles[relPath]!.byteLength,
+          sha256: sha256Hex(inputFiles[relPath]!),
+        }));
+      if (sha256Hex(encodeStateDeltaV2Manifest(actualInputManifest)) !== job.inputManifestSha256) {
+        throw new StateDeltaV2Error("SHA_MISMATCH", "宿主解包输入与声明清单不符");
+      }
+
+      if (faults.onBeforeHostSpawn) {
+        await faults.onBeforeHostSpawn();
+      }
+      if (faults.delayMs && faults.delayMs > 0) {
+        const waitBudget = Math.max(0, Math.floor(execDeadlineMs - monotonicNow()));
+        const sleepMs = Math.min(faults.delayMs, waitBudget);
+        if (sleepMs > 0) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, sleepMs);
+            res.once("close", () => {
+              clearTimeout(t);
+              resolve();
+            });
+          });
+        }
+        if (res.destroyed || monotonicNow() >= execDeadlineMs) {
+          throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "宿主执行前达到单调截止");
+        }
+      }
+
+      const remainingForChild = Math.floor(execDeadlineMs - monotonicNow());
+      if (remainingForChild <= 0) {
+        throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "宿主启动冻结子进程前单调截止已到");
+      }
+
+      const workDir = fs.mkdtempSync(path.join(workRootDir, `job-${job.id}-`));
+      let procOut: { exitCode: number; stdoutBytes: Buffer; stderrBytes: Buffer };
+      let outputFiles: DirMap;
+      try {
+        writeFilesToWorkDir(workDir, inputFiles);
+        stats.hostSpawnCount += 1;
+        executedGenerations.add(genKey);
+        procOut = await runFrozenStatusProcess({
+          pythonBin,
+          artifactDir: job.artifactDir,
+          workDir,
+          timeoutMs: remainingForChild,
+          onDuringHostRun: faults.onDuringHostRun,
+        });
+        outputFiles = walkDirectoryFiles(workDir);
+      } finally {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
+
+      if (faults.mutateOutputFile) {
+        outputFiles[faults.mutateOutputFile.path] = Buffer.from(faults.mutateOutputFile.content);
+      }
+      if (faults.addExtraOutputFile) {
+        outputFiles[faults.addExtraOutputFile.path] = Buffer.from(faults.addExtraOutputFile.content);
+      }
+      if (faults.dropOutputFile) {
+        delete outputFiles[faults.dropOutputFile];
+      }
+
+      const outputManifest = Object.keys(outputFiles)
+        .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+        .map((relPath) => ({
+          path: relPath,
+          byteLength: outputFiles[relPath]!.byteLength,
+          sha256: sha256Hex(outputFiles[relPath]!),
+        }));
+      const packedOutput = encodeStateDeltaV2SealedPayload(outputFiles);
+      const splitOutput = splitStateDeltaV2Body(packedOutput);
+      job.outputChunks.clear();
+      for (const chunk of splitOutput.chunks) {
+        job.outputChunks.set(chunk.index, chunk);
+      }
+
+      const stdoutBytes = faults.overrideStdoutBytes ?? procOut.stdoutBytes;
+      const stderrBytes = faults.overrideStderr ?? procOut.stderrBytes;
+      const exitCode = faults.overrideExitCode ?? procOut.exitCode;
+      const payload: Record<string, unknown> = {
+        protocol: STATE_DELTA_V2_PROTOCOL,
+        exitCode,
+        stdoutBase64: stdoutBytes.toString("base64"),
+        stderrBase64: stderrBytes.toString("base64"),
+        outputChunkCount: splitOutput.chunks.length,
+        outputManifest,
+      };
+      if (faults.oversizeControlResponse) {
+        payload.padding = "x".repeat(STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive);
+      }
+      job.completedExecutePayload = payload;
+      return payload;
+    })();
+
+    job.inFlightExecution = execution;
+    try {
+      return await execution;
+    } finally {
+      if (job.inFlightExecution === execution) {
+        job.inFlightExecution = null;
+      }
+    }
+  }
+
+  const server = https.createServer(
+    {
+      cert: options.tls.serverCertPem,
+      key: options.tls.serverKeyPem,
+      minVersion: "TLSv1.2",
+    },
+    async (req, res) => {
+      const method = req.method ?? "GET";
+      const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
+      let auditContext: Partial<HostAuditEntry> = { method, route: urlPath };
+      let respBytes = 0;
+
+      try {
+        if (method === "POST" && urlPath === "/v2/host/jobs") {
+          auditContext.usage = "service:create_job";
+          const hdrPeer = readSingleHeader(req.headers["x-xchao-peer-id"]);
+          const rawServiceToken = extractBearerToken(req.headers.authorization);
+          if (!hdrPeer || !safeTextEqual(hdrPeer, options.peerId) || !rawServiceToken) {
+            throw new StateDeltaV2Error("UNAUTHORIZED", "缺少有效对端标识或服务启动凭据");
+          }
+          auditContext.peerId = hdrPeer;
+          const tokenSha = sha256Hex(Buffer.from(rawServiceToken, "utf8"));
+          if (!safeTextEqual(tokenSha, options.serviceTokenSha256)) {
+            throw new StateDeltaV2Error("UNAUTHORIZED", "独立调用方服务凭据不匹配");
+          }
+
+          const { parsed, rawBytes } = await readBoundedJsonBody(req);
+          trackReq(rawBytes);
+          auditContext.requestBytes = rawBytes;
+          const rec = assertAllowedKeys(parsed, ALLOWED_JOB_CREATE_KEYS, "创建跨进程只读作业请求");
+          assertStateDeltaV2Protocol(rec.protocol);
+          if (rec.capability !== undefined && rec.capability !== STATE_DELTA_V2_STATUS_CAPABILITY) {
+            throw new StateDeltaV2Error(
+              "CAPABILITY_UNSUPPORTED",
+              `宿主不支持未知或非只读能力：${String(rec.capability)}`,
+            );
+          }
+
+          assertStateDeltaV2Uuid(rec.sessionId, "sessionId");
+          assertStateDeltaV2Uuid(rec.userId, "userId");
+          assertStateDeltaV2Uuid(rec.saveId, "saveId");
+          const sessionId = rec.sessionId;
+          const userId = rec.userId;
+          const saveId = rec.saveId;
+          const sealedVersion = typeof rec.sealedVersion === "string" ? rec.sealedVersion.trim() : "";
+          const generation = Number(rec.generation);
+          const artifactId = typeof rec.artifactId === "string" ? rec.artifactId.trim() : "";
+          const inputChunkCount = Number(rec.inputChunkCount);
+          const inputManifestSha256 = typeof rec.inputManifestSha256 === "string" ? rec.inputManifestSha256 : "";
+
+          auditContext = {
+            ...auditContext,
+            sessionId,
+            userId,
+            saveId,
+            sealedVersion,
+            artifactId,
+            generation,
+          };
+
+          if (!sealedVersion) {
+            throw new StateDeltaV2Error("INVALID_REQUEST", "sealedVersion 不能为空");
+          }
+          if (!Number.isInteger(generation) || generation < 1 || generation > 2) {
+            throw new StateDeltaV2Error("GENERATION_CONFLICT", "代次必须是 1 或 2");
+          }
+          if (
+            !Number.isInteger(inputChunkCount) ||
+            inputChunkCount < 1 ||
+            inputChunkCount > STATE_DELTA_V2_LIMITS.chunksPerDirectionInclusive
+          ) {
+            throw new StateDeltaV2Error("LIMIT_EXCEEDED", "输入分片数量无效或超限");
+          }
+          if (!/^[a-f0-9]{64}$/.test(inputManifestSha256)) {
+            throw new StateDeltaV2Error("INVALID_REQUEST", "inputManifestSha256 格式无效");
+          }
+
+          if (!hostCapabilities.includes(STATE_DELTA_V2_STATUS_CAPABILITY)) {
+            throw new StateDeltaV2Error("CAPABILITY_UNSUPPORTED", "宿主未具备 state_delta_v2.status_read 能力");
+          }
+          if (!artifactId || !allowedArtifacts.has(artifactId)) {
+            throw new StateDeltaV2Error("INVALID_BINDING", `宿主未允许规则制品：${artifactId || "<empty>"}`);
+          }
+          const artifactCaps = options.artifactCapabilities[artifactId] ?? [];
+          if (!artifactCaps.includes(STATE_DELTA_V2_STATUS_CAPABILITY)) {
+            throw new StateDeltaV2Error("CAPABILITY_UNSUPPORTED", `宿主配置未声明制品能力：${artifactId}`);
+          }
+
+          let resolved: ReturnType<typeof resolveArtifactExecution>;
+          try {
+            resolved = resolveArtifactExecution(artifactId, rootDir, manifest);
+          } catch (err) {
+            throw new StateDeltaV2Error(
+              "INVALID_BINDING",
+              `宿主无法解析规则制品：${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          const treeCheck = verifyArtifactTreeDigest(
+            resolved.artifactDir,
+            resolved.artifact.pythonTreeDigest,
+            Object.keys(resolved.artifact.pythonFiles),
+          );
+          if (!treeCheck.ok) {
+            throw new StateDeltaV2Error("INVALID_BINDING", treeCheck.reason ?? "宿主制品树摘要校验失败");
+          }
+
+          const watermark = sessionWatermarks.get(sessionId) ?? 0;
+          if (generation < watermark) {
+            throw new StateDeltaV2Error("GENERATION_CONFLICT", "旧代次不允许重建宿主作业");
+          }
+          if (generation > watermark) {
+            revokeSessionGenerationTokens(sessionId, generation);
+            sessionWatermarks.set(sessionId, generation);
+          } else {
+            const genKey = `${sessionId}:${generation}`;
+            if (executedGenerations.has(genKey)) {
+              const live = [...jobs.values()].find(
+                (j) => j.sessionId === sessionId && j.generation === generation,
+              );
+              if (!live) {
+                throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "该代次已完成并清理，禁止在同一代次重建作业");
+              }
+              if (live.userId !== userId || live.saveId !== saveId) {
+                throw new StateDeltaV2Error("FORBIDDEN", "同会话同代次用户或档案不匹配");
+              }
+              if (
+                live.sealedVersion !== sealedVersion ||
+                live.artifactId !== artifactId ||
+                live.inputManifestSha256 !== inputManifestSha256
+              ) {
+                throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "同代次作业封存参数发生变化");
+              }
+              auditContext.jobId = live.id;
+              writeJsonResponse(
+                res,
+                200,
+                {
+                  protocol: STATE_DELTA_V2_PROTOCOL,
+                  jobId: live.id,
+                  reused: true,
+                  tokens: live.issuedTokens,
+                  maxBudgetMs: Math.max(1, Math.floor(live.deadlineMonotonicMs - monotonicNow())),
+                },
+                (n) => {
+                  respBytes = n;
+                  trackResp(n);
+                },
+              );
+              recordAudit({ ...auditContext, method, route: urlPath, status: 200, outcome: "ok", responseBytes: respBytes });
+              return;
+            }
+          }
+
+          const requestedBudget = Number(rec.remainingBudgetMs ?? maxAttemptMs);
+          if (!Number.isFinite(requestedBudget) || requestedBudget <= 0) {
+            throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "传入剩余执行预算已耗尽");
+          }
+          const nowMs = monotonicNow();
+          const boundedMs = Math.min(maxAttemptMs, Math.max(1, Math.floor(requestedBudget)));
+          const jobDeadlineMonotonicMs = nowMs + boundedMs;
+          const tokenExpiresAtMs = Math.min(jobDeadlineMonotonicMs, nowMs + opTokenTtlMs);
+
+          const jobId = randomUUID();
+          const common = {
+            jobId,
+            sessionId,
+            userId,
+            saveId,
+            sealedVersion,
+            artifactId,
+            generation,
+            expiresAtMonotonicMs: tokenExpiresAtMs,
+          };
+          const tokens = {
+            inputUpload: mintScopedToken({ ...common, usage: "input:upload" }),
+            execute: mintScopedToken({ ...common, usage: "job:execute" }),
+            outputRead: mintScopedToken({ ...common, usage: "output:read" }),
+            cleanup: mintScopedToken({ ...common, usage: "job:cleanup" }),
+          };
+
+          jobs.set(jobId, {
+            id: jobId,
+            sessionId,
+            userId,
+            saveId,
+            sealedVersion,
+            generation,
+            artifactId,
+            artifactDir: resolved.artifactDir,
+            inputChunkCount,
+            inputManifestSha256,
+            inputManifest: (rec.inputManifest ?? []) as StateDeltaV2FileManifestEntry[],
+            deadlineMonotonicMs: jobDeadlineMonotonicMs,
+            inputChunks: new Map(),
+            outputChunks: new Map(),
+            inFlightExecution: null,
+            completedExecutePayload: null,
+            issuedTokens: tokens,
+          });
+          auditContext.jobId = jobId;
+
+          writeJsonResponse(
+            res,
+            200,
+            {
+              protocol: STATE_DELTA_V2_PROTOCOL,
+              jobId,
+              reused: false,
+              tokens,
+              maxBudgetMs: boundedMs,
+            },
+            (n) => {
+              respBytes = n;
+              trackResp(n);
+            },
+          );
+          recordAudit({ ...auditContext, method, route: urlPath, status: 200, outcome: "ok", responseBytes: respBytes });
+          return;
+        }
+
+        const inputMatch = /^\/v2\/host\/jobs\/([^/]+)\/input\/(\d+)$/.exec(urlPath);
+        if (method === "PUT" && inputMatch) {
+          auditContext.usage = "input:upload";
+          const routeJobId = decodeURIComponent(inputMatch[1]!);
+          auditContext.jobId = routeJobId;
+          const { job, token } = authorizeOperationRequest(req, routeJobId, "input:upload");
+          auditContext = {
+            ...auditContext,
+            sessionId: token.sessionId,
+            userId: token.userId,
+            saveId: token.saveId,
+            sealedVersion: token.sealedVersion,
+            artifactId: token.artifactId,
+            generation: token.generation,
+          };
+
+          const { parsed, rawBytes } = await readBoundedJsonBody(req);
+          trackReq(rawBytes);
+          auditContext.requestBytes = rawBytes;
+          const rec = assertAllowedKeys(parsed, ALLOWED_CHUNK_PUT_KEYS, "上传输入分片请求");
+          assertStateDeltaV2Protocol(rec.protocol);
+          if (job.completedExecutePayload || job.inFlightExecution) {
+            throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "作业已进入或完成执行，禁止改写输入分片");
+          }
+          const index = Number(inputMatch[2]);
+          if (index !== Number(rec.index) || index < 0 || index >= job.inputChunkCount) {
+            throw new StateDeltaV2Error("INVALID_REQUEST", "输入分片索引不匹配");
+          }
+          const data = Buffer.from(String(rec.bodyBase64 ?? ""), "base64");
+          const expectedLen = Number(rec.byteLength);
+          const expectedSha = String(rec.sha256 ?? "");
+          if (data.byteLength !== expectedLen) {
+            throw new StateDeltaV2Error("LENGTH_MISMATCH", "输入分片解码长度不符");
+          }
+          if (sha256Hex(data) !== expectedSha) {
+            throw new StateDeltaV2Error("SHA_MISMATCH", "输入分片 SHA-256 不符");
+          }
+          const existing = job.inputChunks.get(index);
+          if (existing && (existing.sha256 !== expectedSha || !existing.data.equals(data))) {
+            throw new StateDeltaV2Error("SHA_MISMATCH", "相同输入分片索引不允许覆写不同字节");
+          }
+          job.inputChunks.set(index, { index, rawLength: expectedLen, sha256: expectedSha, data });
+          writeJsonResponse(
+            res,
+            200,
+            { protocol: STATE_DELTA_V2_PROTOCOL, accepted: true },
+            (n) => {
+              respBytes = n;
+              trackResp(n);
+            },
+          );
+          recordAudit({ ...auditContext, method, route: urlPath, status: 200, outcome: "ok", responseBytes: respBytes });
+          return;
+        }
+
+        const execMatch = /^\/v2\/host\/jobs\/([^/]+)\/execute$/.exec(urlPath);
+        if (method === "POST" && execMatch) {
+          auditContext.usage = "job:execute";
+          const routeJobId = decodeURIComponent(execMatch[1]!);
+          auditContext.jobId = routeJobId;
+          const { job, token } = authorizeOperationRequest(req, routeJobId, "job:execute");
+          auditContext = {
+            ...auditContext,
+            sessionId: token.sessionId,
+            userId: token.userId,
+            saveId: token.saveId,
+            sealedVersion: token.sealedVersion,
+            artifactId: token.artifactId,
+            generation: token.generation,
+          };
+
+          const { parsed, rawBytes } = await readBoundedJsonBody(req);
+          trackReq(rawBytes);
+          auditContext.requestBytes = rawBytes;
+          const rec = assertAllowedKeys(parsed, ALLOWED_EXECUTE_KEYS, "执行只读 status 请求");
+          assertStateDeltaV2Protocol(rec.protocol);
+          const reqTimeout = Number(rec.timeoutMs ?? maxAttemptMs);
+          if (!Number.isFinite(reqTimeout) || reqTimeout <= 0) {
+            throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "执行请求剩余超时预算无效");
+          }
+
+          const payload = await executeJobSingleFlight(job, res, reqTimeout);
+          if (faults.abortBeforeExecuteResponse) {
+            req.socket.destroy();
+            recordAudit({
+              ...auditContext,
+              method,
+              route: urlPath,
+              status: 499,
+              outcome: "rejected",
+              errorCode: "ENGINE_FAILED",
+            });
+            return;
+          }
+
+          if (faults.trickleExecuteResponse) {
+            const body = serializeStateDeltaV2Json(payload);
+            respBytes = body.byteLength;
+            trackResp(body.byteLength);
+            res.writeHead(200, {
+              "content-type": "application/json; charset=utf-8",
+              "content-length": String(body.byteLength),
+            });
+            const count = Math.max(2, faults.trickleExecuteResponse.chunks);
+            const intervalMs = Math.max(1, faults.trickleExecuteResponse.intervalMs);
+            const sliceSize = Math.max(1, Math.ceil(body.byteLength / count));
+            for (let offset = 0; offset < body.byteLength; offset += sliceSize) {
+              if (res.destroyed || res.writableEnded) return;
+              res.write(body.subarray(offset, Math.min(body.byteLength, offset + sliceSize)));
+              if (offset + sliceSize < body.byteLength) {
+                await new Promise<void>((resolve) => {
+                  const t = setTimeout(resolve, intervalMs);
+                  res.once("close", () => {
+                    clearTimeout(t);
+                    resolve();
+                  });
+                });
+              }
+            }
+            if (!res.destroyed && !res.writableEnded) res.end();
+            recordAudit({ ...auditContext, method, route: urlPath, status: 200, outcome: "ok", responseBytes: respBytes });
+            return;
+          }
+
+          writeJsonResponse(res, 200, payload, (n) => {
+            respBytes = n;
+            trackResp(n);
+          });
+          recordAudit({ ...auditContext, method, route: urlPath, status: 200, outcome: "ok", responseBytes: respBytes });
+          return;
+        }
+
+        const outputMatch = /^\/v2\/host\/jobs\/([^/]+)\/output\/(\d+)$/.exec(urlPath);
+        if (method === "GET" && outputMatch) {
+          auditContext.usage = "output:read";
+          trackReq(0);
+          const routeJobId = decodeURIComponent(outputMatch[1]!);
+          auditContext.jobId = routeJobId;
+          const { job, token } = authorizeOperationRequest(req, routeJobId, "output:read");
+          auditContext = {
+            ...auditContext,
+            sessionId: token.sessionId,
+            userId: token.userId,
+            saveId: token.saveId,
+            sealedVersion: token.sealedVersion,
+            artifactId: token.artifactId,
+            generation: token.generation,
+          };
+
+          const index = Number(outputMatch[2]);
+          if (faults.omitOutputChunkIndex === index) {
+            writeJsonResponse(
+              res,
+              200,
+              { protocol: STATE_DELTA_V2_PROTOCOL, omitted: true },
+              (n) => {
+                respBytes = n;
+                trackResp(n);
+              },
+            );
+            recordAudit({ ...auditContext, method, route: urlPath, status: 200, outcome: "ok", responseBytes: respBytes });
+            return;
+          }
+          const chunk = job.outputChunks.get(index);
+          if (!chunk) {
+            throw new StateDeltaV2Error("MISSING_CHUNK", `输出分片不存在：${index}`);
+          }
+          const data = Buffer.from(chunk.data);
+          if (faults.corruptOutputChunkIndex === index && data.byteLength > 0) {
+            data[0] = data[0]! ^ 0xff;
+          }
+          writeJsonResponse(
+            res,
+            200,
+            {
+              protocol: STATE_DELTA_V2_PROTOCOL,
+              index: chunk.index,
+              byteLength: chunk.rawLength,
+              sha256: chunk.sha256,
+              bodyBase64: data.toString("base64"),
+            },
+            (n) => {
+              respBytes = n;
+              trackResp(n);
+            },
+          );
+          recordAudit({ ...auditContext, method, route: urlPath, status: 200, outcome: "ok", responseBytes: respBytes });
+          return;
+        }
+
+        const deleteMatch = /^\/v2\/host\/jobs\/([^/]+)$/.exec(urlPath);
+        if (method === "DELETE" && deleteMatch) {
+          auditContext.usage = "job:cleanup";
+          trackReq(0);
+          const routeJobId = decodeURIComponent(deleteMatch[1]!);
+          auditContext.jobId = routeJobId;
+          const { token } = authorizeOperationRequest(req, routeJobId, "job:cleanup");
+          auditContext = {
+            ...auditContext,
+            sessionId: token.sessionId,
+            userId: token.userId,
+            saveId: token.saveId,
+            sealedVersion: token.sealedVersion,
+            artifactId: token.artifactId,
+            generation: token.generation,
+          };
+          jobs.delete(routeJobId);
+          writeJsonResponse(
+            res,
+            200,
+            { protocol: STATE_DELTA_V2_PROTOCOL, deleted: true },
+            (n) => {
+              respBytes = n;
+              trackResp(n);
+            },
+          );
+          recordAudit({ ...auditContext, method, route: urlPath, status: 200, outcome: "ok", responseBytes: respBytes });
+          return;
+        }
+
+        throw new StateDeltaV2Error("INVALID_REQUEST", `未知认证只读宿主路由：${method} ${urlPath}`);
+      } catch (error) {
+        if (!res.headersSent && !res.destroyed) {
+          const err = writeErrorResponse(res, error, (n) => {
+            respBytes = n;
+            trackResp(n);
+          });
+          recordAudit({
+            ...auditContext,
+            method,
+            route: urlPath,
+            status: err.status,
+            outcome: "rejected",
+            errorCode: err.code,
+            responseBytes: respBytes,
+          });
+        }
+      }
+    },
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    throw new Error("无法获取认证只读宿主的回环 TLS 端口");
+  }
+  const baseUrl = `https://127.0.0.1:${addr.port}`;
+
+  return {
+    baseUrl,
+    workRootDir,
+    hostCapabilities,
+    setFaults(nextFaults: LocalTestHostFaults) {
+      faults = { ...nextFaults };
+    },
+    getStats() {
+      return { ...stats };
+    },
+    getAuditLogs() {
+      return [...auditLogs];
+    },
+    async close() {
+      await new Promise<void>((resolve, reject) => {
+        jobs.clear();
+        tokenRecords.clear();
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+      if (ownWorkRoot) {
+        fs.rmSync(workRootDir, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+/** 创建固定 HTTPS 目标、绑定当次 CA 证书且按步骤使用分权短效凭据的客户端传输适配器。 */
+export function createAuthenticatedTlsReadOnlyStatusTransport(input: {
+  baseUrl: string;
+  caCertPem: string;
+  peerId: string;
+  serviceToken: string;
+  hostCapabilities?: readonly string[];
+}): ReadOnlyStatusHostTransport {
+  const parsedUrl = assertLoopbackHttpsUrl(input.baseUrl);
+  const origin = `${parsedUrl.protocol}//${parsedUrl.host}`;
+  const hostCapabilities = input.hostCapabilities ?? [STATE_DELTA_V2_STATUS_CAPABILITY];
+
+  async function requestJson(params: {
+    method: string;
+    pathname: string;
+    headers: Record<string, string>;
+    body?: unknown;
+    deadlineMonotonicMs: number;
+    monotonicNow: () => number;
+    recordedSizes: number[];
+  }): Promise<Record<string, unknown>> {
+    const remainingMs = Math.floor(params.deadlineMonotonicMs - params.monotonicNow());
+    if (remainingMs <= 0) {
+      throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "跨进程 HTTPS 传输前单调截止已到");
+    }
+
+    let encodedBody: Buffer | undefined;
+    if (params.body !== undefined) {
+      encodedBody = serializeStateDeltaV2Json(params.body);
+      params.recordedSizes.push(encodedBody.byteLength);
+    }
+
+    const reqHeaders: Record<string, string> = { ...params.headers };
+    if (encodedBody) {
+      reqHeaders["content-type"] = "application/json; charset=utf-8";
+      reqHeaders["content-length"] = String(encodedBody.byteLength);
+    }
+
+    const response = await new Promise<{ statusCode: number; rawBody: Buffer }>((resolve, reject) => {
+      let settled = false;
+      let activeRes: http.IncomingMessage | null = null;
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadlineTimer);
+        cb();
+      };
+
+      const req = https.request(
+        `${origin}${params.pathname}`,
+        {
+          method: params.method,
+          ca: input.caCertPem,
+          rejectUnauthorized: true,
+          headers: reqHeaders,
+        },
+        (res) => {
+          activeRes = res;
+          const chunks: Buffer[] = [];
+          let received = 0;
+          res.on("data", (chunk: Buffer) => {
+            if (settled) return;
+            if (params.monotonicNow() >= params.deadlineMonotonicMs) {
+              finish(() =>
+                reject(
+                  new StateDeltaV2Error("ATTEMPT_DEADLINE", "跨进程 HTTPS 持续收包达到绝对单调截止时间"),
+                ),
+              );
+              req.destroy();
+              res.destroy();
+              return;
+            }
+            received += chunk.byteLength;
+            if (received >= STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive) {
+              finish(() =>
+                reject(
+                  new StateDeltaV2Error(
+                    "LIMIT_EXCEEDED",
+                    "跨进程 HTTPS 响应 JSON 正文达到或超过 3,000,000 B 上限",
+                  ),
+                ),
+              );
+              req.destroy();
+              res.destroy();
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("aborted", () => {
+            finish(() =>
+              reject(new StateDeltaV2Error("ENGINE_FAILED", "跨进程 HTTPS 宿主连接在响应完成前中断")),
+            );
+          });
+          res.on("end", () => {
+            if (params.monotonicNow() >= params.deadlineMonotonicMs) {
+              finish(() =>
+                reject(
+                  new StateDeltaV2Error("ATTEMPT_DEADLINE", "跨进程 HTTPS 响应完成时已超过绝对单调截止"),
+                ),
+              );
+              return;
+            }
+            finish(() =>
+              resolve({
+                statusCode: res.statusCode ?? 500,
+                rawBody: Buffer.concat(chunks),
+              }),
+            );
+          });
+        },
+      );
+
+      const deadlineTimer = setTimeout(() => {
+        finish(() =>
+          reject(new StateDeltaV2Error("ATTEMPT_DEADLINE", "跨进程 HTTPS 请求超过绝对单调截止时间")),
+        );
+        req.destroy();
+        activeRes?.destroy();
+      }, Math.max(1, remainingMs));
+
+      req.on("error", (err) => {
+        finish(() => {
+          if (isTlsCertificateError(err)) {
+            reject(new StateDeltaV2Error("UNAUTHORIZED", `宿主 TLS 证书未通过可信 CA 校验：${err.message}`));
+            return;
+          }
+          reject(new StateDeltaV2Error("ENGINE_FAILED", `跨进程 HTTPS 宿主通信失败：${err.message}`));
+        });
+      });
+      if (encodedBody) req.write(encodedBody);
+      req.end();
+    });
+
+    assertHttpJsonBodyWithinLimit(response.rawBody);
+    params.recordedSizes.push(response.rawBody.byteLength);
+
+    let parsed: Record<string, unknown>;
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(response.rawBody);
+      const val = JSON.parse(text);
+      if (!val || typeof val !== "object" || Array.isArray(val)) {
+        throw new Error("not object");
+      }
+      parsed = val as Record<string, unknown>;
+    } catch {
+      throw new StateDeltaV2Error("ENGINE_FAILED", "跨进程 HTTPS 宿主返回了非法 JSON 响应");
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      const errObj = parsed.error as { code?: StateDeltaV2ErrorCode; message?: string } | undefined;
+      if (errObj?.code && typeof errObj.code === "string") {
+        throw new StateDeltaV2Error(errObj.code, errObj.message ?? errObj.code);
+      }
+      throw new StateDeltaV2Error(
+        response.statusCode === 413 ? "LIMIT_EXCEEDED" : "ENGINE_FAILED",
+        `跨进程 HTTPS 宿主返回异常状态码 ${response.statusCode}`,
+      );
+    }
+    return parsed;
+  }
+
+  return {
+    hostCapabilities,
+    async executeReadOnlyStatus(
+      reqInput: ReadOnlyStatusTransportInput,
+    ): Promise<ReadOnlyStatusTransportOutput> {
+      const httpJsonBodyBytes: number[] = [];
+      let jobId: string | null = null;
+      let cleanupToken: string | null = null;
+      const contextHeaders: Record<string, string> = {
+        "x-xchao-session-id": reqInput.sessionId,
+        "x-xchao-user-id": reqInput.userId,
+        "x-xchao-save-id": reqInput.saveId,
+        "x-xchao-sealed-version": reqInput.sealedVersion,
+        "x-xchao-artifact-id": reqInput.artifactId,
+        "x-xchao-generation": String(reqInput.generation),
+      };
+
+      try {
+        const remainingForCreate = Math.max(
+          1,
+          Math.floor(reqInput.deadlineMonotonicMs - reqInput.monotonicNow()),
+        );
+        const created = await requestJson({
+          method: "POST",
+          pathname: "/v2/host/jobs",
+          headers: {
+            "x-xchao-peer-id": input.peerId,
+            authorization: `Bearer ${input.serviceToken}`,
+          },
+          body: {
+            protocol: STATE_DELTA_V2_PROTOCOL,
+            capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+            sessionId: reqInput.sessionId,
+            userId: reqInput.userId,
+            saveId: reqInput.saveId,
+            sealedVersion: reqInput.sealedVersion,
+            generation: reqInput.generation,
+            artifactId: reqInput.artifactId,
+            inputChunkCount: reqInput.inputChunks.length,
+            inputManifestSha256: reqInput.inputManifestSha256,
+            inputManifest: reqInput.inputManifest,
+            remainingBudgetMs: remainingForCreate,
+          },
+          deadlineMonotonicMs: reqInput.deadlineMonotonicMs,
+          monotonicNow: reqInput.monotonicNow,
+          recordedSizes: httpJsonBodyBytes,
+        });
+
+        const tokens = created.tokens as Record<string, unknown> | undefined;
+        if (
+          typeof created.jobId !== "string" ||
+          created.jobId.length === 0 ||
+          !tokens ||
+          typeof tokens.inputUpload !== "string" ||
+          typeof tokens.execute !== "string" ||
+          typeof tokens.outputRead !== "string" ||
+          typeof tokens.cleanup !== "string"
+        ) {
+          throw new StateDeltaV2Error("ENGINE_FAILED", "认证宿主未返回有效作业或分权操作凭据");
+        }
+        jobId = created.jobId;
+        cleanupToken = tokens.cleanup;
+
+        for (const chunk of reqInput.inputChunks) {
+          await requestJson({
+            method: "PUT",
+            pathname: `/v2/host/jobs/${encodeURIComponent(jobId)}/input/${chunk.index}`,
+            headers: {
+              ...contextHeaders,
+              authorization: `Bearer ${tokens.inputUpload}`,
+            },
+            body: {
+              protocol: STATE_DELTA_V2_PROTOCOL,
+              index: chunk.index,
+              byteLength: chunk.byteLength,
+              sha256: chunk.sha256,
+              bodyBase64: chunk.body.toString("base64"),
+            },
+            deadlineMonotonicMs: reqInput.deadlineMonotonicMs,
+            monotonicNow: reqInput.monotonicNow,
+            recordedSizes: httpJsonBodyBytes,
+          });
+        }
+
+        const remainingForExec = Math.max(
+          1,
+          Math.floor(reqInput.deadlineMonotonicMs - reqInput.monotonicNow()),
+        );
+        const execResp = await requestJson({
+          method: "POST",
+          pathname: `/v2/host/jobs/${encodeURIComponent(jobId)}/execute`,
+          headers: {
+            ...contextHeaders,
+            authorization: `Bearer ${tokens.execute}`,
+          },
+          body: {
+            protocol: STATE_DELTA_V2_PROTOCOL,
+            timeoutMs: remainingForExec,
+          },
+          deadlineMonotonicMs: reqInput.deadlineMonotonicMs,
+          monotonicNow: reqInput.monotonicNow,
+          recordedSizes: httpJsonBodyBytes,
+        });
+
+        const exitCode = Number(execResp.exitCode);
+        const stdoutBytes = Buffer.from(String(execResp.stdoutBase64 ?? ""), "base64");
+        const stderrBytes = Buffer.from(String(execResp.stderrBase64 ?? ""), "base64");
+        const outputChunkCount = Number(execResp.outputChunkCount ?? 0);
+        const outputManifest = (execResp.outputManifest ?? []) as StateDeltaV2FileManifestEntry[];
+
+        const outputChunks: ReadOnlyStatusTransportChunk[] = [];
+        for (let i = 0; i < outputChunkCount; i += 1) {
+          const chunkResp = await requestJson({
+            method: "GET",
+            pathname: `/v2/host/jobs/${encodeURIComponent(jobId)}/output/${i}`,
+            headers: {
+              ...contextHeaders,
+              authorization: `Bearer ${tokens.outputRead}`,
+            },
+            deadlineMonotonicMs: reqInput.deadlineMonotonicMs,
+            monotonicNow: reqInput.monotonicNow,
+            recordedSizes: httpJsonBodyBytes,
+          });
+          if (chunkResp.omitted === true) {
+            continue;
+          }
+          const body = Buffer.from(String(chunkResp.bodyBase64 ?? ""), "base64");
+          outputChunks.push({
+            index: Number(chunkResp.index),
+            byteLength: Number(chunkResp.byteLength),
+            sha256: String(chunkResp.sha256 ?? ""),
+            body,
+          });
+        }
+
+        return {
+          exitCode,
+          stdoutBytes,
+          stderrBytes,
+          outputManifest,
+          outputChunks,
+          httpJsonBodyBytes,
+        };
+      } finally {
+        if (jobId && cleanupToken && reqInput.deadlineMonotonicMs - reqInput.monotonicNow() > 0) {
+          try {
+            await requestJson({
+              method: "DELETE",
+              pathname: `/v2/host/jobs/${encodeURIComponent(jobId)}`,
+              headers: {
+                ...contextHeaders,
+                authorization: `Bearer ${cleanupToken}`,
+              },
+              deadlineMonotonicMs: reqInput.deadlineMonotonicMs,
+              monotonicNow: reqInput.monotonicNow,
+              recordedSizes: [],
+            });
+          } catch {
+            // 释放宿主临时缓存尽力而为，不覆盖主流程错误。
+          }
+        }
+      }
+    },
+  };
+}
