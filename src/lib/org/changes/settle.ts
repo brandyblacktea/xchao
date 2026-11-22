@@ -16,7 +16,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 
 import type { EngineFiles } from "@/engine-client/client";
-import { engineTransport } from "@/engine-client/client";
+import { engineTransport, postEngineJson } from "@/engine-client/client";
 import { engineChildEnv } from "@/engine-client/child-env";
 import { resolveArtifactExecution } from "@/lib/versioning/manifest";
 
@@ -31,19 +31,10 @@ export interface SettlementResult {
 
 async function call(payload: Record<string, unknown>): Promise<SettlementResult> {
   if (engineTransport() === "http") {
-    const base = (process.env.ENGINE_BASE_URL ?? "").replace(/\/+$/, "");
-    const token = process.env.ENGINE_TOKEN ?? "";
-    const res = await fetch(`${base}/api/engine`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(60_000),
+    return postEngineJson<SettlementResult>(payload, {
+      timeoutMs: 60_000,
+      errorPrefix: "结算函数返回",
     });
-    if (!res.ok) throw new Error(`结算函数返回 ${res.status}：${(await res.text().catch(() => "")).slice(0, 200)}`);
-    return (await res.json()) as SettlementResult;
   }
 
   const appDir = process.cwd();

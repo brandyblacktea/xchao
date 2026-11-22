@@ -70,6 +70,7 @@ export const save = pgTable(
     autoOn: boolean("auto_on").notNull().default(false),
     /** act/open/tick/book/admin —— 空旬不可撤靠它判断 */
     lastKind: text("last_kind"),
+    /** 历史预留字段：玩家自带 key 后美元预算已作废（SPEC §3.5.4、§5.7、§5.9），当前不拦截 */
     llmBudgetUsd: numeric("llm_budget_usd", { precision: 8, scale: 4 }).notNull().default("0.20"),
     archived: boolean("archived").notNull().default(false),
     /**
@@ -92,17 +93,22 @@ export const save = pgTable(
   ],
 );
 
+/**
+ * 存档轻量索引投影（列表与补算读取 `turn` / `date_label`）。
+ * 完整原始 `world.json` 字节唯一权威在 `save_file`；为避免每回合双写大字段，
+ * `world_text` 仅保留空串占位、`world_json` 仅写 `{ turn, date }` 轻量摘要以兼容旧库 NOT NULL 约束。
+ */
 export const worldState = pgTable("world_state", {
   saveId: uuid("save_id")
     .primaryKey()
     .references(() => save.id, { onDelete: "cascade" }),
   turn: integer("turn").notNull(),
   dateLabel: text("date_label").notNull(),
-  /** 权威存档文本 */
+  /** 兼容保留列：完整权威文本现仅存 `save_file(path='world.json')`，此处写空串 */
   worldText: text("world_text").notNull(),
-  /** 派生视图，只读用途 */
+  /** 兼容保留列：仅存轻量 `{ turn, date }` 摘要，不再重复写入整份世界树 */
   worldJson: jsonb("world_json").notNull(),
-  /** ABM 户级状态在对象存储里的键（W1/P2） */
+  /** ABM 户级状态在对象存储里的键（W1/P2，预留） */
   abmRef: text("abm_ref"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
@@ -483,6 +489,7 @@ export const llmUsage = pgTable(
     model: text("model").notNull(),
     tokensIn: integer("tokens_in").notNull().default(0),
     tokensOut: integer("tokens_out").notNull().default(0),
+    /** 历史预留字段：玩家自带 key 后不计美元费用（SPEC §5.7），现固定写入 "0" */
     costUsd: numeric("cost_usd", { precision: 10, scale: 6 }).notNull().default("0"),
     ms: integer("ms"),
     ok: boolean("ok").notNull(),
@@ -965,6 +972,8 @@ export const portrait = pgTable(
     uniqueIndex("portrait_save_character_combo_active_key")
       .on(t.saveId, t.characterId, t.outfit, t.expression, t.state)
       .where(sql`${t.status} = 'active'`),
+    // 与迁移 0008_ancient_thunderbird.sql 对齐
+    check("portrait_status_check", sql`${t.status} in ('active','duplicate')`),
   ],
 );
 
@@ -1116,7 +1125,9 @@ export const model = pgTable(
     /** 能力标签：text / json_schema 等 */
     caps: jsonb("caps").notNull().default(sql`'{}'::jsonb`),
     contextLen: integer("context_len"),
+    /** 历史预留字段：玩家自带 key 后不计美元费用（SPEC §5.7），当前不读写 */
     priceIn: numeric("price_in", { precision: 10, scale: 6 }),
+    /** 历史预留字段：玩家自带 key 后不计美元费用（SPEC §5.7），当前不读写 */
     priceOut: numeric("price_out", { precision: 10, scale: 6 }),
     enabled: boolean("enabled").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -1129,6 +1140,7 @@ export const taskRoute = pgTable("task_route", {
   taskKey: text("task_key").primaryKey(),
   primaryModelId: uuid("primary_model_id").references(() => model.id, { onDelete: "set null" }),
   fallbackModelId: uuid("fallback_model_id").references(() => model.id, { onDelete: "set null" }),
+  /** 预留字段：模型任务级覆盖参数（SPEC §5.7），当前未启用 */
   params: jsonb("params").notNull().default(sql`'{}'::jsonb`),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
@@ -1216,17 +1228,17 @@ export const governanceWorkflow = pgTable(
     resolutionDraftId: uuid("resolution_draft_id").references(() => resolutionDraft.id, {
       onDelete: "set null",
     }),
-    /** P2：来源根永久占位（0015）；legacy 回填后非 null */
+    /** P2：来源根永久占位（0015）；legacy 回填后非 null。与迁移 0015 对齐用 no action（避免删档级联触发 restrict 误拒） */
     sourceRootId: uuid("source_root_id").references(() => workflowSourceRoot.id, {
-      onDelete: "restrict",
+      onDelete: "no action",
     }),
     /** 同源组内审计序号（created_at,id 序）；非 parent 证据 */
     revisionNo: integer("revision_no").notNull().default(1),
     parentWorkflowId: uuid("parent_workflow_id").references((): AnyPgColumn => governanceWorkflow.id, {
-      onDelete: "restrict",
+      onDelete: "no action",
     }),
     rootWorkflowId: uuid("root_workflow_id").references((): AnyPgColumn => governanceWorkflow.id, {
-      onDelete: "restrict",
+      onDelete: "no action",
     }),
     /** 1=legacy 切片；2=P2 新流转 */
     protocolVersion: integer("protocol_version").notNull().default(1),

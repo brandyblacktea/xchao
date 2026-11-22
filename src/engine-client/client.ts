@@ -62,6 +62,38 @@ export async function callEngine(call: EngineCall): Promise<EngineResult> {
   return callLocal(call);
 }
 
+/**
+ * 统一向引擎 `/api/engine` 发送 gzip 压缩 JSON 载荷（供 org_op / open_op 等共享）。
+ *
+ * `api/engine/index.py` 原生支持 `content-encoding: gzip` 请求体与 `accept-encoding: gzip` 响应体，
+ * 避免携带整份 `world.json` 或目录时撞上 Vercel 4.5 MB 请求体上限。
+ */
+export async function postEngineJson<T = Record<string, unknown>>(
+  payload: Record<string, unknown>,
+  opts: { timeoutMs?: number; errorPrefix?: string } = {},
+): Promise<T> {
+  const base = engineBaseUrl();
+  const token = process.env.ENGINE_TOKEN ?? "";
+  const timeoutMs = opts.timeoutMs ?? 25_000;
+  const errorPrefix = opts.errorPrefix ?? "引擎返回";
+  const body = gzipSync(Buffer.from(JSON.stringify(payload), "utf8"));
+  const res = await fetch(`${base}/api/engine`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-encoding": "gzip",
+      "accept-encoding": "gzip",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: new Uint8Array(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    throw new Error(`${errorPrefix} ${res.status}：${(await res.text().catch(() => "")).slice(0, 200)}`);
+  }
+  return (await res.json()) as T;
+}
+
 async function callHttp(base: string, call: EngineCall): Promise<EngineResult> {
   const body = gzipSync(Buffer.from(JSON.stringify(call), "utf8"));
   const token = process.env.ENGINE_TOKEN ?? "";

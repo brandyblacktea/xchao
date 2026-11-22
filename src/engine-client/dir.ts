@@ -194,7 +194,12 @@ export async function writeDirDelta(tx: Tx, saveId: string, delta: DirDelta): Pr
   }
 }
 
-/** `world.json` → `world_state` 投影。目录里没有 world.json 时（如 init 之前）跳过。 */
+/**
+ * `world.json` → `world_state` 轻量索引投影。
+ * 目录里没有 world.json 时（如 init 之前）跳过。
+ * 完整原始字节已存 `save_file(path='world.json')`，此处不再重复写入整份文本与整棵 JSON，
+ * 仅保留 `turn` / `dateLabel` 及兼容 `NOT NULL` 约束的轻量摘要（SPEC §5.4）。
+ */
 async function syncWorldState(tx: Tx, saveId: string, dir: DirMap): Promise<void> {
   const raw = dir["world.json"];
   if (!raw) return;
@@ -207,13 +212,14 @@ async function syncWorldState(tx: Tx, saveId: string, dir: DirMap): Promise<void
   }
   const turn = typeof parsed.turn === "number" ? parsed.turn : 0;
   const dateLabel = typeof parsed.date === "string" ? parsed.date : "";
+  const summary = { turn, date: dateLabel };
 
   await tx
     .insert(worldState)
-    .values({ saveId, turn, dateLabel, worldText: text, worldJson: parsed })
+    .values({ saveId, turn, dateLabel, worldText: "", worldJson: summary })
     .onConflictDoUpdate({
       target: worldState.saveId,
-      set: { turn, dateLabel, worldText: text, worldJson: parsed, updatedAt: sql`now()` },
+      set: { turn, dateLabel, worldText: "", worldJson: summary, updatedAt: sql`now()` },
     });
 }
 

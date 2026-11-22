@@ -13,7 +13,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 
-import { engineTransport } from "@/engine-client/client";
+import { engineTransport, postEngineJson } from "@/engine-client/client";
 import { engineChildEnv } from "@/engine-client/child-env";
 import { resolveArtifactExecution } from "@/lib/versioning/manifest";
 import type { EngineEvent, RouteConfig } from "@/lib/org/deliver";
@@ -36,19 +36,10 @@ export async function routeOf(
 
 async function call<T>(payload: Record<string, unknown>): Promise<T> {
   if (engineTransport() === "http") {
-    const base = (process.env.ENGINE_BASE_URL ?? "").replace(/\/+$/, "");
-    const token = process.env.ENGINE_TOKEN ?? "";
-    const res = await fetch(`${base}/api/org/dispatch`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(25_000),
+    const body = await postEngineJson<{ code: number; stderr?: string } & Record<string, unknown>>(payload, {
+      timeoutMs: 25_000,
+      errorPrefix: "事件抽取返回",
     });
-    if (!res.ok) throw new Error(`事件抽取返回 ${res.status}：${(await res.text().catch(() => "")).slice(0, 200)}`);
-    const body = (await res.json()) as { code: number; stderr?: string } & Record<string, unknown>;
     if (body.code !== 0) throw new Error(`事件抽取失败（code=${body.code}）：${body.stderr ?? ""}`);
     return body as unknown as T;
   }

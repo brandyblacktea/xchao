@@ -1495,8 +1495,8 @@ erDiagram
 | 表 | 关键字段 | 说明 |
 |---|---|---|
 | `app_user` | id, email, role(admin/player), allowed | 白名单 |
-| `save` | id, user_id, name, version(乐观锁), seed, rules_version, created_at, updated_at, archived | 一朝一档 |
-| `world_state` | save_id PK, turn, date, world_text(**原样 Python 格式文本**), world_json(JSONB 便于查询), abm_ref | 当前状态；文本为权威（保留 int/float） |
+| `save` | id, user_id, name, version(乐观锁), seed, rules_version, created_at, updated_at, archived | 一朝一档；`llm_budget_usd` 为历史预留字段（美元预算已作废，当前不拦截） |
+| `world_state` | save_id PK, turn, date, world_text(兼容留空), world_json(轻量 `{turn, date}` 摘要), abm_ref | 列表与补算轻量索引投影；完整原始 `world.json` 字节唯一权威在 `save_file`（精简写入，不再每回合双写整份正文） |
 | `snapshot` | id, save_id, turn, kind(act/open/tick/admin/book), world_text, abm_ref, created_at | 撤销用；默认保留 10（可配） |
 | `event_log` | id, save_id, seq, turn, kind, line(起居注行), res(JSONB 完整结算), edict_text, actor, created_at, voided | 只追加；撤销时标 voided |
 | `memorial` | id(E 编号), save_id, kind, title, author, status, body, cmd(JSONB), piao, pihong, due, merged_into | 奏章状态机 |
@@ -1504,7 +1504,7 @@ erDiagram
 | `npc_card` | name, save_id(null=全局), persona, voice, self_ref, examples, tts | 角色卡 |
 | `npc_memory` | id, save_id, name, turn_from, turn_to, summary | 长期记忆 |
 | `tick_run` | save_id, slot(YYYY-MM-DD@槽), status(done/skip_edict/missed), turn_from, turn_to | 幂等，对应 `ticks.jsonl` |
-| `llm_usage` | id, save_id, stage(parse/open/report/npc…), model, tokens_in, tokens_out, cost_usd, ms, ok | 对应 `pi_usage.jsonl` |
+| `llm_usage` | id, save_id, stage(parse/open/report/npc…), model, tokens_in, tokens_out, cost_usd(预留，现固定记 0), ms, ok | 对应 `pi_usage.jsonl` |
 | `open_cache` | save_id, key(16 位), plan(JSONB), created_at | 对应 `open_cache.json` |
 | `turn_snapshot` | save_id, turn, tc, nt, grain, minxin, beilu, wokou, dang, prov(JSONB), fac(JSONB) | 仪表盘走势 |
 
@@ -1598,7 +1598,7 @@ erDiagram
 - 所有模型调用一律走 `runTask(taskKey, input, ctx)`，**业务代码不直接创建 provider 实例**。
 - 主模型失败自动切备用模型。流式任务也能切：先把流预读到第一个有内容的事件才返回，失败发生在那之前，调用方还没拿到字节，可以原地重来。
 - 超时 40s、重试 1 次；超时或错误抛「模型不可用」，对应退出码 4。
-- 每次调用记 `llm_usage`（阶段、provider、模型、tokens、耗时、成败）。
+- 每次调用记 `llm_usage`（阶段、provider、模型、tokens、耗时、成败）。`save.llm_budget_usd`、`model.price_in`、`model.price_out`、`llm_usage.cost_usd` 与 `task_route.params` 均为历史/预留字段：玩家自带 key 后不按美元计费或拦截，`llm_usage.cost_usd` 现固定记 `0`（§3.5.4、§5.9）。
 - 输出解析：取第一个 JSON 对象；用 zod 校验 schema；不合格重试一次并附「上一稿不合格：…」提示（同 `openedict` 的 hint 机制）。能用服务商的 JSON mode 就用。
 - 旬报：digest → `report` → `bad_numbers`/`misplaced` 校验 → 不合格重写一次 → 仍不合格用模板旬报。
 - 引导流程：下拉选供应商（显示其 base URL，可编辑；自定义供应商可手填）→ 填 key → **测连通并列出该商当前报告的模型 ID** → 填模型与能力 → 测这个模型真能回话 → 可一键把所有文本类任务指向它。
@@ -1654,6 +1654,8 @@ erDiagram
 > 解法是生成一个新值同时写进两个项目，再各自重新部署（改环境变量不会自动重新部署）。
 > 这两条都只影响生产接线、不影响任何本机验收，所以**部署后必须跑一次
 > `GET /api/health?engine=1` 做真实往返**，光看 `checks` 全绿不算验过。
+>
+> **健康检查访问边界（2026-11-22 站主确认）**：基础 `GET /api/health`（不带查询参数）保持公开，仅回答环境变量配置是否齐全，不连库也不触引擎；带 `?db=1` 或 `?engine=1` 的真实探活在生产态须已登录有效会话，或携带 `Authorization: Bearer <HEALTH_PROBE_TOKEN 或 CRON_SECRET>`（常量时间比对），未授权返回 `401` 且不执行任何库查询或引擎往返，避免未认证刷库/刷引擎与内部计数暴露。
 
 **验收边界**：口令只有站主有，线上环境变量清单里读不出它的值。所以「登录进去点一遍」这类验收只能由站主本人做；审阅方不得写成自己跑过了。
 

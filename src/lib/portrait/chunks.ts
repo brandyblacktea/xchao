@@ -132,7 +132,58 @@ interface BatchRow {
   result: ImportBytesResult | null;
 }
 
-async function lockBatch(tx: Tx, userId: string, importId: string): Promise<BatchRow> {
+interface BatchMetaRow {
+  id: string;
+  userId: string;
+  name: string | null;
+  status: string;
+  totalChunks: number;
+  totalBytes: number | null;
+  archiveSha256: string | null;
+  payloadLength: number;
+  received: number[];
+  chunkHashes: string[];
+  result: ImportBytesResult | null;
+}
+
+/** 仅锁批次元数据与 payload 字节长度（不拖回最高 64 MB 的累计 payload）。 */
+async function lockBatchMeta(tx: Tx, userId: string, importId: string): Promise<BatchMetaRow> {
+  const [row] = await tx
+    .select({
+      id: importBatch.id,
+      userId: importBatch.userId,
+      name: importBatch.name,
+      status: importBatch.status,
+      totalChunks: importBatch.totalChunks,
+      totalBytes: importBatch.totalBytes,
+      archiveSha256: importBatch.archiveSha256,
+      payloadLength: sql<number>`octet_length(${importBatch.payload})::int`,
+      received: importBatch.received,
+      chunkHashes: importBatch.chunkHashes,
+      result: importBatch.result,
+    })
+    .from(importBatch)
+    .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)))
+    .for("update")
+    .limit(1);
+  if (!row) throw new ChunkError("分片批次不存在（可能已过期）", 404);
+  return {
+    id: row.id,
+    userId: row.userId,
+    name: row.name,
+    status: row.status,
+    totalChunks: row.totalChunks,
+    totalBytes: row.totalBytes,
+    archiveSha256: row.archiveSha256,
+    payloadLength: Number(row.payloadLength ?? 0),
+    received: (row.received as number[] | null) ?? [],
+    chunkHashes: (row.chunkHashes as string[] | null) ?? [],
+    result: (row.result as ImportBytesResult | null) ?? null,
+  };
+}
+
+/** 仅 commit 建档时调用：锁批次并读取完整 payload。 */
+async function lockBatchWithPayload(tx: Tx, userId: string, importId: string): Promise<BatchRow> {
   const [row] = await tx
     .select()
     .from(importBatch)
@@ -182,7 +233,7 @@ export async function appendChunk(
   }
 
   return db.transaction(async (tx) => {
-    const row = await lockBatch(tx, userId, importId);
+    const row = await lockBatchMeta(tx, userId, importId);
     if (row.status === "committed") throw new ChunkError("批次已提交，不能再收片", 409);
     if (row.status === "cancelled" || row.status === "expired") {
       throw new ChunkError("批次已取消或过期", 410);
@@ -205,7 +256,7 @@ export async function appendChunk(
     if (received.length >= row.totalChunks) {
       throw new ChunkError(`这个批次已收满 ${row.totalChunks} 片，请直接 commit`);
     }
-    if (row.payload.length + bytes.length > MAX_ARCHIVE_BYTES) {
+    if (row.payloadLength + bytes.length > MAX_ARCHIVE_BYTES) {
       throw new ChunkError(`归档超过服务端预算 ${MAX_ARCHIVE_BYTES} 字节，拒绝继续追加`, 413, 413);
     }
 
@@ -221,7 +272,7 @@ export async function appendChunk(
         status: nextReceived.length === row.totalChunks ? "ready" : "open",
         updatedAt: sql`now()`,
       })
-      .where(eq(importBatch.id, importId));
+      .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)));
 
     return {
       received: nextReceived.length,
@@ -238,14 +289,19 @@ export interface ImportStatus {
   committed?: ImportBytesResult;
 }
 
-/** 查询批次状态（客户端重连先查这个，再决定续传/重试 commit）。 */
+/** 查询批次状态（客户端重连先查这个，再决定续传/重试 commit；不拉回 payload）。 */
 export async function getImportStatus(
   userId: string,
   importId: string,
   db: Db = getDb(),
 ): Promise<ImportStatus> {
   const [row] = await db
-    .select()
+    .select({
+      status: importBatch.status,
+      received: importBatch.received,
+      totalChunks: importBatch.totalChunks,
+      result: importBatch.result,
+    })
     .from(importBatch)
     .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)))
     .limit(1);
@@ -272,7 +328,7 @@ export async function commitImport(
   db: Db = getDb(),
 ): Promise<ImportBytesResult & { replayed: boolean }> {
   return db.transaction(async (tx) => {
-    const row = await lockBatch(tx, userId, importId);
+    const row = await lockBatchWithPayload(tx, userId, importId);
 
     if (row.status === "committed") {
       if (!row.result) throw new ChunkError("批次已提交但缺少持久回执，拒绝重复建档", 1);
@@ -317,7 +373,7 @@ export async function commitImport(
         lastError: null,
         updatedAt: sql`now()`,
       })
-      .where(eq(importBatch.id, importId));
+      .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)));
 
     return { ...imported, replayed: false };
   });
@@ -330,14 +386,14 @@ export async function cancelImport(
   db: Db = getDb(),
 ): Promise<{ status: "cancelled" | "committed"; result?: ImportBytesResult }> {
   return db.transaction(async (tx) => {
-    const row = await lockBatch(tx, userId, importId);
+    const row = await lockBatchMeta(tx, userId, importId);
     if (row.status === "committed") {
       return { status: "committed" as const, ...(row.result ? { result: row.result } : {}) };
     }
     await tx
       .update(importBatch)
       .set({ status: "cancelled", payload: Buffer.alloc(0), updatedAt: sql`now()` })
-      .where(eq(importBatch.id, importId));
+      .where(and(eq(importBatch.id, importId), eq(importBatch.userId, userId)));
     return { status: "cancelled" as const };
   });
 }

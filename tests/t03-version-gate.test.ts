@@ -294,10 +294,12 @@ describe("T03 切片 2b · 版本只读门禁 (READ_ONLY_VERSION_GATE)", () => {
       const [currentRow] = await db.select().from(save).where(eq(save.id, saveId)).limit(1);
       expect(currentRow!.version).toBe(expectedVersion);
 
-      // 2. world_state 表未被改写
+      // 2. world_state 轻量索引投影未被改写（完整 world.json 原始字节见下方 save_file 逐字节核验）
       const [currentWs] = await db.select().from(worldState).where(eq(worldState.saveId, saveId)).limit(1);
       expect(currentWs!.turn).toBe(10);
-      expect(currentWs!.worldText).toBe(initialWorldJson.toString("utf8"));
+      expect(currentWs!.dateLabel).toBe("万历元年三月中旬");
+      expect(currentWs!.worldText).toBe("");
+      expect(currentWs!.worldJson).toEqual({ turn: 10, date: "万历元年三月中旬" });
 
       // 3. save_file 中的所有原始字节未变
       const currentDir = await loadDir(db, saveId);

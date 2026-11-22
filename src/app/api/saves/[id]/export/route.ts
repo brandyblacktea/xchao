@@ -1,8 +1,7 @@
 import { getDb } from "@/db";
-import { loadDir } from "@/engine-client/dir";
+import { loadFiles, sha256 } from "@/engine-client/dir";
 import { getSave } from "@/engine-client/saves";
 import { exportArchive } from "@/lib/portrait/archive";
-import { sha256 } from "@/engine-client/dir";
 import { apiUser, fail } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
 
@@ -71,7 +70,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     }
   }
 
-  const dir = await loadDir(getDb(), id);
+  const dir = await loadFiles(getDb(), id, ["world.json"]);
   const world = dir["world.json"];
   if (!world) return fail(1, "该存档还没有 world.json", 404);
 
