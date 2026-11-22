@@ -154,9 +154,20 @@ export function assertLoopbackHttpUrl(rawUrl: string): URL {
 
 /** 校验回环隔离测试数据库连接串，防止测试入口误连非本机或非测试库。 */
 export function assertLoopbackTestDatabaseUrl(databaseUrl: string): string {
-  const parsed = new URL(databaseUrl);
+  let parsed: URL;
+  try {
+    parsed = new URL(databaseUrl);
+  } catch {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 测试数据库连接串格式无效");
+  }
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 本机验证只支持 postgres:// / postgresql:// 测试连接串");
+  }
   const database = parsed.pathname.replace(/^\//, "");
-  if (!["127.0.0.1", "localhost", "::1"].includes(parsed.hostname) || !/(^|_)test($|_)/i.test(database)) {
+  if (
+    !["127.0.0.1", "localhost", "::1", "[::1]"].includes(parsed.hostname) ||
+    !/(^|_)test($|_)/i.test(database)
+  ) {
     throw new StateDeltaV2Error(
       "INVALID_REQUEST",
       "只读 status 本机验证只允许连接本机隔离测试库（库名须含 test）",

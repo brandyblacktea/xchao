@@ -28,6 +28,8 @@ type HostControlCommand =
   | { id: string; type: "setFaults"; faults: LocalTestHostFaults }
   | { id: string; type: "getStats" }
   | { id: string; type: "getAuditLogs" }
+  | { id: string; type: "getJobInputChunkCount"; jobId: string }
+  | { id: string; type: "waitForActiveBodyRead"; kind: "input" | "execute" }
   | { id: string; type: "advanceClockMs"; deltaMs: number }
   | { id: string; type: "shutdown" };
 
@@ -117,6 +119,11 @@ async function main(): Promise<void> {
         sendIpc({ type: "reply", id: cmd.id, ok: true, data: host.getStats() });
       } else if (cmd.type === "getAuditLogs") {
         sendIpc({ type: "reply", id: cmd.id, ok: true, data: host.getAuditLogs() });
+      } else if (cmd.type === "getJobInputChunkCount") {
+        sendIpc({ type: "reply", id: cmd.id, ok: true, data: host.getJobInputChunkCount(cmd.jobId) });
+      } else if (cmd.type === "waitForActiveBodyRead") {
+        await host.waitForActiveBodyRead(cmd.kind);
+        sendIpc({ type: "reply", id: cmd.id, ok: true, data: null });
       } else if (cmd.type === "advanceClockMs") {
         clockOffsetMs += Number(cmd.deltaMs ?? 0);
         sendIpc({ type: "reply", id: cmd.id, ok: true, data: { clockOffsetMs } });

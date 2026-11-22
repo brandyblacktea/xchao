@@ -103,6 +103,8 @@ export interface AuthenticatedReadOnlyStatusHost {
   setFaults(faults: LocalTestHostFaults): void;
   getStats(): LocalTestHostStats;
   getAuditLogs(): readonly HostAuditEntry[];
+  getJobInputChunkCount(jobId: string): number;
+  waitForActiveBodyRead(kind: "input" | "execute"): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -389,6 +391,18 @@ function assertAllowedKeys(obj: unknown, allowed: ReadonlySet<string>, label: st
 }
 
 async function readBoundedJsonBody(req: http.IncomingMessage): Promise<{ parsed: unknown; rawBytes: number }> {
+  const contentLengthHeader = readSingleHeader(req.headers["content-length"]);
+  if (contentLengthHeader !== null) {
+    const declared = Number(contentLengthHeader);
+    if (!Number.isFinite(declared) || declared < 0) {
+      throw new StateDeltaV2Error("INVALID_REQUEST", "HTTPS Content-Length 头无效");
+    }
+    if (declared >= STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive) {
+      req.resume();
+      throw new StateDeltaV2Error("LIMIT_EXCEEDED", "HTTPS 请求 JSON 正文达到或超过 3,000,000 B 上限");
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -408,6 +422,11 @@ async function readBoundedJsonBody(req: http.IncomingMessage): Promise<{ parsed:
       if (settled) return;
       settled = true;
       reject(err);
+    });
+    req.on("close", () => {
+      if (settled || req.complete) return;
+      settled = true;
+      reject(new StateDeltaV2Error("INVALID_REQUEST", "HTTPS 请求正文在传输完成前被中断"));
     });
     req.on("end", () => {
       if (settled) return;
@@ -550,6 +569,20 @@ export async function startAuthenticatedReadOnlyStatusHost(
     maxRequestJsonBytes: 0,
     maxResponseJsonBytes: 0,
   };
+  const activeBodyReads: Record<"input" | "execute", number> = { input: 0, execute: 0 };
+  const activeBodyReadWaiters: Record<"input" | "execute", Array<() => void>> = {
+    input: [],
+    execute: [],
+  };
+
+  const enterActiveBodyRead = (kind: "input" | "execute") => {
+    activeBodyReads[kind] += 1;
+    const waiters = activeBodyReadWaiters[kind].splice(0);
+    for (const resolve of waiters) resolve();
+  };
+  const leaveActiveBodyRead = (kind: "input" | "execute") => {
+    activeBodyReads[kind] = Math.max(0, activeBodyReads[kind] - 1);
+  };
 
   const trackReq = (bytes: number) => {
     stats.requestsCount += 1;
@@ -673,6 +706,7 @@ export async function startAuthenticatedReadOnlyStatusHost(
     job: AuthenticatedJobState,
     res: http.ServerResponse,
     requestTimeoutMs: number,
+    reauthorizeBeforeSpawn: () => void,
   ): Promise<Record<string, unknown>> {
     if (job.completedExecutePayload) {
       return job.completedExecutePayload;
@@ -686,6 +720,7 @@ export async function startAuthenticatedReadOnlyStatusHost(
     }
 
     const execution = (async (): Promise<Record<string, unknown>> => {
+      reauthorizeBeforeSpawn();
       const remaining = Math.min(
         requestTimeoutMs,
         Math.floor(job.deadlineMonotonicMs - monotonicNow()),
@@ -737,6 +772,7 @@ export async function startAuthenticatedReadOnlyStatusHost(
         }
       }
 
+      reauthorizeBeforeSpawn();
       const remainingForChild = Math.floor(execDeadlineMs - monotonicNow());
       if (remainingForChild <= 0) {
         throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "宿主启动冻结子进程前单调截止已到");
@@ -1049,14 +1085,18 @@ export async function startAuthenticatedReadOnlyStatusHost(
             generation: token.generation,
           };
 
-          const { parsed, rawBytes } = await readBoundedJsonBody(req);
+          enterActiveBodyRead("input");
+          let bodyResult: { parsed: unknown; rawBytes: number };
+          try {
+            bodyResult = await readBoundedJsonBody(req);
+          } finally {
+            leaveActiveBodyRead("input");
+          }
+          const { parsed, rawBytes } = bodyResult;
           trackReq(rawBytes);
           auditContext.requestBytes = rawBytes;
           const rec = assertAllowedKeys(parsed, ALLOWED_CHUNK_PUT_KEYS, "上传输入分片请求");
           assertStateDeltaV2Protocol(rec.protocol);
-          if (job.completedExecutePayload || job.inFlightExecution) {
-            throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "作业已进入或完成执行，禁止改写输入分片");
-          }
           const index = Number(inputMatch[2]);
           if (index !== Number(rec.index) || index < 0 || index >= job.inputChunkCount) {
             throw new StateDeltaV2Error("INVALID_REQUEST", "输入分片索引不匹配");
@@ -1070,11 +1110,22 @@ export async function startAuthenticatedReadOnlyStatusHost(
           if (sha256Hex(data) !== expectedSha) {
             throw new StateDeltaV2Error("SHA_MISMATCH", "输入分片 SHA-256 不符");
           }
-          const existing = job.inputChunks.get(index);
+
+          // A3 最终授权复查：异步收包等待期间若凭据过期、超过作业期限或被下一代撤销，拒绝写入任何分片。
+          const rechecked = authorizeOperationRequest(req, routeJobId, "input:upload");
+          if (
+            rechecked.job !== job ||
+            rechecked.token.tokenSha256 !== token.tokenSha256 ||
+            rechecked.job.completedExecutePayload ||
+            rechecked.job.inFlightExecution
+          ) {
+            throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "等待期间作业已变化或已执行，拒绝写入输入分片");
+          }
+          const existing = rechecked.job.inputChunks.get(index);
           if (existing && (existing.sha256 !== expectedSha || !existing.data.equals(data))) {
             throw new StateDeltaV2Error("SHA_MISMATCH", "相同输入分片索引不允许覆写不同字节");
           }
-          job.inputChunks.set(index, { index, rawLength: expectedLen, sha256: expectedSha, data });
+          rechecked.job.inputChunks.set(index, { index, rawLength: expectedLen, sha256: expectedSha, data });
           writeJsonResponse(
             res,
             200,
@@ -1104,7 +1155,14 @@ export async function startAuthenticatedReadOnlyStatusHost(
             generation: token.generation,
           };
 
-          const { parsed, rawBytes } = await readBoundedJsonBody(req);
+          enterActiveBodyRead("execute");
+          let execBodyResult: { parsed: unknown; rawBytes: number };
+          try {
+            execBodyResult = await readBoundedJsonBody(req);
+          } finally {
+            leaveActiveBodyRead("execute");
+          }
+          const { parsed, rawBytes } = execBodyResult;
           trackReq(rawBytes);
           auditContext.requestBytes = rawBytes;
           const rec = assertAllowedKeys(parsed, ALLOWED_EXECUTE_KEYS, "执行只读 status 请求");
@@ -1114,7 +1172,22 @@ export async function startAuthenticatedReadOnlyStatusHost(
             throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "执行请求剩余超时预算无效");
           }
 
-          const payload = await executeJobSingleFlight(job, res, reqTimeout);
+          // A3 最终授权复查：异步收包及启动子进程前重查当前作业、用途、代次及期限。
+          const reauthorizeExecute = () => {
+            const checked = authorizeOperationRequest(req, routeJobId, "job:execute");
+            if (checked.job !== job || checked.token.tokenSha256 !== token.tokenSha256) {
+              throw new StateDeltaV2Error("GENERATION_CONFLICT", "等待期间作业或操作凭据已被替换");
+            }
+            return checked;
+          };
+          reauthorizeExecute();
+
+          const payload = await executeJobSingleFlight(job, res, reqTimeout, () => {
+            reauthorizeExecute();
+          });
+          if (token.revokedByGeneration || (sessionWatermarks.get(job.sessionId) ?? 0) > job.generation) {
+            throw new StateDeltaV2Error("GENERATION_CONFLICT", "执行期间当前代次已被下一代撤销");
+          }
           if (faults.abortBeforeExecuteResponse) {
             req.socket.destroy();
             recordAudit({
@@ -1300,6 +1373,17 @@ export async function startAuthenticatedReadOnlyStatusHost(
     },
     getAuditLogs() {
       return [...auditLogs];
+    },
+    getJobInputChunkCount(jobId: string) {
+      return jobs.get(jobId)?.inputChunks.size ?? 0;
+    },
+    waitForActiveBodyRead(kind: "input" | "execute") {
+      if (activeBodyReads[kind] > 0) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        activeBodyReadWaiters[kind].push(resolve);
+      });
     },
     async close() {
       await new Promise<void>((resolve, reject) => {

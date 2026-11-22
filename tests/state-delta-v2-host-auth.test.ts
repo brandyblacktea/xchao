@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import os from "node:os";
@@ -29,6 +30,7 @@ import {
   assertLoopbackHttpsUrl,
   generateEphemeralLoopbackTlsMaterial,
   generateOpaqueCredential,
+  startAuthenticatedReadOnlyStatusHost,
 } from "@/engine-client/v2/host-auth";
 import {
   assertLoopbackTestDatabaseUrl,
@@ -1043,6 +1045,843 @@ PG描述("state_delta_v2 跨进程只读宿主认证（双 OS 进程 + 隔离 PG
       await web2?.close();
       await webCrash?.close();
       await hostProc.close();
+    }
+  });
+
+  it("A1 回归：缺少或撤销可信来源委托时拒绝新增执行且宿主零启动，已完成会话同归属有效期内可复取", async () => {
+    const owner = await 建绑定存档();
+    const other = await 建绑定存档();
+    const beforeTables = await 采样业务五表(owner.saveId);
+    const tls = generateEphemeralLoopbackTlsMaterial();
+    const peerId = `web-peer-${randomUUID()}`;
+    const serviceToken = generateOpaqueCredential();
+    const serviceTokenSha256 = sha256Hex(Buffer.from(serviceToken, "utf8"));
+
+    const hostProc = await startReadOnlyStatusHostProcess({
+      tls: { serverCertPem: tls.serverCertPem, serverKeyPem: tls.serverKeyPem },
+      peerId,
+      serviceTokenSha256,
+      allowedArtifactIds: [DEFAULT_ARTIFACT_ID],
+      artifactCapabilities: ARTIFACT_CAPS,
+      pythonBin: PYTHON_BIN,
+    });
+    let webNoProv: WebCoordinatorSubprocessHandle | null = null;
+    let webWithProv: WebCoordinatorSubprocessHandle | null = null;
+    let webReplayNoProv: WebCoordinatorSubprocessHandle | null = null;
+
+    try {
+      // 1. 省略 allowedSignatures 时，标准种档及正常请求一律在执行前拒绝且宿主启动数为 0
+      webNoProv = await startWebCoordinatorProcess({
+        databaseUrl: LOOPBACK_DATABASE_URL!,
+        hostBaseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        peerId,
+        serviceToken,
+        artifactCapabilities: ARTIFACT_CAPS,
+      });
+
+      await expect(
+        webNoProv.executeStatus(owner.userId, {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          saveId: owner.saveId,
+          requestKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
+      expect((await hostProc.getStats()).hostSpawnCount).toBe(0);
+      expect(await 采样业务五表(owner.saveId)).toBe(beforeTables);
+      await webNoProv.close();
+      webNoProv = null;
+
+      // 2. 授权来源委托下正常完成一次只读 status，再撤销可信来源委托
+      webWithProv = await startWebCoordinatorProcess({
+        databaseUrl: LOOPBACK_DATABASE_URL!,
+        hostBaseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        peerId,
+        serviceToken,
+        artifactCapabilities: ARTIFACT_CAPS,
+        allowedSignatures: [owner.signature],
+      });
+      const completedKey = randomUUID();
+      const completed = await webWithProv.executeStatus(owner.userId, {
+        protocol: STATE_DELTA_V2_PROTOCOL,
+        saveId: owner.saveId,
+        requestKey: completedKey,
+      });
+      expect(completed.status).toBe("completed");
+      expect(completed.stdout).toBe(synthFixture.directStdout);
+      expect((await hostProc.getStats()).hostSpawnCount).toBe(1);
+
+      // 动态清空/撤回可信来源后，新增请求立即拒绝且宿主不新增启动
+      await webWithProv.setAllowedSignatures(null);
+      await expect(
+        webWithProv.executeStatus(owner.userId, {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          saveId: owner.saveId,
+          requestKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
+      await webWithProv.setAllowedSignatures([`sha256:${"0".repeat(64)}`]);
+      await expect(
+        webWithProv.executeStatus(owner.userId, {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          saveId: owner.saveId,
+          requestKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
+      expect((await hostProc.getStats()).hostSpawnCount).toBe(1);
+      await webWithProv.close();
+      webWithProv = null;
+
+      // 3. 缺来源委托的新实例：禁止新增执行，但已完成会话保留同归属与有效期内复取（跨用户 404、过期 410）
+      webReplayNoProv = await startWebCoordinatorProcess({
+        databaseUrl: LOOPBACK_DATABASE_URL!,
+        hostBaseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        peerId,
+        serviceToken,
+        artifactCapabilities: ARTIFACT_CAPS,
+      });
+      const replayedByKey = await webReplayNoProv.executeStatus(owner.userId, {
+        protocol: STATE_DELTA_V2_PROTOCOL,
+        saveId: owner.saveId,
+        requestKey: completedKey,
+      });
+      const replayedById = await webReplayNoProv.getSession(owner.userId, completed.sessionId);
+      expect(replayedByKey.replayed).toBe(true);
+      expect(replayedByKey.stdout).toBe(synthFixture.directStdout);
+      expect(replayedById.result).toEqual(replayedByKey);
+
+      await expect(webReplayNoProv.getSession(other.userId, completed.sessionId)).rejects.toMatchObject({
+        code: "FORBIDDEN",
+        status: 404,
+      });
+      await expect(
+        webReplayNoProv.executeStatus(owner.userId, {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          saveId: owner.saveId,
+          requestKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_BINDING", status: 409 });
+
+      const expiredIso = new Date(new Date(completed.expiresAt).getTime() + 10).toISOString();
+      await webReplayNoProv.setClockIso(expiredIso);
+      await expect(webReplayNoProv.getSession(owner.userId, completed.sessionId)).rejects.toMatchObject({
+        code: "SESSION_EXPIRED",
+        status: 410,
+      });
+
+      expect((await hostProc.getStats()).hostSpawnCount).toBe(1);
+      expect(await 采样业务五表(owner.saveId)).toBe(beforeTables);
+    } finally {
+      await webNoProv?.close();
+      await webWithProv?.close();
+      await webReplayNoProv?.close();
+      await hostProc.close();
+    }
+  });
+
+  it("A2 回归：协调器启动拦截不合规 DSN、请求拦截缺测试调用凭据或身份不符，且 JSON 正文达 3,000,000 B 返回 413", async () => {
+    const owner = await 建绑定存档();
+    const other = await 建绑定存档();
+    const tls = generateEphemeralLoopbackTlsMaterial();
+    const peerId = `web-peer-${randomUUID()}`;
+    const serviceToken = generateOpaqueCredential();
+    const serviceTokenSha256 = sha256Hex(Buffer.from(serviceToken, "utf8"));
+    const controllerToken = generateOpaqueCredential();
+    const actorAssertionKey = generateOpaqueCredential();
+
+    const hostProc = await startReadOnlyStatusHostProcess({
+      tls: { serverCertPem: tls.serverCertPem, serverKeyPem: tls.serverKeyPem },
+      peerId,
+      serviceTokenSha256,
+      allowedArtifactIds: [DEFAULT_ARTIFACT_ID],
+      artifactCapabilities: ARTIFACT_CAPS,
+      pythonBin: PYTHON_BIN,
+    });
+    let webProc: WebCoordinatorSubprocessHandle | null = null;
+
+    const 直发协调器Http = async (params: {
+      baseUrl: string;
+      method: string;
+      pathname: string;
+      headers?: Record<string, string>;
+      rawBody?: Buffer;
+    }): Promise<{ status: number; body: Record<string, unknown> }> => {
+      return new Promise((resolve, reject) => {
+        const req = http.request(
+          `${params.baseUrl}${params.pathname}`,
+          { method: params.method, headers: params.headers },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+              resolve({ status: res.statusCode ?? 0, body: parsed });
+            });
+          },
+        );
+        req.on("error", reject);
+        if (params.rawBody) req.write(params.rawBody);
+        req.end();
+      });
+    };
+
+    const 签发控制身份头 = (method: string, pathname: string, userId: string) => {
+      const nonce = randomUUID();
+      const proof = createHmac("sha256", actorAssertionKey)
+        .update(`${method}\n${pathname}\n${userId}\n${nonce}`)
+        .digest("hex");
+      return {
+        authorization: ["Bear", "er ", controllerToken].join(""),
+        "x-xchao-actor-nonce": nonce,
+        "x-xchao-actor-claim": userId,
+        "x-xchao-actor-proof": proof,
+        "x-xchao-trusted-user-id": userId,
+      };
+    };
+
+    try {
+      // 1. 不合规 DSN（远端域名 / 非 test 库名 / 非 PG 协议）在协调器启动阶段即被拦截，绝不连接目标库
+      for (const badDsn of [
+        "postgres://test-user@prod-db.internal:5432/xchao_test",
+        "postgres://test-user@127.0.0.1:5432/xchao_prod",
+        "mysql://test-user@127.0.0.1:3306/xchao_test",
+      ]) {
+        await expect(
+          startWebCoordinatorProcess({
+            databaseUrl: badDsn,
+            hostBaseUrl: hostProc.baseUrl,
+            caCertPem: tls.caCertPem,
+            peerId,
+            serviceToken,
+            controllerToken,
+            actorAssertionKey,
+            trustedUserIds: [owner.userId],
+            artifactCapabilities: ARTIFACT_CAPS,
+            allowedSignatures: [owner.signature],
+          }),
+        ).rejects.toThrow();
+      }
+
+      // 2. 启动受限协调器（绑定测试控制凭据、身份签名密钥与 trustedUserIds 白名单）
+      webProc = await startWebCoordinatorProcess({
+        databaseUrl: LOOPBACK_DATABASE_URL!,
+        hostBaseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        peerId,
+        serviceToken,
+        controllerToken,
+        actorAssertionKey,
+        trustedUserIds: [owner.userId],
+        artifactCapabilities: ARTIFACT_CAPS,
+        allowedSignatures: [owner.signature],
+      });
+
+      const validPayload = Buffer.from(
+        JSON.stringify({
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          saveId: owner.saveId,
+          requestKey: randomUUID(),
+        }),
+        "utf8",
+      );
+
+      // 2a. 缺少或错误测试调用方凭据 -> 401
+      const noCred = await 直发协调器Http({
+        baseUrl: webProc.baseUrl,
+        method: "POST",
+        pathname: "/v2/web/status",
+        headers: {
+          "x-xchao-trusted-user-id": owner.userId,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(validPayload.byteLength),
+        },
+        rawBody: validPayload,
+      });
+      expect(noCred.status).toBe(401);
+      expect(noCred.body.error).toMatchObject({ code: "UNAUTHORIZED" });
+
+      const wrongCred = await 直发协调器Http({
+        baseUrl: webProc.baseUrl,
+        method: "POST",
+        pathname: "/v2/web/status",
+        headers: {
+          ...签发控制身份头("POST", "/v2/web/status", owner.userId),
+          authorization: ["Bear", "er ", generateOpaqueCredential()].join(""),
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(validPayload.byteLength),
+        },
+        rawBody: validPayload,
+      });
+      expect(wrongCred.status).toBe(401);
+      expect(wrongCred.body.error).toMatchObject({ code: "UNAUTHORIZED" });
+
+      // 2b. 仅带调用凭据但直接伪造普通头、篡改身份或使用不在受信名单内的用户 -> 401
+      const forgedPlainHeader = await 直发协调器Http({
+        baseUrl: webProc.baseUrl,
+        method: "POST",
+        pathname: "/v2/web/status",
+        headers: {
+          authorization: ["Bear", "er ", controllerToken].join(""),
+          "x-xchao-trusted-user-id": owner.userId,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(validPayload.byteLength),
+        },
+        rawBody: validPayload,
+      });
+      expect(forgedPlainHeader.status).toBe(401);
+
+      const mismatchedActor = await 直发协调器Http({
+        baseUrl: webProc.baseUrl,
+        method: "POST",
+        pathname: "/v2/web/status",
+        headers: {
+          ...签发控制身份头("POST", "/v2/web/status", owner.userId),
+          "x-xchao-trusted-user-id": other.userId,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(validPayload.byteLength),
+        },
+        rawBody: validPayload,
+      });
+      expect(mismatchedActor.status).toBe(401);
+
+      const unlistedUser = await 直发协调器Http({
+        baseUrl: webProc.baseUrl,
+        method: "POST",
+        pathname: "/v2/web/status",
+        headers: {
+          ...签发控制身份头("POST", "/v2/web/status", other.userId),
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(validPayload.byteLength),
+        },
+        rawBody: validPayload,
+      });
+      expect(unlistedUser.status).toBe(401);
+
+      // 2c. 合法控制方请求，但未压缩 JSON 正文恰好达到 3,000,000 B -> 413 LIMIT_EXCEEDED
+      const prefix = JSON.stringify({
+        protocol: STATE_DELTA_V2_PROTOCOL,
+        saveId: owner.saveId,
+        requestKey: randomUUID(),
+        pad: "",
+      });
+      const padNeed = STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive - Buffer.byteLength(prefix, "utf8");
+      const exactLimitBuf = Buffer.from(prefix.replace('"pad":""', `"pad":"${"a".repeat(padNeed)}"`), "utf8");
+      expect(exactLimitBuf.byteLength).toBe(STATE_DELTA_V2_LIMITS.httpJsonBodyBytesExclusive);
+
+      const oversizeRes = await 直发协调器Http({
+        baseUrl: webProc.baseUrl,
+        method: "POST",
+        pathname: "/v2/web/status",
+        headers: {
+          ...签发控制身份头("POST", "/v2/web/status", owner.userId),
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(exactLimitBuf.byteLength),
+        },
+        rawBody: exactLimitBuf,
+      });
+      expect(oversizeRes.status).toBe(413);
+      expect(oversizeRes.body.error).toMatchObject({ code: "LIMIT_EXCEEDED" });
+
+      expect((await hostProc.getStats()).hostSpawnCount).toBe(0);
+      const rawLogs = `${hostProc.getRawLogs()}\n${webProc.getRawLogs()}`;
+      expect(rawLogs).not.toContain(controllerToken);
+      expect(rawLogs).not.toContain(actorAssertionKey);
+      expect(rawLogs).not.toContain(LOOPBACK_DATABASE_URL!);
+    } finally {
+      await webProc?.close();
+      await hostProc.close();
+    }
+  });
+
+  it("A3 回归：异步收包与启动等待期间凭据到期或被下一代撤销时零分片写入与零启动，保留合法同代单次执行", async () => {
+    const tls = generateEphemeralLoopbackTlsMaterial();
+    const peerId = `web-peer-${randomUUID()}`;
+    const serviceToken = generateOpaqueCredential();
+    const serviceTokenSha256 = sha256Hex(Buffer.from(serviceToken, "utf8"));
+    const authHeader = ["Bear", "er ", serviceToken].join("");
+
+    const manifestEntries = Object.keys(synthFixture.files)
+      .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+      .map((relPath) => ({
+        path: relPath,
+        byteLength: synthFixture.files[relPath]!.byteLength,
+        sha256: sha256Hex(synthFixture.files[relPath]!),
+      }));
+    const manifestSha = sha256Hex(encodeStateDeltaV2Manifest(manifestEntries));
+    const packed = encodeStateDeltaV2SealedPayload(synthFixture.files);
+    const split = splitStateDeltaV2Body(packed);
+    expect(split.chunks.length).toBeGreaterThanOrEqual(1);
+
+    const openSlowTlsRequest = (params: {
+      baseUrl: string;
+      method: string;
+      pathname: string;
+      headers: Record<string, string>;
+      bodyJson: unknown;
+    }) => {
+      const encoded = Buffer.from(JSON.stringify(params.bodyJson), "utf8");
+      const splitOffset = Math.max(8, Math.floor(encoded.byteLength / 2));
+      const firstHalf = encoded.subarray(0, splitOffset);
+      const secondHalf = encoded.subarray(splitOffset);
+      let resolveResp!: (v: { status: number; body: Record<string, unknown> }) => void;
+      let rejectResp!: (err: Error) => void;
+      const responsePromise = new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+        resolveResp = resolve;
+        rejectResp = reject;
+      });
+      const req = https.request(
+        `${params.baseUrl}${params.pathname}`,
+        {
+          method: params.method,
+          ca: tls.caCertPem,
+          rejectUnauthorized: true,
+          headers: {
+            ...params.headers,
+            "content-type": "application/json; charset=utf-8",
+            "content-length": String(encoded.byteLength),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => {
+            try {
+              resolveResp({
+                status: res.statusCode ?? 0,
+                body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+              });
+            } catch (e) {
+              rejectResp(e as Error);
+            }
+          });
+        },
+      );
+      req.on("error", rejectResp);
+      req.write(firstHalf);
+      return {
+        finish: () => {
+          req.end(secondHalf);
+          return responsePromise;
+        },
+      };
+    };
+
+    // 第一段：双 OS 进程验证异步上传收包与异步执行收包期间发生 TTL 到期或换代撤销
+    const hostProc = await startReadOnlyStatusHostProcess({
+      tls: { serverCertPem: tls.serverCertPem, serverKeyPem: tls.serverKeyPem },
+      peerId,
+      serviceTokenSha256,
+      allowedArtifactIds: [DEFAULT_ARTIFACT_ID],
+      artifactCapabilities: ARTIFACT_CAPS,
+      pythonBin: PYTHON_BIN,
+      opTokenTtlMs: 2_000,
+      maxAttemptMs: 10_000,
+    });
+
+    try {
+      const userId = randomUUID();
+      const saveId = randomUUID();
+
+      // 1a. 上传分片进入异步 readBoundedJsonBody 等待期间：推进宿主时钟超 opTokenTtlMs -> 401 且零分片写入
+      const sessionTtl = randomUUID();
+      const createTtl = await 直发Https请求({
+        baseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        method: "POST",
+        pathname: "/v2/host/jobs",
+        headers: { "x-xchao-peer-id": peerId, authorization: authHeader },
+        body: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+          sessionId: sessionTtl,
+          userId,
+          saveId,
+          sealedVersion: "0",
+          generation: 1,
+          artifactId: DEFAULT_ARTIFACT_ID,
+          inputChunkCount: split.chunks.length,
+          inputManifestSha256: manifestSha,
+          inputManifest: manifestEntries,
+        },
+      });
+      expect(createTtl.status).toBe(200);
+      const jobTtl = String(createTtl.body.jobId);
+      const tokensTtl = createTtl.body.tokens as { inputUpload: string; execute: string };
+      const ctxTtl = {
+        "x-xchao-session-id": sessionTtl,
+        "x-xchao-user-id": userId,
+        "x-xchao-save-id": saveId,
+        "x-xchao-sealed-version": "0",
+        "x-xchao-artifact-id": DEFAULT_ARTIFACT_ID,
+        "x-xchao-generation": "1",
+      };
+
+      const waitInputTtl = hostProc.waitForActiveBodyRead("input");
+      const slowPutTtl = openSlowTlsRequest({
+        baseUrl: hostProc.baseUrl,
+        method: "PUT",
+        pathname: `/v2/host/jobs/${jobTtl}/input/0`,
+        headers: { ...ctxTtl, authorization: ["Bear", "er ", tokensTtl.inputUpload].join("") },
+        bodyJson: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          index: 0,
+          byteLength: split.chunks[0]!.rawLength,
+          sha256: split.chunks[0]!.sha256,
+          bodyBase64: split.chunks[0]!.data.toString("base64"),
+        },
+      });
+      await waitInputTtl;
+      await hostProc.advanceClockMs(2_500);
+      const putTtlRes = await slowPutTtl.finish();
+      expect(putTtlRes.status).toBe(401);
+      expect(putTtlRes.body.error).toMatchObject({ code: "UNAUTHORIZED" });
+      expect(await hostProc.getJobInputChunkCount(jobTtl)).toBe(0);
+
+      // 1b. 上传分片进入异步收包等待期间：被下一代（generation 2）撤销 -> 409 GENERATION_CONFLICT 且零分片写入
+      const sessionSup = randomUUID();
+      const createGen1 = await 直发Https请求({
+        baseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        method: "POST",
+        pathname: "/v2/host/jobs",
+        headers: { "x-xchao-peer-id": peerId, authorization: authHeader },
+        body: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+          sessionId: sessionSup,
+          userId,
+          saveId,
+          sealedVersion: "0",
+          generation: 1,
+          artifactId: DEFAULT_ARTIFACT_ID,
+          inputChunkCount: split.chunks.length,
+          inputManifestSha256: manifestSha,
+          inputManifest: manifestEntries,
+        },
+      });
+      expect(createGen1.status).toBe(200);
+      const jobGen1 = String(createGen1.body.jobId);
+      const tokensGen1 = createGen1.body.tokens as { inputUpload: string; execute: string };
+      const ctxGen1 = {
+        "x-xchao-session-id": sessionSup,
+        "x-xchao-user-id": userId,
+        "x-xchao-save-id": saveId,
+        "x-xchao-sealed-version": "0",
+        "x-xchao-artifact-id": DEFAULT_ARTIFACT_ID,
+        "x-xchao-generation": "1",
+      };
+
+      const waitInputSup = hostProc.waitForActiveBodyRead("input");
+      const slowPutSup = openSlowTlsRequest({
+        baseUrl: hostProc.baseUrl,
+        method: "PUT",
+        pathname: `/v2/host/jobs/${jobGen1}/input/0`,
+        headers: { ...ctxGen1, authorization: ["Bear", "er ", tokensGen1.inputUpload].join("") },
+        bodyJson: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          index: 0,
+          byteLength: split.chunks[0]!.rawLength,
+          sha256: split.chunks[0]!.sha256,
+          bodyBase64: split.chunks[0]!.data.toString("base64"),
+        },
+      });
+      await waitInputSup;
+      const createGen2 = await 直发Https请求({
+        baseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        method: "POST",
+        pathname: "/v2/host/jobs",
+        headers: { "x-xchao-peer-id": peerId, authorization: authHeader },
+        body: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+          sessionId: sessionSup,
+          userId,
+          saveId,
+          sealedVersion: "0",
+          generation: 2,
+          artifactId: DEFAULT_ARTIFACT_ID,
+          inputChunkCount: split.chunks.length,
+          inputManifestSha256: manifestSha,
+          inputManifest: manifestEntries,
+        },
+      });
+      expect(createGen2.status).toBe(200);
+      const putSupRes = await slowPutSup.finish();
+      expect(putSupRes.status).toBe(409);
+      expect(putSupRes.body.error).toMatchObject({ code: "GENERATION_CONFLICT" });
+      expect(await hostProc.getJobInputChunkCount(jobGen1)).toBe(0);
+
+      // 1c. execute 请求进入异步收包等待期间被下一代撤销 -> 409 GENERATION_CONFLICT 且零宿主启动
+      const sessionExec = randomUUID();
+      const createExecGen1 = await 直发Https请求({
+        baseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        method: "POST",
+        pathname: "/v2/host/jobs",
+        headers: { "x-xchao-peer-id": peerId, authorization: authHeader },
+        body: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+          sessionId: sessionExec,
+          userId,
+          saveId,
+          sealedVersion: "0",
+          generation: 1,
+          artifactId: DEFAULT_ARTIFACT_ID,
+          inputChunkCount: split.chunks.length,
+          inputManifestSha256: manifestSha,
+          inputManifest: manifestEntries,
+        },
+      });
+      expect(createExecGen1.status).toBe(200);
+      const jobExecGen1 = String(createExecGen1.body.jobId);
+      const tokensExecGen1 = createExecGen1.body.tokens as { inputUpload: string; execute: string };
+      const ctxExecGen1 = {
+        "x-xchao-session-id": sessionExec,
+        "x-xchao-user-id": userId,
+        "x-xchao-save-id": saveId,
+        "x-xchao-sealed-version": "0",
+        "x-xchao-artifact-id": DEFAULT_ARTIFACT_ID,
+        "x-xchao-generation": "1",
+      };
+      for (const chunk of split.chunks) {
+        const putOk = await 直发Https请求({
+          baseUrl: hostProc.baseUrl,
+          caCertPem: tls.caCertPem,
+          method: "PUT",
+          pathname: `/v2/host/jobs/${jobExecGen1}/input/${chunk.index}`,
+          headers: { ...ctxExecGen1, authorization: ["Bear", "er ", tokensExecGen1.inputUpload].join("") },
+          body: {
+            protocol: STATE_DELTA_V2_PROTOCOL,
+            index: chunk.index,
+            byteLength: chunk.rawLength,
+            sha256: chunk.sha256,
+            bodyBase64: chunk.data.toString("base64"),
+          },
+        });
+        expect(putOk.status).toBe(200);
+      }
+
+      const waitExecSup = hostProc.waitForActiveBodyRead("execute");
+      const slowExecSup = openSlowTlsRequest({
+        baseUrl: hostProc.baseUrl,
+        method: "POST",
+        pathname: `/v2/host/jobs/${jobExecGen1}/execute`,
+        headers: { ...ctxExecGen1, authorization: ["Bear", "er ", tokensExecGen1.execute].join("") },
+        bodyJson: { protocol: STATE_DELTA_V2_PROTOCOL, timeoutMs: 8_000 },
+      });
+      await waitExecSup;
+      const createExecGen2 = await 直发Https请求({
+        baseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        method: "POST",
+        pathname: "/v2/host/jobs",
+        headers: { "x-xchao-peer-id": peerId, authorization: authHeader },
+        body: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+          sessionId: sessionExec,
+          userId,
+          saveId,
+          sealedVersion: "0",
+          generation: 2,
+          artifactId: DEFAULT_ARTIFACT_ID,
+          inputChunkCount: split.chunks.length,
+          inputManifestSha256: manifestSha,
+          inputManifest: manifestEntries,
+        },
+      });
+      expect(createExecGen2.status).toBe(200);
+      const execSupRes = await slowExecSup.finish();
+      expect(execSupRes.status).toBe(409);
+      expect(execSupRes.body.error).toMatchObject({ code: "GENERATION_CONFLICT" });
+      expect((await hostProc.getStats()).hostSpawnCount).toBe(0);
+    } finally {
+      await hostProc.close();
+    }
+
+    // 第二段：启动子进程前（onBeforeHostSpawn）异步等待期间发生换代撤销 -> 409 且零启动；正常同代并发仍单次执行
+    let beforeSpawnTrigger: (() => Promise<void>) | undefined;
+    const directHost = await startAuthenticatedReadOnlyStatusHost({
+      tls: { serverCertPem: tls.serverCertPem, serverKeyPem: tls.serverKeyPem },
+      peerId,
+      serviceTokenSha256,
+      allowedArtifactIds: [DEFAULT_ARTIFACT_ID],
+      artifactCapabilities: ARTIFACT_CAPS,
+      pythonBin: PYTHON_BIN,
+      faults: {
+        onBeforeHostSpawn: async () => {
+          if (beforeSpawnTrigger) await beforeSpawnTrigger();
+        },
+      },
+    });
+    try {
+      const userId = randomUUID();
+      const saveId = randomUUID();
+      const sessionPreSpawn = randomUUID();
+      const c1 = await 直发Https请求({
+        baseUrl: directHost.baseUrl,
+        caCertPem: tls.caCertPem,
+        method: "POST",
+        pathname: "/v2/host/jobs",
+        headers: { "x-xchao-peer-id": peerId, authorization: authHeader },
+        body: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+          sessionId: sessionPreSpawn,
+          userId,
+          saveId,
+          sealedVersion: "0",
+          generation: 1,
+          artifactId: DEFAULT_ARTIFACT_ID,
+          inputChunkCount: split.chunks.length,
+          inputManifestSha256: manifestSha,
+          inputManifest: manifestEntries,
+        },
+      });
+      expect(c1.status).toBe(200);
+      const jobPre = String(c1.body.jobId);
+      const tokPre = c1.body.tokens as { inputUpload: string; execute: string };
+      const ctxPre = {
+        "x-xchao-session-id": sessionPreSpawn,
+        "x-xchao-user-id": userId,
+        "x-xchao-save-id": saveId,
+        "x-xchao-sealed-version": "0",
+        "x-xchao-artifact-id": DEFAULT_ARTIFACT_ID,
+        "x-xchao-generation": "1",
+      };
+      for (const chunk of split.chunks) {
+        const putOk = await 直发Https请求({
+          baseUrl: directHost.baseUrl,
+          caCertPem: tls.caCertPem,
+          method: "PUT",
+          pathname: `/v2/host/jobs/${jobPre}/input/${chunk.index}`,
+          headers: { ...ctxPre, authorization: ["Bear", "er ", tokPre.inputUpload].join("") },
+          body: {
+            protocol: STATE_DELTA_V2_PROTOCOL,
+            index: chunk.index,
+            byteLength: chunk.rawLength,
+            sha256: chunk.sha256,
+            bodyBase64: chunk.data.toString("base64"),
+          },
+        });
+        expect(putOk.status).toBe(200);
+      }
+
+      beforeSpawnTrigger = async () => {
+        await 直发Https请求({
+          baseUrl: directHost.baseUrl,
+          caCertPem: tls.caCertPem,
+          method: "POST",
+          pathname: "/v2/host/jobs",
+          headers: { "x-xchao-peer-id": peerId, authorization: authHeader },
+          body: {
+            protocol: STATE_DELTA_V2_PROTOCOL,
+            capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+            sessionId: sessionPreSpawn,
+            userId,
+            saveId,
+            sealedVersion: "0",
+            generation: 2,
+            artifactId: DEFAULT_ARTIFACT_ID,
+            inputChunkCount: split.chunks.length,
+            inputManifestSha256: manifestSha,
+            inputManifest: manifestEntries,
+          },
+        });
+      };
+
+      const preSpawnRejected = await 直发Https请求({
+        baseUrl: directHost.baseUrl,
+        caCertPem: tls.caCertPem,
+        method: "POST",
+        pathname: `/v2/host/jobs/${jobPre}/execute`,
+        headers: { ...ctxPre, authorization: ["Bear", "er ", tokPre.execute].join("") },
+        body: { protocol: STATE_DELTA_V2_PROTOCOL, timeoutMs: 8_000 },
+      });
+      expect(preSpawnRejected.status).toBe(409);
+      expect(preSpawnRejected.body.error).toMatchObject({ code: "GENERATION_CONFLICT" });
+      expect(directHost.getStats().hostSpawnCount).toBe(0);
+
+      // 验证合法同代并发请求仍保留单次执行与一致结果
+      beforeSpawnTrigger = undefined;
+      const sessionSingle = randomUUID();
+      const cSingle = await 直发Https请求({
+        baseUrl: directHost.baseUrl,
+        caCertPem: tls.caCertPem,
+        method: "POST",
+        pathname: "/v2/host/jobs",
+        headers: { "x-xchao-peer-id": peerId, authorization: authHeader },
+        body: {
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          capability: STATE_DELTA_V2_STATUS_CAPABILITY,
+          sessionId: sessionSingle,
+          userId,
+          saveId,
+          sealedVersion: "0",
+          generation: 1,
+          artifactId: DEFAULT_ARTIFACT_ID,
+          inputChunkCount: split.chunks.length,
+          inputManifestSha256: manifestSha,
+          inputManifest: manifestEntries,
+        },
+      });
+      expect(cSingle.status).toBe(200);
+      const jobSingle = String(cSingle.body.jobId);
+      const tokSingle = cSingle.body.tokens as { inputUpload: string; execute: string };
+      const ctxSingle = {
+        "x-xchao-session-id": sessionSingle,
+        "x-xchao-user-id": userId,
+        "x-xchao-save-id": saveId,
+        "x-xchao-sealed-version": "0",
+        "x-xchao-artifact-id": DEFAULT_ARTIFACT_ID,
+        "x-xchao-generation": "1",
+      };
+      for (const chunk of split.chunks) {
+        const putOk = await 直发Https请求({
+          baseUrl: directHost.baseUrl,
+          caCertPem: tls.caCertPem,
+          method: "PUT",
+          pathname: `/v2/host/jobs/${jobSingle}/input/${chunk.index}`,
+          headers: { ...ctxSingle, authorization: ["Bear", "er ", tokSingle.inputUpload].join("") },
+          body: {
+            protocol: STATE_DELTA_V2_PROTOCOL,
+            index: chunk.index,
+            byteLength: chunk.rawLength,
+            sha256: chunk.sha256,
+            bodyBase64: chunk.data.toString("base64"),
+          },
+        });
+        expect(putOk.status).toBe(200);
+      }
+      const [e1, e2] = await Promise.all([
+        直发Https请求({
+          baseUrl: directHost.baseUrl,
+          caCertPem: tls.caCertPem,
+          method: "POST",
+          pathname: `/v2/host/jobs/${jobSingle}/execute`,
+          headers: { ...ctxSingle, authorization: ["Bear", "er ", tokSingle.execute].join("") },
+          body: { protocol: STATE_DELTA_V2_PROTOCOL, timeoutMs: 8_000 },
+        }),
+        直发Https请求({
+          baseUrl: directHost.baseUrl,
+          caCertPem: tls.caCertPem,
+          method: "POST",
+          pathname: `/v2/host/jobs/${jobSingle}/execute`,
+          headers: { ...ctxSingle, authorization: ["Bear", "er ", tokSingle.execute].join("") },
+          body: { protocol: STATE_DELTA_V2_PROTOCOL, timeoutMs: 8_000 },
+        }),
+      ]);
+      expect(e1.status).toBe(200);
+      expect(e2.status).toBe(200);
+      expect(e2.body.stdoutBase64).toBe(e1.body.stdoutBase64);
+      expect(Buffer.from(String(e1.body.stdoutBase64), "base64").toString("utf8")).toBe(synthFixture.directStdout);
+      expect(directHost.getStats().hostSpawnCount).toBe(1);
+    } finally {
+      await directHost.close();
     }
   });
 });

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -69,6 +69,8 @@ export interface ReadOnlyHostSubprocessHandle {
   setFaults(faults: LocalTestHostFaults): Promise<void>;
   getStats(): Promise<LocalTestHostStats>;
   getAuditLogs(): Promise<HostAuditEntry[]>;
+  getJobInputChunkCount(jobId: string): Promise<number>;
+  waitForActiveBodyRead(kind: "input" | "execute"): Promise<void>;
   advanceClockMs(deltaMs: number): Promise<number>;
   getRawLogs(): string;
   close(): Promise<number | null>;
@@ -80,6 +82,9 @@ export interface WebCoordinatorSubprocessOptions {
   caCertPem: string;
   peerId: string;
   serviceToken: string;
+  controllerToken?: string;
+  actorAssertionKey?: string;
+  trustedUserIds?: readonly string[];
   hostCapabilities?: readonly string[];
   artifactCapabilities: Readonly<Record<string, readonly string[]>>;
   allowedSignatures?: readonly string[];
@@ -368,6 +373,12 @@ export async function startReadOnlyStatusHostProcess(
     getAuditLogs() {
       return handle.sendCommand<HostAuditEntry[]>({ type: "getAuditLogs" });
     },
+    getJobInputChunkCount(jobId) {
+      return handle.sendCommand<number>({ type: "getJobInputChunkCount", jobId });
+    },
+    waitForActiveBodyRead(kind) {
+      return handle.sendCommand<void>({ type: "waitForActiveBodyRead", kind });
+    },
     async advanceClockMs(deltaMs) {
       const res = await handle.sendCommand<{ clockOffsetMs: number }>({
         type: "advanceClockMs",
@@ -389,10 +400,21 @@ async function callWebCoordinatorHttp<T>(
   method: string,
   pathname: string,
   userId: string | null | undefined,
+  auth: { controllerToken: string; actorAssertionKey: string },
   body?: unknown,
 ): Promise<T> {
   const encoded = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
-  const headers: Record<string, string> = {};
+  const nonce = randomUUID();
+  const claimedUserId = typeof userId === "string" ? userId.trim() : "";
+  const actorProof = createHmac("sha256", auth.actorAssertionKey)
+    .update(`${method}\n${pathname}\n${claimedUserId}\n${nonce}`)
+    .digest("hex");
+  const headers: Record<string, string> = {
+    authorization: ["Bear", "er ", auth.controllerToken].join(""),
+    "x-xchao-actor-nonce": nonce,
+    "x-xchao-actor-claim": claimedUserId,
+    "x-xchao-actor-proof": actorProof,
+  };
   if (typeof userId === "string") {
     headers["x-xchao-trusted-user-id"] = userId;
   }
@@ -439,6 +461,10 @@ export async function startWebCoordinatorProcess(
   options: WebCoordinatorSubprocessOptions,
 ): Promise<WebCoordinatorSubprocessHandle> {
   const rootDir = options.rootDir ?? process.cwd();
+  const controllerToken = options.controllerToken ?? generateOpaqueCredential();
+  const controllerTokenSha256 = sha256Hex(Buffer.from(controllerToken, "utf8"));
+  const actorAssertionKey = options.actorAssertionKey ?? generateOpaqueCredential();
+  const coordinatorAuth = { controllerToken, actorAssertionKey };
   const phaseWaiters = new Map<
     ReadOnlyStatusPhase,
     Array<(info: { sessionId: string; generation: number; saveId: string }) => void>
@@ -457,6 +483,9 @@ export async function startWebCoordinatorProcess(
       caCertPem: options.caCertPem,
       peerId: options.peerId,
       serviceToken: options.serviceToken,
+      controllerTokenSha256,
+      actorAssertionKey,
+      trustedUserIds: options.trustedUserIds ? [...options.trustedUserIds] : undefined,
       hostCapabilities: options.hostCapabilities ? [...options.hostCapabilities] : undefined,
       artifactCapabilities: options.artifactCapabilities,
       allowedSignatures: options.allowedSignatures ? [...options.allowedSignatures] : undefined,
@@ -486,6 +515,7 @@ export async function startWebCoordinatorProcess(
         "POST",
         "/v2/web/status",
         userId,
+        coordinatorAuth,
         payload,
       );
     },
@@ -495,6 +525,7 @@ export async function startWebCoordinatorProcess(
         "GET",
         `/v2/web/status/sessions/${encodeURIComponent(sessionId)}`,
         userId,
+        coordinatorAuth,
       );
     },
     retrySession(userId, sessionId, expectedGeneration) {
@@ -503,6 +534,7 @@ export async function startWebCoordinatorProcess(
         "POST",
         `/v2/web/status/sessions/${encodeURIComponent(sessionId)}/retry`,
         userId,
+        coordinatorAuth,
         { expectedGeneration },
       );
     },
@@ -512,6 +544,7 @@ export async function startWebCoordinatorProcess(
         "POST",
         "/v2/web/status/cleanup",
         null,
+        coordinatorAuth,
         { nowIso },
       );
     },
