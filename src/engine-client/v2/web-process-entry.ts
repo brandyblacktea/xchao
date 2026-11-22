@@ -207,7 +207,6 @@ async function main(): Promise<void> {
       serviceToken: config.serviceToken,
       hostCapabilities: config.hostCapabilities,
     });
-    const currentAllowedSignatures = allowedSignatures;
     return createReadOnlyStatusService({
       db: orm,
       transport,
@@ -215,15 +214,12 @@ async function main(): Promise<void> {
       rootDir: config.rootDir,
       budgetLimits,
       clockNow: () => fixedClock ?? new Date(),
-      provenanceVerifier: currentAllowedSignatures
-        ? (record, ctx) => {
-            if (record.saveId !== ctx.saveId || record.userId !== ctx.userId) return false;
-            return (
-              typeof record.signature === "string" &&
-              currentAllowedSignatures.has(record.signature)
-            );
-          }
-        : undefined,
+      provenanceVerifier: (record, ctx) => {
+        const activeSignatures = allowedSignatures;
+        if (!activeSignatures) return false;
+        if (record.saveId !== ctx.saveId || record.userId !== ctx.userId) return false;
+        return typeof record.signature === "string" && activeSignatures.has(record.signature);
+      },
       onPhase: async (phase, info) => {
         sendIpc({ type: "phase", phase, info });
         if (!phaseFault || phaseFault.phase !== phase) return;

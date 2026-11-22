@@ -1884,4 +1884,101 @@ PG描述("state_delta_v2 跨进程只读宿主认证（双 OS 进程 + 隔离 PG
       await directHost.close();
     }
   });
+
+  it("A1b 回归：在途请求完成暂存并等待存档行锁期间撤销来源授权，提交拒绝 INVALID_BINDING/409、会话落 conflict 无结果、业务五表一致且宿主仍为 1 次", async () => {
+    const { orm, sql: client } = 要求PG();
+    const owner = await 建绑定存档();
+    const beforeTables = await 采样业务五表(owner.saveId);
+    const tls = generateEphemeralLoopbackTlsMaterial();
+    const peerId = `web-peer-${randomUUID()}`;
+    const serviceToken = generateOpaqueCredential();
+    const serviceTokenSha256 = sha256Hex(Buffer.from(serviceToken, "utf8"));
+
+    const hostProc = await startReadOnlyStatusHostProcess({
+      tls: { serverCertPem: tls.serverCertPem, serverKeyPem: tls.serverKeyPem },
+      peerId,
+      serviceTokenSha256,
+      allowedArtifactIds: [DEFAULT_ARTIFACT_ID],
+      artifactCapabilities: ARTIFACT_CAPS,
+      pythonBin: PYTHON_BIN,
+    });
+    let webProc: WebCoordinatorSubprocessHandle | null = null;
+    let lockConn: Awaited<ReturnType<typeof client.reserve>> | null = null;
+    let lockTxActive = false;
+
+    try {
+      webProc = await startWebCoordinatorProcess({
+        databaseUrl: LOOPBACK_DATABASE_URL!,
+        hostBaseUrl: hostProc.baseUrl,
+        caCertPem: tls.caCertPem,
+        peerId,
+        serviceToken,
+        artifactCapabilities: ARTIFACT_CAPS,
+        allowedSignatures: [owner.signature],
+      });
+
+      const claimedWaiter = webProc.waitForPhase("claimed");
+      const stagedWaiter = webProc.waitForPhase("staged");
+      const requestKey = randomUUID();
+      const execPromise = webProc.executeStatus(owner.userId, {
+        protocol: STATE_DELTA_V2_PROTOCOL,
+        saveId: owner.saveId,
+        requestKey,
+      });
+
+      // 1. 认领后用独立真 PG 连接锁住存档行，不影响宿主运行与暂存推进
+      await claimedWaiter;
+      lockConn = await client.reserve();
+      await lockConn.unsafe("begin");
+      lockTxActive = true;
+      await lockConn.unsafe("select id from public.save where id = $1::uuid for update", [owner.saveId]);
+
+      // 2. 等待在途请求完成暂存并堵在 finalize 存档行锁前，经受信控制通道撤销来源授权并等待确认
+      const stagedInfo = await stagedWaiter;
+      await webProc.setAllowedSignatures(null);
+
+      // 3. 释放存档行锁让 finalize 进入 verifyBindingInLock
+      await lockConn.unsafe("commit");
+      lockTxActive = false;
+      lockConn.release();
+      lockConn = null;
+
+      await expect(execPromise).rejects.toMatchObject({
+        code: "INVALID_BINDING",
+        status: 409,
+      });
+
+      const [sessionRow] = await orm
+        .select()
+        .from(schema.stateDeltaV2Session)
+        .where(eq(schema.stateDeltaV2Session.id, stagedInfo.sessionId));
+      expect(sessionRow).toMatchObject({
+        id: stagedInfo.sessionId,
+        status: "conflict",
+        resultSummary: null,
+        retryable: false,
+      });
+
+      const sessionView = await webProc.getSession(owner.userId, stagedInfo.sessionId);
+      expect(sessionView.status).toBe("conflict");
+      expect(sessionView.result).toBeNull();
+
+      expect(await 采样业务五表(owner.saveId)).toBe(beforeTables);
+      expect((await hostProc.getStats()).hostSpawnCount).toBe(1);
+    } finally {
+      if (lockConn) {
+        try {
+          if (lockTxActive) {
+            await lockConn.unsafe("rollback");
+          }
+        } catch {
+          // 忽略测试清理异常
+        } finally {
+          lockConn.release();
+        }
+      }
+      await webProc?.close();
+      await hostProc.close();
+    }
+  });
 });
