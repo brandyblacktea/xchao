@@ -327,6 +327,9 @@ export class ReadOnlyStatusService {
     });
 
     if (prepared.session.status === "completed") {
+      if (prepared.session.expiresAt <= this.clockNow()) {
+        throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
+      }
       return buildResultFromCompletedSession(prepared.session, true);
     }
 
@@ -357,8 +360,11 @@ export class ReadOnlyStatusService {
     const session = await readStateDeltaV2Session(this.db, {
       userId,
       sessionId,
-      now: this.clockNow(),
+      clockNow: this.clockNow,
     });
+    if (session.expiresAt <= this.clockNow()) {
+      throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
+    }
     const status = session.status as StateDeltaV2Status;
     return {
       protocol: STATE_DELTA_V2_PROTOCOL,
@@ -395,7 +401,6 @@ export class ReadOnlyStatusService {
       userId,
       sessionId: input.sessionId,
       expectedGeneration: input.expectedGeneration,
-      now: this.clockNow(),
       clockNow: this.clockNow,
       monotonicDeadlineMs: deadlineMonotonicMs,
       monotonicNow: this.monotonicNow,
@@ -476,7 +481,7 @@ export class ReadOnlyStatusService {
       const persistedInput = await readStateDeltaV2InputPayload(this.db, {
         userId,
         sessionId: session.id,
-        now: this.clockNow(),
+        clockNow: this.clockNow,
       });
       const packedInputBytes = Buffer.concat(persistedInput.chunks.map((chunk) => chunk.body));
       const actualInputFiles = decodeStateDeltaV2SealedPayload(packedInputBytes);
@@ -580,7 +585,6 @@ export class ReadOnlyStatusService {
           index: chunk.index,
           body: chunk.body,
           sha256: chunk.sha256,
-          now: this.clockNow(),
           monotonicDeadlineMs: deadlineMonotonicMs,
           monotonicNow: this.monotonicNow,
           clockNow: this.clockNow,
@@ -593,7 +597,7 @@ export class ReadOnlyStatusService {
         generation: session.generation,
         direction: "output",
         entries: actualOutputEntries,
-        now: this.clockNow(),
+        clockNow: this.clockNow,
         monotonicDeadlineMs: deadlineMonotonicMs,
         monotonicNow: this.monotonicNow,
       });
@@ -616,7 +620,6 @@ export class ReadOnlyStatusService {
         statusStdout,
         actualInputFiles,
         outputFiles,
-        now: this.clockNow(),
         monotonicDeadlineMs: deadlineMonotonicMs,
         monotonicNow: this.monotonicNow,
         clockNow: this.clockNow,
@@ -690,7 +693,6 @@ export class ReadOnlyStatusService {
             sessionId: session.id,
             generation: session.generation,
             retryable: isRetryableAttemptFailure(error),
-            now: this.clockNow(),
             clockNow: this.clockNow,
             monotonicDeadlineMs: deadlineMonotonicMs,
             monotonicNow: this.monotonicNow,
