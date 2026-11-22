@@ -39,6 +39,7 @@ import {
 import {
   completeReadOnlyStateDeltaV2Session,
   markStateDeltaV2AttemptFailed,
+  readStateDeltaV2InputPayload,
   writeStateDeltaV2Chunk,
 } from "@/engine-client/v2/staging";
 import {
@@ -1835,7 +1836,10 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
     };
   }
 
-  async function 等待PG出现真实锁等待(timeoutMs = 2_000): Promise<void> {
+  async function 等待PG出现真实锁等待(
+    timeoutMs = 2_000,
+    predicate?: (row: { pid: number; state: string; wait_event_type: string | null; query: string }) => boolean,
+  ): Promise<void> {
     const { sql: client } = 要求PG();
     const started = Date.now();
     let last: unknown;
@@ -1845,7 +1849,13 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
         where datname = current_database() and pid <> pg_backend_pid()
       `;
       last = rows;
-      if (rows.some((row) => row.wait_event_type === "Lock")) return;
+      if (
+        rows.some((row) =>
+          row.wait_event_type === "Lock" && (!predicate || predicate(row)),
+        )
+      ) {
+        return;
+      }
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     throw new Error(`未在 PostgreSQL 观察到真实 Lock 等待：${JSON.stringify(last)}`);
@@ -1970,7 +1980,7 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
     }
     expect(host!.getStats().hostSpawnCount - beforeSpawns).toBe(2);
 
-    // 4. 场景 C（按会话 ID 读取后实时重查时钟）：进入 getStatusSession 时尚差 50 ms，读取原会话后时钟已跨过 TTL -> 410 SESSION_EXPIRED
+    // 4. 场景 C（按会话 ID 等锁读期间推进测试时钟）：进入 getStatusSession 时尚未到期，真实 PG 读操作开始等锁后再跨过 TTL -> 410 SESSION_EXPIRED
     const owner3 = await 建绑定存档();
     const baseTime3 = new Date("2026-11-21T09:00:00.000Z");
     let fakeNow3 = new Date(baseTime3.getTime());
@@ -1979,20 +1989,32 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       { userId: owner3.userId },
       { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner3.saveId, requestKey: randomUUID() },
     );
-    let clockCalls = 0;
-    const tickingReadSvc = createReadOnlyStatusService({
+    fakeNow3 = new Date(baseTime3.getTime() + STATE_DELTA_V2_LIMITS.absoluteTtlMs - 100);
+    const hostlessReadSvc3 = createReadOnlyStatusService({
       db: orm,
-      clockNow: () => {
-        clockCalls += 1;
-        if (clockCalls === 1) {
-          return new Date(baseTime3.getTime() + STATE_DELTA_V2_LIMITS.absoluteTtlMs + 1);
-        }
-        return new Date(baseTime3.getTime() + STATE_DELTA_V2_LIMITS.absoluteTtlMs + 2);
-      },
+      clockNow: () => fakeNow3,
     });
-    await expect(
-      tickingReadSvc.getStatusSession({ userId: owner3.userId }, completed3.sessionId),
-    ).rejects.toMatchObject({ code: "SESSION_EXPIRED", status: 410 });
+    const sessionTableLock = await 持独立PG行锁(async (tx) => {
+      await tx.unsafe("lock table state_delta_v2_session in access exclusive mode");
+    });
+    const byIdSettled = 跟踪结算(
+      hostlessReadSvc3.getStatusSession({ userId: owner3.userId }, completed3.sessionId),
+    );
+    try {
+      await 等待PG出现真实锁等待(
+        2_000,
+        (row) => row.wait_event_type === "Lock" && /state_delta_v2_session/i.test(row.query),
+      );
+      fakeNow3 = new Date(baseTime3.getTime() + STATE_DELTA_V2_LIMITS.absoluteTtlMs + 1);
+    } finally {
+      await sessionTableLock.release();
+    }
+    const byIdOutcome = await byIdSettled;
+    expect(byIdOutcome.ok).toBe(false);
+    if (!byIdOutcome.ok) {
+      expect(byIdOutcome.error).toMatchObject({ code: "SESSION_EXPIRED", status: 410 });
+    }
+    expect(host!.getStats().hostSpawnCount - beforeSpawns).toBe(3);
   });
 
   it("R4b 回归：两条独立 PG 连接先后持配额行锁与存档行锁，累计等待沿同一 250 ms 单调预算及时中止并回滚（覆盖准备/换代/封存/失败清理）", async () => {
@@ -2252,6 +2274,318 @@ PG描述("state_delta_v2 网页只读 status 服务（隔离 PG15/0019 + 真实�
       expect(await 采样业务五表(ownerFinalize.saveId)).toBe(beforeFinalizeTables);
     } finally {
       await saveLockFin.release();
+    }
+  });
+
+  it("R4c 回归：认领后 readStateDeltaV2InputPayload 与其余同步 PG 预读/取回共用同一单调绝对截止，分片表锁下 SELECT 入等后在原预算处主动取消、零宿主启动、无完成态且无遗留等待", async () => {
+    const { orm, sql: client } = 要求PG();
+    const owner = await 建绑定存档();
+    const other = await 建绑定存档();
+    const beforeTables = await 采样业务五表(owner.saveId);
+    const beforeSpawns = host!.getStats().hostSpawnCount;
+
+    // 场景 1：完全复现第三轮阻塞情景 —— budget=1000 ms，claimed 后由维护连接持 state_delta_v2_chunk 表锁 1600 ms。
+    // 必须观测到 chunk SELECT 进入 PG Lock 等待，验证读期间不持 save 行锁，并在 ~1000 ms 主动取消、零宿主启动、无完成态、PG 无遗留等待。
+    const lockConn = postgres(LOOPBACK_DATABASE_URL!, { max: 1, prepare: false });
+    let holdLockTask: Promise<void> | undefined;
+    let releaseLockEarly: (() => void) | undefined;
+    let lockHoldTimer: ReturnType<typeof setTimeout> | undefined;
+    let saveLockFreeDuringChunkRead = false;
+    let observedChunkSelectWait = false;
+    let claimedSessionId = "";
+
+    try {
+      const budgetSvc = 建测试服务({
+        budgetLimits: { candidateMs: 1_000 },
+        onPhase: async (phase, info) => {
+          if (phase !== "claimed") return;
+          claimedSessionId = info.sessionId;
+          let lockAcquired!: () => void;
+          const acquiredPromise = new Promise<void>((resolve) => {
+            lockAcquired = resolve;
+          });
+          const releasePromise = new Promise<void>((resolve) => {
+            releaseLockEarly = resolve;
+            lockHoldTimer = setTimeout(resolve, 1_600);
+          });
+          holdLockTask = lockConn.begin(async (tx) => {
+            await tx.unsafe("lock table state_delta_v2_chunk in access exclusive mode");
+            lockAcquired();
+            await releasePromise;
+          });
+          await acquiredPromise;
+        },
+      });
+
+      const t0 = performance.now();
+      const attemptSettled = 跟踪结算(
+        budgetSvc.executeReadOnlyStatus(
+          { userId: owner.userId },
+          { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+        ),
+      );
+
+      // 明确观测分片 SELECT 已在 PG 进入 Lock 等待
+      await 等待PG出现真实锁等待(
+        2_000,
+        (row) =>
+          row.wait_event_type === "Lock" &&
+          /select/i.test(row.query) &&
+          /state_delta_v2_chunk/i.test(row.query),
+      );
+      observedChunkSelectWait = true;
+
+      // 同时证明 readStateDeltaV2InputPayload 阻塞读分片期间并不持有业务 save 行锁
+      const saveProbeConn = postgres(LOOPBACK_DATABASE_URL!, { max: 1, prepare: false });
+      try {
+        await saveProbeConn.begin(async (tx) => {
+          const rows = await tx<{ id: string }[]>`
+            select id from public.save where id = ${owner.saveId}::uuid for update nowait
+          `;
+          saveLockFreeDuringChunkRead = rows.length === 1;
+        });
+      } finally {
+        await saveProbeConn.end({ timeout: 5 });
+      }
+
+      const attemptOutcome = await attemptSettled;
+      const elapsedMs = performance.now() - t0;
+
+      // 维护表锁尚在持有期（未到 1600 ms）时，核对 PG 已无任何未退场的 state_delta_v2_chunk 读等待会话
+      const lingeringRows = await client<{ pid: number; state: string; wait_event_type: string | null; query: string }[]>`
+        select pid, state, wait_event_type, query from pg_stat_activity
+        where datname = current_database()
+          and pid <> pg_backend_pid()
+          and state <> 'idle'
+          and query ~* 'state_delta_v2_chunk'
+          and not (query ~* 'lock table')
+      `;
+      expect(lingeringRows).toHaveLength(0);
+
+      expect(observedChunkSelectWait).toBe(true);
+      expect(saveLockFreeDuringChunkRead).toBe(true);
+      expect(attemptOutcome.ok).toBe(false);
+      if (!attemptOutcome.ok) {
+        expect(attemptOutcome.error).toMatchObject({ code: "ATTEMPT_DEADLINE", status: 504 });
+      }
+      expect(elapsedMs).toBeGreaterThanOrEqual(850);
+      expect(elapsedMs).toBeLessThan(1_300);
+
+      expect(host!.getStats().hostSpawnCount - beforeSpawns).toBe(0);
+      expect(claimedSessionId).not.toBe("");
+      const [sessionRow] = await orm
+        .select()
+        .from(schema.stateDeltaV2Session)
+        .where(eq(schema.stateDeltaV2Session.id, claimedSessionId));
+      expect(sessionRow).toBeDefined();
+      expect(sessionRow!.status).not.toBe("completed");
+      expect(sessionRow!.resultSummary).toBeNull();
+      expect(await 采样业务五表(owner.saveId)).toBe(beforeTables);
+    } finally {
+      if (lockHoldTimer) clearTimeout(lockHoldTimer);
+      releaseLockEarly?.();
+      if (holdLockTask) await holdLockTask.catch(() => {});
+      await lockConn.end({ timeout: 5 });
+    }
+
+    // 场景 2：预算充足时保留 readStateDeltaV2InputPayload 的正常读取、归属与绝对 TTL（[测试时钟] 等锁期跨过 TTL -> 410）
+    await client.unsafe(
+      "truncate table state_delta_v2_chunk, state_delta_v2_file, state_delta_v2_session, state_delta_v2_tombstone",
+    );
+    await client.unsafe("update state_delta_v2_quota set reserved_bytes = 0, row_count = 0 where id = 1");
+
+    const baseTime = new Date("2026-11-21T10:00:00.000Z");
+    let fakeNow = new Date(baseTime.getTime());
+    const preparedOnly = 建测试服务({
+      clockNow: () => fakeNow,
+      onPhase: (phase) => {
+        if (phase === "claimed") {
+          throw Object.assign(new Error("停在 claimed 以验证 readStateDeltaV2InputPayload 边界"), {
+            simulateProcessLoss: true,
+          });
+        }
+      },
+    });
+    await expect(
+      preparedOnly.executeReadOnlyStatus(
+        { userId: owner.userId },
+        { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+      ),
+    ).rejects.toThrow("停在 claimed");
+    const [runningSession] = await orm
+      .select()
+      .from(schema.stateDeltaV2Session)
+      .where(eq(schema.stateDeltaV2Session.saveId, owner.saveId));
+    expect(runningSession).toBeDefined();
+
+    // 2a. 跨用户拒绝（404 FORBIDDEN）
+    await expect(
+      readStateDeltaV2InputPayload(orm, {
+        userId: other.userId,
+        sessionId: runningSession!.id,
+        clockNow: () => fakeNow,
+        monotonicDeadlineMs: performance.now() + 2_000,
+        monotonicNow: () => performance.now(),
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", status: 404 });
+
+    // 2b. 未过期时正常读出完整输入清单与分片并校验摘要
+    const payload = await readStateDeltaV2InputPayload(orm, {
+      userId: owner.userId,
+      sessionId: runningSession!.id,
+      clockNow: () => fakeNow,
+      monotonicDeadlineMs: performance.now() + 2_000,
+      monotonicNow: () => performance.now(),
+    });
+    expect(payload.chunks.length).toBeGreaterThanOrEqual(1);
+    expect(payload.manifest.length).toBeGreaterThanOrEqual(1);
+
+    // 2c. 等待分片表锁期间跨过绝对 TTL -> 410 SESSION_EXPIRED
+    fakeNow = new Date(baseTime.getTime() + STATE_DELTA_V2_LIMITS.absoluteTtlMs - 100);
+    const ttlChunkLock = await 持独立PG行锁(async (tx) => {
+      await tx.unsafe("lock table state_delta_v2_chunk in access exclusive mode");
+    });
+    const ttlSettled = 跟踪结算(
+      readStateDeltaV2InputPayload(orm, {
+        userId: owner.userId,
+        sessionId: runningSession!.id,
+        clockNow: () => fakeNow,
+        monotonicDeadlineMs: performance.now() + 2_000,
+        monotonicNow: () => performance.now(),
+      }),
+    );
+    try {
+      await 等待PG出现真实锁等待(
+        2_000,
+        (row) => row.wait_event_type === "Lock" && /state_delta_v2_chunk/i.test(row.query),
+      );
+      fakeNow = new Date(baseTime.getTime() + STATE_DELTA_V2_LIMITS.absoluteTtlMs + 1);
+    } finally {
+      await ttlChunkLock.release();
+    }
+    const ttlOutcome = await ttlSettled;
+    expect(ttlOutcome.ok).toBe(false);
+    if (!ttlOutcome.ok) {
+      expect(ttlOutcome.error).toMatchObject({ code: "SESSION_EXPIRED", status: 410 });
+    }
+
+    // 场景 3：其余同步 PG 预读及完成后取回（getStatusSession、markFailed 预读、finalize 预读、retry 预读）
+    // 在 state_delta_v2_session 表锁持锁 600 ms 下，250 ms 单调预算均在 ~250 ms 主动取消且 PG 无遗留等待。
+    fakeNow = new Date(baseTime.getTime() + 10_000);
+    await client.unsafe(
+      "truncate table state_delta_v2_chunk, state_delta_v2_file, state_delta_v2_session, state_delta_v2_tombstone",
+    );
+    await client.unsafe("update state_delta_v2_quota set reserved_bytes = 0, row_count = 0 where id = 1");
+
+    const okSvc = 建测试服务();
+    const completed = await okSvc.executeReadOnlyStatus(
+      { userId: owner.userId },
+      { protocol: STATE_DELTA_V2_PROTOCOL, saveId: owner.saveId, requestKey: randomUUID() },
+    );
+    expect(completed.status).toBe("completed");
+
+    const boundedChecks: Array<{
+      name: string;
+      run: () => Promise<unknown>;
+    }> = [
+      {
+        name: "getStatusSession（readStateDeltaV2Session）",
+        run: () =>
+          createReadOnlyStatusService({
+            db: orm,
+            budgetLimits: { candidateMs: 250 },
+          }).getStatusSession({ userId: owner.userId }, completed.sessionId),
+      },
+      {
+        name: "markStateDeltaV2AttemptFailed 预读",
+        run: () =>
+          markStateDeltaV2AttemptFailed(orm, {
+            userId: owner.userId,
+            sessionId: completed.sessionId,
+            generation: 1,
+            retryable: true,
+            monotonicDeadlineMs: performance.now() + 250,
+            monotonicNow: () => performance.now(),
+          }),
+      },
+      {
+        name: "completeReadOnlyStateDeltaV2Session 预读",
+        run: () =>
+          completeReadOnlyStateDeltaV2Session(orm, {
+            userId: owner.userId,
+            sessionId: completed.sessionId,
+            expectedGeneration: 1,
+            statusStdout: synthFixture.directStdout,
+            actualInputFiles: {},
+            outputFiles: {},
+            monotonicDeadlineMs: performance.now() + 250,
+            monotonicNow: () => performance.now(),
+          }),
+      },
+      {
+        name: "retryStatusSession 预读",
+        run: () =>
+          createReadOnlyStatusService({
+            db: orm,
+            transport: host!.transport,
+            artifactCapabilities: ARTIFACT_CAPS,
+            provenanceVerifier: 测试可信来源核验,
+            budgetLimits: { candidateMs: 250 },
+          }).retryStatusSession({ userId: owner.userId }, { sessionId: completed.sessionId, expectedGeneration: 1 }),
+      },
+    ];
+
+    for (const check of boundedChecks) {
+      const sessionLockConn = postgres(LOOPBACK_DATABASE_URL!, { max: 1, prepare: false });
+      let releaseSessionLock: (() => void) | undefined;
+      let sessionLockTimer: ReturnType<typeof setTimeout> | undefined;
+      let sessionLockTask: Promise<void> | undefined;
+      try {
+        let locked!: () => void;
+        const lockedPromise = new Promise<void>((resolve) => {
+          locked = resolve;
+        });
+        const releasePromise = new Promise<void>((resolve) => {
+          releaseSessionLock = resolve;
+          sessionLockTimer = setTimeout(resolve, 600);
+        });
+        sessionLockTask = sessionLockConn.begin(async (tx) => {
+          await tx.unsafe("lock table state_delta_v2_session in access exclusive mode");
+          locked();
+          await releasePromise;
+        });
+        await lockedPromise;
+
+        const startedAt = performance.now();
+        const settled = 跟踪结算(check.run());
+        await 等待PG出现真实锁等待(
+          2_000,
+          (row) => row.wait_event_type === "Lock" && /state_delta_v2_session/i.test(row.query),
+        );
+        const outcome = await settled;
+        const elapsed = performance.now() - startedAt;
+
+        const lingeringSessionWaits = await client<{ pid: number; state: string; wait_event_type: string | null; query: string }[]>`
+          select pid, state, wait_event_type, query from pg_stat_activity
+          where datname = current_database()
+            and pid <> pg_backend_pid()
+            and state <> 'idle'
+            and query ~* 'state_delta_v2_session'
+            and not (query ~* 'lock table')
+        `;
+        expect(lingeringSessionWaits, `${check.name} 不应留有 PG 等锁查询`).toHaveLength(0);
+        expect(outcome.ok, `${check.name} 应主动超时中止`).toBe(false);
+        if (!outcome.ok) {
+          expect(outcome.error, check.name).toMatchObject({ code: "ATTEMPT_DEADLINE", status: 504 });
+        }
+        expect(elapsed, check.name).toBeGreaterThanOrEqual(210);
+        expect(elapsed, check.name).toBeLessThan(380);
+      } finally {
+        if (sessionLockTimer) clearTimeout(sessionLockTimer);
+        releaseSessionLock?.();
+        if (sessionLockTask) await sessionLockTask.catch(() => {});
+        await sessionLockConn.end({ timeout: 5 });
+      }
     }
   });
 });

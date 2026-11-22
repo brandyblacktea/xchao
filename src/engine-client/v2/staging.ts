@@ -103,12 +103,30 @@ export interface CompleteReadOnlyStateDeltaV2Input {
   clockNow?: () => Date;
 }
 
-async function readSessionDeadline(db: Db, userId: string, sessionId: string): Promise<Date> {
-  const [row] = await db.select({ expiresAt: stateDeltaV2Session.expiresAt }).from(stateDeltaV2Session).where(and(
-    eq(stateDeltaV2Session.id, sessionId), eq(stateDeltaV2Session.userId, userId),
-  ));
-  if (!row) throw await missingSessionError(db, userId, sessionId);
-  return row.expiresAt;
+async function readSessionDeadline(
+  db: Db,
+  input: {
+    userId: string;
+    sessionId: string;
+    now?: Date;
+    clockNow?: () => Date;
+    monotonicDeadlineMs?: number;
+    monotonicNow?: () => number;
+  },
+): Promise<Date> {
+  assertDeadline(input);
+  return runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
+    await refreshWaitLimit();
+    const [row] = await tx.select({ expiresAt: stateDeltaV2Session.expiresAt }).from(stateDeltaV2Session).where(and(
+      eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId),
+    ));
+    assertDeadline(input);
+    if (!row) {
+      await refreshWaitLimit();
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
+    return row.expiresAt;
+  });
 }
 
 async function missingSessionError(db: Db | Tx, userId: string, sessionId: string): Promise<StateDeltaV2Error> {
@@ -173,9 +191,13 @@ async function runBoundedTransaction<T>(
   defaultAbsoluteDeadlineAt?: Date,
 ): Promise<T> {
   let lastBoundSource: BoundedLockTimeoutSource | null = null;
+  let lastAbsoluteDeadlineAt: Date | undefined = defaultAbsoluteDeadlineAt;
   try {
     return await db.transaction(async (tx) => {
-      const refreshWaitLimit = async (absoluteDeadlineAt = defaultAbsoluteDeadlineAt): Promise<void> => {
+      const refreshWaitLimit = async (absoluteDeadlineAt = lastAbsoluteDeadlineAt): Promise<void> => {
+        if (absoluteDeadlineAt !== undefined) {
+          lastAbsoluteDeadlineAt = absoluteDeadlineAt;
+        }
         const source = await boundLockWait(tx, input, absoluteDeadlineAt);
         if (source) lastBoundSource = source;
       };
@@ -187,7 +209,7 @@ async function runBoundedTransaction<T>(
     const pgCode = extractPgErrorCode(error);
     if ((pgCode === "55P03" || pgCode === "57014") && lastBoundSource !== null) {
       assertDeadline(input);
-      if (defaultAbsoluteDeadlineAt && wallNow(input).getTime() >= defaultAbsoluteDeadlineAt.getTime()) {
+      if (lastAbsoluteDeadlineAt && wallNow(input).getTime() >= lastAbsoluteDeadlineAt.getTime()) {
         throw new StateDeltaV2Error("SESSION_EXPIRED", "绝对 TTL 已到，PG 等待已中止");
       }
       if (lastBoundSource === "absolute") {
@@ -288,13 +310,20 @@ async function cleanExpiredLocked(
 /** 对过期会话转墓碑并有界清理已过 24 小时的墓碑。 */
 export async function cleanExpiredStateDeltaV2Staging(
   db: Db,
-  options: { now?: Date; batchLimit?: number } = {},
+  options: {
+    now?: Date;
+    clockNow?: () => Date;
+    batchLimit?: number;
+    monotonicDeadlineMs?: number;
+    monotonicNow?: () => number;
+  } = {},
 ): Promise<StateDeltaV2CleanupResult> {
-  const now = options.now ?? new Date();
+  assertDeadline(options);
+  const now = options.now ?? options.clockNow?.() ?? new Date();
   const batchLimit = Math.max(1, Math.min(options.batchLimit ?? SWEEP_BATCH_LIMIT, SWEEP_BATCH_LIMIT));
-  return db.transaction(async (tx) => {
-    const quota = await lockQuota(tx);
-    return cleanExpiredLocked(tx, quota, now, batchLimit);
+  return runBoundedTransaction(db, options, async (tx, refreshWaitLimit) => {
+    const quota = await lockQuota(tx, refreshWaitLimit);
+    return cleanExpiredLocked(tx, quota, now, batchLimit, refreshWaitLimit);
   });
 }
 
@@ -333,6 +362,7 @@ export async function createStateDeltaV2Session(
     const archiveEntries = await listDirEntries(tx, input.saveId);
     const selectedPaths = selectEnginePathsForTransport(archiveEntries.map((entry) => entry.path)).pathsToSend
       .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    await refreshWaitLimit();
     const selectedFiles = await loadFiles(tx, input.saveId, selectedPaths);
     const selectedManifest = selectedPaths.map((path) => {
       const expected = archiveEntries.find((entry) => entry.path === path);
@@ -371,6 +401,7 @@ export async function createStateDeltaV2Session(
       ) throw new StateDeltaV2Error("IDEMPOTENCY_CONFLICT", "同幂等键对应的封存声明不同");
       return { created: false, session: existing };
     }
+    await refreshWaitLimit();
     const [tombstone] = await tx.select({ id: stateDeltaV2Tombstone.id })
       .from(stateDeltaV2Tombstone)
       .where(and(
@@ -386,6 +417,7 @@ export async function createStateDeltaV2Session(
       usedBytes + STATE_DELTA_V2_LIMITS.reserveBytesPerSession > STATE_DELTA_V2_LIMITS.stagingBytesGlobalInclusive ||
       rowCount + 1 > STATE_DELTA_V2_LIMITS.rowsIncludingTombstonesInclusive
     ) throw new StateDeltaV2Error("CAPACITY_BUSY", "暂存配额或会话/墓碑行数已满");
+    await refreshWaitLimit();
     const activeCounts = await tx.select({
       global: sql<number>`count(*)::int`,
       user: sql<number>`count(*) filter (where ${stateDeltaV2Session.userId} = ${input.userId})::int`,
@@ -458,7 +490,7 @@ export async function writeStateDeltaV2Chunk(db: Db, input: WriteStateDeltaV2Chu
     throw new StateDeltaV2Error("LIMIT_EXCEEDED", "单片正文超限");
   }
   if (sha256Hex(input.body) !== input.sha256) throw new StateDeltaV2Error("SHA_MISMATCH", "单片 SHA-256 不符");
-  const absoluteDeadlineAt = await readSessionDeadline(db, input.userId, input.sessionId);
+  const absoluteDeadlineAt = await readSessionDeadline(db, input);
   assertDeadline(input);
 
   return runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
@@ -466,7 +498,10 @@ export async function writeStateDeltaV2Chunk(db: Db, input: WriteStateDeltaV2Chu
       eq(stateDeltaV2Session.id, input.sessionId),
       eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
+    if (!session) {
+      await refreshWaitLimit(absoluteDeadlineAt);
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
     const currentNow = wallNow(input);
     assertStillBeforeDeadline(input, session.expiresAt, currentNow);
     if (session.generation !== input.generation) throw new StateDeltaV2Error("GENERATION_CONFLICT", "分片属于已失效代次");
@@ -474,6 +509,7 @@ export async function writeStateDeltaV2Chunk(db: Db, input: WriteStateDeltaV2Chu
       throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "当前会话状态不接受分片");
     }
 
+    await refreshWaitLimit(session.expiresAt);
     const [existing] = await tx.select().from(stateDeltaV2Chunk).where(and(
       eq(stateDeltaV2Chunk.sessionId, input.sessionId),
       eq(stateDeltaV2Chunk.generation, input.generation),
@@ -493,6 +529,7 @@ export async function writeStateDeltaV2Chunk(db: Db, input: WriteStateDeltaV2Chu
       throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "输入分片在会话封存事务中已固定，不接受后续替换或追加");
     }
 
+    await refreshWaitLimit(session.expiresAt);
     const directionRows = await tx.select({
       chunks: sql<number>`count(*)::int`,
       bytes: sql<number>`coalesce(sum(${stateDeltaV2Chunk.byteLength}), 0)::bigint`,
@@ -565,19 +602,23 @@ export async function writeStateDeltaV2FileManifest(
     ) throw new StateDeltaV2Error("INVALID_REQUEST", "文件清单路径、长度或摘要无效");
     seen.add(entry.path);
   }
-  const absoluteDeadlineAt = await readSessionDeadline(db, input.userId, input.sessionId);
+  const absoluteDeadlineAt = await readSessionDeadline(db, input);
   assertDeadline(input);
   return runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
     const [session] = await tx.select().from(stateDeltaV2Session).where(and(
       eq(stateDeltaV2Session.id, input.sessionId),
       eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
+    if (!session) {
+      await refreshWaitLimit(absoluteDeadlineAt);
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.generation !== input.generation) throw new StateDeltaV2Error("GENERATION_CONFLICT", "文件清单属于已失效代次");
     if (session.status !== "prepared" && session.status !== "running" && session.status !== "staged") {
       throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "当前会话状态不接受文件清单");
     }
+    await refreshWaitLimit(session.expiresAt);
     const existing = await tx.select().from(stateDeltaV2File).where(and(
       eq(stateDeltaV2File.sessionId, input.sessionId),
       eq(stateDeltaV2File.generation, input.generation),
@@ -642,7 +683,7 @@ export async function advanceStateDeltaV2Generation(
   },
 ): Promise<number> {
   assertDeadline(input);
-  const absoluteDeadlineAt = await readSessionDeadline(db, input.userId, input.sessionId);
+  const absoluteDeadlineAt = await readSessionDeadline(db, input);
   assertDeadline(input);
   return runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
     await lockQuota(tx, refreshWaitLimit);
@@ -651,12 +692,16 @@ export async function advanceStateDeltaV2Generation(
       eq(stateDeltaV2Session.id, input.sessionId),
       eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
+    if (!session) {
+      await refreshWaitLimit(absoluteDeadlineAt);
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.generation !== input.expectedGeneration) throw new StateDeltaV2Error("GENERATION_CONFLICT", "会话代次已经变化");
     if (session.status !== "failed" || !session.retryable || session.attemptCount >= 2) {
       throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "仅可重试失败允许显式进入第二代");
     }
+    await refreshWaitLimit(session.expiresAt);
     const activeCounts = await tx.select({
       global: sql<number>`count(*)::int`,
       user: sql<number>`count(*) filter (where ${stateDeltaV2Session.userId} = ${input.userId})::int`,
@@ -708,7 +753,7 @@ export async function markStateDeltaV2AttemptFailed(
   },
 ): Promise<void> {
   assertDeadline(input);
-  const absoluteDeadlineAt = await readSessionDeadline(db, input.userId, input.sessionId);
+  const absoluteDeadlineAt = await readSessionDeadline(db, input);
   assertDeadline(input);
   await runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
     await lockQuota(tx, refreshWaitLimit);
@@ -716,7 +761,10 @@ export async function markStateDeltaV2AttemptFailed(
     const [session] = await tx.select().from(stateDeltaV2Session).where(and(
       eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
+    if (!session) {
+      await refreshWaitLimit(absoluteDeadlineAt);
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.generation !== input.generation) throw new StateDeltaV2Error("GENERATION_CONFLICT", "仅当前代次可标记失败");
     if (!(["prepared", "running", "staged"] as string[]).includes(session.status)) {
@@ -738,10 +786,18 @@ export async function completeReadOnlyStateDeltaV2Session(
   input: CompleteReadOnlyStateDeltaV2Input,
 ): Promise<typeof stateDeltaV2Session.$inferSelect> {
   assertDeadline(input);
-  const [meta] = await db.select({ saveId: stateDeltaV2Session.saveId, expiresAt: stateDeltaV2Session.expiresAt }).from(stateDeltaV2Session).where(and(
-    eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId),
-  ));
-  if (!meta) throw await missingSessionError(db, input.userId, input.sessionId);
+  const meta = await runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
+    await refreshWaitLimit();
+    const [row] = await tx.select({ saveId: stateDeltaV2Session.saveId, expiresAt: stateDeltaV2Session.expiresAt }).from(stateDeltaV2Session).where(and(
+      eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId),
+    ));
+    assertDeadline(input);
+    if (!row) {
+      await refreshWaitLimit();
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
+    return row;
+  });
   assertDeadline(input);
 
   const outcome = await runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
@@ -754,7 +810,10 @@ export async function completeReadOnlyStateDeltaV2Session(
     const [session] = await tx.select().from(stateDeltaV2Session).where(and(
       eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
+    if (!session) {
+      await refreshWaitLimit(meta.expiresAt);
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.generation !== input.expectedGeneration) throw new StateDeltaV2Error("GENERATION_CONFLICT", "finalize 代次与当前代次不符");
     if (session.status !== "staged") throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "只允许 staged 会话 finalize");
@@ -805,6 +864,7 @@ export async function completeReadOnlyStateDeltaV2Session(
       }))));
       if (inputDigest !== session.inputManifestSha256) throw new StateDeltaV2Error("SHA_MISMATCH", "持久封存输入清单摘要不符");
       const selectedPaths = inputManifest.map((entry) => entry.path);
+      await refreshWaitLimit(session.expiresAt);
       const actualArchiveFiles = await loadFiles(tx, session.saveId, selectedPaths);
       if (Object.keys(input.actualInputFiles).length !== selectedPaths.length) throw new StateDeltaV2Error("SHA_MISMATCH", "实际加载输入路径与封存清单不符");
       for (const entry of inputManifest) {
@@ -815,6 +875,7 @@ export async function completeReadOnlyStateDeltaV2Session(
           throw new StateDeltaV2Error("SHA_MISMATCH", `实际加载输入字节与存档封存不符：${entry.path}`);
         }
       }
+      await refreshWaitLimit(session.expiresAt);
       const inputChunks = await tx.select().from(stateDeltaV2Chunk).where(and(
         eq(stateDeltaV2Chunk.sessionId, session.id), eq(stateDeltaV2Chunk.generation, 1), eq(stateDeltaV2Chunk.direction, "input"),
       )).orderBy(stateDeltaV2Chunk.chunkIndex);
@@ -839,6 +900,7 @@ export async function completeReadOnlyStateDeltaV2Session(
           throw new StateDeltaV2Error("SHA_MISMATCH", `只读 status 输出字节与本次传输选集不一致：${entry.path}`);
         }
       }
+      await refreshWaitLimit(session.expiresAt);
       const outputManifest = await tx.select().from(stateDeltaV2File).where(and(
         eq(stateDeltaV2File.sessionId, session.id), eq(stateDeltaV2File.generation, input.expectedGeneration), eq(stateDeltaV2File.direction, "output"),
       )).orderBy(stateDeltaV2File.manifestIndex);
@@ -846,6 +908,7 @@ export async function completeReadOnlyStateDeltaV2Session(
         path: entry.path, byteLength: entry.byteLength, sha256: entry.sha256,
       }))));
       if (stagedDigest !== sha256Hex(encodeStateDeltaV2Manifest(outputEntries))) throw new StateDeltaV2Error("SHA_MISMATCH", "实际输出字节与持久输出清单不符");
+      await refreshWaitLimit(session.expiresAt);
       const outputChunks = await tx.select().from(stateDeltaV2Chunk).where(and(
         eq(stateDeltaV2Chunk.sessionId, session.id), eq(stateDeltaV2Chunk.generation, input.expectedGeneration), eq(stateDeltaV2Chunk.direction, "output"),
       )).orderBy(stateDeltaV2Chunk.chunkIndex);
@@ -873,51 +936,74 @@ export async function completeReadOnlyStateDeltaV2Session(
     const commitNow = wallNow(input);
     assertStillBeforeDeadline(input, session.expiresAt, commitNow);
     await refreshWaitLimit(session.expiresAt);
-    await tx.update(stateDeltaV2Session).set({
+    const [updatedSession] = await tx.update(stateDeltaV2Session).set({
       status: conflict ? "conflict" : "completed", resultSummary: summary,
       retryable: false, reservedBytes: settledBytes, logicalBytes: settledBytes, updatedAt: commitNow,
-    }).where(eq(stateDeltaV2Session.id, session.id));
+    }).where(eq(stateDeltaV2Session.id, session.id)).returning();
+    if (!updatedSession) throw new Error("更新 state_delta_v2 完成终态失败");
     if (conflict) {
       await tx.delete(stateDeltaV2Chunk).where(eq(stateDeltaV2Chunk.sessionId, session.id));
       await tx.delete(stateDeltaV2File).where(eq(stateDeltaV2File.sessionId, session.id));
     }
     await tx.update(stateDeltaV2Quota).set({ reservedBytes: nextQuotaBytes, updatedAt: commitNow }).where(eq(stateDeltaV2Quota.id, 1));
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
-    return { conflict, conflictCode, conflictReason, id: session.id };
+    return { conflict, conflictCode, conflictReason, session: updatedSession };
   }, meta.expiresAt);
   if (outcome.conflict) throw new StateDeltaV2Error(outcome.conflictCode, outcome.conflictReason);
-  const [completed] = await db.select().from(stateDeltaV2Session).where(eq(stateDeltaV2Session.id, outcome.id));
-  if (!completed) throw await missingSessionError(db, input.userId, input.sessionId);
-  return completed;
+  return outcome.session;
 }
 
-/** 当前用户读取会话状态；实际读取原会话后重查当前时钟判定绝对过期，跨租户查询统一返回 404。 */
+/** 当前用户读取会话状态；在有界事务中读取原会话后重查当前时钟判定绝对过期，跨租户查询统一返回 404。 */
 export async function readStateDeltaV2Session(
   db: Db,
-  input: { userId: string; sessionId: string; now?: Date; clockNow?: () => Date },
+  input: {
+    userId: string;
+    sessionId: string;
+    now?: Date;
+    clockNow?: () => Date;
+    monotonicDeadlineMs?: number;
+    monotonicNow?: () => number;
+  },
 ): Promise<typeof stateDeltaV2Session.$inferSelect> {
-  const [session] = await db.select().from(stateDeltaV2Session).where(and(
-    eq(stateDeltaV2Session.id, input.sessionId),
-    eq(stateDeltaV2Session.userId, input.userId),
-  ));
-  if (session) {
-    if (session.expiresAt <= wallNow(input)) throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
-    return session;
-  }
-  throw await missingSessionError(db, input.userId, input.sessionId);
+  assertDeadline(input);
+  return runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
+    await refreshWaitLimit();
+    const [session] = await tx.select().from(stateDeltaV2Session).where(and(
+      eq(stateDeltaV2Session.id, input.sessionId),
+      eq(stateDeltaV2Session.userId, input.userId),
+    ));
+    assertDeadline(input);
+    if (session) {
+      if (session.expiresAt <= wallNow(input)) throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
+      return session;
+    }
+    await refreshWaitLimit();
+    throw await missingSessionError(tx, input.userId, input.sessionId);
+  });
 }
 
 /** 墓碑保留期内相同租户与幂等键被拒绝重放。 */
 export async function assertStateDeltaV2IdempotencyKeyAvailable(
   db: Db,
-  input: { userId: string; saveId: string; requestKey: string },
+  input: {
+    userId: string;
+    saveId: string;
+    requestKey: string;
+    monotonicDeadlineMs?: number;
+    monotonicNow?: () => number;
+  },
 ): Promise<void> {
-  const [row] = await db.select({ id: stateDeltaV2Tombstone.id }).from(stateDeltaV2Tombstone).where(and(
-    eq(stateDeltaV2Tombstone.userId, input.userId),
-    eq(stateDeltaV2Tombstone.saveId, input.saveId),
-    eq(stateDeltaV2Tombstone.requestKey, input.requestKey),
-  ));
-  if (row) throw new StateDeltaV2Error("TOMBSTONE_REPLAY", "幂等键仍在墓碑保留期内");
+  assertDeadline(input);
+  await runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
+    await refreshWaitLimit();
+    const [row] = await tx.select({ id: stateDeltaV2Tombstone.id }).from(stateDeltaV2Tombstone).where(and(
+      eq(stateDeltaV2Tombstone.userId, input.userId),
+      eq(stateDeltaV2Tombstone.saveId, input.saveId),
+      eq(stateDeltaV2Tombstone.requestKey, input.requestKey),
+    ));
+    assertDeadline(input);
+    if (row) throw new StateDeltaV2Error("TOMBSTONE_REPLAY", "幂等键仍在墓碑保留期内");
+  });
 }
 
 export interface PrepareReadOnlyStatusSessionInput {
@@ -1069,6 +1155,7 @@ export async function prepareReadOnlyStatusSession(
       };
     }
 
+    await refreshWaitLimit();
     const [tombstone] = await tx.select({ id: stateDeltaV2Tombstone.id })
       .from(stateDeltaV2Tombstone)
       .where(and(
@@ -1105,6 +1192,7 @@ export async function prepareReadOnlyStatusSession(
     ) {
       throw new StateDeltaV2Error("CAPACITY_BUSY", "暂存配额或会话/墓碑行数已满");
     }
+    await refreshWaitLimit();
     const activeCounts = await tx.select({
       global: sql<number>`count(*)::int`,
       user: sql<number>`count(*) filter (where ${stateDeltaV2Session.userId} = ${input.userId})::int`,
@@ -1117,6 +1205,7 @@ export async function prepareReadOnlyStatusSession(
     const archiveEntries = await listDirEntries(tx, input.saveId);
     const selectedPaths = selectEnginePathsForTransport(archiveEntries.map((entry) => entry.path)).pathsToSend
       .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    await refreshWaitLimit();
     const selectedFiles = await loadFiles(tx, input.saveId, selectedPaths);
     const selectedManifest = selectedPaths.map((filePath) => {
       const expected = archiveEntries.find((entry) => entry.path === filePath);
@@ -1221,7 +1310,7 @@ export async function claimStateDeltaV2Execution(
   },
 ): Promise<{ claimed: boolean; session: typeof stateDeltaV2Session.$inferSelect }> {
   assertDeadline(input);
-  const absoluteDeadlineAt = await readSessionDeadline(db, input.userId, input.sessionId);
+  const absoluteDeadlineAt = await readSessionDeadline(db, input);
   assertDeadline(input);
 
   return runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
@@ -1229,7 +1318,10 @@ export async function claimStateDeltaV2Execution(
       eq(stateDeltaV2Session.id, input.sessionId),
       eq(stateDeltaV2Session.userId, input.userId),
     )).for("update");
-    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
+    if (!session) {
+      await refreshWaitLimit(absoluteDeadlineAt);
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
     const currentNow = wallNow(input);
     assertStillBeforeDeadline(input, session.expiresAt, currentNow);
     if (session.generation !== input.expectedGeneration) {
@@ -1260,56 +1352,81 @@ export interface StateDeltaV2PersistedInputPayload {
   }[];
 }
 
-/** 按当前用户读取会话已封存并持久化的输入清单与输入分片（不持存档锁）。 */
+/** 按当前用户并在同一单调绝对截止下读取会话已封存并持久化的输入清单与输入分片（不持存档锁）。 */
 export async function readStateDeltaV2InputPayload(
   db: Db,
-  input: { userId: string; sessionId: string; now?: Date; clockNow?: () => Date },
+  input: {
+    userId: string;
+    sessionId: string;
+    now?: Date;
+    clockNow?: () => Date;
+    monotonicDeadlineMs?: number;
+    monotonicNow?: () => number;
+  },
 ): Promise<StateDeltaV2PersistedInputPayload> {
-  const session = await readStateDeltaV2Session(db, input);
-  const manifestRows = await db.select().from(stateDeltaV2File).where(and(
-    eq(stateDeltaV2File.sessionId, session.id),
-    eq(stateDeltaV2File.generation, 1),
-    eq(stateDeltaV2File.direction, "input"),
-  )).orderBy(stateDeltaV2File.manifestIndex);
-  const chunkRows = await db.select().from(stateDeltaV2Chunk).where(and(
-    eq(stateDeltaV2Chunk.sessionId, session.id),
-    eq(stateDeltaV2Chunk.generation, 1),
-    eq(stateDeltaV2Chunk.direction, "input"),
-  )).orderBy(stateDeltaV2Chunk.chunkIndex);
+  assertDeadline(input);
+  return runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
+    await refreshWaitLimit();
+    const [session] = await tx.select().from(stateDeltaV2Session).where(and(
+      eq(stateDeltaV2Session.id, input.sessionId),
+      eq(stateDeltaV2Session.userId, input.userId),
+    ));
+    if (!session) {
+      await refreshWaitLimit();
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
+    assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
 
-  if (chunkRows.length === 0) {
-    throw new StateDeltaV2Error("MISSING_CHUNK", "持久封存输入分片缺失");
-  }
-  const chunks = chunkRows.map((row, expectedIndex) => {
-    const body = Buffer.from(row.body);
-    if (row.chunkIndex !== expectedIndex) {
-      throw new StateDeltaV2Error("MISSING_CHUNK", "持久封存输入分片索引不连续");
+    await refreshWaitLimit(session.expiresAt);
+    const manifestRows = await tx.select().from(stateDeltaV2File).where(and(
+      eq(stateDeltaV2File.sessionId, session.id),
+      eq(stateDeltaV2File.generation, 1),
+      eq(stateDeltaV2File.direction, "input"),
+    )).orderBy(stateDeltaV2File.manifestIndex);
+    assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
+
+    await refreshWaitLimit(session.expiresAt);
+    const chunkRows = await tx.select().from(stateDeltaV2Chunk).where(and(
+      eq(stateDeltaV2Chunk.sessionId, session.id),
+      eq(stateDeltaV2Chunk.generation, 1),
+      eq(stateDeltaV2Chunk.direction, "input"),
+    )).orderBy(stateDeltaV2Chunk.chunkIndex);
+    assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
+
+    if (chunkRows.length === 0) {
+      throw new StateDeltaV2Error("MISSING_CHUNK", "持久封存输入分片缺失");
     }
-    if (body.byteLength !== row.byteLength) {
-      throw new StateDeltaV2Error("LENGTH_MISMATCH", "持久封存输入分片长度不符");
-    }
-    if (sha256Hex(body) !== row.sha256) {
-      throw new StateDeltaV2Error("SHA_MISMATCH", "持久封存输入分片摘要不符");
-    }
-    return {
-      index: row.chunkIndex,
+    const chunks = chunkRows.map((row, expectedIndex) => {
+      const body = Buffer.from(row.body);
+      if (row.chunkIndex !== expectedIndex) {
+        throw new StateDeltaV2Error("MISSING_CHUNK", "持久封存输入分片索引不连续");
+      }
+      if (body.byteLength !== row.byteLength) {
+        throw new StateDeltaV2Error("LENGTH_MISMATCH", "持久封存输入分片长度不符");
+      }
+      if (sha256Hex(body) !== row.sha256) {
+        throw new StateDeltaV2Error("SHA_MISMATCH", "持久封存输入分片摘要不符");
+      }
+      return {
+        index: row.chunkIndex,
+        byteLength: row.byteLength,
+        sha256: row.sha256,
+        body,
+      };
+    });
+
+    const manifest = manifestRows.map((row) => ({
+      path: row.path,
       byteLength: row.byteLength,
       sha256: row.sha256,
-      body,
-    };
+    }));
+    const digest = sha256Hex(encodeStateDeltaV2Manifest(manifest));
+    if (digest !== session.inputManifestSha256) {
+      throw new StateDeltaV2Error("SHA_MISMATCH", "持久封存输入清单摘要与会话记录不符");
+    }
+
+    return { session, manifest, chunks };
   });
-
-  const manifest = manifestRows.map((row) => ({
-    path: row.path,
-    byteLength: row.byteLength,
-    sha256: row.sha256,
-  }));
-  const digest = sha256Hex(encodeStateDeltaV2Manifest(manifest));
-  if (digest !== session.inputManifestSha256) {
-    throw new StateDeltaV2Error("SHA_MISMATCH", "持久封存输入清单摘要与会话记录不符");
-  }
-
-  return { session, manifest, chunks };
 }
 
 export interface RetryAndClaimReadOnlyStatusSessionInput {
@@ -1350,11 +1467,19 @@ export async function retryAndClaimReadOnlyStatusSession(
   input: RetryAndClaimReadOnlyStatusSessionInput,
 ): Promise<RetryAndClaimReadOnlyStatusSessionResult> {
   assertDeadline(input);
-  const [meta] = await db
-    .select({ saveId: stateDeltaV2Session.saveId, expiresAt: stateDeltaV2Session.expiresAt })
-    .from(stateDeltaV2Session)
-    .where(and(eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId)));
-  if (!meta) throw await missingSessionError(db, input.userId, input.sessionId);
+  const meta = await runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
+    await refreshWaitLimit();
+    const [row] = await tx
+      .select({ saveId: stateDeltaV2Session.saveId, expiresAt: stateDeltaV2Session.expiresAt })
+      .from(stateDeltaV2Session)
+      .where(and(eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId)));
+    assertDeadline(input);
+    if (!row) {
+      await refreshWaitLimit();
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
+    return row;
+  });
   assertDeadline(input);
 
   return runBoundedTransaction(db, input, async (tx, refreshWaitLimit) => {
@@ -1373,7 +1498,10 @@ export async function retryAndClaimReadOnlyStatusSession(
       .from(stateDeltaV2Session)
       .where(and(eq(stateDeltaV2Session.id, input.sessionId), eq(stateDeltaV2Session.userId, input.userId)))
       .for("update");
-    if (!session) throw await missingSessionError(tx, input.userId, input.sessionId);
+    if (!session) {
+      await refreshWaitLimit(meta.expiresAt);
+      throw await missingSessionError(tx, input.userId, input.sessionId);
+    }
 
     assertStillBeforeDeadline(input, session.expiresAt, wallNow(input));
     if (session.generation !== input.expectedGeneration) {
@@ -1413,6 +1541,7 @@ export async function retryAndClaimReadOnlyStatusSession(
     }
     assertDeadline(input);
 
+    await refreshWaitLimit(session.expiresAt);
     const activeCounts = await tx
       .select({
         global: sql<number>`count(*)::int`,
@@ -1455,6 +1584,7 @@ export async function retryAndClaimReadOnlyStatusSession(
 
     const claimNow = wallNow(input);
     assertStillBeforeDeadline(input, session.expiresAt, claimNow);
+    await refreshWaitLimit(session.expiresAt);
     const [claimed] = await tx
       .update(stateDeltaV2Session)
       .set({

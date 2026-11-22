@@ -357,10 +357,13 @@ export class ReadOnlyStatusService {
   ): Promise<ReadOnlyStatusSessionView> {
     const userId = assertTrustedActor(actor);
     assertStateDeltaV2Uuid(sessionId, "sessionId");
+    const budget = createStateDeltaV2DeadlineBudget(this.monotonicNow(), this.budgetLimits);
     const session = await readStateDeltaV2Session(this.db, {
       userId,
       sessionId,
       clockNow: this.clockNow,
+      monotonicDeadlineMs: budget.deadlineMonotonicMs,
+      monotonicNow: this.monotonicNow,
     });
     if (session.expiresAt <= this.clockNow()) {
       throw new StateDeltaV2Error("SESSION_EXPIRED", "暂存会话已过期");
@@ -438,7 +441,13 @@ export class ReadOnlyStatusService {
 
   /** 执行有界过期清理与墓碑回收。 */
   async cleanExpiredSessions(now?: Date): Promise<StateDeltaV2CleanupResult> {
-    return cleanExpiredStateDeltaV2Staging(this.db, { now: now ?? this.clockNow() });
+    const budget = createStateDeltaV2DeadlineBudget(this.monotonicNow(), this.budgetLimits);
+    return cleanExpiredStateDeltaV2Staging(this.db, {
+      now: now ?? this.clockNow(),
+      clockNow: this.clockNow,
+      monotonicDeadlineMs: budget.deadlineMonotonicMs,
+      monotonicNow: this.monotonicNow,
+    });
   }
 
   private async runClaimedAttempt(ctx: {
@@ -477,11 +486,13 @@ export class ReadOnlyStatusService {
       }
       assertBudget();
 
-      // 1. 拉取持久化封存输入（不持 save 行锁，不跨宿主等待开启业务事务）。
+      // 1. 拉取持久化封存输入（不持 save 行锁，不跨宿主等待开启业务事务，受同一单调绝对截止约束）。
       const persistedInput = await readStateDeltaV2InputPayload(this.db, {
         userId,
         sessionId: session.id,
         clockNow: this.clockNow,
+        monotonicDeadlineMs: deadlineMonotonicMs,
+        monotonicNow: this.monotonicNow,
       });
       const packedInputBytes = Buffer.concat(persistedInput.chunks.map((chunk) => chunk.body));
       const actualInputFiles = decodeStateDeltaV2SealedPayload(packedInputBytes);
