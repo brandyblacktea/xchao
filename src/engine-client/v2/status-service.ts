@@ -61,6 +61,8 @@ export interface ReadOnlyStatusTransportChunk {
 
 export interface ReadOnlyStatusTransportInput {
   sessionId: string;
+  userId: string;
+  saveId: string;
   generation: number;
   artifactId: string;
   artifactDir: string;
@@ -501,6 +503,8 @@ export class ReadOnlyStatusService {
       // 2. 通过显式注入的本机测试传输适配器在隔离宿主运行固定冻结 status。
       const hostOut = await this.transport.executeReadOnlyStatus({
         sessionId: session.id,
+        userId,
+        saveId: session.saveId,
         generation: session.generation,
         artifactId: session.artifactId,
         artifactDir,

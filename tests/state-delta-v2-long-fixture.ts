@@ -1,13 +1,15 @@
+import { verifyCrossProcessLongFixtureStatus } from "@/engine-client/v2/cross-process";
 import { verifyAuthorizedLongFixtureStatus } from "@/engine-client/v2/local-test-adapter";
 
 /**
- * 可配置的授权 1800 旬长档复跑入口（只读 status 服务 + 回环 HTTP + 隔离 PG15/0019 + 冻结宿主）。
+ * 可配置的授权 1800 旬长档复跑入口（支持同进程回环 HTTP 与跨进程回环 HTTPS + 双 PID 认证）。
  *
- * 用法示例（仅连接本机隔离测试库与已授权夹具副本）：
+ * 跨进程回环 HTTPS + 双独立进程认证示例：
  *   TEST_DATABASE_URL="postgres://..." XCHAO_V2_LONG_FIXTURE_DIR="/tmp/authorized-s1" \
- *     npx tsx tests/state-delta-v2-long-fixture.ts
+ *     npx tsx tests/state-delta-v2-long-fixture.ts --cross-process
  * 或传参：
  *   npx tsx tests/state-delta-v2-long-fixture.ts \
+ *     --cross-process \
  *     --fixture-dir /tmp/authorized-s1 \
  *     --database-url postgres://... \
  *     [--artifact-id v1.5-j1-aa0f6fa] \
@@ -18,17 +20,21 @@ function parseArgs(argv: readonly string[]): {
   databaseUrl?: string;
   artifactId?: string;
   pythonBin?: string;
+  crossProcess: boolean;
 } {
   const out: {
     fixtureDir?: string;
     databaseUrl?: string;
     artifactId?: string;
     pythonBin?: string;
-  } = {};
+    crossProcess: boolean;
+  } = { crossProcess: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = argv[i + 1];
-    if (arg === "--fixture-dir" && next) {
+    if (arg === "--cross-process") {
+      out.crossProcess = true;
+    } else if (arg === "--fixture-dir" && next) {
       out.fixtureDir = next;
       i += 1;
     } else if (arg === "--database-url" && next) {
@@ -61,12 +67,19 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  const report = await verifyAuthorizedLongFixtureStatus({
-    databaseUrl,
-    fixtureDir,
-    artifactId,
-    pythonBin,
-  });
+  const report = args.crossProcess
+    ? await verifyCrossProcessLongFixtureStatus({
+        databaseUrl,
+        fixtureDir,
+        artifactId,
+        pythonBin,
+      })
+    : await verifyAuthorizedLongFixtureStatus({
+        databaseUrl,
+        fixtureDir,
+        artifactId,
+        pythonBin,
+      });
 
   console.log(JSON.stringify(report, null, 2));
   if (!report.stdoutMatchedDirectHost || !report.businessTablesZeroWrite) {
