@@ -152,8 +152,139 @@ export function assertLoopbackHttpUrl(rawUrl: string): URL {
   return parsed;
 }
 
-/** 校验回环隔离测试数据库连接串，防止测试入口误连非本机或非测试库。 */
-export function assertLoopbackTestDatabaseUrl(databaseUrl: string): string {
+const ALLOWED_LOOPBACK_DB_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const ALLOWED_LOOPBACK_DB_QUERY_PARAMS = new Set([
+  "sslmode",
+  "ssl",
+  "connect_timeout",
+  "idle_timeout",
+  "max_lifetime",
+  "prepare",
+  "max",
+  "keep_alive",
+]);
+
+function extractRawAuthorityHostPort(databaseUrl: string): string {
+  const schemeIdx = databaseUrl.indexOf("://");
+  const afterScheme = schemeIdx >= 0 ? databaseUrl.slice(schemeIdx + 3) : databaseUrl;
+  const authority = afterScheme.split(/[?/#]/)[0] ?? "";
+  const atIdx = authority.lastIndexOf("@");
+  return atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+}
+
+const FORBIDDEN_LOOPBACK_DB_OVERRIDE_ENV_KEYS = [
+  "PGHOST",
+  "PGHOSTADDR",
+  "PGPORT",
+  "PGDATABASE",
+  "PGOPTIONS",
+  "PGTARGETSESSIONATTRS",
+  "PGSERVICE",
+  "PGSERVICEFILE",
+  "PGPASSFILE",
+] as const;
+
+/** 校验真实 postgres 驱动解析后的连接目标与 URL 路径所示回环测试库严格一致，绝不允许启动参数或 PG* 环境变量暗改目标库、主机或端口。 */
+function assertPostgresDriverTestTarget(
+  databaseUrl: string,
+  expectedHostname: string,
+  expectedPort: string,
+  expectedDatabase: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  for (const key of FORBIDDEN_LOOPBACK_DB_OVERRIDE_ENV_KEYS) {
+    if ((env[key] ?? "").trim().length > 0) {
+      throw new StateDeltaV2Error(
+        "INVALID_REQUEST",
+        `只读 status 本机验证拒绝可覆盖连接目标的环境变量：${key}`,
+      );
+    }
+  }
+  const driverSql = postgres(databaseUrl, {
+    max: 0,
+    prepare: false,
+    idle_timeout: 20,
+    max_lifetime: 60 * 5,
+    connect_timeout: 10,
+  });
+  const driverOptions = (
+    driverSql as unknown as {
+      options?: {
+        host?: unknown;
+        port?: unknown;
+        path?: unknown;
+        socket?: unknown;
+        database?: unknown;
+        target_session_attrs?: unknown;
+        connection?: Record<string, unknown>;
+      };
+    }
+  ).options;
+  if (!driverOptions || driverOptions.path !== false || driverOptions.socket != null) {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 本机验证禁止 Unix 套接字或异常驱动连接选项");
+  }
+
+  const normalizedExpectedHost =
+    expectedHostname.startsWith("[") && expectedHostname.endsWith("]")
+      ? expectedHostname.slice(1, -1)
+      : expectedHostname;
+  if (
+    !Array.isArray(driverOptions.host) ||
+    driverOptions.host.length !== 1 ||
+    driverOptions.host[0] !== normalizedExpectedHost
+  ) {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 实际驱动主机与校验回环主机不一致");
+  }
+
+  const expectedPortNumber = expectedPort.length > 0 ? Number(expectedPort) : 5432;
+  if (
+    !Array.isArray(driverOptions.port) ||
+    driverOptions.port.length !== 1 ||
+    typeof driverOptions.port[0] !== "number" ||
+    !Number.isInteger(driverOptions.port[0]) ||
+    driverOptions.port[0] < 1 ||
+    driverOptions.port[0] > 65535 ||
+    driverOptions.port[0] !== expectedPortNumber
+  ) {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 实际驱动端口与 URL 端口不一致");
+  }
+  if (driverOptions.target_session_attrs != null) {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 拒绝 target_session_attrs 覆盖");
+  }
+
+  const connectionParams = driverOptions.connection ?? {};
+  for (const key of Object.keys(connectionParams)) {
+    if (key !== "application_name") {
+      throw new StateDeltaV2Error("INVALID_REQUEST", `只读 status 拒绝可覆盖连接启动参数：${key}`);
+    }
+  }
+
+  const effectiveDatabase =
+    typeof connectionParams.database === "string" && connectionParams.database.length > 0
+      ? connectionParams.database
+      : driverOptions.database;
+  if (
+    typeof driverOptions.database !== "string" ||
+    driverOptions.database !== expectedDatabase ||
+    typeof effectiveDatabase !== "string" ||
+    effectiveDatabase !== expectedDatabase ||
+    !/(^|_)test($|_)/i.test(effectiveDatabase)
+  ) {
+    throw new StateDeltaV2Error(
+      "INVALID_REQUEST",
+      "只读 status 实际驱动目标数据库与路径所示本机测试库不一致",
+    );
+  }
+}
+
+/** 校验回环隔离测试数据库连接串，确保 URL 路径与驱动实际连接目标一致，防止测试入口误连非本机或另一库。 */
+export function assertLoopbackTestDatabaseUrl(
+  databaseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (databaseUrl !== databaseUrl.trim() || /[\x00-\x1f\x7f]/.test(databaseUrl)) {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 测试数据库连接串包含非法空白或控制字符");
+  }
   let parsed: URL;
   try {
     parsed = new URL(databaseUrl);
@@ -163,9 +294,19 @@ export function assertLoopbackTestDatabaseUrl(databaseUrl: string): string {
   if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
     throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 本机验证只支持 postgres:// / postgresql:// 测试连接串");
   }
-  const database = parsed.pathname.replace(/^\//, "");
+  if (parsed.hash !== "") {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 本机验证拒绝带 fragment 的测试连接串");
+  }
+  const rawHostPort = extractRawAuthorityHostPort(databaseUrl);
+  if (rawHostPort.length === 0 || /[,/\\\s]|%2c/i.test(rawHostPort)) {
+    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 本机验证拒绝多主机或异常主机格式");
+  }
+
+  const database = parsed.pathname.startsWith("/") ? parsed.pathname.slice(1) : "";
   if (
-    !["127.0.0.1", "localhost", "::1", "[::1]"].includes(parsed.hostname) ||
+    !ALLOWED_LOOPBACK_DB_HOSTS.has(parsed.hostname) ||
+    database.length === 0 ||
+    /[\/%\s\\]/.test(database) ||
     !/(^|_)test($|_)/i.test(database)
   ) {
     throw new StateDeltaV2Error(
@@ -173,6 +314,20 @@ export function assertLoopbackTestDatabaseUrl(databaseUrl: string): string {
       "只读 status 本机验证只允许连接本机隔离测试库（库名须含 test）",
     );
   }
+
+  const seenQueryKeys = new Set<string>();
+  for (const [rawKey] of parsed.searchParams.entries()) {
+    const normalizedKey = rawKey.toLowerCase();
+    if (seenQueryKeys.has(normalizedKey) || !ALLOWED_LOOPBACK_DB_QUERY_PARAMS.has(rawKey)) {
+      throw new StateDeltaV2Error(
+        "INVALID_REQUEST",
+        `只读 status 本机验证拒绝可能覆盖连接目标的额外查询参数：${rawKey}`,
+      );
+    }
+    seenQueryKeys.add(normalizedKey);
+  }
+
+  assertPostgresDriverTestTarget(databaseUrl, parsed.hostname, parsed.port, database, env);
   return databaseUrl;
 }
 

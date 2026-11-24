@@ -287,15 +287,27 @@ export class ReadOnlyStatusService {
     this.onPhase = options.onPhase;
   }
 
+  private resolveAttemptDeadline(runtimeOptions?: { deadlineMonotonicMs?: number }): number {
+    const budget = createStateDeltaV2DeadlineBudget(this.monotonicNow(), this.budgetLimits);
+    if (runtimeOptions?.deadlineMonotonicMs === undefined) {
+      return budget.deadlineMonotonicMs;
+    }
+    const tightened = Math.min(budget.deadlineMonotonicMs, runtimeOptions.deadlineMonotonicMs);
+    if (tightened <= this.monotonicNow()) {
+      throw new StateDeltaV2Error("ATTEMPT_DEADLINE", "单次只读 status 已超过单调总预算");
+    }
+    return tightened;
+  }
+
   /** 执行或幂等重放一次只读 status。 */
   async executeReadOnlyStatus(
     actor: TrustedStatusActor | null | undefined,
     rawRequest: unknown,
+    runtimeOptions?: { deadlineMonotonicMs?: number },
   ): Promise<ReadOnlyStatusResult> {
     const userId = assertTrustedActor(actor);
     const req = parseReadOnlyStatusRequest(rawRequest);
-    const budget = createStateDeltaV2DeadlineBudget(this.monotonicNow(), this.budgetLimits);
-    const deadlineMonotonicMs = budget.deadlineMonotonicMs;
+    const deadlineMonotonicMs = this.resolveAttemptDeadline(runtimeOptions);
 
     const prepared = await prepareReadOnlyStatusSession(this.db, {
       userId,
@@ -356,15 +368,16 @@ export class ReadOnlyStatusService {
   async getStatusSession(
     actor: TrustedStatusActor | null | undefined,
     sessionId: string,
+    runtimeOptions?: { deadlineMonotonicMs?: number },
   ): Promise<ReadOnlyStatusSessionView> {
     const userId = assertTrustedActor(actor);
     assertStateDeltaV2Uuid(sessionId, "sessionId");
-    const budget = createStateDeltaV2DeadlineBudget(this.monotonicNow(), this.budgetLimits);
+    const deadlineMonotonicMs = this.resolveAttemptDeadline(runtimeOptions);
     const session = await readStateDeltaV2Session(this.db, {
       userId,
       sessionId,
       clockNow: this.clockNow,
-      monotonicDeadlineMs: budget.deadlineMonotonicMs,
+      monotonicDeadlineMs: deadlineMonotonicMs,
       monotonicNow: this.monotonicNow,
     });
     if (session.expiresAt <= this.clockNow()) {
@@ -392,6 +405,7 @@ export class ReadOnlyStatusService {
   async retryStatusSession(
     actor: TrustedStatusActor | null | undefined,
     input: { sessionId: string; expectedGeneration: number },
+    runtimeOptions?: { deadlineMonotonicMs?: number },
   ): Promise<ReadOnlyStatusResult> {
     const userId = assertTrustedActor(actor);
     assertStateDeltaV2Uuid(input.sessionId, "sessionId");
@@ -399,8 +413,7 @@ export class ReadOnlyStatusService {
       throw new StateDeltaV2Error("INVALID_REQUEST", "expectedGeneration 必须是合法代次");
     }
 
-    const budget = createStateDeltaV2DeadlineBudget(this.monotonicNow(), this.budgetLimits);
-    const deadlineMonotonicMs = budget.deadlineMonotonicMs;
+    const deadlineMonotonicMs = this.resolveAttemptDeadline(runtimeOptions);
 
     const claimed = await retryAndClaimReadOnlyStatusSession(this.db, {
       userId,
