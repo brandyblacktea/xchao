@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 
-import { getAppPassword, isProduction } from "@/auth/env";
+import { isProduction } from "@/auth/env";
 import { getDb } from "@/db";
 import { apiUser } from "@/lib/api";
 import { newInternalErrorId } from "@/lib/api-error";
@@ -194,7 +194,7 @@ export function resolveLocalReadOnlyRouteConfig(
   if (isDeployedRuntime(env)) return null;
 
   // 须已配置站内访问口令与会话密钥，禁止无口令回落开启。
-  if (getAppPassword().trim().length === 0) return null;
+  if ((env.APP_PASSWORD ?? "").trim().length === 0) return null;
   if ((env.APP_SECRET ?? "").trim().length === 0) return null;
 
   const rawDatabaseUrl = env.DATABASE_URL ?? "";

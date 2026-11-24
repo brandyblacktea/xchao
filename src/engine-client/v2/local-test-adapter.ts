@@ -172,7 +172,19 @@ function extractRawAuthorityHostPort(databaseUrl: string): string {
   return atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
 }
 
-/** 校验真实 postgres 驱动解析后的连接目标与 URL 路径所示回环测试库严格一致，绝不允许启动参数暗改目标库或主机。 */
+const FORBIDDEN_LOOPBACK_DB_OVERRIDE_ENV_KEYS = [
+  "PGHOST",
+  "PGHOSTADDR",
+  "PGPORT",
+  "PGDATABASE",
+  "PGOPTIONS",
+  "PGTARGETSESSIONATTRS",
+  "PGSERVICE",
+  "PGSERVICEFILE",
+  "PGPASSFILE",
+] as const;
+
+/** 校验真实 postgres 驱动解析后的连接目标与 URL 路径所示回环测试库严格一致，绝不允许启动参数或 PG* 环境变量暗改目标库、主机或端口。 */
 function assertPostgresDriverTestTarget(
   databaseUrl: string,
   expectedHostname: string,
@@ -180,8 +192,13 @@ function assertPostgresDriverTestTarget(
   expectedDatabase: string,
   env: NodeJS.ProcessEnv,
 ): void {
-  if ((env.PGOPTIONS ?? "").trim().length > 0 || (env.PGTARGETSESSIONATTRS ?? "").trim().length > 0) {
-    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 本机验证拒绝 PGOPTIONS / PGTARGETSESSIONATTRS 覆盖参数");
+  for (const key of FORBIDDEN_LOOPBACK_DB_OVERRIDE_ENV_KEYS) {
+    if ((env[key] ?? "").trim().length > 0) {
+      throw new StateDeltaV2Error(
+        "INVALID_REQUEST",
+        `只读 status 本机验证拒绝可覆盖连接目标的环境变量：${key}`,
+      );
+    }
   }
   const driverSql = postgres(databaseUrl, {
     max: 0,
@@ -196,13 +213,14 @@ function assertPostgresDriverTestTarget(
         host?: unknown;
         port?: unknown;
         path?: unknown;
+        socket?: unknown;
         database?: unknown;
         target_session_attrs?: unknown;
         connection?: Record<string, unknown>;
       };
     }
   ).options;
-  if (!driverOptions || driverOptions.path !== false) {
+  if (!driverOptions || driverOptions.path !== false || driverOptions.socket != null) {
     throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 本机验证禁止 Unix 套接字或异常驱动连接选项");
   }
 
@@ -218,17 +236,16 @@ function assertPostgresDriverTestTarget(
     throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 实际驱动主机与校验回环主机不一致");
   }
 
+  const expectedPortNumber = expectedPort.length > 0 ? Number(expectedPort) : 5432;
   if (
     !Array.isArray(driverOptions.port) ||
     driverOptions.port.length !== 1 ||
     typeof driverOptions.port[0] !== "number" ||
     !Number.isInteger(driverOptions.port[0]) ||
     driverOptions.port[0] < 1 ||
-    driverOptions.port[0] > 65535
+    driverOptions.port[0] > 65535 ||
+    driverOptions.port[0] !== expectedPortNumber
   ) {
-    throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 实际驱动端口不合法");
-  }
-  if (expectedPort.length > 0 && driverOptions.port[0] !== Number(expectedPort)) {
     throw new StateDeltaV2Error("INVALID_REQUEST", "只读 status 实际驱动端口与 URL 端口不一致");
   }
   if (driverOptions.target_session_attrs != null) {
@@ -247,6 +264,8 @@ function assertPostgresDriverTestTarget(
       ? connectionParams.database
       : driverOptions.database;
   if (
+    typeof driverOptions.database !== "string" ||
+    driverOptions.database !== expectedDatabase ||
     typeof effectiveDatabase !== "string" ||
     effectiveDatabase !== expectedDatabase ||
     !/(^|_)test($|_)/i.test(effectiveDatabase)

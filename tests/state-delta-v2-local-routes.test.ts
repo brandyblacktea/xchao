@@ -231,8 +231,15 @@ describe("state_delta_v2 本机只读路由闸门与收包/鉴权单测（不依
     delete process.env.VERCEL_PROJECT_ID;
     delete process.env.VERCEL_GIT_COMMIT_SHA;
     delete process.env.NEXT_PUBLIC_VERCEL_ENV;
+    delete process.env.PGHOST;
+    delete process.env.PGHOSTADDR;
+    delete process.env.PGPORT;
+    delete process.env.PGDATABASE;
     delete process.env.PGOPTIONS;
     delete process.env.PGTARGETSESSIONATTRS;
+    delete process.env.PGSERVICE;
+    delete process.env.PGSERVICEFILE;
+    delete process.env.PGPASSFILE;
 
     vi.stubEnv("NODE_ENV", "development");
     process.env.XCHAO_V2_LOCAL_STATUS_ROUTES = "1";
@@ -352,6 +359,23 @@ describe("state_delta_v2 本机只读路由闸门与收包/鉴权单测（不依
     process.env.PGTARGETSESSIONATTRS = "standby";
     expect(resolveLocalReadOnlyRouteConfig()).toBeNull();
     await 断言全部404零接触();
+
+    准备完备本机环境();
+    process.env.DATABASE_URL = "postgres://postgres:postgres@127.0.0.1/xchao_test";
+    process.env.PGPORT = "5433";
+    expect(resolveLocalReadOnlyRouteConfig()).toBeNull();
+    await 断言全部404零接触();
+
+    for (const [k, v] of [
+      ["PGHOST", "db.prod.example.com"],
+      ["PGDATABASE", "xchao200_review_shadow"],
+      ["PGSERVICE", "prod_service"],
+    ] as const) {
+      准备完备本机环境();
+      process.env[k] = v;
+      expect(resolveLocalReadOnlyRouteConfig()).toBeNull();
+      await 断言全部404零接触();
+    }
 
     // 仅含安全传输参数的正常回环测试库连接串保持允许
     准备完备本机环境();
