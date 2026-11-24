@@ -5,6 +5,7 @@ import { failFromError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 /**
  * POST /api/saves/:id/edicts/preview：解析预览（SPEC §4.3 第 1 步）。

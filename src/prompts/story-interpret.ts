@@ -121,6 +121,54 @@ export type StoryInterpretProposal =
   | EdictOrgProposal
   | null;
 
+/**
+ * 开放旨意方案中严禁出现的数值/计算字段键名（单一事实源，供提示词校验与工作流载荷构建器共用）。
+ *
+ * 注：`amt` 单独按原语语义处理——仅 `spend` 原语允许省略或显式 `amt: null`，
+ * 任何非 null 的 `amt` 或出现在其他对象上的 `amt` 一律判定非法。
+ */
+export const OPEN_EDICT_FORBIDDEN_NUMERIC_KEYS: ReadonlySet<string> = new Set([
+  "cost",
+  "price",
+  "amount",
+  "need",
+  "due",
+  "dc",
+  "upkeep",
+  "val",
+  "turns",
+  "points",
+  "silver",
+  "gold",
+  "money",
+  "delta",
+  "value",
+  "rate",
+  "num",
+  "count",
+  "数量",
+  "价格",
+  "金额",
+  "数额",
+  "花费",
+]);
+
+/** 判断对象字段是否命中开放旨意禁止的数值键（含 `amt` 语义校验）。 */
+export function isForbiddenOpenEdictKey(
+  parent: Record<string, unknown>,
+  key: string,
+  child: unknown,
+): boolean {
+  const lower = key.toLowerCase();
+  if (OPEN_EDICT_FORBIDDEN_NUMERIC_KEYS.has(lower)) return true;
+  if (lower === "amt") {
+    // 仅允许 `{ op: "spend", amt: null | undefined }`；其余一切 amt 写法一律拒绝
+    if (parent.op === "spend" && (child === null || child === undefined)) return false;
+    return true;
+  }
+  return false;
+}
+
 /** 校验 edict_open 的 plan 是否严格遵守 SPEC §2.12 且无数值字段 */
 export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -142,25 +190,6 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
     errors.push(`plan.ops 原语条数超出上限（至多4项，收到 ${p.ops.length} 项）`);
   }
 
-  const FORBIDDEN_NUMERIC_KEYS = new Set([
-    "cost",
-    "price",
-    "amount",
-    "need",
-    "due",
-    "dc",
-    "upkeep",
-    "val",
-    "turns",
-    "points",
-    "silver",
-    "gold",
-    "money",
-    "delta",
-    "value",
-    "rate",
-  ]);
-
   function checkNoNumericValuesOrForbiddenKeys(val: unknown, path: string) {
     if (val === null || val === undefined) return;
     if (typeof val === "number" || typeof val === "bigint") {
@@ -172,9 +201,10 @@ export function validateOpenEdictPlan(plan: unknown): { valid: boolean; errors: 
       return;
     }
     if (typeof val === "object") {
-      for (const [k, child] of Object.entries(val as Record<string, unknown>)) {
+      const obj = val as Record<string, unknown>;
+      for (const [k, child] of Object.entries(obj)) {
         const curPath = `${path}.${k}`;
-        if (FORBIDDEN_NUMERIC_KEYS.has(k.toLowerCase())) {
+        if (isForbiddenOpenEdictKey(obj, k, child)) {
           errors.push(`${curPath} 发现禁止的数值/计算字段 '${k}'`);
         }
         checkNoNumericValuesOrForbiddenKeys(child, curPath);

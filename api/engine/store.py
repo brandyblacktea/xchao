@@ -49,6 +49,28 @@ def unpack(files: dict[str, str], root: str) -> list[str]:
     return written
 
 
+def pack_with_manifest(root: str) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """单趟扫描目录，同时生成 base64 文件表与 sha256 清单（与 (pack, manifest) 逐字段一致，减半磁盘 I/O）。"""
+    out: dict[str, str] = {}
+    rows: list[dict[str, Any]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            with open(full, "rb") as f:
+                data = f.read()
+            out[rel] = base64.b64encode(data).decode("ascii")
+            rows.append({
+                "path": rel,
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+    return out, rows
+
+
 def pack(root: str) -> dict[str, str]:
     """把 root 整个目录打回 base64 文件表（含子目录、含空文件）。"""
     out: dict[str, str] = {}

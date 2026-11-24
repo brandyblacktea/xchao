@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { validateMeetingSummaryOutput } from "@/prompts/meeting";
+
 /**
  * 会议纯逻辑（P2-2）。
  *
@@ -197,12 +199,20 @@ export function parseMeetingSummary(raw: string, allowedSourceIds: string[]): Me
     };
   });
 
-  return {
+  const result: MeetingSummaryOutput = {
     opinions: clean(parsed.data.opinions),
     disagreements: clean(parsed.data.disagreements),
     todos: clean(parsed.data.todos),
     candidates,
   };
+
+  // 接入授权与未执行表述护栏（SPEC §4.13 / §5.7）：禁止把皇上发言写成“已批准/已决定/已下旨”或把候选写成已执行命令。
+  const guard = validateMeetingSummaryOutput(result);
+  if (!guard.valid) {
+    throw new MeetingSummaryFormatError(guard.errors.slice(0, 3).join("；"));
+  }
+
+  return result;
 }
 
 /** 从纪要里找候选；找不到返回 null，不猜。 */

@@ -14,10 +14,20 @@
  * - 超时 40s、重试 1 次（§5.7「调用约定」）。
  */
 
-import { redactLog } from "@/lib/redact";
+import crypto from "node:crypto";
+
+import { ambientSecrets, redactLog } from "@/lib/redact";
+
+import {
+  UnsafeBaseUrlError,
+  assertSafeOutboundUrl,
+  parseSafeProviderBaseUrl,
+  type HostLookupFn,
+} from "./url-guard";
 
 const TIMEOUT_MS = 40_000;
 const RETRIES = 1;
+const RETRY_DELAY_MS = 250;
 
 export interface ProviderConfig {
   baseUrl: string;
@@ -57,22 +67,25 @@ export class ModelUnavailableError extends Error {
  * `…/v1beta/openai/v1/chat/completions` —— 多了一层版本段。
  *
  * 现在的规则按顺序（顺序不能换）：
- * 1. 去尾斜杠；
- * 2. 若已是「完整前缀」→ 原样拼 `path`；
+ * 1. 经 `parseSafeProviderBaseUrl` 校验协议、禁 query/hash/内嵌凭证与本地私网地址；
+ * 2. 去尾斜杠；
+ * 3. 若已是「完整前缀」→ 原样拼 `path`；
  *    完整前缀 = 路径以 `/openai` 结尾，或以 `/vN`、`/vNbeta` 结尾。
  *    这条同时覆盖：Google（`/v1beta/openai`）、xAI（`/v1`）、
  *    OpenRouter（`/api/v1`）、智谱（`/api/paas/v4`）。
- * 3. 否则补 `/v1` 再拼（裸域名：OpenAI、DeepSeek、硅基流动这类）。
+ * 4. 否则补 `/v1` 再拼（裸域名：OpenAI、DeepSeek、硅基流动这类）。
  *
  * 判据是「路径末段是不是版本段或 openai」，不是「URL 里出现过版本号」——
  * 智谱的末段是 `v4`，Google 的末段是 `openai`；只检查中间的版本片段并不可靠。
  */
 export function apiUrl(baseUrl: string, path: string): string {
-  const base = baseUrl.trim().replace(/\/+$/, "");
+  const parsed = parseSafeProviderBaseUrl(baseUrl);
+  const basePath = parsed.pathname.replace(/\/+$/, "");
   // 末段：版本段（v1 / v4 / v1beta）或 Google 的 openai
-  const hasVersionSuffix = /\/(?:v\d+(?:beta|alpha)?|openai)$/i.test(base);
-  const prefix = hasVersionSuffix ? base : `${base}/v1`;
-  return `${prefix}${path.startsWith("/") ? path : `/${path}`}`;
+  const hasVersionSuffix = /\/(?:v\d+(?:beta|alpha)?|openai)$/i.test(basePath);
+  const prefix = hasVersionSuffix ? basePath : `${basePath}/v1`;
+  const cleanPath = path.startsWith("/") ? path : `/${path}`;
+  return `${parsed.origin}${prefix}${cleanPath}`;
 }
 
 /**
@@ -88,30 +101,126 @@ export function redact(text: string, apiKey: string): string {
   return redactLog(text, [apiKey]);
 }
 
+export interface RequestGuardOptions {
+  /** 调用方取消信号（客户端断连或外层取消时立即中止，不再重试） */
+  signal?: AbortSignal;
+  /** 仅单测注入 DNS 解析桩用；生产环境默认使用 node:dns/promises */
+  lookup?: HostLookupFn;
+  /** 重试前退避毫秒数（默认 250ms；测试可设 0） */
+  retryDelayMs?: number;
+}
+
+/** 仅对临时性故障重试：408、429 与 5xx；400/401/403/404/422 与 3xx 绝不盲目重试。 */
+export function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function classifyHttpStatus(status: number): string {
+  if (status >= 300 && status < 400) return `HTTP ${status}（上游重定向已拒绝）`;
+  if (status === 401 || status === 403) return `HTTP ${status}（鉴权失败，请检查 API key）`;
+  if (status === 404) return `HTTP ${status}（接口路径或模型不存在）`;
+  if (status === 400 || status === 422) return `HTTP ${status}（请求参数被上游拒绝）`;
+  if (status === 408) return `HTTP ${status}（上游请求超时）`;
+  if (status === 429) return `HTTP ${status}（上游限流，请稍后重试）`;
+  if (status >= 500) return `HTTP ${status}（上游服务暂时异常）`;
+  return `HTTP ${status}`;
+}
+
+function buildCombinedSignal(external?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS);
+  if (!external) return timeoutSignal;
+  return AbortSignal.any([timeoutSignal, external]);
+}
+
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function logUpstreamFailure(
+  area: string,
+  providerName: string,
+  status: number,
+  rawBody: string,
+  apiKey: string,
+): string {
+  const refId = crypto.randomBytes(4).toString("hex");
+  console.error(
+    `[llm-upstream][${area}][${refId}]`,
+    redactLog(
+      { provider: providerName, status, body: rawBody.slice(0, 300) },
+      [apiKey, ...ambientSecrets()],
+    ),
+  );
+  return refId;
+}
+
 /** 列该商当前报告的模型 ID（引导流程第二步）。 */
-export async function listModels(cfg: ProviderConfig): Promise<string[]> {
+export async function listModels(cfg: ProviderConfig, opts: RequestGuardOptions = {}): Promise<string[]> {
+  let targetUrl: string;
+  try {
+    await assertSafeOutboundUrl(cfg.baseUrl, opts.lookup);
+    targetUrl = apiUrl(cfg.baseUrl, "/models");
+  } catch (err) {
+    if (err instanceof UnsafeBaseUrlError) {
+      throw new ModelUnavailableError(`列模型失败：${err.message}`);
+    }
+    throw err;
+  }
+
   let lastErr = "";
+  const delayMs = opts.retryDelayMs ?? RETRY_DELAY_MS;
   for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
+    if (opts.signal?.aborted) {
+      throw new ModelUnavailableError("列模型已取消");
+    }
     try {
-      const res = await fetch(apiUrl(cfg.baseUrl, "/models"), {
+      const res = await fetch(targetUrl, {
         headers: { authorization: `Bearer ${cfg.apiKey}` },
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        redirect: "manual",
+        signal: buildCombinedSignal(opts.signal),
       });
+      if (res.status >= 300 && res.status < 400) {
+        throw new ModelUnavailableError(`列模型失败：${classifyHttpStatus(res.status)}`);
+      }
       if (!res.ok) {
-        lastErr = `HTTP ${res.status}：${redact(await res.text().catch(() => ""), cfg.apiKey)}`;
+        const rawBody = await res.text().catch(() => "");
+        const refId = logUpstreamFailure("listModels", cfg.name, res.status, rawBody, cfg.apiKey);
+        lastErr = `${classifyHttpStatus(res.status)} [ref:${refId}]`;
+        if (!isRetryableHttpStatus(res.status) || attempt >= RETRIES) {
+          break;
+        }
+        await sleepAbortable(delayMs, opts.signal);
         continue;
       }
       const body = (await res.json()) as { data?: { id?: string }[] };
       const ids = (body.data ?? []).map((m) => m.id).filter((x): x is string => Boolean(x));
       return [...new Set(ids)].sort();
     } catch (err) {
-      lastErr = err instanceof Error ? err.message : String(err);
+      if (err instanceof ModelUnavailableError) throw err;
+      if (opts.signal?.aborted) {
+        throw new ModelUnavailableError("列模型已取消");
+      }
+      lastErr = err instanceof Error ? err.name : "请求异常";
+      if (attempt < RETRIES) {
+        await sleepAbortable(delayMs, opts.signal);
+      }
     }
   }
   throw new ModelUnavailableError(`列模型失败：${lastErr}`);
 }
 
-export interface ChatOptions {
+export interface ChatOptions extends RequestGuardOptions {
   model: string;
   messages: ChatMessage[];
   /** 要结构化输出时传 true（能用服务商的 JSON mode 就用） */
@@ -122,11 +231,26 @@ export interface ChatOptions {
 /** 一次对话补全。失败抛 `ModelUnavailableError`（超时也归这里，对应退出码 4）。 */
 export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<ChatResult> {
   const started = Date.now();
+  let targetUrl: string;
+  try {
+    await assertSafeOutboundUrl(cfg.baseUrl, opts.lookup);
+    targetUrl = apiUrl(cfg.baseUrl, "/chat/completions");
+  } catch (err) {
+    if (err instanceof UnsafeBaseUrlError) {
+      throw new ModelUnavailableError(`模型调用失败（${err.message}）`);
+    }
+    throw err;
+  }
+
   let lastErr = "";
+  const delayMs = opts.retryDelayMs ?? RETRY_DELAY_MS;
 
   for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
+    if (opts.signal?.aborted) {
+      throw new ModelUnavailableError("模型调用已取消");
+    }
     try {
-      const res = await fetch(apiUrl(cfg.baseUrl, "/chat/completions"), {
+      const res = await fetch(targetUrl, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -138,11 +262,22 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
           temperature: opts.temperature ?? 0.7,
           ...(opts.json ? { response_format: { type: "json_object" } } : {}),
         }),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        redirect: "manual",
+        signal: buildCombinedSignal(opts.signal),
       });
 
+      if (res.status >= 300 && res.status < 400) {
+        throw new ModelUnavailableError(`模型调用失败（${classifyHttpStatus(res.status)}）`);
+      }
+
       if (!res.ok) {
-        lastErr = `HTTP ${res.status}：${redact(await res.text().catch(() => ""), cfg.apiKey)}`;
+        const rawBody = await res.text().catch(() => "");
+        const refId = logUpstreamFailure("chat", cfg.name, res.status, rawBody, cfg.apiKey);
+        lastErr = `${classifyHttpStatus(res.status)} [ref:${refId}]`;
+        if (!isRetryableHttpStatus(res.status) || attempt >= RETRIES) {
+          break;
+        }
+        await sleepAbortable(delayMs, opts.signal);
         continue;
       }
 
@@ -154,6 +289,9 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
       const text = body.choices?.[0]?.message?.content ?? "";
       if (!text.trim()) {
         lastErr = "服务商返回了空内容";
+        if (attempt < RETRIES) {
+          await sleepAbortable(delayMs, opts.signal);
+        }
         continue;
       }
       return {
@@ -164,7 +302,14 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
         ms: Date.now() - started,
       };
     } catch (err) {
-      lastErr = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      if (err instanceof ModelUnavailableError) throw err;
+      if (opts.signal?.aborted) {
+        throw new ModelUnavailableError("模型调用已取消");
+      }
+      lastErr = err instanceof Error ? err.name : "请求异常";
+      if (attempt < RETRIES) {
+        await sleepAbortable(delayMs, opts.signal);
+      }
     }
   }
   throw new ModelUnavailableError(`模型调用失败（${lastErr}）`);

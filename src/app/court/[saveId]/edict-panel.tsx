@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { requestUndo } from "./undo-action";
 
@@ -161,6 +161,14 @@ export function EdictPanel({ saveId, onDone, canForce = false }: { saveId: strin
   /** SSE 推来的旬报（流式显示） */
   const [streamed, setStreamed] = useState<{ text: string; seq: number } | null>(null);
   const [streaming, setStreaming] = useState(false);
+  const streamStopRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      streamStopRef.current?.();
+      streamStopRef.current = null;
+    };
+  }, []);
 
   /**
    * 下旨 + 订阅 SSE（SPEC §4.3「旬报流式输出」）。
@@ -169,9 +177,10 @@ export function EdictPanel({ saveId, onDone, canForce = false }: { saveId: strin
    * 所以只要连接在 POST 之前建立，结算后写入的那条旬报就不会漏。
    *
    * 结算本身仍走 POST 的返回值，**不依赖这条流**——旬报失败不回滚结算（§5.10 末条）。
-   * 关流：收到 `done`、`onerror`、或 12 秒兜底，三者任一都会 `close()`。
+   * 关流：收到 `done`、`onerror`、POST 返回最终结果、组件卸载或 45 秒兜底，任一都会 `close()`。
    */
   async function submitAndStream(payload: Record<string, unknown>): Promise<void> {
+    streamStopRef.current?.();
     setStreamed(null);
     setStreaming(true);
 
@@ -184,8 +193,12 @@ export function EdictPanel({ saveId, onDone, canForce = false }: { saveId: strin
       closed = true;
       if (guard) clearTimeout(guard);
       es.close();
+      if (streamStopRef.current === stop) {
+        streamStopRef.current = null;
+      }
       setStreaming(false);
     };
+    streamStopRef.current = stop;
 
     es.addEventListener("report", (ev) => {
       try {
@@ -197,7 +210,7 @@ export function EdictPanel({ saveId, onDone, canForce = false }: { saveId: strin
     });
     es.addEventListener("done", stop);
     es.onerror = stop;
-    guard = setTimeout(stop, 12_000);
+    guard = setTimeout(stop, 45_000);
 
     try {
       const res = await fetch(`/api/saves/${saveId}/edicts`, {
@@ -213,6 +226,8 @@ export function EdictPanel({ saveId, onDone, canForce = false }: { saveId: strin
       setResult({ ...body.data, code: body.code, message: body.error ?? body.data.message });
       setPreview(null);
       setText("");
+      // POST /edicts 在阶段三模型润色完成后才返回，已拿到权威终态旬报，立即收口 SSE 连接
+      stop();
       // 下旨后刷新服务端组件：国势、在办进度、旬报都是服务端读的
       router.refresh();
       onDone?.();
@@ -471,10 +486,10 @@ export function EdictPanel({ saveId, onDone, canForce = false }: { saveId: strin
         </div>
       )}
 
-      {streaming && !streamed && (
+      {streaming && !streamed && !result && (
         <p className="mt-3 text-sm text-[var(--color-ink-soft)]">钦天监正在写旬报…</p>
       )}
-      {streamed && (
+      {!result && streamed && (
         <div className="mt-4 border-t border-[var(--color-gold)]/25 pt-3">
           <p className="text-xs text-[var(--color-ink-soft)]">旬报（流式推送）</p>
           <pre className="mt-2 whitespace-pre-wrap font-[inherit] text-sm leading-7">{streamed.text}</pre>
