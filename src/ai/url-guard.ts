@@ -223,39 +223,142 @@ export function parseSafeProviderBaseUrl(rawUrl: string): URL {
   return parsed;
 }
 
-const DNS_UNRESOLVED_CODES = new Set(["ENOTFOUND", "EAI_NONAME", "EAI_NODATA", "EAI_AGAIN"]);
+export interface ResolvedHostAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export interface ResolvedOutboundTarget {
+  url: URL;
+  /** 去掉 IPv6 方括号的原主机名（供 TLS SNI 与证书校验） */
+  hostname: string;
+  /** 全部已通过安全校验的出站地址（非空且逐条通过 !isBlockedIp） */
+  addresses: readonly ResolvedHostAddress[];
+}
 
 /**
- * 发起外网请求前的完整 SSRF 校验（静态语法 + DNS 解析反查）。
+ * 发起外网请求前的完整 SSRF 校验与地址解析（Fail-Closed）。
  *
- * 若域名解析出的任一 IP 落入禁止网段，立即抛 `UnsafeBaseUrlError` 阻断请求；
- * 若 DNS 无法解析（如离线单测中的 `.invalid` 桩地址），交由后续网络层处理（真实环境下同样无法建连）。
+ * 严格约束：
+ * 1. 先执行静态 URL 语法、协议、禁用主机名与字面量 IP 校验；
+ * 2. 域名必须经 DNS 解析并至少返回一条地址，解析失败或返回空列表一律停止出站；
+ * 3. 返回的全部 A/AAAA 记录必须逐条通过 `!isBlockedIp`，任一命中私网/回环/元数据段即拒绝；
+ * 4. 返回已验证的固定地址列表供连接器绑定，避免后续连接再次触发未校验 DNS 解析（DNS rebinding）。
  */
-export async function assertSafeOutboundUrl(
+export async function resolveSafeOutboundTarget(
   rawUrl: string,
   lookupFn: HostLookupFn = (host, opts) => dnsLookup(host, opts),
-): Promise<URL> {
+): Promise<ResolvedOutboundTarget> {
   const parsed = parseSafeProviderBaseUrl(rawUrl);
   const bareHost = stripBrackets(parsed.hostname.toLowerCase()).replace(/\.+$/, "");
-  if (net.isIP(bareHost) !== 0) {
-    return parsed;
+  const literalFamily = net.isIP(bareHost);
+  if (literalFamily === 4 || literalFamily === 6) {
+    return {
+      url: parsed,
+      hostname: bareHost,
+      addresses: Object.freeze([{ address: bareHost, family: literalFamily }]),
+    };
   }
 
   let records: Array<{ address: string; family: number }>;
   try {
     records = await lookupFn(bareHost, { all: true, verbatim: true });
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code ?? "";
-    if (DNS_UNRESOLVED_CODES.has(code)) {
-      return parsed;
-    }
-    throw new UnsafeBaseUrlError("服务商域名解析校验失败，已拒绝请求");
+  } catch {
+    throw new UnsafeBaseUrlError("服务商域名解析失败，已停止出站请求");
   }
 
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new UnsafeBaseUrlError("服务商域名未返回可用解析地址，已停止出站请求");
+  }
+
+  const verified: ResolvedHostAddress[] = [];
+  const seen = new Set<string>();
   for (const record of records) {
-    if (isBlockedIp(record.address)) {
+    const addr = typeof record?.address === "string" ? record.address.trim() : "";
+    const family = net.isIP(addr);
+    if ((family !== 4 && family !== 6) || isBlockedIp(addr)) {
       throw new UnsafeBaseUrlError("服务商地址解析到内网或保留 IP，已拒绝访问");
     }
+    const dedupeKey = `${family}:${addr}`;
+    if (!seen.has(dedupeKey)) {
+      seen.add(dedupeKey);
+      verified.push({ address: addr, family });
+    }
   }
-  return parsed;
+
+  if (verified.length === 0) {
+    throw new UnsafeBaseUrlError("服务商域名未返回可用解析地址，已停止出站请求");
+  }
+
+  return {
+    url: parsed,
+    hostname: bareHost,
+    addresses: Object.freeze(verified),
+  };
+}
+
+/**
+ * 兼容旧导出：校验并返回目标 URL（内部委托给 Fail-Closed 的 `resolveSafeOutboundTarget`）。
+ */
+export async function assertSafeOutboundUrl(
+  rawUrl: string,
+  lookupFn: HostLookupFn = (host, opts) => dnsLookup(host, opts),
+): Promise<URL> {
+  const resolved = await resolveSafeOutboundTarget(rawUrl, lookupFn);
+  return resolved.url;
+}
+
+/**
+ * 构造绑定到 `node:http` / `node:https` 的固定地址 `lookup` 函数。
+ *
+ * 绝不回退到系统 DNS：只返回本次校验通过的固定地址列表，并兼容 Node 20+
+ * Happy Eyeballs（`options.all === true`）与单地址两种回调签名。
+ */
+export function createPinnedLookup(
+  expectedHostname: string,
+  verifiedAddresses: readonly ResolvedHostAddress[],
+): net.LookupFunction {
+  const normalizedExpected = stripBrackets(expectedHostname.toLowerCase()).replace(/\.+$/, "");
+  if (
+    !Array.isArray(verifiedAddresses) ||
+    verifiedAddresses.length === 0 ||
+    verifiedAddresses.some((entry) => (entry.family !== 4 && entry.family !== 6) || isBlockedIp(entry.address))
+  ) {
+    throw new UnsafeBaseUrlError("连接器缺少合法的已验证出站地址");
+  }
+  const snapshot = verifiedAddresses.map((entry) => ({
+    address: entry.address,
+    family: entry.family,
+  }));
+
+  return (hostname, options, callback) => {
+    const cb = (typeof options === "function" ? options : callback) as (
+      err: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number,
+    ) => void;
+    const opts = typeof options === "object" && options !== null ? options : {};
+    const requested = stripBrackets(String(hostname ?? "").toLowerCase()).replace(/\.+$/, "");
+    if (requested !== normalizedExpected) {
+      const err = new UnsafeBaseUrlError(`连接主机名不匹配：期望 ${normalizedExpected}，收到 ${requested}`) as NodeJS.ErrnoException;
+      err.code = "ERR_SSRF_HOSTNAME_MISMATCH";
+      process.nextTick(() => cb(err, "", 4));
+      return;
+    }
+
+    const wantedFamily = opts.family === 4 || opts.family === 6 ? opts.family : 0;
+    const matching = wantedFamily ? snapshot.filter((a) => a.family === wantedFamily) : snapshot;
+    if (matching.length === 0) {
+      const err = new Error(`已验证地址中不含 IPv${wantedFamily} 记录`) as NodeJS.ErrnoException;
+      err.code = "ENOTFOUND";
+      process.nextTick(() => cb(err, "", wantedFamily || 4));
+      return;
+    }
+
+    if (opts.all) {
+      process.nextTick(() => cb(null, matching.map((a) => ({ address: a.address, family: a.family }))));
+      return;
+    }
+    process.nextTick(() => cb(null, matching[0]!.address, matching[0]!.family));
+  };
 }

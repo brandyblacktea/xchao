@@ -3,7 +3,9 @@ import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import http from "node:http";
+import https from "node:https";
 import { gzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -35,14 +37,19 @@ import {
   ModelUnavailableError,
   apiUrl,
   chat,
+  defaultPinnedConnector,
   isRetryableHttpStatus,
   listModels,
+  llmTransport,
+  type PinnedHttpRequest,
 } from "@/ai/openai-compatible";
 import {
   UnsafeBaseUrlError,
   assertSafeOutboundUrl,
+  createPinnedLookup,
   isBlockedIp,
   parseSafeProviderBaseUrl,
+  resolveSafeOutboundTarget,
 } from "@/ai/url-guard";
 import { POST as postLlm, maxDuration as llmMaxDuration } from "@/app/api/llm/route";
 import { maxDuration as edictsMaxDuration } from "@/app/api/saves/[id]/edicts/route";
@@ -159,26 +166,361 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
     );
   });
 
-  it("DNS 反查命中内网或云元数据 IP 时在发起 fetch 前直接拒绝", async () => {
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+  it("R1：DNS 命中内网/云元数据、解析失败或空答复时在建连前直接停止出站（listModels 与 chat）", async () => {
+    const connectorMock = vi.fn();
     const evilLookup = async () => [{ address: "169.254.169.254", family: 4 }];
+    const emptyLookup = async () => [];
+    const notFoundLookup = async () => {
+      const err = new Error("getaddrinfo ENOTFOUND nope.invalid") as NodeJS.ErrnoException;
+      err.code = "ENOTFOUND";
+      throw err;
+    };
+    const tempFailLookup = async () => {
+      const err = new Error("getaddrinfo EAI_AGAIN flaky.invalid") as NodeJS.ErrnoException;
+      err.code = "EAI_AGAIN";
+      throw err;
+    };
 
+    for (const badLookup of [evilLookup, emptyLookup, notFoundLookup, tempFailLookup]) {
+      await expect(
+        resolveSafeOutboundTarget("https://evil-rebind.example/v1", badLookup),
+      ).rejects.toThrow(UnsafeBaseUrlError);
+      await expect(
+        assertSafeOutboundUrl("https://evil-rebind.example/v1", badLookup),
+      ).rejects.toThrow(UnsafeBaseUrlError);
+
+      const fakeKey1 = ["sk", "fake", "123456"].join("-");
+      const cfg = { baseUrl: "https://evil-rebind.example/v1", apiKey: fakeKey1, name: "evil" };
+
+      await expect(
+        listModels(cfg, { lookup: badLookup, connector: connectorMock, retryDelayMs: 0 }),
+      ).rejects.toThrow(ModelUnavailableError);
+      await expect(
+        chat(cfg, {
+          model: "m",
+          messages: [{ role: "user", content: "hi" }],
+          lookup: badLookup,
+          connector: connectorMock,
+          retryDelayMs: 0,
+        }),
+      ).rejects.toThrow(ModelUnavailableError);
+    }
+    expect(connectorMock).not.toHaveBeenCalled();
+
+    // 直接调用 defaultPinnedConnector 传入私网地址也必须在触发 https.request 前拒绝
+    const httpsReqSpy = vi.spyOn(https, "request");
     await expect(
-      assertSafeOutboundUrl("https://evil-rebind.example/v1", evilLookup),
+      defaultPinnedConnector({
+        url: new URL("https://api.deepseek.com/v1/models"),
+        method: "GET",
+        headers: {},
+        addresses: [{ address: "127.0.0.1", family: 4 }],
+        servername: "api.deepseek.com",
+        lookup: createPinnedLookup("api.deepseek.com", [{ address: "93.184.216.34", family: 4 }]),
+        signal: new AbortController().signal,
+      }),
     ).rejects.toThrow(UnsafeBaseUrlError);
-
-    const fakeKey1 = ["sk", "fake", "123456"].join("-");
-    await expect(
-      listModels(
-        { baseUrl: "https://evil-rebind.example/v1", apiKey: fakeKey1, name: "evil" },
-        { lookup: evilLookup, retryDelayMs: 0 },
-      ),
-    ).rejects.toThrow(ModelUnavailableError);
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(httpsReqSpy).not.toHaveBeenCalled();
   });
 
-  it("拒绝 3xx 重定向且绝不跟随或重试；4xx 确定性错误仅发 1 次；5xx/429 重试 1 次；上游原文不回传客户端", async () => {
+  it("R1 离线传输层：真实 defaultPinnedConnector 绑定已校验地址、保留原主机名 TLS/SNI、拒绝 3xx 且正常请求成功", async () => {
+    interface CapturedCall {
+      options: https.RequestOptions;
+      body: string;
+      resDestroy: ReturnType<typeof vi.fn>;
+    }
+    const calls: CapturedCall[] = [];
+    const scriptedResponses: Array<{
+      status: number;
+      headers?: Record<string, string>;
+      body: Buffer | string;
+    }> = [];
+
+    vi.spyOn(https, "request").mockImplementation(((opts: unknown) => {
+      const options = opts as https.RequestOptions;
+      const reqEmitter = new EventEmitter() as unknown as http.ClientRequest;
+      const reqChunks: Buffer[] = [];
+      const resDestroy = vi.fn();
+      const captured: CapturedCall = { options, body: "", resDestroy };
+      calls.push(captured);
+
+      reqEmitter.write = ((chunk: Buffer | string) => {
+        reqChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        return true;
+      }) as typeof reqEmitter.write;
+      reqEmitter.destroy = (() => reqEmitter) as typeof reqEmitter.destroy;
+      reqEmitter.end = (() => {
+        captured.body = Buffer.concat(reqChunks).toString("utf8");
+        const next = scriptedResponses.shift();
+        if (!next) {
+          throw new Error("未配置预期离线响应");
+        }
+        process.nextTick(() => {
+          const resEmitter = new EventEmitter() as unknown as http.IncomingMessage;
+          resEmitter.statusCode = next.status;
+          resEmitter.headers = next.headers ?? {};
+          resEmitter.destroy = resDestroy as unknown as typeof resEmitter.destroy;
+          reqEmitter.emit("response", resEmitter);
+          if (resDestroy.mock.calls.length > 0) return;
+          const payload = Buffer.isBuffer(next.body) ? next.body : Buffer.from(next.body, "utf8");
+          if (payload.byteLength > 0) {
+            resEmitter.emit("data", payload);
+          }
+          resEmitter.emit("end");
+        });
+        return reqEmitter;
+      }) as typeof reqEmitter.end;
+      return reqEmitter;
+    }) as typeof https.request);
+
+    async function invokeLookupAll(
+      lookup: NonNullable<https.RequestOptions["lookup"]>,
+      host: string,
+    ): Promise<Array<{ address: string; family: number }>> {
+      return new Promise((resolve, reject) => {
+        lookup(host, { all: true }, (err, addresses) => {
+          if (err) reject(err);
+          else resolve(addresses as Array<{ address: string; family: number }>);
+        });
+      });
+    }
+
+    async function invokeLookupOne(
+      lookup: NonNullable<https.RequestOptions["lookup"]>,
+      host: string,
+    ): Promise<{ address: string; family: number }> {
+      return new Promise((resolve, reject) => {
+        lookup(host, {}, (err, address, family) => {
+          if (err) reject(err);
+          else resolve({ address: String(address), family: Number(family) });
+        });
+      });
+    }
+
+    const fakeKey = ["sk", "pinned", "1234567890abcdef"].join("-");
+    const cfg = { baseUrl: "https://api.deepseek.com", apiKey: fakeKey, name: "deepseek" };
+
+    // 1. 首次 503 + 重试 200（gzip 压缩）：listModels 每次均重新解析并绑定当次地址，保留原主机名 TLS/SNI
+    let listLookupSeq = 0;
+    const listLookup = vi.fn(async () => {
+      listLookupSeq += 1;
+      return listLookupSeq === 1
+        ? [{ address: "93.184.216.34", family: 4 }]
+        : [{ address: "93.184.216.35", family: 4 }];
+    });
+    scriptedResponses.push(
+      { status: 503, body: "busy" },
+      {
+        status: 200,
+        headers: { "content-encoding": "gzip", "content-type": "application/json" },
+        body: gzipSync(Buffer.from(JSON.stringify({ data: [{ id: "deepseek-chat" }, { id: "deepseek-reasoner" }] }))),
+      },
+    );
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const models = await listModels(cfg, { lookup: listLookup, retryDelayMs: 0 });
+    expect(models).toEqual(["deepseek-chat", "deepseek-reasoner"]);
+    expect(listLookup).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(2);
+    expect(errSpy).toHaveBeenCalledTimes(1);
+
+    for (const [idx, expectedIp] of ["93.184.216.34", "93.184.216.35"].entries()) {
+      const opts = calls[idx]!.options;
+      expect(opts.hostname).toBe("api.deepseek.com");
+      expect(opts.servername).toBe("api.deepseek.com");
+      expect(opts.rejectUnauthorized).toBe(true);
+      expect(opts.agent).toBe(false);
+      expect((opts.headers as Record<string, string>).host).toBe("api.deepseek.com");
+      expect(await invokeLookupAll(opts.lookup!, "api.deepseek.com")).toEqual([
+        { address: expectedIp, family: 4 },
+      ]);
+      expect(await invokeLookupOne(opts.lookup!, "api.deepseek.com")).toEqual({
+        address: expectedIp,
+        family: 4,
+      });
+      await expect(invokeLookupAll(opts.lookup!, "other.attacker.test")).rejects.toThrow(/主机名不匹配/);
+    }
+
+    // 2. 首次 503 + 重试 200：chat 每次均重新解析并绑定当次地址
+    calls.length = 0;
+    let chatLookupSeq = 0;
+    const chatLookup = vi.fn(async () => {
+      chatLookupSeq += 1;
+      return chatLookupSeq === 1
+        ? [{ address: "1.1.1.1", family: 4 }]
+        : [{ address: "8.8.4.4", family: 4 }];
+    });
+    scriptedResponses.push(
+      { status: 503, body: "try again" },
+      {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "deepseek-chat",
+          choices: [{ message: { content: "奏报已成" } }],
+          usage: { prompt_tokens: 5, completion_tokens: 3 },
+        }),
+      },
+    );
+    const chatOut = await chat(cfg, {
+      model: "deepseek-chat",
+      messages: [{ role: "user", content: "拟奏" }],
+      lookup: chatLookup,
+      retryDelayMs: 0,
+    });
+    expect(chatOut.text).toBe("奏报已成");
+    expect(chatLookup).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(2);
+    expect(await invokeLookupAll(calls[0]!.options.lookup!, "api.deepseek.com")).toEqual([
+      { address: "1.1.1.1", family: 4 },
+    ]);
+    expect(await invokeLookupAll(calls[1]!.options.lookup!, "api.deepseek.com")).toEqual([
+      { address: "8.8.4.4", family: 4 },
+    ]);
+    expect(calls[1]!.options.servername).toBe("api.deepseek.com");
+    expect(calls[1]!.options.rejectUnauthorized).toBe(true);
+
+    // 3. 重试阶段发生 DNS 重绑定（首包公网 503 → 重试切到 169.254.169.254 或空答复）：必须在第二次建连前阻断
+    for (const secondAttempt of [
+      async () => [{ address: "169.254.169.254", family: 4 }],
+      async () => [],
+      async () => {
+        const e = new Error("ENOTFOUND") as NodeJS.ErrnoException;
+        e.code = "ENOTFOUND";
+        throw e;
+      },
+    ]) {
+      for (const mode of ["listModels", "chat"] as const) {
+        calls.length = 0;
+        let attemptSeq = 0;
+        const rebindLookup = vi.fn(async () => {
+          attemptSeq += 1;
+          if (attemptSeq === 1) return [{ address: "93.184.216.34", family: 4 }];
+          return secondAttempt();
+        });
+        scriptedResponses.push({ status: 503, body: "retry me" });
+        const run =
+          mode === "listModels"
+            ? listModels(cfg, { lookup: rebindLookup, retryDelayMs: 0 })
+            : chat(cfg, {
+                model: "deepseek-chat",
+                messages: [{ role: "user", content: "hi" }],
+                lookup: rebindLookup,
+                retryDelayMs: 0,
+              });
+        await expect(run).rejects.toThrow(ModelUnavailableError);
+        expect(rebindLookup).toHaveBeenCalledTimes(2);
+        // 第二次尝试在建连前被拦截，因此底层 https.request 仅发过第 1 次
+        expect(calls).toHaveLength(1);
+      }
+    }
+
+    // 4. 302/307 重定向：底层立即销毁响应流，绝不跟随、绝不重试
+    for (const [mode, code] of [
+      ["listModels", 302],
+      ["chat", 307],
+    ] as const) {
+      calls.length = 0;
+      const safeLookup = vi.fn(async () => [{ address: "93.184.216.34", family: 4 }]);
+      scriptedResponses.push({
+        status: code,
+        headers: { location: "http://169.254.169.254/latest/meta-data/" },
+        body: "redirect body",
+      });
+      const run =
+        mode === "listModels"
+          ? listModels(cfg, { lookup: safeLookup, retryDelayMs: 0 })
+          : chat(cfg, {
+              model: "deepseek-chat",
+              messages: [{ role: "user", content: "hi" }],
+              lookup: safeLookup,
+              retryDelayMs: 0,
+            });
+      await expect(run).rejects.toThrow(/重定向已拒绝/);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.resDestroy).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("R2：日志输出前先完成脱敏再限制长度，合成凭证跨 300/400 截断边界在 listModels 与 chat 下均零泄漏", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const safeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+    // 动态构造合成凭证，避免触发仓库静态密钥扫描
+    const knownKey = ["sk", "known", "1234567890abcdef", "9876"].join("-");
+    const shapeOnlySk = ["sk", "shape", "fedcba0987654321", "4321"].join("-");
+    const shapeOnlyBearer = ["Bearer ", "tok", "boundary", "9988776655443322"].join("");
+    const cfg = { baseUrl: "https://api.example.invalid/v1", apiKey: knownKey, name: "test-provider" };
+
+    // 分别在 300 字符与 400 字符截断边界处跨界放入已知凭证与形态凭证（含普通文本与带引号转义的 JSON 正文）
+    const boundaryBodies = [
+      `${"A".repeat(289)} ${knownKey} ${"B".repeat(120)}`,
+      `${"A".repeat(289)} ${shapeOnlySk} ${"B".repeat(120)}`,
+      `${"A".repeat(290)} ${shapeOnlyBearer} ${"B".repeat(120)}`,
+      JSON.stringify({ error: `${"Q".repeat(272)} key=${knownKey} detail` }),
+      JSON.stringify({ error: `${"Q".repeat(272)} key=${shapeOnlySk} detail` }),
+      `${"C".repeat(389)} ${knownKey} ${"D".repeat(120)}`,
+      `${"C".repeat(389)} ${shapeOnlySk} ${"D".repeat(120)}`,
+    ];
+
+    const forbiddenFragments = [
+      knownKey,
+      knownKey.slice(0, 10),
+      knownKey.slice(6, 16),
+      knownKey.slice(-8),
+      knownKey.slice(-4),
+      shapeOnlySk,
+      shapeOnlySk.slice(0, 10),
+      shapeOnlySk.slice(6, 16),
+      shapeOnlySk.slice(-8),
+      "tokboundary",
+      "99887766",
+    ];
+
+    for (const mode of ["listModels", "chat"] as const) {
+      for (const body of boundaryBodies) {
+        errSpy.mockClear();
+        const connector = vi.fn<(_: PinnedHttpRequest) => Promise<{ status: number; headers: Record<string, string>; body: string }>>()
+          .mockResolvedValue({
+            status: 400,
+            headers: { "content-type": "application/json" },
+            body,
+          });
+
+        let userErr = "";
+        try {
+          if (mode === "listModels") {
+            await listModels(cfg, { lookup: safeLookup, connector, retryDelayMs: 0 });
+          } else {
+            await chat(cfg, {
+              model: "m",
+              messages: [{ role: "user", content: "hi" }],
+              lookup: safeLookup,
+              connector,
+              retryDelayMs: 0,
+            });
+          }
+        } catch (e) {
+          expect(e).toBeInstanceOf(ModelUnavailableError);
+          userErr = e instanceof Error ? e.message : String(e);
+        }
+
+        // 保留既有用户错误分类与引用 ID，且 400 不重试
+        expect(connector).toHaveBeenCalledTimes(1);
+        expect(userErr).toContain("HTTP 400（请求参数被上游拒绝）");
+        expect(userErr).toMatch(/\[ref:[0-9a-f]{8}\]/);
+
+        // 服务端错误日志必须已写入且先脱敏后截断
+        expect(errSpy).toHaveBeenCalledTimes(1);
+        const loggedText = errSpy.mock.calls[0]!.map((arg) => String(arg)).join(" ");
+        expect(loggedText).toContain(`[llm-upstream][${mode}]`);
+        for (const frag of forbiddenFragments) {
+          expect(loggedText, `${mode} 服务端日志不得包含敏感片段 ${frag}`).not.toContain(frag);
+          expect(userErr, `${mode} 用户错误不得包含敏感片段 ${frag}`).not.toContain(frag);
+        }
+      }
+    }
+  });
+
+  it("4xx 确定性错误仅发 1 次、5xx/429 重试 1 次、上游原文不回传客户端且支持 AbortSignal 立即中止", async () => {
     expect(isRetryableHttpStatus(400)).toBe(false);
     expect(isRetryableHttpStatus(401)).toBe(false);
     expect(isRetryableHttpStatus(404)).toBe(false);
@@ -192,54 +534,56 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
     const fakeKey2 = ["sk", "mock", "abcd1234"].join("-");
     const cfg = { baseUrl: "https://api.example.invalid/v1", apiKey: fakeKey2, name: "test" };
 
-    // 1. 307 重定向：单次拒收，不重试
-    const fetch307 = vi.fn().mockResolvedValue(
-      new Response("", { status: 307, headers: { location: "http://169.254.169.254/latest/meta-data/" } }),
-    );
-    vi.stubGlobal("fetch", fetch307);
-    await expect(
-      chat(cfg, { model: "m", messages: [{ role: "user", content: "hi" }], lookup: safeLookup, retryDelayMs: 0 }),
-    ).rejects.toThrow(/重定向已拒绝/);
-    expect(fetch307).toHaveBeenCalledTimes(1);
-    expect(fetch307.mock.calls[0]?.[1]).toMatchObject({ redirect: "manual" });
-
-    // 2. 401 鉴权错误：绝不重试，且错误消息不含上游原文和密钥
-    const fetch401 = vi.fn().mockResolvedValue(
-      new Response(`{"error":"INTERNAL_SECRET_DUMP ${fakeKey2} metadata=iam"}`, { status: 401 }),
-    );
-    vi.stubGlobal("fetch", fetch401);
+    // 1. 401 鉴权错误：绝不重试，且错误消息不含上游原文和密钥
+    const conn401 = vi.fn().mockResolvedValue({
+      status: 401,
+      headers: {},
+      body: `{"error":"INTERNAL_SECRET_DUMP ${fakeKey2} metadata=iam"}`,
+    });
     let err401 = "";
     try {
-      await chat(cfg, { model: "m", messages: [{ role: "user", content: "hi" }], lookup: safeLookup, retryDelayMs: 0 });
+      await chat(cfg, {
+        model: "m",
+        messages: [{ role: "user", content: "hi" }],
+        lookup: safeLookup,
+        connector: conn401,
+        retryDelayMs: 0,
+      });
     } catch (e) {
       err401 = e instanceof Error ? e.message : String(e);
     }
-    expect(fetch401).toHaveBeenCalledTimes(1);
+    expect(conn401).toHaveBeenCalledTimes(1);
     expect(err401).toContain("HTTP 401");
+    expect(err401).toMatch(/\[ref:[0-9a-f]{8}\]/);
     expect(err401).not.toContain("INTERNAL_SECRET_DUMP");
     expect(err401).not.toContain(fakeKey2);
     expect(errSpy).toHaveBeenCalled();
 
-    // 3. 502 → 200：自动重试 1 次并成功
-    const fetch502ThenOk = vi
+    // 2. 502 → 200：自动重试 1 次并成功
+    const conn502ThenOk = vi
       .fn()
-      .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
-      .mockResolvedValueOnce(
-        Response.json({ choices: [{ message: { content: "好" } }], model: "m", usage: { prompt_tokens: 2, completion_tokens: 1 } }),
-      );
-    vi.stubGlobal("fetch", fetch502ThenOk);
+      .mockResolvedValueOnce({ status: 502, headers: {}, body: "bad gateway" })
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          choices: [{ message: { content: "好" } }],
+          model: "m",
+          usage: { prompt_tokens: 2, completion_tokens: 1 },
+        }),
+      });
     const out = await chat(cfg, {
       model: "m",
       messages: [{ role: "user", content: "hi" }],
       lookup: safeLookup,
+      connector: conn502ThenOk,
       retryDelayMs: 0,
     });
-    expect(fetch502ThenOk).toHaveBeenCalledTimes(2);
+    expect(conn502ThenOk).toHaveBeenCalledTimes(2);
     expect(out.text).toBe("好");
 
-    // 4. 外部 AbortSignal 已取消：0 次发包，立即中止
-    const fetchAbort = vi.fn();
-    vi.stubGlobal("fetch", fetchAbort);
+    // 3. 外部 AbortSignal 已取消：0 次发包，立即中止
+    const connAbort = vi.fn();
     const ac = new AbortController();
     ac.abort();
     await expect(
@@ -247,15 +591,16 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
         model: "m",
         messages: [{ role: "user", content: "hi" }],
         lookup: safeLookup,
+        connector: connAbort,
         signal: ac.signal,
         retryDelayMs: 0,
       }),
     ).rejects.toThrow(/已取消/);
-    expect(fetchAbort).not.toHaveBeenCalled();
+    expect(connAbort).not.toHaveBeenCalled();
   });
 
   it("POST /api/llm 拦截内联 probe SSRF 与非法 UUID/contextLen 参数，且 9 条 AI 路由均导出 maxDuration=60", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const connectorSpy = vi.spyOn(llmTransport, "connector");
 
     const reqProbe = new Request("http://localhost/api/llm", {
       method: "POST",
@@ -268,7 +613,7 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
     });
     const resProbe = await postLlm(reqProbe);
     expect(resProbe.status).toBe(400);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(connectorSpy).not.toHaveBeenCalled();
 
     const reqBadModel = new Request("http://localhost/api/llm", {
       method: "POST",

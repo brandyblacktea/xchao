@@ -15,19 +15,28 @@
  */
 
 import crypto from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import zlib from "node:zlib";
 
-import { ambientSecrets, redactLog } from "@/lib/redact";
+import { ambientSecrets, redactLog, scrubShapes } from "@/lib/redact";
 
 import {
   UnsafeBaseUrlError,
-  assertSafeOutboundUrl,
+  createPinnedLookup,
   parseSafeProviderBaseUrl,
+  resolveSafeOutboundTarget,
   type HostLookupFn,
+  type ResolvedHostAddress,
 } from "./url-guard";
 
 const TIMEOUT_MS = 40_000;
 const RETRIES = 1;
 const RETRY_DELAY_MS = 250;
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const LOG_BODY_MAX_CHARS = 300;
 
 export interface ProviderConfig {
   baseUrl: string;
@@ -101,14 +110,184 @@ export function redact(text: string, apiKey: string): string {
   return redactLog(text, [apiKey]);
 }
 
+export interface PinnedHttpRequest {
+  /** 完整目标 URL（保留原主机名与路径） */
+  url: URL;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: string;
+  /** 本次尝试已通过安全校验并绑定到连接的全部地址（非空） */
+  addresses: readonly ResolvedHostAddress[];
+  /** 去掉方括号的原主机名（供 TLS SNI 与证书主机名校验） */
+  servername: string;
+  /** 绑定到 node:http/https 的固定地址 lookup（绝不再触发系统 DNS） */
+  lookup: net.LookupFunction;
+  signal: AbortSignal;
+}
+
+export interface PinnedHttpResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+}
+
+export type LlmConnector = (req: PinnedHttpRequest) => Promise<PinnedHttpResponse>;
+
 export interface RequestGuardOptions {
   /** 调用方取消信号（客户端断连或外层取消时立即中止，不再重试） */
   signal?: AbortSignal;
-  /** 仅单测注入 DNS 解析桩用；生产环境默认使用 node:dns/promises */
+  /** 可选注入 DNS 解析器（生产默认走 node:dns/promises） */
   lookup?: HostLookupFn;
+  /** 可选注入底层连接器（生产默认走地址绑定的 node:http/https 连接器） */
+  connector?: LlmConnector;
   /** 重试前退避毫秒数（默认 250ms；测试可设 0） */
   retryDelayMs?: number;
 }
+
+function decodeResponseBody(buf: Buffer, contentEncodingHeader: string | string[] | undefined): string {
+  const rawEncoding = Array.isArray(contentEncodingHeader)
+    ? (contentEncodingHeader[0] ?? "")
+    : (contentEncodingHeader ?? "");
+  const encoding = rawEncoding.trim().toLowerCase();
+  if (!encoding || encoding === "identity") {
+    return buf.toString("utf8");
+  }
+  const decompressOpts = { maxOutputLength: MAX_RESPONSE_BYTES };
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    return zlib.gunzipSync(buf, decompressOpts).toString("utf8");
+  }
+  if (encoding === "deflate") {
+    return zlib.inflateSync(buf, decompressOpts).toString("utf8");
+  }
+  if (encoding === "br") {
+    return zlib.brotliDecompressSync(buf, decompressOpts).toString("utf8");
+  }
+  return buf.toString("utf8");
+}
+
+/**
+ * 默认出站连接器：使用原生 `node:http` / `node:https` 并将底层套接字连接固定在
+ * 当次校验通过的 IP 地址列表（`lookup` + `agent: false`），同时保留原主机名的
+ * `Host` 头与 TLS SNI/证书校验（`servername` + `rejectUnauthorized: true`），
+ * 且永不自动跟随 3xx 重定向。
+ */
+export async function defaultPinnedConnector(req: PinnedHttpRequest): Promise<PinnedHttpResponse> {
+  // 二次防御：即便直接调用连接器也强制使用复验后的固定地址 lookup，绝不信任外部传入的任意解析函数
+  const pinnedLookup = createPinnedLookup(req.servername, req.addresses);
+
+  if (req.signal.aborted) {
+    const err = new Error("请求已取消");
+    err.name = "AbortError";
+    throw err;
+  }
+
+  const isHttps = req.url.protocol === "https:";
+  const port = req.url.port ? Number(req.url.port) : isHttps ? 443 : 80;
+  const bodyBuf = req.body !== undefined ? Buffer.from(req.body, "utf8") : undefined;
+  const headers: Record<string, string> = {
+    host: req.url.host,
+    "accept-encoding": "gzip, deflate, br, identity",
+    ...req.headers,
+    ...(bodyBuf !== undefined ? { "content-length": String(bodyBuf.byteLength) } : {}),
+  };
+
+  return new Promise<PinnedHttpResponse>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      req.signal.removeEventListener("abort", onAbort);
+      fn();
+    };
+
+    const baseOpts: http.RequestOptions = {
+      protocol: req.url.protocol,
+      hostname: req.servername,
+      port,
+      path: `${req.url.pathname}${req.url.search}`,
+      method: req.method,
+      headers,
+      // 禁止连接池复用，确保每次尝试（含重试）均经当次已验证的 pinnedLookup 建连
+      agent: false,
+      lookup: pinnedLookup,
+    };
+
+    const transportReq = isHttps
+      ? https.request({
+          ...baseOpts,
+          servername: net.isIP(req.servername) === 0 ? req.servername : undefined,
+          rejectUnauthorized: true,
+        })
+      : http.request(baseOpts);
+
+    const onAbort = () => {
+      const err = new Error("请求已取消或超时");
+      err.name = "AbortError";
+      transportReq.destroy(err);
+      finish(() => reject(err));
+    };
+    req.signal.addEventListener("abort", onAbort, { once: true });
+
+    transportReq.on("error", (err) => {
+      finish(() => reject(err));
+    });
+
+    transportReq.on("response", (res) => {
+      const status = res.statusCode ?? 0;
+      const resHeaders: Record<string, string | string[] | undefined> = { ...res.headers };
+
+      // 3xx 重定向绝不跟随、不继续读取正文，立刻中断交由上层拒收
+      if (status >= 300 && status < 400) {
+        res.destroy();
+        finish(() => resolve({ status, headers: resHeaders, body: "" }));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+
+      res.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.byteLength;
+        if (totalBytes > MAX_RESPONSE_BYTES) {
+          const err = new Error("上游响应体超过上限");
+          res.destroy(err);
+          finish(() => reject(err));
+          return;
+        }
+        chunks.push(buf);
+      });
+
+      res.on("error", (err) => {
+        finish(() => reject(err));
+      });
+
+      res.on("end", () => {
+        try {
+          const raw = Buffer.concat(chunks, totalBytes);
+          const body = decodeResponseBody(raw, resHeaders["content-encoding"]);
+          finish(() => resolve({ status, headers: resHeaders, body }));
+        } catch (err) {
+          finish(() => reject(err));
+        }
+      });
+    });
+
+    if (bodyBuf !== undefined) {
+      transportReq.write(bodyBuf);
+    }
+    transportReq.end();
+  });
+}
+
+/** 共享底层传输入口（生产默认走系统 DNS 校验 + 地址绑定连接器；离线单测可按需替换）。 */
+export const llmTransport: {
+  lookup: HostLookupFn;
+  connector: LlmConnector;
+} = {
+  lookup: (host, opts) => dnsLookup(host, opts),
+  connector: defaultPinnedConnector,
+};
 
 /** 仅对临时性故障重试：408、429 与 5xx；400/401/403/404/422 与 3xx 绝不盲目重试。 */
 export function isRetryableHttpStatus(status: number): boolean {
@@ -147,6 +326,10 @@ async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * 脱敏后记录上游非 2xx 错误正文（R2：必须先对完整正文脱敏，再限制日志长度，
+ * 避免凭证跨截断边界时被切碎绕过已知值与形态识别）。
+ */
 function logUpstreamFailure(
   area: string,
   providerName: string,
@@ -155,11 +338,14 @@ function logUpstreamFailure(
   apiKey: string,
 ): string {
   const refId = crypto.randomBytes(4).toString("hex");
+  const secrets = [apiKey, ...ambientSecrets()];
+  // 先对完整 rawBody 跑完形态脱敏与已知值脱敏（避免已知 key 末四位先切碎其他形态凭证），再裁剪日志长度
+  const redactedBody = redactLog(scrubShapes(rawBody), secrets).slice(0, LOG_BODY_MAX_CHARS);
   console.error(
     `[llm-upstream][${area}][${refId}]`,
     redactLog(
-      { provider: providerName, status, body: rawBody.slice(0, 300) },
-      [apiKey, ...ambientSecrets()],
+      { provider: providerName, status, body: redactedBody },
+      secrets,
     ),
   );
   return refId;
@@ -169,7 +355,6 @@ function logUpstreamFailure(
 export async function listModels(cfg: ProviderConfig, opts: RequestGuardOptions = {}): Promise<string[]> {
   let targetUrl: string;
   try {
-    await assertSafeOutboundUrl(cfg.baseUrl, opts.lookup);
     targetUrl = apiUrl(cfg.baseUrl, "/models");
   } catch (err) {
     if (err instanceof UnsafeBaseUrlError) {
@@ -178,24 +363,33 @@ export async function listModels(cfg: ProviderConfig, opts: RequestGuardOptions 
     throw err;
   }
 
+  const lookupFn = opts.lookup ?? llmTransport.lookup;
+  const connector = opts.connector ?? llmTransport.connector;
   let lastErr = "";
   const delayMs = opts.retryDelayMs ?? RETRY_DELAY_MS;
+
   for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
     if (opts.signal?.aborted) {
       throw new ModelUnavailableError("列模型已取消");
     }
     try {
-      const res = await fetch(targetUrl, {
+      // 首次与每次重试均重新解析并绑定已通过校验的地址；解析失败、空答复或命中私网立即停止出站
+      const resolved = await resolveSafeOutboundTarget(targetUrl, lookupFn);
+      const pinnedLookup = createPinnedLookup(resolved.hostname, resolved.addresses);
+      const res = await connector({
+        url: resolved.url,
+        method: "GET",
         headers: { authorization: `Bearer ${cfg.apiKey}` },
-        redirect: "manual",
+        addresses: resolved.addresses,
+        servername: resolved.hostname,
+        lookup: pinnedLookup,
         signal: buildCombinedSignal(opts.signal),
       });
       if (res.status >= 300 && res.status < 400) {
         throw new ModelUnavailableError(`列模型失败：${classifyHttpStatus(res.status)}`);
       }
-      if (!res.ok) {
-        const rawBody = await res.text().catch(() => "");
-        const refId = logUpstreamFailure("listModels", cfg.name, res.status, rawBody, cfg.apiKey);
+      if (res.status < 200 || res.status >= 300) {
+        const refId = logUpstreamFailure("listModels", cfg.name, res.status, res.body, cfg.apiKey);
         lastErr = `${classifyHttpStatus(res.status)} [ref:${refId}]`;
         if (!isRetryableHttpStatus(res.status) || attempt >= RETRIES) {
           break;
@@ -203,10 +397,13 @@ export async function listModels(cfg: ProviderConfig, opts: RequestGuardOptions 
         await sleepAbortable(delayMs, opts.signal);
         continue;
       }
-      const body = (await res.json()) as { data?: { id?: string }[] };
+      const body = JSON.parse(res.body) as { data?: { id?: string }[] };
       const ids = (body.data ?? []).map((m) => m.id).filter((x): x is string => Boolean(x));
       return [...new Set(ids)].sort();
     } catch (err) {
+      if (err instanceof UnsafeBaseUrlError) {
+        throw new ModelUnavailableError(`列模型失败：${err.message}`);
+      }
       if (err instanceof ModelUnavailableError) throw err;
       if (opts.signal?.aborted) {
         throw new ModelUnavailableError("列模型已取消");
@@ -233,7 +430,6 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
   const started = Date.now();
   let targetUrl: string;
   try {
-    await assertSafeOutboundUrl(cfg.baseUrl, opts.lookup);
     targetUrl = apiUrl(cfg.baseUrl, "/chat/completions");
   } catch (err) {
     if (err instanceof UnsafeBaseUrlError) {
@@ -242,27 +438,36 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
     throw err;
   }
 
+  const lookupFn = opts.lookup ?? llmTransport.lookup;
+  const connector = opts.connector ?? llmTransport.connector;
   let lastErr = "";
   const delayMs = opts.retryDelayMs ?? RETRY_DELAY_MS;
+  const requestBody = JSON.stringify({
+    model: opts.model,
+    messages: opts.messages,
+    temperature: opts.temperature ?? 0.7,
+    ...(opts.json ? { response_format: { type: "json_object" } } : {}),
+  });
 
   for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
     if (opts.signal?.aborted) {
       throw new ModelUnavailableError("模型调用已取消");
     }
     try {
-      const res = await fetch(targetUrl, {
+      // 首次与每次重试均重新解析并绑定已通过校验的地址；解析失败、空答复或命中私网立即停止出站
+      const resolved = await resolveSafeOutboundTarget(targetUrl, lookupFn);
+      const pinnedLookup = createPinnedLookup(resolved.hostname, resolved.addresses);
+      const res = await connector({
+        url: resolved.url,
         method: "POST",
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${cfg.apiKey}`,
         },
-        body: JSON.stringify({
-          model: opts.model,
-          messages: opts.messages,
-          temperature: opts.temperature ?? 0.7,
-          ...(opts.json ? { response_format: { type: "json_object" } } : {}),
-        }),
-        redirect: "manual",
+        body: requestBody,
+        addresses: resolved.addresses,
+        servername: resolved.hostname,
+        lookup: pinnedLookup,
         signal: buildCombinedSignal(opts.signal),
       });
 
@@ -270,9 +475,8 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
         throw new ModelUnavailableError(`模型调用失败（${classifyHttpStatus(res.status)}）`);
       }
 
-      if (!res.ok) {
-        const rawBody = await res.text().catch(() => "");
-        const refId = logUpstreamFailure("chat", cfg.name, res.status, rawBody, cfg.apiKey);
+      if (res.status < 200 || res.status >= 300) {
+        const refId = logUpstreamFailure("chat", cfg.name, res.status, res.body, cfg.apiKey);
         lastErr = `${classifyHttpStatus(res.status)} [ref:${refId}]`;
         if (!isRetryableHttpStatus(res.status) || attempt >= RETRIES) {
           break;
@@ -281,7 +485,7 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
         continue;
       }
 
-      const body = (await res.json()) as {
+      const body = JSON.parse(res.body) as {
         model?: string;
         choices?: { message?: { content?: string } }[];
         usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -302,6 +506,9 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
         ms: Date.now() - started,
       };
     } catch (err) {
+      if (err instanceof UnsafeBaseUrlError) {
+        throw new ModelUnavailableError(`模型调用失败（${err.message}）`);
+      }
       if (err instanceof ModelUnavailableError) throw err;
       if (opts.signal?.aborted) {
         throw new ModelUnavailableError("模型调用已取消");
