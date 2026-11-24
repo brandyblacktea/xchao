@@ -197,10 +197,11 @@ export function resolveLocalReadOnlyRouteConfig(
   if (getAppPassword().trim().length === 0) return null;
   if ((env.APP_SECRET ?? "").trim().length === 0) return null;
 
-  const databaseUrl = (env.DATABASE_URL ?? "").trim();
-  if (databaseUrl.length === 0) return null;
+  const rawDatabaseUrl = env.DATABASE_URL ?? "";
+  const databaseUrl = rawDatabaseUrl.trim();
+  if (databaseUrl.length === 0 || rawDatabaseUrl !== databaseUrl) return null;
   try {
-    assertLoopbackTestDatabaseUrl(databaseUrl);
+    assertLoopbackTestDatabaseUrl(databaseUrl, env);
   } catch {
     return null;
   }

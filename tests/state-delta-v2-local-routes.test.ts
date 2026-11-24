@@ -231,6 +231,8 @@ describe("state_delta_v2 本机只读路由闸门与收包/鉴权单测（不依
     delete process.env.VERCEL_PROJECT_ID;
     delete process.env.VERCEL_GIT_COMMIT_SHA;
     delete process.env.NEXT_PUBLIC_VERCEL_ENV;
+    delete process.env.PGOPTIONS;
+    delete process.env.PGTARGETSESSIONATTRS;
 
     vi.stubEnv("NODE_ENV", "development");
     process.env.XCHAO_V2_LOCAL_STATUS_ROUTES = "1";
@@ -318,6 +320,43 @@ describe("state_delta_v2 本机只读路由闸门与收包/鉴权单测（不依
     准备完备本机环境();
     process.env.VERCEL_ENV = "preview";
     await 断言全部404零接触();
+
+    // 4. R1：连接串额外查询参数/多主机/编码路径/环境覆盖企图切换实际驱动目标时，必须在读体、接库和造宿主前 404
+    const 恶意覆盖连接串 = [
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao200_guard_test?database=xchao200_review_shadow",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao200_guard_test?dbname=xchao200_review_shadow",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao200_guard_test?db=xchao200_review_shadow",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao200_guard_test?Database=xchao200_review_shadow",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao200_guard_test?options=-c%20default_transaction_read_only=off",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao200_guard_test?host=/var/run/postgresql",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao200_guard_test?target_session_attrs=standby",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao200_guard_test?sslmode=disable&database=xchao200_review_shadow",
+      "postgres://postgres:postgres@127.0.0.1:5432,127.0.0.1:5433/xchao200_guard_test",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao%5ftest",
+      "  postgres://postgres:postgres@127.0.0.1:5432/xchao_test  ",
+      "postgres://postgres:postgres@127.0.0.1:5432/xchao_test#fragment",
+    ];
+    for (const dsn of 恶意覆盖连接串) {
+      准备完备本机环境();
+      process.env.DATABASE_URL = dsn;
+      expect(resolveLocalReadOnlyRouteConfig()).toBeNull();
+      await 断言全部404零接触();
+    }
+
+    准备完备本机环境();
+    process.env.PGOPTIONS = "-c default_transaction_read_only=off";
+    expect(resolveLocalReadOnlyRouteConfig()).toBeNull();
+    await 断言全部404零接触();
+
+    准备完备本机环境();
+    process.env.PGTARGETSESSIONATTRS = "standby";
+    expect(resolveLocalReadOnlyRouteConfig()).toBeNull();
+    await 断言全部404零接触();
+
+    // 仅含安全传输参数的正常回环测试库连接串保持允许
+    准备完备本机环境();
+    process.env.DATABASE_URL = "postgres://postgres:postgres@127.0.0.1:5432/xchao_test?sslmode=disable";
+    expect(resolveLocalReadOnlyRouteConfig()).not.toBeNull();
   });
 
   it("有界 JSON 读体、未授权 401、公开错误脱敏以及实时来源验证器均按冻结契约执行", async () => {
@@ -1198,4 +1237,224 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
       fs.rmSync(synthDir, { recursive: true, force: true });
     }
   }, 90_000);
+
+  it("R1 回归：同一隔离 PG 双库验证驱动目标不一致时三条候选路由均在接库造宿主前 404，正常回环库仍可执行", async () => {
+    const { sql: adminSql } = 要求PG();
+    const suffix = randomUUID().replace(/-/g, "").slice(0, 10);
+    const guardDbName = `xchao200_guard_test_${suffix}`;
+    const shadowDbName = `xchao200_review_shadow_${suffix}`;
+
+    const 构造库连接串 = (dbName: string): string => {
+      const url = new URL(LOOPBACK_DATABASE_URL!);
+      url.pathname = `/${dbName}`;
+      url.search = "";
+      url.hash = "";
+      return url.toString();
+    };
+
+    const 初始化指定测试库 = async (targetUrl: string): Promise<{
+      saveId: string;
+      signature: string;
+    }> => {
+      const dbSql = postgres(targetUrl, { max: 4, prepare: false });
+      const dbOrm = drizzle(dbSql, { schema });
+      try {
+        await dbSql.unsafe("create schema if not exists public");
+        const migrationsDir = path.resolve(process.cwd(), "drizzle");
+        const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith(".sql")).sort();
+        for (const f of files) {
+          const sqlSrc = fs.readFileSync(path.join(migrationsDir, f), "utf8");
+          for (const stmt of 拆分SQL(sqlSrc)) {
+            try {
+              await dbSql.unsafe(stmt);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (!/already exists/i.test(msg)) throw err;
+            }
+          }
+        }
+
+        await dbSql.unsafe(
+          "insert into public.app_user (id,email,role,allowed) values ($1,$2,'admin',true) on conflict (id) do nothing",
+          [DEFAULT_USER_ID, DEFAULT_USER_EMAIL],
+        );
+        const saveId = randomUUID();
+        const manifest = getEngineManifest();
+        const resolved = resolveArtifactExecution(FROZEN_ARTIFACT_ID, process.cwd(), manifest);
+        await dbSql.unsafe(
+          "insert into public.save (id,user_id,name,rules_version,version) values ($1,$2,'R1双库回归测试档',$3,0)",
+          [saveId, DEFAULT_USER_ID, FROZEN_ARTIFACT_ID],
+        );
+        const worldBytes = synthFixture.files["world.json"]!;
+        const worldText = worldBytes.toString("utf8");
+        const binding = createSystemInitBinding({
+          saveId,
+          userId: DEFAULT_USER_ID,
+          saveVersion: 0,
+          worldBytes,
+          npzBytes: synthFixture.files["abm_state.npz"] ?? null,
+          artifact: resolved.artifact,
+        });
+        const bindingBytes = Buffer.from(JSON.stringify(binding), "utf8");
+        const allFiles: Record<string, Buffer> = {
+          ...synthFixture.files,
+          "system/version_binding.json": bindingBytes,
+        };
+        for (const [relPath, content] of Object.entries(allFiles)) {
+          await dbOrm.insert(schema.saveFile).values({
+            saveId,
+            path: relPath,
+            content,
+            size: content.byteLength,
+            sha256: sha256Hex(content),
+          });
+        }
+        await dbOrm.insert(schema.worldState).values({
+          saveId,
+          turn: 0,
+          dateLabel: "崇祯元年正月上旬",
+          worldText,
+          worldJson: JSON.parse(worldText),
+        });
+        return { saveId, signature: binding.signature! };
+      } finally {
+        await dbSql.end({ timeout: 5 });
+      }
+    };
+
+    const 采样指定库五表 = async (targetSql: Sql, saveId: string): Promise<string> => {
+      const saveRows = await targetSql`select id, user_id, version, rules_version, updated_at from public.save where id = ${saveId}::uuid`;
+      const fileRows = await targetSql`select path, size, sha256 from public.save_file where save_id = ${saveId}::uuid order by path`;
+      const wsRows = await targetSql`select turn, date_label, md5(world_text) as world_md5, updated_at from public.world_state where save_id = ${saveId}::uuid`;
+      const evRows = await targetSql`select count(*)::int as c from public.event_log where save_id = ${saveId}::uuid`;
+      const trRows = await targetSql`select count(*)::int as c from public.tick_run where save_id = ${saveId}::uuid`;
+      return JSON.stringify({ saveRows, fileRows, wsRows, evRows, trRows });
+    };
+
+    let guardSql: Sql | undefined;
+    let shadowSql: Sql | undefined;
+    let nextBlocked: LocalNextServerHandle | undefined;
+    let nextClean: LocalNextServerHandle | undefined;
+
+    try {
+      await adminSql.unsafe(`create database "${guardDbName}"`);
+      await adminSql.unsafe(`create database "${shadowDbName}"`);
+
+      const guardDsn = 构造库连接串(guardDbName);
+      const shadowDsn = 构造库连接串(shadowDbName);
+
+      const guardSave = await 初始化指定测试库(guardDsn);
+      const shadowSave = await 初始化指定测试库(shadowDsn);
+
+      writeProvenanceFileAtomic(provenanceFile, [
+        { userId: DEFAULT_USER_ID, saveId: guardSave.saveId, signature: guardSave.signature, artifactId: FROZEN_ARTIFACT_ID },
+        { userId: DEFAULT_USER_ID, saveId: shadowSave.saveId, signature: shadowSave.signature, artifactId: FROZEN_ARTIFACT_ID },
+      ]);
+
+      // 1. 路径指向 guard_test，但查询参数 ?database=... 企图将真实驱动切换到 shadow 库
+      const overrideDsn = `${guardDsn}?database=${shadowDbName}`;
+      nextBlocked = await 启动隔离Next({ DATABASE_URL: overrideDsn });
+      const { cookieHeader: blockedCookie } = await loginViaRealNextLogin(nextBlocked.baseUrl, appPassword);
+      const statsBeforeBlocked = await hostProc!.getStats();
+
+      const fakeSessionId = randomUUID();
+      const postRes = await fetch(`${nextBlocked.baseUrl}/api/saves/${shadowSave.saveId}/status`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { cookie: blockedCookie, "content-type": "application/json" },
+        body: JSON.stringify({
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          saveId: shadowSave.saveId,
+          requestKey: randomUUID(),
+        }),
+      });
+      const getRes = await fetch(`${nextBlocked.baseUrl}/api/status-sessions/${fakeSessionId}`, {
+        redirect: "manual",
+        headers: { cookie: blockedCookie },
+      });
+      const retryRes = await fetch(`${nextBlocked.baseUrl}/api/status-sessions/${fakeSessionId}/retry`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { cookie: blockedCookie, "content-type": "application/json" },
+        body: JSON.stringify({ protocol: STATE_DELTA_V2_PROTOCOL, expectedGeneration: 1 }),
+      });
+
+      expect(postRes.status).toBe(404);
+      expect(getRes.status).toBe(404);
+      expect(retryRes.status).toBe(404);
+      expect(await postRes.json()).toEqual({ error: "Not Found" });
+      expect(await getRes.json()).toEqual({ error: "Not Found" });
+      expect(await retryRes.json()).toEqual({ error: "Not Found" });
+
+      const statsAfterBlocked = await hostProc!.getStats();
+      expect(statsAfterBlocked.hostSpawnCount).toBe(statsBeforeBlocked.hostSpawnCount);
+      expect(statsAfterBlocked.requestsCount).toBe(statsBeforeBlocked.requestsCount);
+
+      const activityRows = await adminSql<{ datname: string; c: number }[]>`
+        select datname, count(*)::int as c
+        from pg_stat_activity
+        where datname in (${guardDbName}, ${shadowDbName})
+        group by datname
+      `;
+      expect(activityRows).toEqual([]);
+
+      shadowSql = postgres(shadowDsn, { max: 2, prepare: false });
+      const shadowSessions = await shadowSql`select count(*)::int as c from public.state_delta_v2_session`;
+      expect(shadowSessions[0]?.c).toBe(0);
+
+      await nextBlocked.close();
+      nextBlocked = undefined;
+
+      // 2. 使用干净、路径与驱动一致的回环测试库 DSN 时，三条路由链正常完成且只写入目标 guard 库
+      guardSql = postgres(guardDsn, { max: 2, prepare: false });
+      const [dbIdentity] = await guardSql<{ current_database: string }[]>`select current_database()`;
+      expect(dbIdentity?.current_database).toBe(guardDbName);
+      const beforeGuardTables = await 采样指定库五表(guardSql, guardSave.saveId);
+
+      nextClean = await 启动隔离Next({ DATABASE_URL: guardDsn });
+      const { cookieHeader: cleanCookie } = await loginViaRealNextLogin(nextClean.baseUrl, appPassword);
+      const requestKey = randomUUID();
+      const execRes = await fetch(`${nextClean.baseUrl}/api/saves/${guardSave.saveId}/status`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { cookie: cleanCookie, "content-type": "application/json" },
+        body: JSON.stringify({
+          protocol: STATE_DELTA_V2_PROTOCOL,
+          saveId: guardSave.saveId,
+          requestKey,
+        }),
+      });
+      expect(execRes.status).toBe(200);
+      const execJson = (await execRes.json()) as {
+        status: string;
+        sessionId: string;
+        stdout: string;
+      };
+      expect(execJson.status).toBe("completed");
+      expect(execJson.stdout).toBe(synthFixture.directStdout);
+
+      const sessionRes = await fetch(`${nextClean.baseUrl}/api/status-sessions/${execJson.sessionId}`, {
+        redirect: "manual",
+        headers: { cookie: cleanCookie },
+      });
+      expect(sessionRes.status).toBe(200);
+
+      const guardSessions = await guardSql`select count(*)::int as c from public.state_delta_v2_session`;
+      const shadowSessionsAfter = await shadowSql`select count(*)::int as c from public.state_delta_v2_session`;
+      expect(guardSessions[0]?.c).toBe(1);
+      expect(shadowSessionsAfter[0]?.c).toBe(0);
+      expect(await 采样指定库五表(guardSql, guardSave.saveId)).toBe(beforeGuardTables);
+    } finally {
+      await nextBlocked?.close().catch(() => {});
+      await nextClean?.close().catch(() => {});
+      await guardSql?.end({ timeout: 5 }).catch(() => {});
+      await shadowSql?.end({ timeout: 5 }).catch(() => {});
+      await adminSql.unsafe(
+        "select pg_terminate_backend(pid) from pg_stat_activity where datname = any($1) and pid <> pg_backend_pid()",
+        [[guardDbName, shadowDbName]],
+      ).catch(() => {});
+      await adminSql.unsafe(`drop database if exists "${guardDbName}"`).catch(() => {});
+      await adminSql.unsafe(`drop database if exists "${shadowDbName}"`).catch(() => {});
+    }
+  }, 150_000);
 });
