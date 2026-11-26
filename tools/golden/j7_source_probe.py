@@ -97,14 +97,18 @@ def decode_and_verify_proof(
     expected_sha256: str | None = None,
     voided_txs: set[str] | None = None,
     voided_steps: set[str] | None = None,
-    require_if_expected: bool = True,
+    expect_active_proof: bool = False,
 ) -> dict[str, Any] | None:
-    """校验传入的已锁定活动来源证明；缺证、局次不匹配、篡改摘要或与已作废步骤冲突时拒绝。"""
+    """校验传入的已锁定活动来源证明；有证明必有可信摘要，单侧缺失、摘要不匹配或已作废均拒绝。"""
     ctx.validate()
-    if proof_bytes is None:
-        if require_if_expected and expected_sha256 is not None:
-            raise ProbeValidationError("missing_evidence", "缺少活动来源证明字节")
+    if proof_bytes is None and expected_sha256 is None:
+        if expect_active_proof:
+            raise ProbeValidationError("missing_evidence", "预期存在活动来源但证明与可信摘要均缺失")
         return None
+    if proof_bytes is None and expected_sha256 is not None:
+        raise ProbeValidationError("missing_evidence", "存在锁内可信摘要但缺少活动来源证明字节")
+    if proof_bytes is not None and (not isinstance(expected_sha256, str) or not _SHA256_RE.match(expected_sha256)):
+        raise ProbeValidationError("missing_evidence", "有来源证明时必须提供合法的当前锁内可信摘要")
 
     if not isinstance(proof_bytes, (bytes, bytearray)):
         raise ProbeValidationError("missing_evidence", "来源证明必须为精确字节串")
@@ -115,7 +119,7 @@ def decode_and_verify_proof(
             f"活动来源证明字节数 {len(data)} 超过上限 {MAX_PROOF_BYTES}",
         )
     actual_sha = sha256_hex(data)
-    if expected_sha256 is not None and actual_sha != expected_sha256:
+    if actual_sha != expected_sha256:
         raise ProbeValidationError(
             "missing_evidence",
             f"来源证明摘要不匹配（禁止请求体自带或篡改证明）：expected={expected_sha256}, actual={actual_sha}",
@@ -282,10 +286,12 @@ def run_isolated_cli(
     incoming_proof_bytes: bytes | None = None,
     expected_proof_sha256: str | None = None,
     known_voided_txs: set[str] | None = None,
-    require_incoming_proof_if_expected: bool = True,
+    expected_voided_txs: list[str] | set[str] | None = None,
+    expect_active_proof: bool = False,
     fail_sink: bool = False,
     mutate_mode: str | None = None,
     proof_seq_base: int = 0,
+    rotate_bytes: int | None = None,
 ) -> dict[str, Any]:
     """在受控开关内运行真实 sim.py CLI 命令，并执行来源出生、有界证明、归属或撤销核验。"""
     ctx.validate()
@@ -295,10 +301,11 @@ def run_isolated_cli(
         ctx=ctx,
         expected_sha256=expected_proof_sha256,
         voided_txs=voided_txs,
-        require_if_expected=require_incoming_proof_if_expected,
+        expect_active_proof=expect_active_proof,
     )
 
     world_dir = os.path.dirname(os.path.abspath(world_path))
+    input_files = sorted(_collect_file_digests(world_dir).keys())
     cmd_name = argv[0] if argv else ""
     pre_state = _snapshot_evlog_state(world_path)
 
@@ -310,12 +317,15 @@ def run_isolated_cli(
         captured_facts.append(ev)
 
     old_argv = sys.argv
+    old_rotate_bytes = evlog.ROTATE_BYTES
     out_buf = io.StringIO()
     err_buf = io.StringIO()
     rc = 0
     probe_exc: Exception | None = None
 
     try:
+        if rotate_bytes is not None and rotate_bytes > 0:
+            evlog.ROTATE_BYTES = int(rotate_bytes)
         sys.argv = ["sim.py", "--world", world_path] + list(argv)
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             with evlog._StepScope.j7_probe_session(_sink):
@@ -329,6 +339,7 @@ def run_isolated_cli(
         probe_exc = exc
     finally:
         sys.argv = old_argv
+        evlog.ROTATE_BYTES = old_rotate_bytes
 
     if probe_exc is not None:
         raise ProbeValidationError("engine_probe_failed", f"隔离事务执行失败: {probe_exc}") from probe_exc
@@ -341,15 +352,28 @@ def run_isolated_cli(
     if rc != 0:
         raise ProbeValidationError("cli_nonzero_exit", f"CLI 退出码非零 ({rc}): {err_buf.getvalue() or out_buf.getvalue()}")
 
-    # 撤销分支：核对 void 集合、void_unknown 与高水位不回退
+    # 撤销分支：仅统计本次新增 cur.jsonl 中的 void 行（绝不计入旧归档历史记录），
+    # 拒绝重复/缺失/多余/错误 void 及 void_unknown，并校验高水位不回退。
     if cmd_name == "undo":
-        void_unknowns = [obj for _, obj in post["new_rows"] if "void_unknown" in obj]
-        new_voids = [obj["void"] for _, obj in post["new_rows"] if "void" in obj]
+        cur_path = os.path.join(pre_state["ev_dir"], "cur.jsonl")
+        cur_new_rows = _read_lines_raw(cur_path)[pre_state["cur_count"]:]
+        void_unknowns = [obj for _, obj in cur_new_rows if "void_unknown" in obj]
+        new_voids = [obj["void"] for _, obj in cur_new_rows if "void" in obj]
+        new_voids_set = set(new_voids)
         if mutate_mode != "skip_void_check":
             if void_unknowns:
                 raise ProbeValidationError("void_unknown", f"撤销产生 void_unknown: {void_unknowns}")
             if not new_voids:
                 raise ProbeValidationError("incomplete_void", "撤销未产生任何有效 void 记录")
+            if len(new_voids) != len(new_voids_set):
+                raise ProbeValidationError("duplicate_void", f"撤销产生重复 void 记录: {new_voids}")
+            if expected_voided_txs is not None:
+                exp_set = set(expected_voided_txs)
+                if not exp_set or new_voids_set != exp_set:
+                    raise ProbeValidationError(
+                        "void_set_mismatch",
+                        f"撤销作废集合与受信配对快照期望不符: expected={sorted(exp_set)}, actual={sorted(new_voids_set)}",
+                    )
         if post["tx_seq"] < pre_state["tx_seq"]:
             raise ProbeValidationError(
                 "watermark_regressed",
@@ -360,6 +384,7 @@ def run_isolated_cli(
             "rc": rc,
             "stdout": out_buf.getvalue(),
             "stderr": err_buf.getvalue(),
+            "input_files": input_files,
             "voided_txs": new_voids,
             "void_unknowns": void_unknowns,
             "high_watermark_tx_seq": post["tx_seq"],
@@ -502,6 +527,7 @@ def run_isolated_cli(
         "rc": rc,
         "stdout": out_buf.getvalue(),
         "stderr": err_buf.getvalue(),
+        "input_files": input_files,
         "births": births,
         "attributions": attributions,
         "active_proof": active_proof,
@@ -530,10 +556,12 @@ def _cli_main() -> int:
         incoming_proof_bytes=proof_bytes,
         expected_proof_sha256=req.get("expectedProofSha256"),
         known_voided_txs=set(req.get("knownVoidedTxs") or []),
-        require_incoming_proof_if_expected=bool(req.get("requireIncomingProofIfExpected", True)),
+        expected_voided_txs=req.get("expectedVoidedTxs"),
+        expect_active_proof=bool(req.get("expectActiveProof", False)),
         fail_sink=bool(req.get("failSink", False)),
         mutate_mode=req.get("mutateMode"),
         proof_seq_base=int(req.get("proofSeqBase", 0)),
+        rotate_bytes=req.get("rotateBytes"),
     )
     sys.stdout.write(json.dumps(res, ensure_ascii=False))
     return 0

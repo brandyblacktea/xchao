@@ -162,7 +162,7 @@ class J7SourceProbeTest(unittest.TestCase):
                 incoming_proof_bytes=proof_bytes,
                 expected_proof_sha256=expected_sha,
                 known_voided_txs=known_voids,
-                require_incoming_proof_if_expected=False,
+                expected_voided_txs={"T000003"} if argv[0] == "undo" else None,
             )
             if argv[0] == "undo":
                 known_voids.update(res["voided_txs"])
@@ -399,6 +399,16 @@ class J7SourceProbeTest(unittest.TestCase):
             probe.decode_and_verify_proof(None, ctx=CTX, expected_sha256=proof_sha)
         self.assertEqual(cm_none.exception.code, "missing_evidence")
 
+        with self.assertRaises(probe.ProbeValidationError) as cm_nosha:
+            probe.decode_and_verify_proof(proof_json.encode("utf-8"), ctx=CTX, expected_sha256=None)
+        self.assertEqual(cm_nosha.exception.code, "missing_evidence")
+
+        with self.assertRaises(probe.ProbeValidationError) as cm_exp_missing:
+            probe.decode_and_verify_proof(None, ctx=CTX, expected_sha256=None, expect_active_proof=True)
+        self.assertEqual(cm_exp_missing.exception.code, "missing_evidence")
+
+        self.assertIsNone(probe.decode_and_verify_proof(None, ctx=CTX, expected_sha256=None, expect_active_proof=False))
+
         with self.assertRaises(probe.ProbeValidationError) as cm_void:
             probe.decode_and_verify_proof(
                 proof_json.encode("utf-8"), ctx=CTX, expected_sha256=proof_sha, voided_txs={"T000002"}
@@ -597,7 +607,7 @@ class J7SourceProbeTest(unittest.TestCase):
                     incoming_proof_bytes=p_bytes if argv[0] != "undo" else None,
                     expected_proof_sha256=p_sha if argv[0] != "undo" else None,
                     known_voided_txs=known_voids,
-                    require_incoming_proof_if_expected=False,
+                    expected_voided_txs={"T000003"} if argv[0] == "undo" else None,
                     proof_seq_base=idx,
                 )
                 if argv[0] == "undo":
@@ -643,6 +653,45 @@ class J7SourceProbeTest(unittest.TestCase):
         for rel, b_on in f1.items():
             with open(os.path.join(wd_off, rel), "rb") as f:
                 self.assertEqual(f.read(), b_on, f"开关前后规则输出差异: {rel}")
+
+    def test_R1撤销作废集合与受信配对快照精确核对(self) -> None:
+        # 1. 错误期望集合（把 T000003 替换为另一既有事务 T000002）-> 拒绝 void_set_mismatch
+        wp_wrong = self._init_world("r1_wrong")
+        r1 = probe.run_isolated_cli(wp_wrong, ["event", "--seed", "38"], ctx=CTX)
+        p1 = r1["active_proof_json"].encode("utf-8")
+        s1 = r1["active_proof_sha256"]
+        probe.run_isolated_cli(wp_wrong, ["event", "--seed", "59"], ctx=CTX, incoming_proof_bytes=p1, expected_proof_sha256=s1)
+        with self.assertRaises(probe.ProbeValidationError) as cm_wrong:
+            probe.run_isolated_cli(wp_wrong, ["undo"], ctx=CTX, expected_voided_txs={"T000002"})
+        self.assertEqual(cm_wrong.exception.code, "void_set_mismatch")
+
+        # 2. 多余期望集合（多一个未作废事务）-> 拒绝 void_set_mismatch
+        wp_extra = self._init_world("r1_extra")
+        r1e = probe.run_isolated_cli(wp_extra, ["event", "--seed", "38"], ctx=CTX)
+        probe.run_isolated_cli(
+            wp_extra, ["event", "--seed", "59"], ctx=CTX,
+            incoming_proof_bytes=r1e["active_proof_json"].encode("utf-8"),
+            expected_proof_sha256=r1e["active_proof_sha256"],
+        )
+        with self.assertRaises(probe.ProbeValidationError) as cm_extra:
+            probe.run_isolated_cli(wp_extra, ["undo"], ctx=CTX, expected_voided_txs={"T000003", "T000002"})
+        self.assertEqual(cm_extra.exception.code, "void_set_mismatch")
+
+        # 3. 缺失期望集合（empty set）-> 拒绝 void_set_mismatch
+        wp_miss = self._init_world("r1_miss")
+        probe.run_isolated_cli(wp_miss, ["event", "--seed", "38"], ctx=CTX)
+        with self.assertRaises(probe.ProbeValidationError) as cm_miss:
+            probe.run_isolated_cli(wp_miss, ["undo"], ctx=CTX, expected_voided_txs=set())
+        self.assertEqual(cm_miss.exception.code, "void_set_mismatch")
+
+        # 4. 旧归档包含历史 void 记录时，本次 undo 不得计入旧归档记录
+        wp_hist = self._init_world("r1_hist")
+        probe.run_isolated_cli(wp_hist, ["event", "--seed", "38"], ctx=CTX)
+        ev_dir = os.path.join(os.path.dirname(wp_hist), "events")
+        with open(os.path.join(ev_dir, "arch-0001.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"void": "T000099", "by": "undo"}, ensure_ascii=False) + "\n")
+        r_undo_hist = probe.run_isolated_cli(wp_hist, ["undo"], ctx=CTX, expected_voided_txs={"T000002"})
+        self.assertEqual(r_undo_hist["voided_txs"], ["T000002"])
 
 
 if __name__ == "__main__":

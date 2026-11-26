@@ -1,6 +1,6 @@
 /**
- * 阶段 1 J7 灾害来源与撤销隔离验证：真实 PG 隔离提交、并发锁、断线重送、失败回滚与撤销验收。
- * 仅使用本机专用 PG 空库与测试表，测试结束后清理并验证零残留。
+ * 阶段 1 J7 灾害来源与撤销隔离验证：真实 PG 隔离提交、并发锁、断线重送、失败回滚、旧归档留存与撤销验收。
+ * 仅允许连接本机专用回环空库（禁止普通本机库及任何覆盖目标的参数/环境变量），测试结束后清理并验证零残留。
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -13,17 +13,101 @@ import postgres from "postgres";
 
 const execFileAsync = promisify(execFile);
 
-const url = process.env.DATABASE_URL;
-if (!url) {
-  throw new Error("缺少 DATABASE_URL（仅允许本机专用 PG）");
-}
-const parsedHost = new URL(url).hostname;
-if (!["localhost", "127.0.0.1", "[::1]"].includes(parsedHost)) {
-  throw new Error(`仅允许本机隔离数据库，当前 host=${parsedHost}`);
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const ALLOWED_ISOLATED_DB_RE = /^xchao_j7_iso(?:_[a-z0-9_]+)?$/;
+const FORBIDDEN_OVERRIDE_ENV_KEYS = [
+  "PGHOST",
+  "PGHOSTADDR",
+  "PGPORT",
+  "PGDATABASE",
+  "PGUSER",
+  "PGPASSWORD",
+  "PGSERVICE",
+  "PGSERVICEFILE",
+  "PGOPTIONS",
+  "PGPASSFILE",
+  "PGSSLMODE",
+];
+const FORBIDDEN_URL_QUERY_KEYS = new Set([
+  "host",
+  "hostaddr",
+  "port",
+  "dbname",
+  "database",
+  "service",
+  "options",
+]);
+
+interface ValidatedPgTarget {
+  url: string;
+  host: string;
+  port: number;
+  database: string;
 }
 
-const sql = postgres(url, { max: 6, prepare: false });
-const verifySql = postgres(url, { max: 2, prepare: false });
+function validateIsolatedPgTarget(
+  rawUrl: string | undefined,
+  envObj: Record<string, string | undefined>,
+): ValidatedPgTarget {
+  for (const key of FORBIDDEN_OVERRIDE_ENV_KEYS) {
+    if (envObj[key] !== undefined && envObj[key] !== "") {
+      throw new Error(`禁止设置可能覆盖 PG 连接目标的环境变量: ${key}`);
+    }
+  }
+  if (!rawUrl) {
+    throw new Error("缺少 DATABASE_URL（仅允许本机专用回环隔离空库）");
+  }
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    throw new Error(`不支持的数据库协议: ${parsed.protocol}`);
+  }
+  if (!LOOPBACK_HOSTS.has(parsed.hostname)) {
+    throw new Error(`仅允许本机回环数据库，当前 host=${parsed.hostname}`);
+  }
+  for (const [k] of parsed.searchParams.entries()) {
+    if (FORBIDDEN_URL_QUERY_KEYS.has(k.toLowerCase())) {
+      throw new Error(`禁止在 DATABASE_URL 查询串中覆盖连接目标参数: ${k}`);
+    }
+  }
+  const dbName = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
+  if (!dbName || !ALLOWED_ISOLATED_DB_RE.test(dbName)) {
+    throw new Error(`仅允许专用隔离空库（匹配 ${ALLOWED_ISOLATED_DB_RE}），拒绝普通库: ${dbName || "(空)"}`);
+  }
+  const port = parsed.port ? Number(parsed.port) : 5432;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error(`非法端口: ${parsed.port}`);
+  }
+  return {
+    url: rawUrl,
+    host: parsed.hostname === "[::1]" ? "::1" : parsed.hostname,
+    port,
+    database: dbName,
+  };
+}
+
+function createVerifiedPgClient(target: ValidatedPgTarget, max = 6) {
+  const client = postgres(target.url, { max, prepare: false });
+  const opts = (client as unknown as {
+    options: { host: string[]; port: number[]; database: string };
+  }).options;
+  if (!opts || !Array.isArray(opts.host) || opts.host.length === 0) {
+    throw new Error("无法校验驱动解析后的 host 列表");
+  }
+  for (const h of opts.host) {
+    if (!LOOPBACK_HOSTS.has(h)) {
+      throw new Error(`驱动实际目标 host 非回环地址: ${h}`);
+    }
+  }
+  for (const p of opts.port) {
+    if (p !== target.port) {
+      throw new Error(`驱动实际目标 port 不匹配: expected=${target.port}, actual=${p}`);
+    }
+  }
+  if (opts.database !== target.database) {
+    throw new Error(`驱动实际目标 database 不匹配: expected=${target.database}, actual=${opts.database}`);
+  }
+  return client;
+}
 
 const CTX = {
   saveLineageId: "lineage_pg_j7_001",
@@ -47,6 +131,7 @@ interface ProbeResponse {
   rc: number;
   stdout: string;
   stderr: string;
+  input_files: string[];
   births?: Array<{
     authorityKey: {
       saveLineageId: string;
@@ -75,6 +160,7 @@ interface ProbeResponse {
   high_watermark_tx_seq: number;
   new_arch_files: string[];
   new_errors: unknown[];
+  new_j2_step_ids?: string[];
   file_digests: Record<string, { size: number; sha256: string }>;
 }
 
@@ -114,7 +200,24 @@ async function runProbeSubprocess(
   });
 }
 
-async function setupTables(): Promise<void> {
+async function verifyEmptyIsolatedDatabase(
+  sql: ReturnType<typeof createVerifiedPgClient>,
+  target: ValidatedPgTarget,
+): Promise<void> {
+  const [info] = await sql`SELECT current_database() AS db, inet_server_port()::int AS port`;
+  if (!info || info.db !== target.database || Number(info.port) !== target.port) {
+    throw new Error(`服务端实际连接目标不匹配: ${JSON.stringify(info)}`);
+  }
+  const existing = await sql`
+    SELECT table_name FROM information_schema.tables
+    WHERE table_schema = 'public' AND table_name NOT LIKE 'j7_iso_%'
+  `;
+  if (existing.length > 0) {
+    throw new Error(`拒绝在非空/含业务表的库上运行: ${existing.map((r) => r.table_name).join(", ")}`);
+  }
+}
+
+async function setupTables(sql: ReturnType<typeof createVerifiedPgClient>): Promise<void> {
   await sql.unsafe(`
     DROP TABLE IF EXISTS j7_iso_request_dedup;
     DROP TABLE IF EXISTS j7_iso_attribution;
@@ -131,7 +234,8 @@ async function setupTables(): Promise<void> {
       active_proof_json TEXT,
       active_proof_sha256 TEXT,
       high_watermark_tx_seq INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (save_lineage_id, save_id)
+      PRIMARY KEY (save_lineage_id, save_id),
+      CONSTRAINT j7_iso_save_proof_digest_pair CHECK ((active_proof_json IS NULL) = (active_proof_sha256 IS NULL))
     );
 
     CREATE TABLE j7_iso_file (
@@ -150,12 +254,14 @@ async function setupTables(): Promise<void> {
       save_id TEXT NOT NULL,
       version INTEGER NOT NULL,
       prev_version INTEGER NOT NULL,
+      committed_tx_id TEXT NOT NULL,
       world_sha256 TEXT NOT NULL,
       npz_sha256 TEXT,
       active_proof_json TEXT,
       active_proof_sha256 TEXT,
       files_json TEXT NOT NULL,
-      PRIMARY KEY (save_lineage_id, save_id, version)
+      PRIMARY KEY (save_lineage_id, save_id, version),
+      CONSTRAINT j7_iso_snap_proof_digest_pair CHECK ((active_proof_json IS NULL) = (active_proof_sha256 IS NULL))
     );
 
     CREATE TABLE j7_iso_proof_audit (
@@ -198,7 +304,7 @@ async function setupTables(): Promise<void> {
   `);
 }
 
-async function cleanupTables(): Promise<void> {
+async function cleanupTables(sql: ReturnType<typeof createVerifiedPgClient>): Promise<void> {
   await sql.unsafe(`
     DROP TABLE IF EXISTS j7_iso_request_dedup;
     DROP TABLE IF EXISTS j7_iso_attribution;
@@ -233,6 +339,56 @@ async function collectDirFiles(dir: string): Promise<Array<{ path: string; conte
   return out;
 }
 
+function assertProofDigestPair(proofJson: string | null, proofSha: string | null, label: string): void {
+  if ((proofJson === null) !== (proofSha === null)) {
+    throw new Error(`${label}: 证明与摘要必须成对出现`);
+  }
+  if (proofJson !== null && proofSha !== null) {
+    const actual = sha256Hex(Buffer.from(proofJson, "utf8"));
+    if (actual !== proofSha) {
+      throw new Error(`${label}: 证明摘要不匹配 expected=${proofSha}, actual=${actual}`);
+    }
+  }
+}
+
+function computeExpectedVoidedTxsFromLock(
+  indexJsonB64: string | undefined,
+  pairedWorldSha256: string,
+  committedTxId: string,
+): string[] {
+  if (!indexJsonB64) {
+    throw new Error("missing_evlog_index_for_undo");
+  }
+  const idx = JSON.parse(Buffer.from(indexJsonB64, "base64").toString("utf8")) as {
+    recent?: Array<{ tx?: string; pre?: string; voided?: boolean; nobk?: boolean }>;
+  };
+  const recent = idx.recent ?? [];
+  const targetPre = pairedWorldSha256.slice(0, 16);
+  let fallbackIdx = -1;
+  let foundIdx = -1;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const r = recent[i]!;
+    if (r.voided || r.pre !== targetPre) continue;
+    if (!r.nobk) {
+      foundIdx = i;
+      break;
+    }
+    if (fallbackIdx === -1) fallbackIdx = i;
+  }
+  const idxToUse = foundIdx !== -1 ? foundIdx : fallbackIdx;
+  if (idxToUse === -1) {
+    throw new Error("missing_void_match_in_trusted_index");
+  }
+  const expected = recent
+    .slice(idxToUse)
+    .filter((r) => !r.voided && typeof r.tx === "string")
+    .map((r) => String(r.tx));
+  if (expected.length === 0 || !expected.includes(committedTxId)) {
+    throw new Error(`expected_void_mismatch_with_snapshot: index=${JSON.stringify(expected)}, snapTx=${committedTxId}`);
+  }
+  return expected;
+}
+
 interface TxOptions {
   requestKey: string;
   expectedVersion: number;
@@ -240,8 +396,12 @@ interface TxOptions {
   failSink?: boolean;
   failEvlogWrite?: boolean;
   injectPgFailureBeforeCommit?: boolean;
+  overrideExpectedVoidsForTest?: string[];
   requirePairedSnapshotOnUndo?: boolean;
   sleepBeforeEngineMs?: number;
+  rotateBytes?: number;
+  terminateBackendBeforeCommit?: () => Promise<void>;
+  simulateDisconnectAfterCommit?: boolean;
 }
 
 interface TxResult {
@@ -250,11 +410,14 @@ interface TxResult {
   probe: ProbeResponse;
 }
 
-async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
+async function executeIsolatedPgTx(
+  sql: ReturnType<typeof createVerifiedPgClient>,
+  opts: TxOptions,
+): Promise<TxResult> {
   const payloadCanonical = JSON.stringify({ argv: opts.argv, expectedVersion: opts.expectedVersion });
   const payloadSha = sha256Hex(payloadCanonical);
 
-  return sql.begin(async (tx) => {
+  const txResult = await sql.begin(async (tx) => {
     const [saveRow] = await tx`
       SELECT save_lineage_id, save_id, epoch_id, version, active_proof_json, active_proof_sha256, high_watermark_tx_seq
       FROM j7_iso_save
@@ -267,6 +430,10 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
     if (saveRow.epoch_id !== CTX.epochId) {
       throw new Error("epoch_mismatch");
     }
+
+    const lockedProofJson = saveRow.active_proof_json ? String(saveRow.active_proof_json) : null;
+    const lockedProofSha = saveRow.active_proof_sha256 ? String(saveRow.active_proof_sha256) : null;
+    assertProofDigestPair(lockedProofJson, lockedProofSha, "locked_save_row");
 
     const [dedupRow] = await tx`
       SELECT payload_sha256, committed_version, result_json
@@ -293,30 +460,6 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
       await new Promise((r) => setTimeout(r, opts.sleepBeforeEngineMs));
     }
 
-    const isUndo = opts.argv[0] === "undo";
-    let pairedSnap: {
-      world_sha256: string;
-      npz_sha256: string | null;
-      active_proof_json: string | null;
-      active_proof_sha256: string | null;
-    } | null = null;
-    if (isUndo && (opts.requirePairedSnapshotOnUndo ?? true)) {
-      const [snapRow] = await tx`
-        SELECT world_sha256, npz_sha256, active_proof_json, active_proof_sha256
-        FROM j7_iso_paired_snapshot
-        WHERE save_lineage_id = ${CTX.saveLineageId} AND save_id = ${CTX.saveId} AND version = ${currentVersion}
-      `;
-      if (!snapRow) {
-        throw new Error("missing_paired_snapshot");
-      }
-      pairedSnap = {
-        world_sha256: String(snapRow.world_sha256),
-        npz_sha256: snapRow.npz_sha256 ? String(snapRow.npz_sha256) : null,
-        active_proof_json: snapRow.active_proof_json ? String(snapRow.active_proof_json) : null,
-        active_proof_sha256: snapRow.active_proof_sha256 ? String(snapRow.active_proof_sha256) : null,
-      };
-    }
-
     const activeFiles = await tx`
       SELECT path, content_b64
       FROM j7_iso_file
@@ -330,6 +473,51 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
       WHERE save_lineage_id = ${CTX.saveLineageId} AND save_id = ${CTX.saveId} AND voided = TRUE
     `;
     const knownVoidedTxs = voidRows.map((r) => String(r.tx_id));
+
+    const isUndo = opts.argv[0] === "undo";
+    let pairedSnap: {
+      committed_tx_id: string;
+      world_sha256: string;
+      npz_sha256: string | null;
+      active_proof_json: string | null;
+      active_proof_sha256: string | null;
+    } | null = null;
+    let expectedVoidedTxs: string[] | undefined;
+
+    if (isUndo && (opts.requirePairedSnapshotOnUndo ?? true)) {
+      const [snapRow] = await tx`
+        SELECT committed_tx_id, world_sha256, npz_sha256, active_proof_json, active_proof_sha256
+        FROM j7_iso_paired_snapshot
+        WHERE save_lineage_id = ${CTX.saveLineageId} AND save_id = ${CTX.saveId} AND version = ${currentVersion}
+      `;
+      if (!snapRow) {
+        throw new Error("missing_paired_snapshot");
+      }
+      const snapProofJson = snapRow.active_proof_json ? String(snapRow.active_proof_json) : null;
+      const snapProofSha = snapRow.active_proof_sha256 ? String(snapRow.active_proof_sha256) : null;
+      assertProofDigestPair(snapProofJson, snapProofSha, "paired_snapshot");
+
+      pairedSnap = {
+        committed_tx_id: String(snapRow.committed_tx_id),
+        world_sha256: String(snapRow.world_sha256),
+        npz_sha256: snapRow.npz_sha256 ? String(snapRow.npz_sha256) : null,
+        active_proof_json: snapProofJson,
+        active_proof_sha256: snapProofSha,
+      };
+      const idxFile = activeFiles.find((f) => f.path === "events/index.json");
+      expectedVoidedTxs = opts.overrideExpectedVoidsForTest ?? computeExpectedVoidedTxsFromLock(
+        idxFile ? String(idxFile.content_b64) : undefined,
+        pairedSnap.world_sha256,
+        pairedSnap.committed_tx_id,
+      );
+      if (pairedSnap.active_proof_json) {
+        const parsedOld = JSON.parse(pairedSnap.active_proof_json) as { j2TxStep: string };
+        const oldTx = parsedOld.j2TxStep.split(".")[0]!;
+        if (expectedVoidedTxs.includes(oldTx) || knownVoidedTxs.includes(oldTx)) {
+          throw new Error(`paired_proof_conflicts_with_void_set: ${parsedOld.j2TxStep}`);
+        }
+      }
+    }
 
     const sandboxDir = await mkdtemp(path.join(tmpdir(), "xchao-j7-pg-"));
     try {
@@ -345,10 +533,13 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
           worldPath,
           argv: opts.argv,
           ctx: CTX,
-          incomingProofJson: saveRow.active_proof_json ?? null,
-          expectedProofSha256: saveRow.active_proof_sha256 ?? null,
+          incomingProofJson: lockedProofJson,
+          expectedProofSha256: lockedProofSha,
           knownVoidedTxs,
+          expectedVoidedTxs: expectedVoidedTxs ?? null,
+          expectActiveProof: lockedProofJson !== null,
           failSink: Boolean(opts.failSink),
+          rotateBytes: opts.rotateBytes ?? null,
         },
         opts.failEvlogWrite ? { XCHAO_EVLOG_FAIL_WRITE: "1" } : undefined,
       );
@@ -368,6 +559,16 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
         if ((npzFile?.sha256 ?? null) !== pairedSnap.npz_sha256) {
           throw new Error("undo_npz_sha_mismatch");
         }
+        const actualVoids = probeRes.voided_txs ?? [];
+        const actualSet = new Set(actualVoids);
+        if (
+          !expectedVoidedTxs ||
+          actualVoids.length !== actualSet.size ||
+          actualSet.size !== expectedVoidedTxs.length ||
+          !expectedVoidedTxs.every((t) => actualSet.has(t))
+        ) {
+          throw new Error(`pg_void_set_mismatch: expected=${JSON.stringify(expectedVoidedTxs)}, actual=${JSON.stringify(actualVoids)}`);
+        }
       }
 
       const nextProofJson = isUndo
@@ -376,6 +577,7 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
       const nextProofSha = isUndo
         ? (pairedSnap?.active_proof_sha256 ?? null)
         : (probeRes.active_proof_sha256 ?? null);
+      assertProofDigestPair(nextProofJson, nextProofSha, "next_save_state");
 
       const preWorldFile = activeFiles.find((f) => f.path === "world.json");
       const preNpzFile = activeFiles.find((f) => f.path === "abm_state.npz");
@@ -396,21 +598,25 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
         WHERE save_lineage_id = ${CTX.saveLineageId} AND save_id = ${CTX.saveId} AND is_old_archive = FALSE
       `;
       for (const f of newFiles) {
+        // 轮转生成的历史归档（events/arch-*.jsonl）保留在 PG 中并标为 is_old_archive=TRUE，下一次不再发送给引擎
+        const markOldArchive = f.path.startsWith("events/arch-") && f.path.endsWith(".jsonl");
         await tx`
           INSERT INTO j7_iso_file (save_lineage_id, save_id, path, content_b64, sha256, size, is_old_archive)
-          VALUES (${CTX.saveLineageId}, ${CTX.saveId}, ${f.path}, ${f.contentB64}, ${f.sha256}, ${f.size}, FALSE)
+          VALUES (${CTX.saveLineageId}, ${CTX.saveId}, ${f.path}, ${f.contentB64}, ${f.sha256}, ${f.size}, ${markOldArchive})
           ON CONFLICT (save_lineage_id, save_id, path) DO UPDATE
-          SET content_b64 = EXCLUDED.content_b64, sha256 = EXCLUDED.sha256, size = EXCLUDED.size, is_old_archive = FALSE
+          SET content_b64 = EXCLUDED.content_b64, sha256 = EXCLUDED.sha256, size = EXCLUDED.size, is_old_archive = EXCLUDED.is_old_archive
         `;
       }
 
       if (!isUndo && opts.argv[0] !== "init") {
+        const firstStep = probeRes.new_j2_step_ids?.[0] ?? "";
+        const committedTxId = firstStep.split(".")[0] || `T${String(probeRes.high_watermark_tx_seq).padStart(6, "0")}`;
         await tx`
           INSERT INTO j7_iso_paired_snapshot (
-            save_lineage_id, save_id, version, prev_version, world_sha256, npz_sha256, active_proof_json, active_proof_sha256, files_json
+            save_lineage_id, save_id, version, prev_version, committed_tx_id, world_sha256, npz_sha256, active_proof_json, active_proof_sha256, files_json
           ) VALUES (
-            ${CTX.saveLineageId}, ${CTX.saveId}, ${nextVersion}, ${currentVersion},
-            ${preWorldSha}, ${preNpzSha}, ${saveRow.active_proof_json ?? null}, ${saveRow.active_proof_sha256 ?? null},
+            ${CTX.saveLineageId}, ${CTX.saveId}, ${nextVersion}, ${currentVersion}, ${committedTxId},
+            ${preWorldSha}, ${preNpzSha}, ${lockedProofJson}, ${lockedProofSha},
             ${JSON.stringify(activeFiles.map((x) => x.path))}
           )
         `;
@@ -461,6 +667,9 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
         )
       `;
 
+      if (opts.terminateBackendBeforeCommit) {
+        await opts.terminateBackendBeforeCommit();
+      }
       if (opts.injectPgFailureBeforeCommit) {
         throw new Error("injected_pg_failure_before_commit");
       }
@@ -474,57 +683,120 @@ async function executeIsolatedPgTx(opts: TxOptions): Promise<TxResult> {
       await rm(sandboxDir, { recursive: true, force: true });
     }
   });
+
+  if (opts.simulateDisconnectAfterCommit) {
+    throw new Error("simulated_disconnect_after_commit");
+  }
+  return txResult;
 }
 
-async function seedEmptySave(): Promise<void> {
+async function seedEmptySave(sql: ReturnType<typeof createVerifiedPgClient>): Promise<void> {
   await sql`
     INSERT INTO j7_iso_save (save_lineage_id, save_id, epoch_id, version, active_proof_json, active_proof_sha256, high_watermark_tx_seq)
     VALUES (${CTX.saveLineageId}, ${CTX.saveId}, ${CTX.epochId}, 0, NULL, NULL, 0)
   `;
 }
 
-async function main(): Promise<void> {
-  try {
-    await setupTables();
-    await seedEmptySave();
+function runR3TargetRejectionChecks(): void {
+  const reject = (fn: () => unknown) => {
+    try {
+      fn();
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  check("R3 拒绝普通本机 postgres 库", reject(() => validateIsolatedPgTarget("postgres://u:p@127.0.0.1:5432/postgres", {})));
+  check("R3 拒绝 URL 查询串覆盖 dbname", reject(() => validateIsolatedPgTarget("postgres://u:p@127.0.0.1:5432/xchao_j7_iso?dbname=postgres", {})));
+  check("R3 拒绝环境变量 PGDATABASE 覆盖", reject(() => validateIsolatedPgTarget("postgres://u:p@127.0.0.1:5432/xchao_j7_iso", { PGDATABASE: "postgres" })));
+  check("R3 拒绝非回环地址", reject(() => validateIsolatedPgTarget("postgres://u:p@10.0.0.5:5432/xchao_j7_iso", {})));
+}
 
-    // 1. init -> 同旬两灾 -> undo 新灾 -> 重做新步号 -> act 结算 -> undo 只撤结算
-    const rInit = await executeIsolatedPgTx({ requestKey: "req-init", expectedVersion: 0, argv: ["init"] });
+async function main(): Promise<void> {
+  runR3TargetRejectionChecks();
+  const target = validateIsolatedPgTarget(process.env.DATABASE_URL, process.env);
+  const sql = createVerifiedPgClient(target, 6);
+  const verifySql = createVerifiedPgClient(target, 2);
+
+  try {
+    await verifyEmptyIsolatedDatabase(sql, target);
+    await setupTables(sql);
+    await seedEmptySave(sql);
+
+    // 1. init -> 同旬两灾 -> R1/R2 精确作废与证明校验 -> undo 新灾 -> 重做新步号 -> act 结算 -> undo 只撤结算
+    const rInit = await executeIsolatedPgTx(sql, { requestKey: "req-init", expectedVersion: 0, argv: ["init"] });
     check("真PG初始化提交成功", rInit.committedVersion === 1);
 
-    const rEv1 = await executeIsolatedPgTx({ requestKey: "req-ev1", expectedVersion: 1, argv: ["event", "--seed", "38"] });
+    const rEv1 = await executeIsolatedPgTx(sql, { requestKey: "req-ev1", expectedVersion: 1, argv: ["event", "--seed", "38"] });
     check("真PG第一灾 T000002.2 出生", rEv1.probe.births?.[0]?.authorityKey.j2TxStep === "T000002.2");
 
-    const rEv2 = await executeIsolatedPgTx({ requestKey: "req-ev2", expectedVersion: 2, argv: ["event", "--seed", "59"] });
+    const rEv2 = await executeIsolatedPgTx(sql, { requestKey: "req-ev2", expectedVersion: 2, argv: ["event", "--seed", "59"] });
     check("真PG同旬第二灾 T000003.2 出生", rEv2.probe.births?.[0]?.authorityKey.j2TxStep === "T000003.2");
 
-    const rUndoNew = await executeIsolatedPgTx({ requestKey: "req-undo-new", expectedVersion: 3, argv: ["undo"] });
+    // R1 负例：错误期望作废集合（与恢复旧链冲突 T000002 / 错误事务 T000099）-> 均必须拒绝并回滚，版本与审计不变
+    let conflictVoidCaught = false;
+    try {
+      await executeIsolatedPgTx(sql, {
+        requestKey: "req-undo-conflict-void",
+        expectedVersion: 3,
+        argv: ["undo"],
+        overrideExpectedVoidsForTest: ["T000002"],
+      });
+    } catch (e) {
+      conflictVoidCaught = String(e).includes("paired_proof_conflicts_with_void_set");
+    }
+    check("R1 与旧链冲突的期望作废集合被拒绝", conflictVoidCaught);
+
+    let wrongVoidCaught = false;
+    try {
+      await executeIsolatedPgTx(sql, {
+        requestKey: "req-undo-wrong-void",
+        expectedVersion: 3,
+        argv: ["undo"],
+        overrideExpectedVoidsForTest: ["T000099"],
+      });
+    } catch (e) {
+      wrongVoidCaught = String(e).includes("void_set_mismatch");
+    }
+    check("R1 错误期望作废集合被拒绝", wrongVoidCaught);
+    check("R1 拒绝后版本/证明/审计零部分写入", Number((await verifySql`SELECT version FROM j7_iso_save WHERE save_id = ${CTX.saveId}`)[0]!.version) === 3 && Number((await verifySql`SELECT count(*)::int AS n FROM j7_iso_proof_audit WHERE voided = TRUE`)[0]!.n) === 0);
+
+    const rUndoNew = await executeIsolatedPgTx(sql, { requestKey: "req-undo-new", expectedVersion: 3, argv: ["undo"] });
     check("真PG撤掉新灾恢复旧链 T000002.2", JSON.parse(String((await verifySql`SELECT active_proof_json FROM j7_iso_save WHERE save_id = ${CTX.saveId}`)[0]!.active_proof_json)).j2TxStep === "T000002.2");
     check("撤销保留作废审计行", Number((await verifySql`SELECT count(*)::int AS n FROM j7_iso_proof_audit WHERE j2_tx_step = 'T000003.2' AND voided = TRUE`)[0]!.n) === 1);
     check("撤销未回退高水位", rUndoNew.probe.high_watermark_tx_seq >= 3);
 
-    const rRedo = await executeIsolatedPgTx({ requestKey: "req-redo", expectedVersion: 4, argv: ["event", "--seed", "59"] });
+    const rRedo = await executeIsolatedPgTx(sql, { requestKey: "req-redo", expectedVersion: 4, argv: ["event", "--seed", "59"] });
     check("真PG重做分配新步号 T000004.2", rRedo.probe.births?.[0]?.authorityKey.j2TxStep === "T000004.2");
 
-    const rAct = await executeIsolatedPgTx({
+    const rAct = await executeIsolatedPgTx(sql, {
       requestKey: "req-act1",
       expectedVersion: 5,
       argv: ["act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠", "--seed", "1"],
     });
     check("真PG结算归属到 T000004.2", rAct.probe.attributions?.[0]?.sourceKey.j2TxStep === "T000004.2");
 
-    const rUndoSettle = await executeIsolatedPgTx({ requestKey: "req-undo-settle", expectedVersion: 6, argv: ["undo"] });
+    await executeIsolatedPgTx(sql, { requestKey: "req-undo-settle", expectedVersion: 6, argv: ["undo"] });
     const [afterUndoSettleSave] = await verifySql`SELECT active_proof_json, version FROM j7_iso_save WHERE save_id = ${CTX.saveId}`;
     check("只撤结算不改变原始灾害身份 T000004.2", JSON.parse(String(afterUndoSettleSave!.active_proof_json)).j2TxStep === "T000004.2");
     check("作废结算归属保留审计", Number((await verifySql`SELECT count(*)::int AS n FROM j7_iso_attribution WHERE voided = TRUE`)[0]!.n) === 1);
 
+    // R2 负例：PG 约束禁止证明或摘要单列为空
+    let pairCheckCaught = false;
+    try {
+      await sql`UPDATE j7_iso_save SET active_proof_sha256 = NULL WHERE save_id = ${CTX.saveId}`;
+    } catch {
+      pairCheckCaught = true;
+    }
+    check("R2 数据库约束拒绝有证明无摘要单列为空", pairCheckCaught);
+
     const verBeforeFaults = Number(afterUndoSettleSave!.version);
     const [preWorldRow] = await verifySql`SELECT sha256 FROM j7_iso_file WHERE save_id = ${CTX.saveId} AND path = 'world.json'`;
 
-    // 2. 注入引擎 J2/sink 写失败 -> PG 事务回滚，版本与文件不变
+    // 2. 注入引擎 J2 写失败 -> PG 事务回滚，版本与文件不变
     let j2FailCaught = false;
     try {
-      await executeIsolatedPgTx({
+      await executeIsolatedPgTx(sql, {
         requestKey: "req-fail-j2",
         expectedVersion: verBeforeFaults,
         argv: ["event", "--seed", "38"],
@@ -539,7 +811,7 @@ async function main(): Promise<void> {
     // 3. 注入提交前 PG 失败 -> 权威版本和文件不变
     let pgFailCaught = false;
     try {
-      await executeIsolatedPgTx({
+      await executeIsolatedPgTx(sql, {
         requestKey: "req-fail-pg",
         expectedVersion: verBeforeFaults,
         argv: ["act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠", "--seed", "2"],
@@ -551,46 +823,116 @@ async function main(): Promise<void> {
     check("注入提交前PG失败回滚", pgFailCaught);
     check("PG失败后版本和world摘要不变", Number((await verifySql`SELECT version FROM j7_iso_save WHERE save_id = ${CTX.saveId}`)[0]!.version) === verBeforeFaults && (await verifySql`SELECT sha256 FROM j7_iso_file WHERE save_id = ${CTX.saveId} AND path = 'world.json'`)[0]!.sha256 === preWorldRow!.sha256);
 
-    // 4. 注入撤销缺证（删掉配对快照）-> 拒绝提交
-    let undoMissingSnapCaught = false;
-    await sql.begin(async (tx) => {
-      await tx`DELETE FROM j7_iso_paired_snapshot WHERE save_id = ${CTX.saveId} AND version = ${verBeforeFaults}`;
-    });
-    // 实际上 verBeforeFaults 是 undo 产出的版本，本身没有 paired_snapshot；再提交一笔 act 然后删它的配对快照来测试
-    const rActForSnap = await executeIsolatedPgTx({
-      requestKey: "req-act-snap",
-      expectedVersion: verBeforeFaults,
-      argv: ["act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠", "--seed", "3"],
-    });
-    await sql`DELETE FROM j7_iso_paired_snapshot WHERE save_id = ${CTX.saveId} AND version = ${rActForSnap.committedVersion}`;
+    // 4. R4：真实 PG 提交前连接强断（pg_terminate_backend）-> 验证完全回滚
+    const dropSql = createVerifiedPgClient(target, 1);
+    let dropCaught = false;
     try {
-      await executeIsolatedPgTx({
-        requestKey: "req-undo-nosnap",
-        expectedVersion: rActForSnap.committedVersion,
-        argv: ["undo"],
+      await executeIsolatedPgTx(dropSql, {
+        requestKey: "req-drop-before-commit",
+        expectedVersion: verBeforeFaults,
+        argv: ["act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠", "--seed", "2"],
+        terminateBackendBeforeCommit: async () => {
+          const [pidRow] = await verifySql`
+            SELECT pid FROM pg_stat_activity
+            WHERE datname = ${target.database} AND state = 'idle in transaction' AND pid <> pg_backend_pid()
+            ORDER BY state_change DESC LIMIT 1
+          `;
+          if (pidRow) {
+            await verifySql`SELECT pg_terminate_backend(${Number(pidRow.pid)})`;
+          } else {
+            await dropSql.end({ timeout: 0 });
+          }
+        },
       });
+    } catch {
+      dropCaught = true;
+    } finally {
+      await dropSql.end({ timeout: 1 }).catch(() => {});
+    }
+    check("R4 提交前真实连接断开触发异常", dropCaught);
+    check("R4 提交前断开后版本与去重表零残留", Number((await verifySql`SELECT version FROM j7_iso_save WHERE save_id = ${CTX.saveId}`)[0]!.version) === verBeforeFaults && Number((await verifySql`SELECT count(*)::int AS n FROM j7_iso_request_dedup WHERE request_key = 'req-drop-before-commit'`)[0]!.n) === 0);
+
+    // 5. R4：真 PG 轮转后旧归档留存（is_old_archive = TRUE）且下一笔不发送给引擎
+    let curVer = verBeforeFaults;
+    let rotatedArchivePaths: string[] = [];
+    for (let step = 0; step < 3; step++) {
+      const rRot = await executeIsolatedPgTx(sql, {
+        requestKey: `req-rot-${step}`,
+        expectedVersion: curVer,
+        argv: ["act", "--type", "拨款", "--target", "E04", "--amount", "2", "--actor", "顾惜珠", "--seed", String(10 + step)],
+        rotateBytes: 1024,
+      });
+      curVer = rRot.committedVersion;
+      if (rRot.probe.new_arch_files.length > 0) {
+        rotatedArchivePaths = rRot.probe.new_arch_files.map((name) => `events/${name}`);
+      }
+    }
+    check("R4 真PG触发J2归档轮转", rotatedArchivePaths.length >= 1);
+    const oldArchRows = await verifySql`
+      SELECT path, sha256, is_old_archive FROM j7_iso_file
+      WHERE save_id = ${CTX.saveId} AND is_old_archive = TRUE
+    `;
+    check("R4 旧归档以 is_old_archive=TRUE 留存PG", oldArchRows.length >= 1);
+
+    const rAfterRot = await executeIsolatedPgTx(sql, {
+      requestKey: "req-after-rot",
+      expectedVersion: curVer,
+      argv: ["act", "--type", "拨款", "--target", "E04", "--amount", "2", "--actor", "顾惜珠", "--seed", "77"],
+    });
+    curVer = rAfterRot.committedVersion;
+    const sentArchs = rAfterRot.probe.input_files.filter((p) => p.startsWith("events/arch-"));
+    check("R4 下一笔故意不发送旧归档且仍正确归属", sentArchs.length === 0 && rAfterRot.probe.attributions?.[0]?.sourceKey.j2TxStep === "T000004.2");
+    const oldArchRowsAfter = await verifySql`
+      SELECT path, sha256 FROM j7_iso_file
+      WHERE save_id = ${CTX.saveId} AND is_old_archive = TRUE
+    `;
+    check("R4 下一笔提交后旧归档在PG原样保留", oldArchRowsAfter.length === oldArchRows.length);
+
+    // 6. R4：已提交但结果丢失（客户端断线）后的同键重送
+    const lostKey = "req-lost-after-commit";
+    const lostArgv = ["act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠", "--seed", "88"];
+    let lostCaught = false;
+    try {
+      await executeIsolatedPgTx(sql, {
+        requestKey: lostKey,
+        expectedVersion: curVer,
+        argv: lostArgv,
+        simulateDisconnectAfterCommit: true,
+      });
+    } catch (e) {
+      lostCaught = String(e).includes("simulated_disconnect_after_commit");
+    }
+    check("R4 模拟提交后响应丢失", lostCaught);
+    const replayLost = await executeIsolatedPgTx(sql, {
+      requestKey: lostKey,
+      expectedVersion: curVer,
+      argv: lostArgv,
+    });
+    check("R4 已提交后同键同载荷重送返回原结果且版本只增一次", replayLost.replayed === true && replayLost.committedVersion === curVer + 1 && Number((await verifySql`SELECT version FROM j7_iso_save WHERE save_id = ${CTX.saveId}`)[0]!.version) === curVer + 1);
+    curVer = replayLost.committedVersion;
+
+    // 7. 注入撤销缺证（删掉配对快照）-> 拒绝提交
+    await sql`DELETE FROM j7_iso_paired_snapshot WHERE save_id = ${CTX.saveId} AND version = ${curVer}`;
+    let undoMissingSnapCaught = false;
+    try {
+      await executeIsolatedPgTx(sql, { requestKey: "req-undo-nosnap", expectedVersion: curVer, argv: ["undo"] });
     } catch (e) {
       undoMissingSnapCaught = String(e).includes("missing_paired_snapshot");
     }
     check("撤销缺少配对快照被拒绝", undoMissingSnapCaught);
 
-    // 5. 相同请求并发（FOR UPDATE 锁与去重）+ 提交后断线重送
-    const curVer = rActForSnap.committedVersion;
+    // 8. 相同请求并发（FOR UPDATE 锁与去重）+ 同键异载荷 + 同版本竞争
     const concKey = "req-conc-same";
     const concArgv = ["act", "--type", "拨款", "--target", "E04", "--amount", "5", "--actor", "顾惜珠", "--seed", "4"];
     const [c1, c2] = await Promise.all([
-      executeIsolatedPgTx({ requestKey: concKey, expectedVersion: curVer, argv: concArgv, sleepBeforeEngineMs: 80 }),
-      executeIsolatedPgTx({ requestKey: concKey, expectedVersion: curVer, argv: concArgv }),
+      executeIsolatedPgTx(sql, { requestKey: concKey, expectedVersion: curVer, argv: concArgv, sleepBeforeEngineMs: 80 }),
+      executeIsolatedPgTx(sql, { requestKey: concKey, expectedVersion: curVer, argv: concArgv }),
     ]);
-    check("相同请求并发只有一个执行且另一个幂等重放", (c1.replayed !== c2.replayed) && c1.committedVersion === c2.committedVersion);
-
-    // 提交后断线重送：同键同载荷 -> 原结果；同键异载荷 -> 拒绝
-    const replay = await executeIsolatedPgTx({ requestKey: concKey, expectedVersion: curVer, argv: concArgv });
-    check("提交后断线同键同载荷重送返回原结果", replay.replayed === true && replay.committedVersion === c1.committedVersion);
+    check("相同请求并发只有一个执行且另一个幂等重放", c1.replayed !== c2.replayed && c1.committedVersion === c2.committedVersion);
 
     let conflictCaught = false;
     try {
-      await executeIsolatedPgTx({
+      await executeIsolatedPgTx(sql, {
         requestKey: concKey,
         expectedVersion: curVer,
         argv: ["act", "--type", "拨款", "--target", "E04", "--amount", "6", "--actor", "顾惜珠", "--seed", "4"],
@@ -600,18 +942,15 @@ async function main(): Promise<void> {
     }
     check("同键异载荷拒绝 conflict_payload", conflictCaught);
 
-    // 不同 requestKey 并发竞争同一 expectedVersion -> 一胜一版本冲突
     const raceVer = c1.committedVersion;
     const raceResults = await Promise.allSettled([
-      executeIsolatedPgTx({ requestKey: "req-race-a", expectedVersion: raceVer, argv: concArgv, sleepBeforeEngineMs: 60 }),
-      executeIsolatedPgTx({ requestKey: "req-race-b", expectedVersion: raceVer, argv: concArgv }),
+      executeIsolatedPgTx(sql, { requestKey: "req-race-a", expectedVersion: raceVer, argv: concArgv, sleepBeforeEngineMs: 60 }),
+      executeIsolatedPgTx(sql, { requestKey: "req-race-b", expectedVersion: raceVer, argv: concArgv }),
     ]);
-    const fulfilled = raceResults.filter((r) => r.status === "fulfilled").length;
-    const rejected = raceResults.filter((r) => r.status === "rejected").length;
-    check("不同键并发竞争同版本一胜一拒", fulfilled === 1 && rejected === 1);
+    check("不同键并发竞争同版本一胜一拒", raceResults.filter((r) => r.status === "fulfilled").length === 1 && raceResults.filter((r) => r.status === "rejected").length === 1);
 
-    // 6. 清理后零残留验证（独立连接核验）
-    await cleanupTables();
+    // 9. 清理后零残留验证（独立连接核验）
+    await cleanupTables(sql);
     const leftTables = await verifySql`
       SELECT table_name FROM information_schema.tables
       WHERE table_schema = 'public' AND table_name LIKE 'j7_iso_%'
