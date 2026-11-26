@@ -719,6 +719,142 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
     expect(callCount).toBe(2);
   });
 
+  it("R3 回环正文等待超时：默认连接器收到 400 响应头后正文超时仍保留 HTTP 400 与 refId 且仅发 1 次，外部取消立即停止，503 超时仍重试", async () => {
+    type ModeBehavior = { status: number; body?: string; hangBody?: boolean };
+    const plan: ModeBehavior[] = [];
+    let serverReqCount = 0;
+
+    const server = http.createServer((req, res) => {
+      serverReqCount += 1;
+      req.resume();
+      const next = plan.shift();
+      if (!next) {
+        res.writeHead(500);
+        res.end("missing plan");
+        return;
+      }
+      res.writeHead(next.status, { "content-type": "application/json" });
+      res.flushHeaders();
+      if (next.hangBody) {
+        // 故意保持正文未结束直到对端超时断开
+        return;
+      }
+      res.end(next.body ?? "");
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const origHttpRequest = http.request.bind(http);
+
+    try {
+      // 保留真实 http.request 与套接字事件顺序，仅将底层目标地址接到本地回环服务
+      vi.spyOn(http, "request").mockImplementation(((opts: unknown, cb?: unknown) => {
+        const reqOpts = { ...(opts as http.RequestOptions), host: "127.0.0.1", hostname: "127.0.0.1", port, lookup: undefined };
+        return origHttpRequest(reqOpts, cb as never);
+      }) as typeof http.request);
+
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const safeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+      const cfg = {
+        baseUrl: "http://api.deepseek.com",
+        apiKey: ["sk", "loop", "1234567890abcdef"].join("-"),
+        name: "deepseek-loopback",
+      };
+
+      // 1. listModels 与 chat：400 响应头后正文挂起直到内部超时，必须仅发 1 次且保留 HTTP 400 与 refId
+      for (const mode of ["listModels", "chat"] as const) {
+        serverReqCount = 0;
+        errSpy.mockClear();
+        plan.push({ status: 400, hangBody: true });
+
+        let userErr = "";
+        try {
+          if (mode === "listModels") {
+            await listModels(cfg, { lookup: safeLookup, timeoutMs: 120, retryDelayMs: 0 });
+          } else {
+            await chat(cfg, {
+              model: "deepseek-chat",
+              messages: [{ role: "user", content: "hi" }],
+              lookup: safeLookup,
+              timeoutMs: 120,
+              retryDelayMs: 0,
+            });
+          }
+        } catch (e) {
+          expect(e).toBeInstanceOf(ModelUnavailableError);
+          userErr = e instanceof Error ? e.message : String(e);
+        }
+
+        expect(serverReqCount, `${mode} 400 正文等待超时必须只发 1 次`).toBe(1);
+        expect(userErr).toContain("HTTP 400（请求参数被上游拒绝）");
+        const refMatch = /\[ref:([0-9a-f]{8})\]/.exec(userErr);
+        expect(refMatch).not.toBeNull();
+        expect(errSpy).toHaveBeenCalledTimes(1);
+        const loggedText = errSpy.mock.calls[0]!.map((arg) => String(arg)).join(" ");
+        expect(loggedText).toContain(`[llm-upstream][${mode}][${refMatch![1]}]`);
+        expect(loggedText).toContain(`"bodyError":"body_timeout"`);
+      }
+
+      // 2. 外部主动取消（AbortSignal）在 400 正文等待期间触发：立即停止且报「已取消」，不回退为 HTTP 400
+      for (const mode of ["listModels", "chat"] as const) {
+        serverReqCount = 0;
+        plan.push({ status: 400, hangBody: true });
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 40);
+        try {
+          const run =
+            mode === "listModels"
+              ? listModels(cfg, { lookup: safeLookup, signal: ac.signal, timeoutMs: 5000, retryDelayMs: 0 })
+              : chat(cfg, {
+                  model: "deepseek-chat",
+                  messages: [{ role: "user", content: "hi" }],
+                  lookup: safeLookup,
+                  signal: ac.signal,
+                  timeoutMs: 5000,
+                  retryDelayMs: 0,
+                });
+          await expect(run).rejects.toThrow(/已取消/);
+          expect(serverReqCount).toBe(1);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      // 3. 临时故障正例：503 响应头后正文等待超时 → 重试 1 次收到 200 JSON 并成功
+      serverReqCount = 0;
+      plan.push(
+        { status: 503, hangBody: true },
+        { status: 200, body: JSON.stringify({ data: [{ id: "deepseek-chat" }] }) },
+      );
+      expect(await listModels(cfg, { lookup: safeLookup, timeoutMs: 120, retryDelayMs: 0 })).toEqual(["deepseek-chat"]);
+      expect(serverReqCount).toBe(2);
+
+      serverReqCount = 0;
+      plan.push(
+        { status: 503, hangBody: true },
+        {
+          status: 200,
+          body: JSON.stringify({ model: "deepseek-chat", choices: [{ message: { content: "回环重试成功" } }] }),
+        },
+      );
+      const chatOk = await chat(cfg, {
+        model: "deepseek-chat",
+        messages: [{ role: "user", content: "hi" }],
+        lookup: safeLookup,
+        timeoutMs: 120,
+        retryDelayMs: 0,
+      });
+      expect(chatOk.text).toBe("回环重试成功");
+      expect(serverReqCount).toBe(2);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("4xx 确定性错误仅发 1 次、5xx/429 重试 1 次、上游原文不回传客户端且支持 AbortSignal 立即中止", async () => {
     expect(isRetryableHttpStatus(400)).toBe(false);
     expect(isRetryableHttpStatus(401)).toBe(false);

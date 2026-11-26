@@ -122,13 +122,15 @@ export interface PinnedHttpRequest {
   /** 绑定到 node:http/https 的固定地址 lookup（绝不再触发系统 DNS） */
   lookup: net.LookupFunction;
   signal: AbortSignal;
+  /** 调用方外部取消信号（用于区分主动取消与内部正文等待超时） */
+  externalSignal?: AbortSignal;
 }
 
 export interface PinnedHttpResponse {
   status: number;
   headers: Record<string, string | string[] | undefined>;
   body: string;
-  /** 非 2xx 响应若遇到正文解码失败、断流或超限，保留状态码并记录安全原因 */
+  /** 非 2xx 响应若遇到正文解码失败、断流、提前关闭、超限或等待超时，保留状态码并记录安全原因 */
   bodyError?: string;
 }
 
@@ -143,6 +145,8 @@ export interface RequestGuardOptions {
   connector?: LlmConnector;
   /** 重试前退避毫秒数（默认 250ms；测试可设 0） */
   retryDelayMs?: number;
+  /** 单次请求超时毫秒数（默认 40_000ms） */
+  timeoutMs?: number;
 }
 
 function decodeResponseBody(buf: Buffer, contentEncodingHeader: string | string[] | undefined): string {
@@ -194,6 +198,8 @@ export async function defaultPinnedConnector(req: PinnedHttpRequest): Promise<Pi
 
   return new Promise<PinnedHttpResponse>((resolve, reject) => {
     let settled = false;
+    let receivedErrorStatus: number | null = null;
+    let receivedErrorHeaders: Record<string, string | string[] | undefined> | null = null;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
@@ -222,7 +228,16 @@ export async function defaultPinnedConnector(req: PinnedHttpRequest): Promise<Pi
       : http.request(baseOpts);
 
     const onAbort = () => {
-      const err = new Error("请求已取消或超时");
+      const isExternalCancel = Boolean(req.externalSignal?.aborted);
+      // 非外部取消（即内部等待超时）且已收到非 2xx HTTP 状态时，保留该状态交由上层按状态决定是否重试
+      if (!isExternalCancel && receivedErrorStatus !== null) {
+        const status = receivedErrorStatus;
+        const resHeaders = receivedErrorHeaders ?? {};
+        transportReq.destroy();
+        finish(() => resolve({ status, headers: resHeaders, body: "", bodyError: "body_timeout" }));
+        return;
+      }
+      const err = new Error(isExternalCancel ? "请求已取消" : "请求已取消或超时");
       err.name = "AbortError";
       transportReq.destroy(err);
       finish(() => reject(err));
@@ -248,6 +263,10 @@ export async function defaultPinnedConnector(req: PinnedHttpRequest): Promise<Pi
       let totalBytes = 0;
       let ended = false;
       const isHttpErrorStatus = status < 200 || status >= 300;
+      if (isHttpErrorStatus) {
+        receivedErrorStatus = status;
+        receivedErrorHeaders = resHeaders;
+      }
 
       const resolveHttpStatusWithoutBody = (reason: string) => {
         finish(() => resolve({ status, headers: resHeaders, body: "", bodyError: reason }));
@@ -334,8 +353,8 @@ function classifyHttpStatus(status: number): string {
   return `HTTP ${status}`;
 }
 
-function buildCombinedSignal(external?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS);
+function buildCombinedSignal(external?: AbortSignal, timeoutMs = TIMEOUT_MS): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
   if (!external) return timeoutSignal;
   return AbortSignal.any([timeoutSignal, external]);
 }
@@ -416,7 +435,8 @@ export async function listModels(cfg: ProviderConfig, opts: RequestGuardOptions 
         addresses: resolved.addresses,
         servername: resolved.hostname,
         lookup: pinnedLookup,
-        signal: buildCombinedSignal(opts.signal),
+        signal: buildCombinedSignal(opts.signal, opts.timeoutMs),
+        externalSignal: opts.signal,
       });
       if (res.status >= 300 && res.status < 400) {
         throw new ModelUnavailableError(`列模型失败：${classifyHttpStatus(res.status)}`);
@@ -501,7 +521,8 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
         addresses: resolved.addresses,
         servername: resolved.hostname,
         lookup: pinnedLookup,
-        signal: buildCombinedSignal(opts.signal),
+        signal: buildCombinedSignal(opts.signal, opts.timeoutMs),
+        externalSignal: opts.signal,
       });
 
       if (res.status >= 300 && res.status < 400) {
