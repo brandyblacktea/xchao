@@ -199,7 +199,7 @@ class J7SourceProbeTest(unittest.TestCase):
         self.assertEqual(r2["attributions"], [])
 
         # 2. 撤销 T000003 后恢复旧链 T000002.2
-        r_undo = probe.run_isolated_cli(wp, ["undo"], ctx=CTX)
+        r_undo = probe.run_isolated_cli(wp, ["undo"], ctx=CTX, expected_voided_txs={"T000003"})
         self.assertEqual(r_undo["voided_txs"], ["T000003"])
         self.assertGreaterEqual(r_undo["high_watermark_tx_seq"], 3)
 
@@ -677,12 +677,35 @@ class J7SourceProbeTest(unittest.TestCase):
             probe.run_isolated_cli(wp_extra, ["undo"], ctx=CTX, expected_voided_txs={"T000003", "T000002"})
         self.assertEqual(cm_extra.exception.code, "void_set_mismatch")
 
-        # 3. 缺失期望集合（empty set）-> 拒绝 void_set_mismatch
+        # 3. 缺失期望集合（empty set 与省略 None）-> 均拒绝 missing_expected_voids
         wp_miss = self._init_world("r1_miss")
         probe.run_isolated_cli(wp_miss, ["event", "--seed", "38"], ctx=CTX)
         with self.assertRaises(probe.ProbeValidationError) as cm_miss:
             probe.run_isolated_cli(wp_miss, ["undo"], ctx=CTX, expected_voided_txs=set())
-        self.assertEqual(cm_miss.exception.code, "void_set_mismatch")
+        self.assertEqual(cm_miss.exception.code, "missing_expected_voids")
+
+        wp_none = self._init_world("r1_none")
+        r_none_1 = probe.run_isolated_cli(wp_none, ["event", "--seed", "38"], ctx=CTX)
+        probe.run_isolated_cli(
+            wp_none, ["event", "--seed", "59"], ctx=CTX,
+            incoming_proof_bytes=r_none_1["active_proof_json"].encode("utf-8"),
+            expected_proof_sha256=r_none_1["active_proof_sha256"],
+        )
+        # 相同错误/缺省场景：省略基准时直接拒绝 missing_expected_voids，提供基准但结果不符时拒绝 void_set_mismatch
+        with self.assertRaises(probe.ProbeValidationError) as cm_none:
+            probe.run_isolated_cli(wp_none, ["undo"], ctx=CTX, expected_voided_txs=None)
+        self.assertEqual(cm_none.exception.code, "missing_expected_voids")
+
+        wp_none2 = self._init_world("r1_none2")
+        r_none2_1 = probe.run_isolated_cli(wp_none2, ["event", "--seed", "38"], ctx=CTX)
+        probe.run_isolated_cli(
+            wp_none2, ["event", "--seed", "59"], ctx=CTX,
+            incoming_proof_bytes=r_none2_1["active_proof_json"].encode("utf-8"),
+            expected_proof_sha256=r_none2_1["active_proof_sha256"],
+        )
+        with self.assertRaises(probe.ProbeValidationError) as cm_mismatch2:
+            probe.run_isolated_cli(wp_none2, ["undo"], ctx=CTX, expected_voided_txs={"T000002"})
+        self.assertEqual(cm_mismatch2.exception.code, "void_set_mismatch")
 
         # 4. 旧归档包含历史 void 记录时，本次 undo 不得计入旧归档记录
         wp_hist = self._init_world("r1_hist")

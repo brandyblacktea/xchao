@@ -353,7 +353,8 @@ def run_isolated_cli(
         raise ProbeValidationError("cli_nonzero_exit", f"CLI 退出码非零 ({rc}): {err_buf.getvalue() or out_buf.getvalue()}")
 
     # 撤销分支：仅统计本次新增 cur.jsonl 中的 void 行（绝不计入旧归档历史记录），
-    # 拒绝重复/缺失/多余/错误 void 及 void_unknown，并校验高水位不回退。
+    # 强制要求提供锁内受信配对快照确定的非空 expected_voided_txs，
+    # 拒绝缺省基准、重复/缺失/多余/错误 void 及 void_unknown，并校验高水位不回退。
     if cmd_name == "undo":
         cur_path = os.path.join(pre_state["ev_dir"], "cur.jsonl")
         cur_new_rows = _read_lines_raw(cur_path)[pre_state["cur_count"]:]
@@ -361,19 +362,23 @@ def run_isolated_cli(
         new_voids = [obj["void"] for _, obj in cur_new_rows if "void" in obj]
         new_voids_set = set(new_voids)
         if mutate_mode != "skip_void_check":
+            if expected_voided_txs is None:
+                raise ProbeValidationError("missing_expected_voids", "撤销核验必须提供锁内受信配对快照确定的期望作废集合")
+            exp_list = list(expected_voided_txs)
+            exp_set = set(exp_list)
+            if not exp_set or any(not isinstance(t, str) or not re.match(r"^T\d{6}$", t) for t in exp_set):
+                raise ProbeValidationError("missing_expected_voids", f"期望作废集合为空或格式非法: {expected_voided_txs!r}")
             if void_unknowns:
                 raise ProbeValidationError("void_unknown", f"撤销产生 void_unknown: {void_unknowns}")
             if not new_voids:
                 raise ProbeValidationError("incomplete_void", "撤销未产生任何有效 void 记录")
             if len(new_voids) != len(new_voids_set):
                 raise ProbeValidationError("duplicate_void", f"撤销产生重复 void 记录: {new_voids}")
-            if expected_voided_txs is not None:
-                exp_set = set(expected_voided_txs)
-                if not exp_set or new_voids_set != exp_set:
-                    raise ProbeValidationError(
-                        "void_set_mismatch",
-                        f"撤销作废集合与受信配对快照期望不符: expected={sorted(exp_set)}, actual={sorted(new_voids_set)}",
-                    )
+            if new_voids_set != exp_set:
+                raise ProbeValidationError(
+                    "void_set_mismatch",
+                    f"撤销作废集合与受信配对快照期望不符: expected={sorted(exp_set)}, actual={sorted(new_voids_set)}",
+                )
         if post["tx_seq"] < pre_state["tx_seq"]:
             raise ProbeValidationError(
                 "watermark_regressed",
