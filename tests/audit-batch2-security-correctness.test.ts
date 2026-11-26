@@ -441,16 +441,17 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
     }
   });
 
-  it("R2：日志输出前先完成脱敏再限制长度，合成凭证跨 300/400 截断边界在 listModels 与 chat 下均零泄漏", async () => {
+  it("R2：上游错误日志仅记安全元数据与 refId，跨 300/400 截断边界及已知值与形态规则重叠边界在 listModels 与 chat 下均零泄漏", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const safeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
     // 动态构造合成凭证，避免触发仓库静态密钥扫描
     const knownKey = ["sk", "known", "1234567890abcdef", "9876"].join("-");
+    // 合成已知凭证内部嵌有可触发形态规则（sk-... / Bearer ...）的子串，验证前后段均不会残留
+    const overlapSkKey = ["vendor", "pfx", "sk", "inner", "1234567890abcdef", "tail9999"].join("-");
+    const overlapBearerKey = ["hdr", "Bearer ", "innerTok", "9988776655443322", "end"].join("");
     const shapeOnlySk = ["sk", "shape", "fedcba0987654321", "4321"].join("-");
     const shapeOnlyBearer = ["Bearer ", "tok", "boundary", "9988776655443322"].join("");
-    const cfg = { baseUrl: "https://api.example.invalid/v1", apiKey: knownKey, name: "test-provider" };
 
-    // 分别在 300 字符与 400 字符截断边界处跨界放入已知凭证与形态凭证（含普通文本与带引号转义的 JSON 正文）
     const boundaryBodies = [
       `${"A".repeat(289)} ${knownKey} ${"B".repeat(120)}`,
       `${"A".repeat(289)} ${shapeOnlySk} ${"B".repeat(120)}`,
@@ -475,14 +476,33 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
       "99887766",
     ];
 
+    const scenarios = [
+      ...boundaryBodies.map((body) => ({
+        apiKey: knownKey,
+        body,
+        forbidden: forbiddenFragments,
+      })),
+      {
+        apiKey: overlapSkKey,
+        body: `upstream rejected credential ${overlapSkKey} while authenticating`,
+        forbidden: [overlapSkKey, "vendor-pfx", "vendor-pfx-sk", "sk-inner", "tail9999"],
+      },
+      {
+        apiKey: overlapBearerKey,
+        body: `upstream rejected header ${overlapBearerKey} while authenticating`,
+        forbidden: [overlapBearerKey, "hdrBearer", "innerTok", "9988776655443322"],
+      },
+    ];
+
     for (const mode of ["listModels", "chat"] as const) {
-      for (const body of boundaryBodies) {
+      for (const sc of scenarios) {
         errSpy.mockClear();
+        const cfg = { baseUrl: "https://api.example.invalid/v1", apiKey: sc.apiKey, name: "test-provider" };
         const connector = vi.fn<(_: PinnedHttpRequest) => Promise<{ status: number; headers: Record<string, string>; body: string }>>()
           .mockResolvedValue({
             status: 400,
             headers: { "content-type": "application/json" },
-            body,
+            body: sc.body,
           });
 
         let userErr = "";
@@ -506,18 +526,197 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
         // 保留既有用户错误分类与引用 ID，且 400 不重试
         expect(connector).toHaveBeenCalledTimes(1);
         expect(userErr).toContain("HTTP 400（请求参数被上游拒绝）");
-        expect(userErr).toMatch(/\[ref:[0-9a-f]{8}\]/);
+        const refMatch = /\[ref:([0-9a-f]{8})\]/.exec(userErr);
+        expect(refMatch).not.toBeNull();
 
-        // 服务端错误日志必须已写入且先脱敏后截断
+        // 服务端错误日志仅记安全元数据与 refId，绝不含任何凭证片段
         expect(errSpy).toHaveBeenCalledTimes(1);
         const loggedText = errSpy.mock.calls[0]!.map((arg) => String(arg)).join(" ");
-        expect(loggedText).toContain(`[llm-upstream][${mode}]`);
-        for (const frag of forbiddenFragments) {
+        expect(loggedText).toContain(`[llm-upstream][${mode}][${refMatch![1]}]`);
+        expect(loggedText).toContain(`"status":400`);
+        for (const frag of sc.forbidden) {
           expect(loggedText, `${mode} 服务端日志不得包含敏感片段 ${frag}`).not.toContain(frag);
           expect(userErr, `${mode} 用户错误不得包含敏感片段 ${frag}`).not.toContain(frag);
         }
       }
     }
+  });
+
+  it("R3 离线传输层：默认连接器在 400 正文损坏压缩/断流/提前关闭/超限时保留 HTTP 400 仅发 1 次并带 refId，临时 503 仍按约定重试", async () => {
+    interface ScriptedRes {
+      status: number;
+      headers?: Record<string, string>;
+      chunks?: Buffer[];
+      errorAfterChunks?: Error;
+      closeWithoutEnd?: boolean;
+    }
+
+    const scripted: ScriptedRes[] = [];
+    let callCount = 0;
+
+    vi.spyOn(https, "request").mockImplementation((() => {
+      callCount += 1;
+      const reqEmitter = new EventEmitter() as unknown as http.ClientRequest;
+      reqEmitter.write = (() => true) as typeof reqEmitter.write;
+      reqEmitter.destroy = (() => reqEmitter) as typeof reqEmitter.destroy;
+      reqEmitter.end = (() => {
+        const next = scripted.shift();
+        if (!next) {
+          throw new Error("未配置 R3 离线响应");
+        }
+        process.nextTick(() => {
+          const resEmitter = new EventEmitter() as unknown as http.IncomingMessage;
+          resEmitter.statusCode = next.status;
+          resEmitter.headers = next.headers ?? {};
+          let destroyed = false;
+          resEmitter.destroy = (() => {
+            destroyed = true;
+            return resEmitter;
+          }) as typeof resEmitter.destroy;
+          reqEmitter.emit("response", resEmitter);
+          for (const chunk of next.chunks ?? []) {
+            if (destroyed) break;
+            resEmitter.emit("data", chunk);
+          }
+          if (destroyed) return;
+          if (next.errorAfterChunks) {
+            resEmitter.emit("error", next.errorAfterChunks);
+            return;
+          }
+          if (next.closeWithoutEnd) {
+            resEmitter.emit("close");
+            return;
+          }
+          resEmitter.emit("end");
+        });
+        return reqEmitter;
+      }) as typeof reqEmitter.end;
+      return reqEmitter;
+    }) as typeof https.request);
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const safeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+    const cfg = {
+      baseUrl: "https://api.deepseek.com",
+      apiKey: ["sk", "r3", "1234567890abcdef"].join("-"),
+      name: "deepseek",
+    };
+
+    const deterministic400Cases: Array<{ name: string; res: ScriptedRes; expectedBodyError: string }> = [
+      {
+        name: "400 损坏 gzip 正文",
+        res: {
+          status: 400,
+          headers: { "content-encoding": "gzip" },
+          chunks: [Buffer.from("not-valid-gzip-payload", "utf8")],
+        },
+        expectedBodyError: "decode_error",
+      },
+      {
+        name: "400 正文断流 error",
+        res: {
+          status: 400,
+          headers: { "content-type": "application/json" },
+          chunks: [Buffer.from("{\"err\":", "utf8")],
+          errorAfterChunks: new Error("socket hang up"),
+        },
+        expectedBodyError: "stream_error",
+      },
+      {
+        name: "400 响应流提前关闭",
+        res: {
+          status: 400,
+          headers: { "content-type": "application/json" },
+          chunks: [Buffer.from("partial", "utf8")],
+          closeWithoutEnd: true,
+        },
+        expectedBodyError: "stream_closed",
+      },
+      {
+        name: "400 正文超过 16MiB 上限",
+        res: {
+          status: 400,
+          headers: { "content-type": "text/plain" },
+          chunks: [Buffer.alloc(16 * 1024 * 1024 + 1, 0x41)],
+        },
+        expectedBodyError: "oversized",
+      },
+    ];
+
+    for (const mode of ["listModels", "chat"] as const) {
+      for (const tc of deterministic400Cases) {
+        callCount = 0;
+        errSpy.mockClear();
+        scripted.push(tc.res);
+
+        let userErr = "";
+        try {
+          if (mode === "listModels") {
+            await listModels(cfg, { lookup: safeLookup, retryDelayMs: 0 });
+          } else {
+            await chat(cfg, {
+              model: "deepseek-chat",
+              messages: [{ role: "user", content: "hi" }],
+              lookup: safeLookup,
+              retryDelayMs: 0,
+            });
+          }
+        } catch (e) {
+          expect(e).toBeInstanceOf(ModelUnavailableError);
+          userErr = e instanceof Error ? e.message : String(e);
+        }
+
+        expect(callCount, `${mode} ${tc.name} 必须只发 1 次`).toBe(1);
+        expect(userErr, `${mode} ${tc.name} 须保留 HTTP 400 分类`).toContain("HTTP 400（请求参数被上游拒绝）");
+        const refMatch = /\[ref:([0-9a-f]{8})\]/.exec(userErr);
+        expect(refMatch, `${mode} ${tc.name} 须保留 refId`).not.toBeNull();
+        expect(errSpy).toHaveBeenCalledTimes(1);
+        const loggedText = errSpy.mock.calls[0]!.map((arg) => String(arg)).join(" ");
+        expect(loggedText).toContain(`[llm-upstream][${mode}][${refMatch![1]}]`);
+        expect(loggedText).toContain(`"bodyError":"${tc.expectedBodyError}"`);
+      }
+    }
+
+    // 临时故障正例：503（含损坏压缩正文）→ 200，两条入口均按约定重试 1 次并最终成功
+    callCount = 0;
+    errSpy.mockClear();
+    scripted.push(
+      { status: 503, headers: { "content-encoding": "gzip" }, chunks: [Buffer.from("corrupt-503", "utf8")] },
+      {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        chunks: [Buffer.from(JSON.stringify({ data: [{ id: "deepseek-chat" }] }), "utf8")],
+      },
+    );
+    expect(await listModels(cfg, { lookup: safeLookup, retryDelayMs: 0 })).toEqual(["deepseek-chat"]);
+    expect(callCount).toBe(2);
+
+    callCount = 0;
+    errSpy.mockClear();
+    scripted.push(
+      { status: 503, headers: { "content-encoding": "gzip" }, chunks: [Buffer.from("corrupt-503", "utf8")] },
+      {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        chunks: [
+          Buffer.from(
+            JSON.stringify({
+              model: "deepseek-chat",
+              choices: [{ message: { content: "重试成功" } }],
+            }),
+            "utf8",
+          ),
+        ],
+      },
+    );
+    const okChat = await chat(cfg, {
+      model: "deepseek-chat",
+      messages: [{ role: "user", content: "hi" }],
+      lookup: safeLookup,
+      retryDelayMs: 0,
+    });
+    expect(okChat.text).toBe("重试成功");
+    expect(callCount).toBe(2);
   });
 
   it("4xx 确定性错误仅发 1 次、5xx/429 重试 1 次、上游原文不回传客户端且支持 AbortSignal 立即中止", async () => {

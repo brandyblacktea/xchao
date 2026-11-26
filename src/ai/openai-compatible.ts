@@ -21,7 +21,7 @@ import https from "node:https";
 import net from "node:net";
 import zlib from "node:zlib";
 
-import { ambientSecrets, redactLog, scrubShapes } from "@/lib/redact";
+import { ambientSecrets, redactLog } from "@/lib/redact";
 
 import {
   UnsafeBaseUrlError,
@@ -36,7 +36,6 @@ const TIMEOUT_MS = 40_000;
 const RETRIES = 1;
 const RETRY_DELAY_MS = 250;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
-const LOG_BODY_MAX_CHARS = 300;
 
 export interface ProviderConfig {
   baseUrl: string;
@@ -129,6 +128,8 @@ export interface PinnedHttpResponse {
   status: number;
   headers: Record<string, string | string[] | undefined>;
   body: string;
+  /** 非 2xx 响应若遇到正文解码失败、断流或超限，保留状态码并记录安全原因 */
+  bodyError?: string;
 }
 
 export type LlmConnector = (req: PinnedHttpRequest) => Promise<PinnedHttpResponse>;
@@ -245,30 +246,58 @@ export async function defaultPinnedConnector(req: PinnedHttpRequest): Promise<Pi
 
       const chunks: Buffer[] = [];
       let totalBytes = 0;
+      let ended = false;
+      const isHttpErrorStatus = status < 200 || status >= 300;
+
+      const resolveHttpStatusWithoutBody = (reason: string) => {
+        finish(() => resolve({ status, headers: resHeaders, body: "", bodyError: reason }));
+      };
 
       res.on("data", (chunk: Buffer | string) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         totalBytes += buf.byteLength;
         if (totalBytes > MAX_RESPONSE_BYTES) {
           const err = new Error("上游响应体超过上限");
-          res.destroy(err);
-          finish(() => reject(err));
+          res.destroy(isHttpErrorStatus ? undefined : err);
+          if (isHttpErrorStatus) {
+            resolveHttpStatusWithoutBody("oversized");
+          } else {
+            finish(() => reject(err));
+          }
           return;
         }
         chunks.push(buf);
       });
 
       res.on("error", (err) => {
-        finish(() => reject(err));
+        if (isHttpErrorStatus) {
+          resolveHttpStatusWithoutBody("stream_error");
+        } else {
+          finish(() => reject(err));
+        }
+      });
+
+      res.on("close", () => {
+        if (ended || settled) return;
+        if (isHttpErrorStatus) {
+          resolveHttpStatusWithoutBody("stream_closed");
+        } else {
+          finish(() => reject(new Error("上游响应流提前关闭")));
+        }
       });
 
       res.on("end", () => {
+        ended = true;
         try {
           const raw = Buffer.concat(chunks, totalBytes);
           const body = decodeResponseBody(raw, resHeaders["content-encoding"]);
           finish(() => resolve({ status, headers: resHeaders, body }));
         } catch (err) {
-          finish(() => reject(err));
+          if (isHttpErrorStatus) {
+            resolveHttpStatusWithoutBody("decode_error");
+          } else {
+            finish(() => reject(err));
+          }
         }
       });
     });
@@ -327,8 +356,8 @@ async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * 脱敏后记录上游非 2xx 错误正文（R2：必须先对完整正文脱敏，再限制日志长度，
- * 避免凭证跨截断边界时被切碎绕过已知值与形态识别）。
+ * 记录上游非 2xx 错误的安全元数据与引用 ID（R2：不把上游错误正文原文写入服务端日志，
+ * 彻底规避已知凭证与形态脱敏规则重叠或截断边界引起的片段残留）。
  */
 function logUpstreamFailure(
   area: string,
@@ -336,15 +365,19 @@ function logUpstreamFailure(
   status: number,
   rawBody: string,
   apiKey: string,
+  bodyError?: string,
 ): string {
   const refId = crypto.randomBytes(4).toString("hex");
   const secrets = [apiKey, ...ambientSecrets()];
-  // 先对完整 rawBody 跑完形态脱敏与已知值脱敏（避免已知 key 末四位先切碎其他形态凭证），再裁剪日志长度
-  const redactedBody = redactLog(scrubShapes(rawBody), secrets).slice(0, LOG_BODY_MAX_CHARS);
   console.error(
     `[llm-upstream][${area}][${refId}]`,
     redactLog(
-      { provider: providerName, status, body: redactedBody },
+      {
+        provider: providerName,
+        status,
+        bodyLength: rawBody.length,
+        ...(bodyError ? { bodyError } : {}),
+      },
       secrets,
     ),
   );
@@ -389,7 +422,7 @@ export async function listModels(cfg: ProviderConfig, opts: RequestGuardOptions 
         throw new ModelUnavailableError(`列模型失败：${classifyHttpStatus(res.status)}`);
       }
       if (res.status < 200 || res.status >= 300) {
-        const refId = logUpstreamFailure("listModels", cfg.name, res.status, res.body, cfg.apiKey);
+        const refId = logUpstreamFailure("listModels", cfg.name, res.status, res.body, cfg.apiKey, res.bodyError);
         lastErr = `${classifyHttpStatus(res.status)} [ref:${refId}]`;
         if (!isRetryableHttpStatus(res.status) || attempt >= RETRIES) {
           break;
@@ -476,7 +509,7 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
       }
 
       if (res.status < 200 || res.status >= 300) {
-        const refId = logUpstreamFailure("chat", cfg.name, res.status, res.body, cfg.apiKey);
+        const refId = logUpstreamFailure("chat", cfg.name, res.status, res.body, cfg.apiKey, res.bodyError);
         lastErr = `${classifyHttpStatus(res.status)} [ref:${refId}]`;
         if (!isRetryableHttpStatus(res.status) || attempt >= RETRIES) {
           break;
