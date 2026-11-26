@@ -196,22 +196,21 @@ async function verifyEmptyIsolatedDatabase(
   if (!info || info.db !== target.database || Number(info.port) !== target.port || info.schema_name !== "public") {
     throw new Error(`服务端实际连接目标或 schema 不匹配: ${JSON.stringify(info)}`);
   }
-  const existingTables = await sql`
-    SELECT table_schema, table_name FROM information_schema.tables
-    WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+  // 使用 pg_catalog.pg_class + pg_namespace 盘点全部非系统表与序列，不受当前角色对象权限过滤影响
+  const existingObjects = await sql`
+    SELECT n.nspname AS schema_name, c.relname AS object_name, c.relkind AS kind
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+      AND n.nspname NOT LIKE 'pg_toast%'
+      AND n.nspname NOT LIKE 'pg_temp_%'
+      AND n.nspname NOT LIKE 'pg_toast_temp_%'
+      AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    ORDER BY n.nspname, c.relname
   `;
-  if (existingTables.length > 0) {
+  if (existingObjects.length > 0) {
     throw new Error(
-      `拒绝在非空库上运行（发现已存在表含验收表或业务表）: ${existingTables.map((r) => `${r.table_schema}.${r.table_name}`).join(", ")}`,
-    );
-  }
-  const existingSeqs = await sql`
-    SELECT sequence_schema, sequence_name FROM information_schema.sequences
-    WHERE sequence_schema NOT IN ('pg_catalog', 'information_schema')
-  `;
-  if (existingSeqs.length > 0) {
-    throw new Error(
-      `拒绝在含既有序列对象的库上运行: ${existingSeqs.map((r) => `${r.sequence_schema}.${r.sequence_name}`).join(", ")}`,
+      `拒绝在非空库上运行（pg_catalog 发现既有非系统对象）: ${existingObjects.map((r) => `${r.schema_name}.${r.object_name}(${r.kind})`).join(", ")}`,
     );
   }
 }
@@ -759,6 +758,53 @@ async function runPresetNonEmptyTableNegativeCheck(
   await sql.unsafe(`DROP TABLE j7_iso_save`);
 }
 
+async function runTwoRoleHiddenTableNegativeCheck(
+  sql: ReturnType<typeof createVerifiedPgClient>,
+  target: ValidatedPgTarget,
+): Promise<void> {
+  const rawAdminUrl = process.env.J7_PG_ADMIN_URL;
+  if (!rawAdminUrl) {
+    console.log("SKIP R3 两角色不可见表负例（未设置 J7_PG_ADMIN_URL）");
+    return;
+  }
+  const adminTarget = validateIsolatedPgTarget(rawAdminUrl, process.env);
+  if (adminTarget.database !== target.database || adminTarget.port !== target.port) {
+    throw new Error("J7_PG_ADMIN_URL 必须指向同一个专用隔离库");
+  }
+  const adminSql = createVerifiedPgClient(adminTarget, 2);
+  try {
+    await verifyEmptyIsolatedDatabase(sql, target);
+    await adminSql.unsafe(`
+      CREATE SCHEMA j7_hidden_schema;
+      REVOKE ALL ON SCHEMA j7_hidden_schema FROM PUBLIC;
+      CREATE TABLE j7_hidden_schema.hidden_tbl (
+        id INTEGER PRIMARY KEY,
+        sentinel TEXT NOT NULL
+      );
+      INSERT INTO j7_hidden_schema.hidden_tbl (id, sentinel) VALUES (1, 'keep_hidden_row');
+    `);
+
+    const visibleInInfoSchema = await sql`
+      SELECT table_schema, table_name FROM information_schema.tables
+      WHERE table_schema = 'j7_hidden_schema'
+    `;
+    let rejectedByGate = false;
+    try {
+      await verifyEmptyIsolatedDatabase(sql, target);
+    } catch {
+      rejectedByGate = true;
+    }
+    const [keptRow] = await adminSql`SELECT sentinel FROM j7_hidden_schema.hidden_tbl WHERE id = 1`;
+    check(
+      "R3 两角色下对验收角色不可见的既有表在DDL前被pg_catalog拒绝且原行保留",
+      visibleInInfoSchema.length === 0 && rejectedByGate && keptRow?.sentinel === "keep_hidden_row",
+    );
+  } finally {
+    await adminSql.unsafe(`DROP SCHEMA IF EXISTS j7_hidden_schema CASCADE`).catch(() => {});
+    await adminSql.end({ timeout: 5 });
+  }
+}
+
 async function main(): Promise<void> {
   runR3TargetRejectionChecks();
   const target = validateIsolatedPgTarget(process.env.DATABASE_URL, process.env);
@@ -766,6 +812,7 @@ async function main(): Promise<void> {
   const verifySql = createVerifiedPgClient(target, 2);
 
   try {
+    await runTwoRoleHiddenTableNegativeCheck(sql, target);
     await runPresetNonEmptyTableNegativeCheck(sql, verifySql, target);
     await verifyEmptyIsolatedDatabase(sql, target);
     await setupTables(sql);
