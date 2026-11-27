@@ -196,15 +196,15 @@ async function verifyEmptyIsolatedDatabase(
   if (!info || info.db !== target.database || Number(info.port) !== target.port || info.schema_name !== "public") {
     throw new Error(`服务端实际连接目标或 schema 不匹配: ${JSON.stringify(info)}`);
   }
-  // 使用 pg_catalog.pg_class + pg_namespace 盘点全部非系统表与序列，不受当前角色对象权限过滤影响
+  // 使用 pg_catalog.pg_class + pg_namespace 盘点全部非系统表与序列，不受当前角色对象权限过滤影响；
+  // 严格匹配 PostgreSQL 真实系统 schema（pg_catalog / information_schema / pg_toast / pg_temp_<pid> / pg_toast_temp_<pid>），
+  // 禁用 LIKE 下划线通配符以防误跳过相似名称的普通 schema。
   const existingObjects = await sql`
     SELECT n.nspname AS schema_name, c.relname AS object_name, c.relkind AS kind
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-      AND n.nspname NOT LIKE 'pg_toast%'
-      AND n.nspname NOT LIKE 'pg_temp_%'
-      AND n.nspname NOT LIKE 'pg_toast_temp_%'
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+      AND n.nspname !~ '^pg_(toast_temp|temp)_[0-9]+$'
       AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
     ORDER BY n.nspname, c.relname
   `;
@@ -772,10 +772,16 @@ async function runTwoRoleHiddenTableNegativeCheck(
     throw new Error("J7_PG_ADMIN_URL 必须指向同一个专用隔离库");
   }
   const adminSql = createVerifiedPgClient(adminTarget, 2);
+  let createdHiddenSchema = false;
   try {
+    // 必须先验证验收连接与管理连接均指向同一专用空库，才允许创建本次测试夹具
     await verifyEmptyIsolatedDatabase(sql, target);
+    await verifyEmptyIsolatedDatabase(adminSql, adminTarget);
     await adminSql.unsafe(`
       CREATE SCHEMA j7_hidden_schema;
+    `);
+    createdHiddenSchema = true;
+    await adminSql.unsafe(`
       REVOKE ALL ON SCHEMA j7_hidden_schema FROM PUBLIC;
       CREATE TABLE j7_hidden_schema.hidden_tbl (
         id INTEGER PRIMARY KEY,
@@ -800,8 +806,93 @@ async function runTwoRoleHiddenTableNegativeCheck(
       visibleInInfoSchema.length === 0 && rejectedByGate && keptRow?.sentinel === "keep_hidden_row",
     );
   } finally {
-    await adminSql.unsafe(`DROP SCHEMA IF EXISTS j7_hidden_schema CASCADE`).catch(() => {});
+    if (createdHiddenSchema) {
+      await adminSql.unsafe(`DROP SCHEMA j7_hidden_schema CASCADE`).catch(() => {});
+    }
     await adminSql.end({ timeout: 5 });
+  }
+}
+
+async function runR3aExistingSameNameSchemaNegativeCheck(
+  sql: ReturnType<typeof createVerifiedPgClient>,
+  target: ValidatedPgTarget,
+): Promise<void> {
+  const rawAdminUrl = process.env.J7_PG_ADMIN_URL;
+  if (!rawAdminUrl) {
+    console.log("SKIP R3a 预置同名 schema 负例（未设置 J7_PG_ADMIN_URL）");
+    return;
+  }
+  const adminTarget = validateIsolatedPgTarget(rawAdminUrl, process.env);
+  const adminSql = createVerifiedPgClient(adminTarget, 2);
+  let createdByFixture = false;
+  try {
+    await verifyEmptyIsolatedDatabase(sql, target);
+    await adminSql.unsafe(`
+      CREATE SCHEMA j7_hidden_schema;
+      CREATE TABLE j7_hidden_schema.existing_tbl (sentinel TEXT NOT NULL);
+      INSERT INTO j7_hidden_schema.existing_tbl (sentinel) VALUES ('keep_preexisting_row');
+    `);
+    createdByFixture = true;
+
+    let rejected = false;
+    try {
+      await runTwoRoleHiddenTableNegativeCheck(sql, target);
+    } catch {
+      rejected = true;
+    }
+    const [kept] = await adminSql`SELECT sentinel FROM j7_hidden_schema.existing_tbl`;
+    check(
+      "R3a 预先存在同名 schema 且含行时拒绝且保留 schema 与原行",
+      rejected && kept?.sentinel === "keep_preexisting_row",
+    );
+  } finally {
+    if (createdByFixture) {
+      await adminSql.unsafe(`DROP SCHEMA IF EXISTS j7_hidden_schema CASCADE`).catch(() => {});
+    }
+    await adminSql.end({ timeout: 5 });
+  }
+}
+
+async function runR3bSimilarSystemNameSchemaNegativeCheck(
+  sql: ReturnType<typeof createVerifiedPgClient>,
+  verifySql: ReturnType<typeof createVerifiedPgClient>,
+  target: ValidatedPgTarget,
+): Promise<void> {
+  await verifyEmptyIsolatedDatabase(sql, target);
+  // 1. 真实会话临时表（pg_temp_<pid>）应被正常系统对象排除，不误报非空
+  await sql.unsafe(`CREATE TEMP TABLE j7_tmp_probe (id INT);`);
+  await verifyEmptyIsolatedDatabase(sql, target);
+  await sql.unsafe(`DROP TABLE pg_temp.j7_tmp_probe;`);
+
+  // 2. 与系统 schema 相似（可被 LIKE 'pg_temp_%' / 'pg_toast%' 误匹配）的普通 schema 必须触发拒绝且保留原行
+  let createdSimilar = false;
+  try {
+    await sql.unsafe(`
+      CREATE SCHEMA pgxtemp_1;
+      CREATE TABLE pgxtemp_1.tbl (sentinel TEXT NOT NULL);
+      INSERT INTO pgxtemp_1.tbl (sentinel) VALUES ('keep_similar_name_row');
+      CREATE SCHEMA pgxtoast_user;
+      CREATE TABLE pgxtoast_user.tbl (sentinel TEXT NOT NULL);
+      INSERT INTO pgxtoast_user.tbl (sentinel) VALUES ('keep_toast_similar_row');
+    `);
+    createdSimilar = true;
+
+    let rejectedSimilar = false;
+    try {
+      await verifyEmptyIsolatedDatabase(sql, target);
+    } catch {
+      rejectedSimilar = true;
+    }
+    const [kept1] = await verifySql`SELECT sentinel FROM pgxtemp_1.tbl`;
+    const [kept2] = await verifySql`SELECT sentinel FROM pgxtoast_user.tbl`;
+    check(
+      "R3b 相似名称普通 schema 触发空库门禁拒绝且原行保留",
+      rejectedSimilar && kept1?.sentinel === "keep_similar_name_row" && kept2?.sentinel === "keep_toast_similar_row",
+    );
+  } finally {
+    if (createdSimilar) {
+      await sql.unsafe(`DROP SCHEMA IF EXISTS pgxtemp_1 CASCADE; DROP SCHEMA IF EXISTS pgxtoast_user CASCADE;`).catch(() => {});
+    }
   }
 }
 
@@ -812,6 +903,8 @@ async function main(): Promise<void> {
   const verifySql = createVerifiedPgClient(target, 2);
 
   try {
+    await runR3aExistingSameNameSchemaNegativeCheck(sql, target);
+    await runR3bSimilarSystemNameSchemaNegativeCheck(sql, verifySql, target);
     await runTwoRoleHiddenTableNegativeCheck(sql, target);
     await runPresetNonEmptyTableNegativeCheck(sql, verifySql, target);
     await verifyEmptyIsolatedDatabase(sql, target);
