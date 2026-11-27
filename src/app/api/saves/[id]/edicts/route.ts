@@ -18,6 +18,7 @@ import { ambientSecrets, redactLog } from "@/lib/redact";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 /**
  * POST /api/saves/:id/edicts：下旨（推进一旬）。

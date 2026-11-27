@@ -1,10 +1,17 @@
 "use server";
 
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 
 import { clearSessionCookie, setSessionCookie } from "@/auth/cookie";
 import { DEFAULT_USER_ID } from "@/auth/current-user";
 import { getAppPassword, isAuthDisabled, resolveSessionSecret } from "@/auth/env";
+import {
+  checkLoginThrottle,
+  clearLoginFailures,
+  extractLoginClientKey,
+  recordLoginFailure,
+} from "@/auth/login-throttle";
 import { comparePassword } from "@/auth/password";
 import { safeNextPath } from "@/auth/redirect";
 
@@ -19,8 +26,18 @@ export async function login(_prev: LoginState, formData: FormData): Promise<Logi
 
   if (isAuthDisabled()) redirect(next);
 
+  const clientKey = extractLoginClientKey(await headers());
+  const throttle = checkLoginThrottle(clientKey);
+  if (!throttle.allowed) {
+    return { error: "尝试过于频繁，请稍后再试。" };
+  }
+
   const password = String(formData.get("password") ?? "");
   if (!comparePassword(password, getAppPassword())) {
+    const failInfo = recordLoginFailure(clientKey);
+    if (failInfo.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, failInfo.delayMs));
+    }
     // 不区分「口令为空」与「口令错」，也不做次数提示，避免给出额外信息
     return { error: "口令不对。" };
   }
@@ -30,6 +47,7 @@ export async function login(_prev: LoginState, formData: FormData): Promise<Logi
     return { error: "站点未配置 APP_SECRET，无法签发会话。请联系站主。" };
   }
 
+  clearLoginFailures(clientKey);
   await setSessionCookie(DEFAULT_USER_ID, secret);
   redirect(next);
 }

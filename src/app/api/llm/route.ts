@@ -4,6 +4,7 @@ import { getDb } from "@/db";
 import { model as modelTable, provider as providerTable, taskRoute } from "@/db/schema";
 import { KeyConfigError, KeyDecryptError, decryptKey, encryptKey, maskedFromStored } from "@/lib/crypto";
 import { listModels, chat, ModelUnavailableError } from "@/ai/openai-compatible";
+import { UnsafeBaseUrlError, parseSafeProviderBaseUrl } from "@/ai/url-guard";
 import { apiUser, fail, ok } from "@/lib/api";
 import { failFromError } from "@/lib/api-error";
 import { TASK_KEYS } from "@/ai/runTask";
@@ -11,6 +12,7 @@ import { presetByKey } from "@/ai/presets";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 /**
  * /api/llm：provider / model / task_route 的读写与两步探测（SPEC §5.7 引导流程）。
@@ -107,7 +109,8 @@ export async function POST(request: Request) {
         const name = String(body.name ?? "").trim();
         const baseUrl = String(body.baseUrl ?? "").trim();
         if (!name) return fail(2, "服务商要有个名字", 400);
-        if (!/^https?:\/\//.test(baseUrl)) return fail(2, "base_url 要以 http(s):// 开头", 400);
+        // 严格解析并阻断本地/私网/云元数据/带 ?# 或内嵌凭证的地址（SSRF 防护）
+        parseSafeProviderBaseUrl(baseUrl);
 
         // 品牌标识（SPEC §5.7：品牌与协议分开记）。空串视为自定义，存 null。
         const hasPreset = body.preset !== undefined;
@@ -153,26 +156,38 @@ export async function POST(request: Request) {
       case "probe": {
         // 引导第二步：测连通并列出该商当前报告的模型 ID
         const cfg = await providerConfig(body, db);
-        const ids = await listModels(cfg);
+        const ids = await listModels(cfg, { signal: request.signal });
         return ok({ models: ids, count: ids.length });
       }
 
       case "model": {
-        const providerId = String(body.providerId ?? "");
+        const providerId = String(body.providerId ?? "").trim();
         const modelId = String(body.modelId ?? "").trim();
         if (!providerId || !modelId) return fail(2, "要给 providerId 与 modelId", 400);
+        if (!UUID_RE.test(providerId)) return fail(2, "服务商不存在", 404);
+        let contextLen: number | null = null;
+        if (body.contextLen !== undefined && body.contextLen !== null && String(body.contextLen).trim() !== "") {
+          const parsedLen = Number(body.contextLen);
+          if (!Number.isInteger(parsedLen) || parsedLen <= 0 || parsedLen > 100_000_000) {
+            return fail(2, "contextLen 必须是正整数", 400);
+          }
+          contextLen = parsedLen;
+        }
         const caps = (body.caps ?? { text: true }) as Record<string, unknown>;
         const values = {
           providerId,
           modelId,
           label: body.label ? String(body.label) : null,
           caps,
-          contextLen: body.contextLen ? Number(body.contextLen) : null,
+          contextLen,
           enabled: body.enabled === undefined ? true : Boolean(body.enabled),
         };
-        if (body.id) {
-          await db.update(modelTable).set(values).where(eq(modelTable.id, String(body.id)));
-          return ok({ id: body.id });
+        if (body.id !== undefined && body.id !== null && String(body.id) !== "") {
+          const id = String(body.id).trim();
+          if (!UUID_RE.test(id)) return fail(2, "模型不存在", 404);
+          const [updated] = await db.update(modelTable).set(values).where(eq(modelTable.id, id)).returning();
+          if (!updated) return fail(2, "模型不存在", 404);
+          return ok({ id: updated.id });
         }
         const [row] = await db
           .insert(modelTable)
@@ -189,14 +204,17 @@ export async function POST(request: Request) {
           model: String(body.modelId ?? ""),
           messages: [{ role: "user", content: "回一个字：好" }],
           temperature: 0,
+          signal: request.signal,
         });
         return ok({ ok: true, model: out.model, ms: out.ms, sample: out.text.slice(0, 40) });
       }
 
       case "route": {
         const keys: string[] = Array.isArray(body.taskKeys) ? body.taskKeys : [body.taskKey];
-        const primary = body.primaryModelId ? String(body.primaryModelId) : null;
-        const fallback = body.fallbackModelId ? String(body.fallbackModelId) : null;
+        const primary = body.primaryModelId ? String(body.primaryModelId).trim() : null;
+        const fallback = body.fallbackModelId ? String(body.fallbackModelId).trim() : null;
+        if (primary && !UUID_RE.test(primary)) return fail(2, "主模型不存在", 400);
+        if (fallback && !UUID_RE.test(fallback)) return fail(2, "备用模型不存在", 400);
         // 未提交某一侧表示保留；显式 null 才清除，避免换主模型时丢失备用配置。
         const patch = {
           ...(Object.hasOwn(body, "primaryModelId") ? { primaryModelId: primary } : {}),
@@ -231,14 +249,18 @@ export async function POST(request: Request) {
       }
 
       case "delete_model": {
-        await db.delete(modelTable).where(eq(modelTable.id, String(body.id)));
-        return ok({ deleted: body.id });
+        const id = String(body.id ?? "").trim();
+        if (!id || !UUID_RE.test(id)) return fail(2, "模型不存在", 404);
+        const [deleted] = await db.delete(modelTable).where(eq(modelTable.id, id)).returning();
+        if (!deleted) return fail(2, "模型不存在", 404);
+        return ok({ deleted: deleted.id });
       }
 
       default:
         return fail(2, `不认识的 op：${op}`, 400);
     }
   } catch (err) {
+    if (err instanceof UnsafeBaseUrlError) return fail(2, err.message, 400);
     // 密钥解不开：明确告诉界面"去重填"，不把底层原因抛出去
     if (err instanceof KeyDecryptError) return fail(4, err.message, 200);
     if (err instanceof KeyConfigError) return fail(4, err.message, 200);
@@ -254,12 +276,17 @@ async function providerConfig(
 ): Promise<{ baseUrl: string; apiKey: string; name: string }> {
   const inlineKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
   const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
-  if (baseUrl && inlineKey) return { baseUrl, apiKey: inlineKey, name: "probe" };
+  if (baseUrl && inlineKey) {
+    parseSafeProviderBaseUrl(baseUrl);
+    return { baseUrl, apiKey: inlineKey, name: "probe" };
+  }
 
-  const id = String(body.providerId ?? body.id ?? "");
+  const id = String(body.providerId ?? body.id ?? "").trim();
   if (!id) throw new KeyConfigError("要么给 providerId，要么同时给 baseUrl 与新填的 key");
+  if (!UUID_RE.test(id)) throw new KeyConfigError("服务商不存在");
   const [p] = await db.select().from(providerTable).where(eq(providerTable.id, id)).limit(1);
   if (!p) throw new KeyConfigError("服务商不存在");
   if (!p.apiKeyEncrypted) throw new KeyConfigError("这个服务商还没填 key");
+  parseSafeProviderBaseUrl(p.baseUrl);
   return { baseUrl: p.baseUrl, apiKey: decryptKey(p.apiKeyEncrypted, secret()), name: p.name };
 }

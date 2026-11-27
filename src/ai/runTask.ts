@@ -59,6 +59,8 @@ export interface TaskInput {
   temperature?: number;
   saveId?: string | null;
   userId?: string | null;
+  /** 可选取消信号：客户端断连或调用方中止时透传至底层请求，且不再切备用模型 */
+  signal?: AbortSignal;
 }
 
 export interface TaskOutput extends ChatResult {
@@ -170,6 +172,9 @@ export async function runTask(input: TaskInput): Promise<TaskOutput> {
 
   let lastErr: unknown = null;
   for (const { resolved, isFallback } of attempts) {
+    if (input.signal?.aborted) {
+      throw new ModelUnavailableError("模型调用已取消");
+    }
     const started = Date.now();
     try {
       const out = await chat(resolved.provider, {
@@ -177,6 +182,7 @@ export async function runTask(input: TaskInput): Promise<TaskOutput> {
         messages,
         json: input.json,
         temperature: input.temperature,
+        signal: input.signal,
       });
       await recordUsage({
         saveId: input.saveId,
@@ -199,6 +205,9 @@ export async function runTask(input: TaskInput): Promise<TaskOutput> {
         ms: Date.now() - started,
         ok: false,
       });
+      if (input.signal?.aborted) {
+        throw new ModelUnavailableError("模型调用已取消");
+      }
     }
   }
 

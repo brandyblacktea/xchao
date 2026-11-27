@@ -6,6 +6,10 @@ import { failFromError } from "@/lib/api-error";
 import { createOralDecreeDraft, isUuid, WORKFLOW_LIMITS, WorkflowError } from "@/lib/workflow/draft";
 import { createSummonOralDecreeDraft } from "@/lib/workflow/summon-draft";
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
 type OralDecreeMode = "single_message" | "summon";
 
 /**

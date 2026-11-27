@@ -18,6 +18,10 @@ import {
   DuplicateRiskError,
 } from "@/lib/workflow/meeting-decree-draft";
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
 /**
  * POST /api/saves/:id/meetings/:meetingId/resolutions/:resolutionId/decree
  * 会议决议成旨生成治理草稿（T07-P2 A⑫ · 委员会裁决第三节与 SPEC §4.13）。

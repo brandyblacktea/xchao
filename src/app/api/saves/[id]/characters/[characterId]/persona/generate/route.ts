@@ -19,6 +19,7 @@ import { IdempotencyConflict, IdempotencyPending } from "@/engine-client/run";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 /**
  * POST /api/saves/:id/characters/:characterId/persona/generate

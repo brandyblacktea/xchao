@@ -47,6 +47,7 @@ import { findOrgModuleByVerb, getOrgModule } from "@/lib/org-ops/registry";
 import type { OrgModule } from "@/lib/org-ops/types";
 import { PlayerFacingError } from "@/lib/api-error";
 import { changeOpSchema, ChangeValidationError, parseOrThrow } from "@/lib/org/changes/validate";
+import { isForbiddenOpenEdictKey } from "@/prompts/story-interpret";
 import { canonicalJson } from "@/text/canonical-json";
 
 /** 开放旨意支持的原语名集合（SPEC §2.12）。 */
@@ -65,33 +66,17 @@ export const SPEND_VALID_SRCS: ReadonlySet<string> = new Set(["太仓", "内帑"
 /** 非法 spend.src 的统一拒绝文案。 */
 export const SPEND_INVALID_SRC_MESSAGE = "此旨不可办理：spend.src 仅支持 太仓/内帑/太仓粮/总会。";
 
-/** 开放旨意方案中严禁出现的数值字段键名。 */
-const NUMERIC_FIELD_KEYS = new Set([
-  "amt",
-  "amount",
-  "cost",
-  "price",
-  "val",
-  "value",
-  "num",
-  "count",
-  "数量",
-  "价格",
-  "金额",
-  "数额",
-  "花费",
-]);
-
-/** 深度检查对象内是否包含数值或数值字段。 */
+/** 深度检查对象内是否包含数值或禁止的数值字段（与 story-interpret.ts 共用单一事实源）。 */
 export function containsNumericField(obj: unknown): boolean {
-  if (typeof obj === "number") return true;
+  if (typeof obj === "number" || typeof obj === "bigint") return true;
   if (obj === null || typeof obj !== "object") return false;
   if (Array.isArray(obj)) {
     return obj.some(containsNumericField);
   }
-  for (const [key, val] of Object.entries(obj as Record<string, unknown>)) {
-    if (NUMERIC_FIELD_KEYS.has(key.toLowerCase())) return true;
-    if (typeof val === "number") return true;
+  const record = obj as Record<string, unknown>;
+  for (const [key, val] of Object.entries(record)) {
+    if (isForbiddenOpenEdictKey(record, key, val)) return true;
+    if (typeof val === "number" || typeof val === "bigint") return true;
     if (containsNumericField(val)) return true;
   }
   return false;

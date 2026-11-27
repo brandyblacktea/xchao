@@ -12,6 +12,7 @@ import { GET, POST } from "@/app/api/llm/route";
 import { providerDeleteImpact } from "@/app/settings/llm/settings-form";
 import { model, provider, taskRoute } from "@/db/schema";
 import { decryptKey, encryptKey } from "@/lib/crypto";
+import { llmTransport } from "@/ai/openai-compatible";
 import { hasRoute, runTask } from "@/ai/runTask";
 import { eq } from "drizzle-orm";
 
@@ -29,7 +30,7 @@ beforeAll(async () => {
   }
 }, 30000);
 afterAll(async () => { await client.close(); });
-afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 async function post(body: Record<string, unknown>) {
   const response = await POST(new Request("http://localhost/api/llm", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
@@ -68,13 +69,18 @@ describe("角色选模的保存读取与调用", () => {
 
   it("路由实际解析到刚保存的供应商模型（模型调用使用桩）", async () => {
     vi.stubEnv("APP_SECRET", "当前测试密钥");
-    const fetchMock = vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: "测试回应" } }] }));
-    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(llmTransport, "lookup").mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
+    const connectorMock = vi.spyOn(llmTransport, "connector").mockResolvedValue({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ choices: [{ message: { content: "测试回应" } }] }),
+    });
     expect(await hasRoute("npc_chat")).toBe(true);
     const out = await runTask({ taskKey: "npc_chat", system: "测试", user: "测试" });
     expect(out.text).toBe("测试回应");
     expect(out.providerName).toBe("c");
-    expect(fetchMock.mock.calls[0]![0]).toBe("https://c.invalid/v1/chat/completions");
+    expect(connectorMock.mock.calls[0]![0].url.toString()).toBe("https://c.invalid/v1/chat/completions");
+    expect(connectorMock.mock.calls[0]![0].addresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
   });
 
   it("会议纪要可选主/备用模型并保存读取（meeting_summary）", async () => {

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import gzip
 import hmac
+import io
 import json
 import os
 import re
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +51,29 @@ APP_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file
 ENGINE = os.path.join(APP_DIR, "sim.py")
 DEFAULT_TIMEOUT = 60.0
 MAX_TIMEOUT = 300.0
+# HTTP 入参上限：防恶意大请求与 gzip 压缩炸弹耗尽内存（1800 旬大档解压后远低于 64MB）
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+MAX_DECOMPRESSED_BODY_BYTES = 64 * 1024 * 1024
+
+
+class _PayloadTooLargeError(ValueError):
+    """请求体或 gzip 解压后体积超过上限（对应 HTTP 413）。"""
+
+
+def _decompress_gzip_bounded(raw: bytes, max_bytes: int = MAX_DECOMPRESSED_BODY_BYTES) -> bytes:
+    """流式分块解压 gzip，超过 max_bytes 立即中止并抛 _PayloadTooLargeError。"""
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+        while True:
+            chunk = gz.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise _PayloadTooLargeError("gzip 解压后超过上限（%d 字节）" % (max_bytes,))
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 def _engine_env(artifact_dir: str | None = None) -> dict:
     """引擎的运行环境：白名单按名放行，并确保目标制品目录置于 PYTHONPATH 首位。"""
@@ -129,7 +154,6 @@ def run(payload: dict) -> dict:
         }
 
     started = time.time()
-    manifest = engine_manifest.get_manifest()
     # 仅当目标制品就是当前部署宿主目录时（APP_DIR），才在进程内执行（保 0ms 延迟，R4）；
     # 其他任何独立/快照/合成制品一律起独立子进程隔离分派
     is_current_artifact = (os.path.abspath(artifact_dir) == os.path.abspath(APP_DIR))
@@ -176,9 +200,11 @@ def run(payload: dict) -> dict:
             err = "引擎超时（%ss）" % timeout
             timed_out = True
 
-        # 超时时目录可能是半截状态，不交给上层落库
-        files = None if timed_out else store.pack(tmp)
-        manifest = None if timed_out else store.manifest(tmp)
+        # 超时时目录可能是半截状态，不交给上层落库；正常路径单趟打包并生成清单
+        if timed_out:
+            files, manifest = None, None
+        else:
+            files, manifest = store.pack_with_manifest(tmp)
         return {
             "code": code,
             "stdout": out,
@@ -315,13 +341,36 @@ class handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send(401, {"error": "unauthorized"})
             return
-        raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        raw_len_header = self.headers.get("content-length")
+        try:
+            content_length = int(raw_len_header or 0)
+        except ValueError:
+            self._send(400, {"error": "Content-Length 不合法"})
+            return
+        if content_length < 0:
+            self._send(400, {"error": "Content-Length 不能为负数"})
+            return
+        if content_length > MAX_REQUEST_BODY_BYTES:
+            self._send(413, {"error": "请求体超过上限（%d 字节）" % (MAX_REQUEST_BODY_BYTES,)})
+            return
+
+        raw = self.rfile.read(content_length)
         if (self.headers.get("content-encoding") or "").lower() == "gzip":
-            raw = gzip.decompress(raw)
+            try:
+                raw = _decompress_gzip_bounded(raw, MAX_DECOMPRESSED_BODY_BYTES)
+            except _PayloadTooLargeError as exc:
+                self._send(413, {"error": str(exc)})
+                return
+            except (EOFError, OSError, zlib.error) as exc:
+                self._send(400, {"error": "gzip 解压失败：%r" % (exc,)})
+                return
         try:
             payload = json.loads(raw.decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             self._send(400, {"error": "请求不是合法 JSON：%r" % (exc,)})
+            return
+        if not isinstance(payload, dict):
+            self._send(400, {"error": "请求体必须是 JSON 对象"})
             return
         result = run(payload)
         self._send(200, {"ok": True, **result})

@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 
+import { hasRoute } from "@/ai/runTask";
 import { getDb } from "@/db";
 import { eventLog } from "@/db/schema";
 import { getSave } from "@/engine-client/saves";
@@ -17,9 +18,10 @@ export const maxDuration = 60;
  * 生成失败也不回滚结算（§5.10 末条）。所以 SSE 的职责只有一个：把「已经落库的旬报」
  * 按序推给浏览器，而不是让 SSE 去推动游戏。
  *
- * 写端在哪：`submitEdict` 结算完会把带 `report` 的索引行写进 `event_log`。
- * 本路由**轮询 `event_log` 的新行**（`seq > after`）并推出去——这就是「写端确实产出
- * 事件」的那一半：事件源是数据库里真实存在的行，不是凭空造的占位。
+ * 写端在哪：`submitEdict` 结算完会把带 `report` 的索引行写进 `event_log`（阶段二模板兜底），
+ * 若配置了 `report` 模型路由，阶段三在锁外润色后会原行更新为 `report_src = 'model'`。
+ * 本路由**轮询 `event_log` 的新行**（`seq > after`）并推出去，并在可能发生阶段三润色时
+ * 继续监听该 `seq` 的 `template → model` 升级，避免提前 `done` 关流错过模型旬报。
  *
  * 为什么用轮询而不是内存广播：Vercel 是无状态函数，多个实例之间没有共享内存，
  * 一条 SSE 连接与生成旬报的请求**很可能不在同一个实例**上。库是唯一共同的真相。
@@ -30,9 +32,8 @@ export const maxDuration = 60;
  *   event: done    data: {lastSeq}          —— 本轮已推完，可以关连接
  *   : ping                                   —— 15s 一次心跳
  *
- * 资源：心跳定时器、轮询定时器、`request.signal` 监听器在**关流时一并清掉**；
- * 客户端断开（关标签页）即刻停，不靠超时。最多连 45s 后主动收尾（比 maxDuration 短一点，
- * 好让 `done` 能发出去而不是被平台掐断）。
+ * 资源：心跳定时器、轮询定时器、`request.signal` 监听器在**关流（含 cancel）时一并清掉**；
+ * 单连接轮询加 `inFlight` 互斥锁防止慢查询重叠打满连接池；最多连 45s 后主动收尾。
  */
 const POLL_MS = 1200;
 const MAX_LIFE_MS = 45_000;
@@ -63,57 +64,101 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   // 注意 `Number("")` 是 0——空串必须当成"没带"，否则 `?after=` 会把整个朝代的旬报重放一遍
   const afterNum = afterParam !== null && afterParam.trim() !== "" ? Number(afterParam) : Number.NaN;
   let cursor = Number.isFinite(afterNum) && afterNum >= 0 ? afterNum : newest;
+  // 若已配置 report 模型路由，阶段二落库的 template 旬报随后可能被阶段三升级为 model 旬报
+  const expectModelUpgrade = await hasRoute("report");
 
   const encoder = new TextEncoder();
   let closed = false;
+  let polling = false;
+  let pendingUpgrade: { seq: number; report: string | null } | null = null;
   let beat: ReturnType<typeof setInterval> | undefined;
   let poll: ReturnType<typeof setInterval> | undefined;
   let life: ReturnType<typeof setTimeout> | undefined;
+  let closeStream: ((closeController: boolean) => void) | null = null;
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
+      const cleanup = (closeController = true): void => {
+        if (closed) return;
+        closed = true;
+        if (beat) clearInterval(beat);
+        if (poll) clearInterval(poll);
+        if (life) clearTimeout(life);
+        request.signal.removeEventListener("abort", onAbort);
+        if (closeController) {
+          try {
+            controller.close();
+          } catch {
+            /* 已关闭 */
+          }
+        }
+      };
+      const onAbort = (): void => cleanup(true);
+      closeStream = cleanup;
+
       const write = (chunk: string): boolean => {
         if (closed) return false;
         try {
           controller.enqueue(encoder.encode(chunk));
           return true;
         } catch {
-          cleanup();
+          cleanup(true);
           return false;
         }
       };
       const send = (event: string, data: unknown): boolean =>
         write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
-      /** 关流并清掉所有定时器与监听器——断线、正常结束、异常都走这里。 */
-      const cleanup = (): void => {
-        if (closed) return;
-        closed = true;
-        if (beat) clearInterval(beat);
-        if (poll) clearInterval(poll);
-        if (life) clearTimeout(life);
-        request.signal.removeEventListener("abort", cleanup);
-        try {
-          controller.close();
-        } catch {
-          /* 已关闭 */
-        }
-      };
-
-      request.signal.addEventListener("abort", cleanup);
+      request.signal.addEventListener("abort", onAbort);
+      if (request.signal.aborted) {
+        cleanup(true);
+        return;
+      }
 
       if (!send("hello", { saveId: id, after: cursor, version: row.version })) return;
 
       // 心跳：防中间层掐断长连接
       beat = setInterval(() => write(": ping\n\n"), 15_000);
 
-      // 轮询新行：写端把旬报写进 event_log，这里读出来推给客户端
+      // 轮询新行：写端把旬报写进 event_log，这里读出来推给客户端（inFlight 互斥防止慢查重叠）
       poll = setInterval(() => {
+        if (closed || polling) return;
+        polling = true;
         void (async () => {
-          if (closed) return;
           try {
-            // 只取推送需要的列：游标过滤下推到 SQL，且不把 `res` 结算 JSON 整段拖出来，
-            // 只取「是否非空」的布尔（它足够决定这行值不值得推）。
+            // 1. 若上一轮已推出阶段二模板旬报，继续检查该 seq 是否已被阶段三升级为模型旬报
+            if (pendingUpgrade !== null) {
+              const [upgraded] = await db
+                .select({
+                  seq: eventLog.seq,
+                  turn: eventLog.turn,
+                  report: eventLog.report,
+                  reportSrc: eventLog.reportSrc,
+                  line: eventLog.line,
+                })
+                .from(eventLog)
+                .where(and(eq(eventLog.saveId, id), eq(eventLog.seq, pendingUpgrade.seq)))
+                .limit(1);
+              if (
+                upgraded &&
+                (upgraded.reportSrc === "model" || upgraded.report !== pendingUpgrade.report)
+              ) {
+                const ok = send("report", {
+                  seq: upgraded.seq,
+                  turn: upgraded.turn,
+                  text: upgraded.report ?? "",
+                  src: upgraded.reportSrc ?? "model",
+                  logLine: upgraded.line,
+                });
+                if (!ok) return;
+                pendingUpgrade = null;
+                send("done", { lastSeq: cursor });
+                cleanup(true);
+                return;
+              }
+            }
+
+            // 2. 只取推送需要的列：游标过滤下推到 SQL，不拉整段 `res` 结算 JSON
             const fresh = await db
               .select({
                 seq: eventLog.seq,
@@ -126,6 +171,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
               .from(eventLog)
               .where(and(eq(eventLog.saveId, id), gt(eventLog.seq, cursor)))
               .orderBy(asc(eventLog.seq));
+
+            let lastTemplate: { seq: number; report: string | null } | null = null;
             for (const r of fresh) {
               // 只有带旬报或结算的行才值得推；参数改动之类推一条空的没意义
               if (!r.report && !r.hasRes) continue;
@@ -138,14 +185,25 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
               });
               if (!ok) return;
               cursor = r.seq;
+              if (r.report !== null && r.reportSrc === "template") {
+                lastTemplate = { seq: r.seq, report: r.report };
+              }
             }
+
             if (fresh.length > 0 && fresh.every((r) => r.report !== null)) {
-              // 拿到旬报就算这一轮推完了；客户端可以关连接
-              send("done", { lastSeq: cursor });
-              cleanup();
+              if (expectModelUpgrade && lastTemplate !== null) {
+                // 已配置模型路由：先推模板旬报供即时展示，但保留流等待阶段三润色成 model 旬报
+                pendingUpgrade = lastTemplate;
+              } else {
+                // 拿到最终旬报即可收尾关流
+                send("done", { lastSeq: cursor });
+                cleanup(true);
+              }
             }
           } catch {
             // 查询失败不该把连接打断，下一轮再试
+          } finally {
+            polling = false;
           }
         })();
       }, POLL_MS);
@@ -153,15 +211,19 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       // 上限收尾：主动发 done 再关，好过被平台硬掐（客户端会以为断线）
       life = setTimeout(() => {
         send("done", { lastSeq: cursor, timedOut: true });
-        cleanup();
+        cleanup(true);
       }, MAX_LIFE_MS);
     },
     cancel() {
-      // 客户端主动断开（关标签页、切页）
-      if (beat) clearInterval(beat);
-      if (poll) clearInterval(poll);
-      if (life) clearTimeout(life);
-      closed = true;
+      // 客户端主动断开（关标签页、切页）：与 abort 共用清理逻辑，一并移除 signal 监听器
+      if (closeStream) {
+        closeStream(false);
+      } else {
+        if (beat) clearInterval(beat);
+        if (poll) clearInterval(poll);
+        if (life) clearTimeout(life);
+        closed = true;
+      }
     },
   });
 

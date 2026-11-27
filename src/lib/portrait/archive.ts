@@ -39,12 +39,20 @@ import { getDb, type Db } from "@/db";
 import { portrait, save, saveFile } from "@/db/schema";
 import { listDirPaths, loadFiles, sha256, writeDir, type Tx } from "@/engine-client/dir";
 import { readOrgExt, type OrgExt } from "@/lib/org/schema";
+import { isPortraitRatio } from "./core";
+import { MAX_PORTRAIT_BYTES, PortraitError, readImageSize, type PortraitMime } from "./store";
 
 /** 归档格式标识。改结构要升版本并保留旧版的读路径。 */
 export const ARCHIVE_FORMAT = "archive-v1";
 
 /** 媒体前缀（与 `engine-client/run.ts` 的 `isMediaPath` 同一口径）。 */
 const MEDIA_PREFIX = "portraits/";
+
+const MIME_TO_EXT: Record<PortraitMime, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+};
 
 export interface ArchivePortrait {
   /** 源行 id；导入时用来重绑 duplicate_of */
@@ -224,19 +232,37 @@ export async function importArchiveMedia(
       unmapped.push({ key: p.key, engineName: p.engineName, outfit: p.outfit });
       continue;
     }
-    const bytesB64 = archive.files[p.file];
-    if (!bytesB64) {
+    const bytesB64 =
+      archive.files && typeof archive.files === "object" && Object.hasOwn(archive.files, p.file)
+        ? archive.files[p.file]
+        : undefined;
+    if (typeof bytesB64 !== "string" || !bytesB64) {
       warnings.push(`归档条目 ${p.id ?? p.file} 缺少图片字节，未导入`);
       continue;
     }
     const bytes = Buffer.from(bytesB64, "base64");
+    if (bytes.length === 0) {
+      throw new PortraitError(`归档图片 ${p.file} 内容为空`);
+    }
+    if (bytes.length > MAX_PORTRAIT_BYTES) {
+      throw new PortraitError(
+        `归档图片 ${p.file} 体积超过上限（${bytes.length} > ${MAX_PORTRAIT_BYTES} 字节）`,
+      );
+    }
     const actualHash = sha256(bytes);
     if (p.sha256 && p.sha256 !== actualHash) {
       throw new Error(`归档图片 ${p.file} 的 sha256 不符（声明 ${p.sha256}，实际 ${actualHash}）`);
     }
+    // 从实际图片头读取格式与宽高，防止归档伪造扩展名、嵌入非图片字节或绕过 2:3 约束
+    const { size, mime } = readImageSize(bytes);
+    if (!isPortraitRatio(size)) {
+      throw new PortraitError(
+        `归档图片 ${p.file} 尺寸 ${size.width}×${size.height} 不符合 2:3 竖向立绘比例`,
+      );
+    }
 
-    // 新档里媒体路径用新 ID 重命名，避免与归档里的旧路径混在一起
-    const ext2 = p.file.split(".").pop() ?? "png";
+    // 新档里媒体路径用新 ID 与实测 MIME 白名单扩展名重命名，绝不信任归档内原扩展名
+    const ext2 = MIME_TO_EXT[mime];
     const newPath = `${MEDIA_PREFIX}${crypto.randomUUID()}.${ext2}`;
 
     await tx
@@ -266,8 +292,8 @@ export async function importArchiveMedia(
         expression: p.expression,
         state: p.state,
         path: newPath,
-        width: p.width,
-        height: p.height,
+        width: size.width,
+        height: size.height,
         selected: false, // 先全 false，下面按 selected 挑一条真的选中
         source: p.source,
         status: forceDuplicate ? "duplicate" : "active",

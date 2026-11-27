@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -98,10 +99,21 @@ def get_manifest_path(custom_path: str | None = None) -> str:
     return os.path.join(APP_DIR, "engine_manifest.json")
 
 
+# 进程级清单缓存：(abs_path, st_ino, st_mtime_ns, st_size) -> manifest dict
+_MANIFEST_CACHE: dict[tuple[str, int, int, int], dict] = {}
+
+
 def load_manifest(custom_path: str | None = None) -> dict:
-    path = get_manifest_path(custom_path)
+    path = os.path.abspath(get_manifest_path(custom_path))
     if not os.path.exists(path):
         raise FileNotFoundError("找不到规则制品清单文件：%s" % (path,))
+    st = os.stat(path)
+    mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))
+    cache_key = (path, getattr(st, "st_ino", 0), mtime_ns, st.st_size)
+    cached = _MANIFEST_CACHE.get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
     with open(path, "r", encoding="utf-8") as fp:
         manifest = json.load(fp)
     if manifest.get("schemaVersion") != "v1":
@@ -114,6 +126,7 @@ def load_manifest(custom_path: str | None = None) -> dict:
             cf = art["compatibleFrom"]
             if not isinstance(cf, list) or not all(isinstance(x, str) and x.strip() for x in cf):
                 raise ValueError("制品 %s 的 compatibleFrom 必须是字符串数组：%r" % (aid, cf))
+    _MANIFEST_CACHE[cache_key] = copy.deepcopy(manifest)
     return manifest
 
 
