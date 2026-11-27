@@ -258,6 +258,86 @@ export const stateDeltaV2Tombstone = pgTable(
   ],
 );
 
+/** 阶段 1 J5-P1-V2 持久可信来源授权账本（保留审计历史、支持单档即时撤销与双密钥平滑轮换）。 */
+export const versionBindingProvenance = pgTable(
+  "version_binding_provenance",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id, { onDelete: "no action" }),
+    saveId: uuid("save_id")
+      .notNull()
+      .references(() => save.id, { onDelete: "no action" }),
+    artifactId: text("artifact_id").notNull(),
+    originKind: text("origin_kind").notNull(),
+    bindingSha256: text("binding_sha256").notNull(),
+    bindingSignature: text("binding_signature").notNull(),
+    boundAtSaveVersion: integer("bound_at_save_version").notNull(),
+    boundStateDigest: text("bound_state_digest").notNull(),
+    keyId: text("key_id").notNull(),
+    attestationMac: text("attestation_mac").notNull(),
+    status: text("status").notNull().default("active"),
+    issuedBy: text("issued_by").notNull(),
+    issuedAt: timestamp("issued_at", { withTimezone: true }).notNull().defaultNow(),
+    supersedesId: uuid("supersedes_id").references((): AnyPgColumn => versionBindingProvenance.id, {
+      onDelete: "no action",
+    }),
+    supersededAt: timestamp("superseded_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revokedReason: text("revoked_reason"),
+  },
+  (t) => [
+    uniqueIndex("version_binding_provenance_active_unique")
+      .on(t.userId, t.saveId)
+      .where(sql`${t.status} = 'active'`),
+    index("version_binding_provenance_lookup_idx")
+      .on(t.userId, t.saveId, t.bindingSha256)
+      .where(sql`${t.status} = 'active'`),
+    index("version_binding_provenance_audit_idx").on(t.saveId, t.issuedAt.desc()),
+    check("version_binding_provenance_artifact_check", sql`length(btrim(${t.artifactId})) > 0`),
+    check(
+      "version_binding_provenance_origin_kind_check",
+      sql`${t.originKind} in ('system_init', 'explicit_upgrade', 'controlled_backfill')`,
+    ),
+    check("version_binding_provenance_binding_sha_check", sql`${t.bindingSha256} ~ '^[a-f0-9]{64}$'`),
+    check(
+      "version_binding_provenance_binding_sig_check",
+      sql`${t.bindingSignature} ~ '^sha256:[a-f0-9]{64}$'`,
+    ),
+    check("version_binding_provenance_save_version_check", sql`${t.boundAtSaveVersion} >= 0`),
+    check(
+      "version_binding_provenance_state_digest_check",
+      sql`${t.boundStateDigest} ~ '^sha256:[a-f0-9]{64}$'`,
+    ),
+    check("version_binding_provenance_key_id_check", sql`${t.keyId} ~ '^[A-Za-z0-9_-]{1,32}$'`),
+    check(
+      "version_binding_provenance_mac_check",
+      sql`${t.attestationMac} ~ '^hmac-sha256:[a-f0-9]{64}$'`,
+    ),
+    check(
+      "version_binding_provenance_status_check",
+      sql`${t.status} in ('active', 'superseded', 'revoked')`,
+    ),
+    check(
+      "version_binding_provenance_issued_by_check",
+      sql`length(btrim(${t.issuedBy})) > 0 and octet_length(${t.issuedBy}) <= 64`,
+    ),
+    check(
+      "version_binding_provenance_revoked_reason_check",
+      sql`${t.revokedReason} is null or octet_length(${t.revokedReason}) <= 512`,
+    ),
+    check(
+      "version_binding_provenance_status_consistency_check",
+      sql`((${t.status} = 'active' and ${t.revokedAt} is null and ${t.supersededAt} is null) or (${t.status} = 'superseded' and ${t.supersededAt} is not null and ${t.revokedAt} is null) or (${t.status} = 'revoked' and ${t.revokedAt} is not null and ${t.supersededAt} is null))`,
+    ),
+    check(
+      "version_binding_provenance_supersedes_self_check",
+      sql`${t.supersedesId} is null or ${t.supersedesId} <> ${t.id}`,
+    ),
+  ],
+);
+
 export const snapshot = pgTable("snapshot",
   {
     id: bigserial("id", { mode: "number" }).primaryKey(),

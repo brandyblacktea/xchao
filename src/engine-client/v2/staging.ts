@@ -18,6 +18,10 @@ import { encodeStateDeltaV2Manifest, encodeStateDeltaV2SealedPayload } from "./d
 import { selectEnginePathsForTransport } from "../transport-delta";
 import { VERSION_BINDING_PATH } from "./binding";
 import {
+  readActiveVersionBindingProvenanceForShare,
+  type VersionBindingProvenanceRow,
+} from "./provenance";
+import {
   assertStateDeltaV2MetadataWithinLimit,
   assertHttpJsonBodyWithinLimit,
   STATE_DELTA_V2_LIMITS,
@@ -83,12 +87,13 @@ export interface CompleteReadOnlyStateDeltaV2Input {
   statusStdout: string;
   actualInputFiles: DirMap;
   outputFiles: DirMap;
-  /** 可选锁内复查钩子：在 quota → save → session 锁内重查版本绑定字节与能力。 */
+  /** 可选锁内复查钩子：在 quota → save → session → provenance 锁内重查版本绑定字节、持久授权与能力。 */
   verifyBindingInLock?: (ctx: {
     saveId: string;
     userId: string;
     saveVersion: number;
     bindingBytes: Buffer | null;
+    provenanceRow: VersionBindingProvenanceRow | null;
     session: typeof stateDeltaV2Session.$inferSelect;
   }) =>
     | { ok: true }
@@ -804,7 +809,7 @@ export async function completeReadOnlyStateDeltaV2Session(
     const quota = await lockQuota(tx, refreshWaitLimit);
     await refreshWaitLimit(meta.expiresAt);
     const [saveRow] = await tx.select({ version: save.version }).from(save).where(and(
-      eq(save.id, meta.saveId), eq(save.userId, input.userId),
+      eq(save.id, meta.saveId), eq(save.userId, input.userId), eq(save.archived, false),
     )).for("update");
     await refreshWaitLimit(meta.expiresAt);
     const [session] = await tx.select().from(stateDeltaV2Session).where(and(
@@ -820,16 +825,22 @@ export async function completeReadOnlyStateDeltaV2Session(
 
     let conflict = !saveRow || String(saveRow.version) !== session.sealedVersion;
     let conflictCode: StateDeltaV2ErrorCode = "SESSION_STATE_CONFLICT";
-    let conflictReason = "finalize 时存档版本已变化，拒绝 completed";
+    let conflictReason = "finalize 时存档版本已变化或已归档，拒绝 completed";
     if (!conflict && input.verifyBindingInLock) {
       await refreshWaitLimit(session.expiresAt);
       const bindingMap = await loadFiles(tx, session.saveId, [VERSION_BINDING_PATH]);
       const bindingBytes = bindingMap[VERSION_BINDING_PATH] ?? null;
+      await refreshWaitLimit(session.expiresAt);
+      const provenanceRow = await readActiveVersionBindingProvenanceForShare(tx, {
+        userId: input.userId,
+        saveId: session.saveId,
+      });
       const bindingCheck = input.verifyBindingInLock({
         saveId: session.saveId,
         userId: input.userId,
         saveVersion: saveRow!.version,
         bindingBytes,
+        provenanceRow,
         session,
       });
       if (!bindingCheck.ok) {
@@ -1010,12 +1021,13 @@ export interface PrepareReadOnlyStatusSessionInput {
   userId: string;
   saveId: string;
   requestKey: string;
-  /** 锁内同步校验真实版本绑定与双侧能力（禁止网络或子进程等待）。 */
+  /** 锁内同步校验真实版本绑定、持久来源与双侧能力（禁止网络或子进程等待）。 */
   verifyBindingAndCapabilities: (ctx: {
     saveId: string;
     userId: string;
     saveVersion: number;
     bindingBytes: Buffer | null;
+    provenanceRow: VersionBindingProvenanceRow | null;
   }) => {
     artifactId: string;
     artifactDir: string;
@@ -1039,8 +1051,8 @@ export interface PrepareReadOnlyStatusSessionResult {
 
 /**
  * 网页只读 status 编排专用单短事务准备原语：
- * 沿用 quota → save FOR UPDATE → session FOR UPDATE 锁顺序，在同一短事务内完成归属核对、
- * 真实版本绑定与双侧能力校验、目录封存、配额预留及当代执行权原子抢占。
+ * 沿用 quota → save FOR UPDATE → session FOR UPDATE → provenance FOR SHARE 锁顺序，在同一短事务内完成归属核对、
+ * 软归档拦截、真实版本绑定与双侧能力校验、目录封存、配额预留及当代执行权原子抢占。
  */
 export async function prepareReadOnlyStatusSession(
   db: Db,
@@ -1063,8 +1075,9 @@ export async function prepareReadOnlyStatusSession(
     const [ownedSave] = await tx.select({ id: save.id, version: save.version }).from(save).where(and(
       eq(save.id, input.saveId),
       eq(save.userId, input.userId),
+      eq(save.archived, false),
     )).for("update");
-    if (!ownedSave) throw new StateDeltaV2Error("FORBIDDEN", "存档不存在或不属于当前用户");
+    if (!ownedSave) throw new StateDeltaV2Error("FORBIDDEN", "存档不存在、已归档或不属于当前用户");
     assertDeadline(input);
 
     await refreshWaitLimit();
@@ -1106,11 +1119,17 @@ export async function prepareReadOnlyStatusSession(
         await refreshWaitLimit(existing.expiresAt);
         const bindingMap = await loadFiles(tx, input.saveId, [VERSION_BINDING_PATH]);
         const bindingBytes = bindingMap[VERSION_BINDING_PATH] ?? null;
+        await refreshWaitLimit(existing.expiresAt);
+        const provenanceRow = await readActiveVersionBindingProvenanceForShare(tx, {
+          userId: input.userId,
+          saveId: input.saveId,
+        });
         const verified = input.verifyBindingAndCapabilities({
           saveId: ownedSave.id,
           userId: input.userId,
           saveVersion: ownedSave.version,
           bindingBytes,
+          provenanceRow,
         });
         assertDeadline(input);
         const metadata = {
@@ -1169,11 +1188,17 @@ export async function prepareReadOnlyStatusSession(
     await refreshWaitLimit();
     const bindingMap = await loadFiles(tx, input.saveId, [VERSION_BINDING_PATH]);
     const bindingBytes = bindingMap[VERSION_BINDING_PATH] ?? null;
+    await refreshWaitLimit();
+    const provenanceRow = await readActiveVersionBindingProvenanceForShare(tx, {
+      userId: input.userId,
+      saveId: input.saveId,
+    });
     const verified = input.verifyBindingAndCapabilities({
       saveId: ownedSave.id,
       userId: input.userId,
       saveVersion: ownedSave.version,
       bindingBytes,
+      provenanceRow,
     });
     assertDeadline(input);
 
@@ -1433,12 +1458,13 @@ export interface RetryAndClaimReadOnlyStatusSessionInput {
   userId: string;
   sessionId: string;
   expectedGeneration: number;
-  /** 锁内同步复查版本绑定完整性、可信来源与双侧能力（禁止网络或子进程等待）。 */
+  /** 锁内同步复查版本绑定完整性、持久来源与双侧能力（禁止网络或子进程等待）。 */
   verifyBindingAndCapabilities: (ctx: {
     saveId: string;
     userId: string;
     saveVersion: number;
     bindingBytes: Buffer | null;
+    provenanceRow: VersionBindingProvenanceRow | null;
     session: typeof stateDeltaV2Session.$inferSelect;
   }) => {
     artifactId: string;
@@ -1458,8 +1484,8 @@ export interface RetryAndClaimReadOnlyStatusSessionResult {
 }
 
 /**
- * R2：显式换代并原子认领执行权（单一短事务，沿用 quota → save FOR UPDATE → session FOR UPDATE 锁顺序）。
- * 在改写代次或清理旧输出前，先锁内重查归属、当前版本、绑定原始字节、可信来源、制品树与双侧能力；
+ * R2：显式换代并原子认领执行权（单一短事务，沿用 quota → save FOR UPDATE → session FOR UPDATE → provenance FOR SHARE 锁顺序）。
+ * 在改写代次或清理旧输出前，先锁内重查归属、未软归档、当前版本、绑定原始字节、持久可信来源、制品树与双侧能力；
  * 任一不通过即事务回滚，原代次与状态保持不变，宿主零启动。
  */
 export async function retryAndClaimReadOnlyStatusSession(
@@ -1488,9 +1514,9 @@ export async function retryAndClaimReadOnlyStatusSession(
     const [ownedSave] = await tx
       .select({ id: save.id, version: save.version })
       .from(save)
-      .where(and(eq(save.id, meta.saveId), eq(save.userId, input.userId)))
+      .where(and(eq(save.id, meta.saveId), eq(save.userId, input.userId), eq(save.archived, false)))
       .for("update");
-    if (!ownedSave) throw new StateDeltaV2Error("FORBIDDEN", "存档不存在或不属于当前用户");
+    if (!ownedSave) throw new StateDeltaV2Error("FORBIDDEN", "存档不存在、已归档或不属于当前用户");
 
     await refreshWaitLimit(meta.expiresAt);
     const [session] = await tx
@@ -1529,11 +1555,17 @@ export async function retryAndClaimReadOnlyStatusSession(
       throw new StateDeltaV2Error("SESSION_STATE_CONFLICT", "重试前版本绑定字节已变化，拒绝换代");
     }
 
+    await refreshWaitLimit(session.expiresAt);
+    const provenanceRow = await readActiveVersionBindingProvenanceForShare(tx, {
+      userId: input.userId,
+      saveId: session.saveId,
+    });
     const verified = input.verifyBindingAndCapabilities({
       saveId: ownedSave.id,
       userId: input.userId,
       saveVersion: ownedSave.version,
       bindingBytes,
+      provenanceRow,
       session,
     });
     if (verified.artifactId !== session.artifactId) {

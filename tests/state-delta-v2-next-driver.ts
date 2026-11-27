@@ -31,6 +31,10 @@ import {
   STATE_DELTA_V2_STATUS_CAPABILITY,
   sha256Hex,
 } from "@/engine-client/v2/protocol";
+import {
+  issueVersionBindingProvenanceInTx,
+  parseProvenanceKeyring,
+} from "@/engine-client/v2/provenance";
 import { createSystemInitBinding } from "@/lib/versioning/binding";
 import { getEngineManifest, resolveArtifactExecution } from "@/lib/versioning/manifest";
 
@@ -338,9 +342,15 @@ export async function verifyNextRouteFixtureStatus(input: {
 
   const tmpAuthDir = fs.mkdtempSync(path.join(os.tmpdir(), "xchao-next-v2-auth-"));
   const caCertFile = path.join(tmpAuthDir, "host-ca.pem");
-  const provenanceFile = path.join(tmpAuthDir, "provenance.json");
   const tls = generateEphemeralLoopbackTlsMaterial();
   fs.writeFileSync(caCertFile, tls.caCertPem, "utf8");
+
+  const provenanceKeyId = "next-driver-k1";
+  const provenanceSecret = `next-driver-secret-${randomUUID()}-${randomUUID()}`;
+  const provenanceKeyring = parseProvenanceKeyring({
+    V2_PROVENANCE_KEY_ID: provenanceKeyId,
+    V2_PROVENANCE_SECRET: provenanceSecret,
+  })!;
 
   const peerId = `next-route-peer-${randomUUID()}`;
   const serviceToken = generateOpaqueCredential();
@@ -411,14 +421,17 @@ export async function verifyNextRouteFixtureStatus(input: {
       worldJson: worldObj,
     });
 
-    writeProvenanceFileAtomic(provenanceFile, [
-      {
+    await orm.transaction(async (tx) => {
+      await issueVersionBindingProvenanceInTx(tx, {
+        keyring: provenanceKeyring,
         userId: DEFAULT_USER_ID,
         saveId,
-        signature: binding.signature!,
-        artifactId,
-      },
-    ]);
+        originKind: "system_init",
+        issuedBy: "system_init",
+        binding,
+        bindingBytes,
+      });
+    });
 
     nextProc = await startLocalNextServer({
       rootDir,
@@ -432,7 +445,8 @@ export async function verifyNextRouteFixtureStatus(input: {
         XCHAO_V2_LOCAL_HOST_PEER_ID: peerId,
         XCHAO_V2_LOCAL_HOST_SERVICE_TOKEN: serviceToken,
         XCHAO_V2_LOCAL_HOST_CA_CERT_FILE: caCertFile,
-        XCHAO_V2_LOCAL_PROVENANCE_FILE: provenanceFile,
+        V2_PROVENANCE_KEY_ID: provenanceKeyId,
+        V2_PROVENANCE_SECRET: provenanceSecret,
         XCHAO_V2_LOCAL_ALLOWED_ARTIFACTS: artifactId,
       },
     });
@@ -501,6 +515,7 @@ export async function verifyNextRouteFixtureStatus(input: {
     await hostProc.close();
     await sqlClient.unsafe("delete from public.state_delta_v2_session where save_id = $1::uuid", [saveId]);
     await sqlClient.unsafe("delete from public.state_delta_v2_tombstone where save_id = $1::uuid", [saveId]);
+    await sqlClient.unsafe("delete from public.version_binding_provenance where save_id = $1::uuid", [saveId]);
     await sqlClient.unsafe(
       "update public.state_delta_v2_quota set reserved_bytes = coalesce((select sum(reserved_bytes) from public.state_delta_v2_session), 0), row_count = (select count(*) from public.state_delta_v2_session) + (select count(*) from public.state_delta_v2_tombstone) where id = 1",
     );

@@ -6,6 +6,11 @@ import {
   assertReadOnlyStatusCapabilities,
   verifyReadOnlyStatusBinding,
 } from "./binding";
+import {
+  createPersistedProvenanceVerifier,
+  type ProvenanceKeyring,
+  type VersionBindingProvenanceRow,
+} from "./provenance";
 import { createStateDeltaV2DeadlineBudget, remainingStateDeltaV2BudgetMs } from "./budget";
 import { reassembleStateDeltaV2Body, type StateDeltaV2Chunk } from "./chunks";
 import {
@@ -134,6 +139,7 @@ export interface ReadOnlyStatusServiceOptions {
   artifactCapabilities?: Readonly<Record<string, readonly string[]>>;
   manifest?: EngineManifest;
   rootDir?: string;
+  provenanceKeyring?: ProvenanceKeyring | null;
   provenanceVerifier?: ProvenanceVerifier;
   /** 候选端到端单调预算覆盖（仅允许收紧，不可超过 40/55/60s 冻结上限）。 */
   budgetLimits?: { candidateMs?: number; serviceMs?: number; platformMs?: number };
@@ -268,6 +274,7 @@ export class ReadOnlyStatusService {
   private readonly artifactCapabilities?: Readonly<Record<string, readonly string[]>>;
   private readonly manifest?: EngineManifest;
   private readonly rootDir?: string;
+  private readonly provenanceKeyring?: ProvenanceKeyring | null;
   private readonly provenanceVerifier?: ProvenanceVerifier;
   private readonly budgetLimits?: { candidateMs?: number; serviceMs?: number; platformMs?: number };
   private readonly clockNow: () => Date;
@@ -280,11 +287,33 @@ export class ReadOnlyStatusService {
     this.artifactCapabilities = options.artifactCapabilities;
     this.manifest = options.manifest;
     this.rootDir = options.rootDir;
+    this.provenanceKeyring = options.provenanceKeyring;
     this.provenanceVerifier = options.provenanceVerifier;
     this.budgetLimits = options.budgetLimits;
     this.clockNow = options.clockNow ?? (() => new Date());
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.onPhase = options.onPhase;
+  }
+
+  private resolveProvenanceVerifierForLock(ctx: {
+    bindingBytes: Buffer | null;
+    provenanceRow: VersionBindingProvenanceRow | null;
+  }): ProvenanceVerifier | undefined {
+    if (this.provenanceKeyring !== undefined) {
+      if (!ctx.bindingBytes) return undefined;
+      const persisted = createPersistedProvenanceVerifier(
+        this.provenanceKeyring,
+        ctx.provenanceRow,
+        ctx.bindingBytes,
+      );
+      if (this.provenanceVerifier) {
+        const external = this.provenanceVerifier;
+        return (record, verifyCtx) =>
+          persisted(record, verifyCtx) === true && external(record, verifyCtx) === true;
+      }
+      return persisted;
+    }
+    return this.provenanceVerifier;
   }
 
   private resolveAttemptDeadline(runtimeOptions?: { deadlineMonotonicMs?: number }): number {
@@ -317,7 +346,7 @@ export class ReadOnlyStatusService {
       monotonicDeadlineMs: deadlineMonotonicMs,
       monotonicNow: this.monotonicNow,
       clockNow: this.clockNow,
-      verifyBindingAndCapabilities: ({ saveId, userId: ownerId, saveVersion, bindingBytes }) => {
+      verifyBindingAndCapabilities: ({ saveId, userId: ownerId, saveVersion, bindingBytes, provenanceRow }) => {
         const verified = verifyReadOnlyStatusBinding({
           saveId,
           userId: ownerId,
@@ -325,7 +354,7 @@ export class ReadOnlyStatusService {
           bindingBytes,
           manifest: this.manifest,
           rootDir: this.rootDir,
-          provenanceVerifier: this.provenanceVerifier,
+          provenanceVerifier: this.resolveProvenanceVerifierForLock({ bindingBytes, provenanceRow }),
         });
         assertReadOnlyStatusCapabilities({
           artifactId: verified.artifact.artifactId,
@@ -422,7 +451,7 @@ export class ReadOnlyStatusService {
       clockNow: this.clockNow,
       monotonicDeadlineMs: deadlineMonotonicMs,
       monotonicNow: this.monotonicNow,
-      verifyBindingAndCapabilities: ({ saveId, userId: ownerId, saveVersion, bindingBytes }) => {
+      verifyBindingAndCapabilities: ({ saveId, userId: ownerId, saveVersion, bindingBytes, provenanceRow }) => {
         const verified = verifyReadOnlyStatusBinding({
           saveId,
           userId: ownerId,
@@ -430,7 +459,7 @@ export class ReadOnlyStatusService {
           bindingBytes,
           manifest: this.manifest,
           rootDir: this.rootDir,
-          provenanceVerifier: this.provenanceVerifier,
+          provenanceVerifier: this.resolveProvenanceVerifierForLock({ bindingBytes, provenanceRow }),
         });
         assertReadOnlyStatusCapabilities({
           artifactId: verified.artifact.artifactId,
@@ -651,7 +680,7 @@ export class ReadOnlyStatusService {
         monotonicDeadlineMs: deadlineMonotonicMs,
         monotonicNow: this.monotonicNow,
         clockNow: this.clockNow,
-        verifyBindingInLock: ({ saveId, userId: ownerId, saveVersion, bindingBytes }) => {
+        verifyBindingInLock: ({ saveId, userId: ownerId, saveVersion, bindingBytes, provenanceRow }) => {
           if (!bindingBytes || sha256Hex(bindingBytes) !== expectedBindingSha256) {
             return {
               ok: false,
@@ -667,7 +696,7 @@ export class ReadOnlyStatusService {
               bindingBytes,
               manifest: this.manifest,
               rootDir: this.rootDir,
-              provenanceVerifier: this.provenanceVerifier,
+              provenanceVerifier: this.resolveProvenanceVerifierForLock({ bindingBytes, provenanceRow }),
             });
             if (verified.artifact.artifactId !== session.artifactId) {
               return {
