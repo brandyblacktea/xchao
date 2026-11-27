@@ -392,6 +392,34 @@ def step(S, w, notes):
     ctx = {"turn": w["turn"], "month": month, "xun": xun, "yi": yi, "rng": rng_for(w),
            "zai": [p in (w["flags"].get("zai") or {}) for p in PROVS3],
            "kaizhong": bool((w.get("abm") or {}).get("kaizhong"))}
+    j7_cfg = w.get("j7")
+    j7_on = isinstance(j7_cfg, dict) and j7_cfg.get("schemaVersion") == 1 and j7_cfg.get("enabled") is True
+    if j7_on:
+        ctx["_j7_pi"] = 1
+        ctx["_j7_metrics"] = {
+            "valid": True,
+            "prov": "浙江",
+            "turn": int(w["turn"]),
+            "grain_in_shi": 0,
+            "grain_direct_shi": 0,
+            "grain_market_shi": 0,
+            "grain_unalloc_shi": 0,
+            "silver_in_liang": 0,
+            "silver_hh_liang": 0,
+            "silver_unalloc_liang": 0,
+            "tax_relief_juan_bps": 0,
+            "tax_relief_saved_liang": 0.0,
+            "tax_arrear_saved_liang": 0.0,
+            "tax_due_saved_liang": 0.0,
+            "need_shi": 0.0,
+            "unmet_shi": 0.0,
+            "gap_bps": 0,
+            "reconcile": {
+                "direct_alloc": 0.0, "direct_actual": 0.0, "direct_diff": 0.0, "direct_bound": 0.0,
+                "market_alloc": 0.0, "market_actual": 0.0, "market_diff": 0.0, "market_bound": 0.0,
+                "silver_alloc": 0.0, "silver_actual": 0.0, "silver_diff": 0.0, "silver_bound": 0.0,
+            },
+        }
     absorb_ledger_shocks(S, w)
     ctx["kaizhong_pol"] = any(v.get("k") == "kaizhong" for v in ((w.get("abm") or {}).get("pol") or {}).values())
     policy_apply(S, w, ctx)      # P3：政令（加派/蠲免/清丈/开中/清勾/一条鞭）
@@ -448,12 +476,19 @@ def step(S, w, notes):
     w["soc"] = soc_summary(S, w, st, coef=coef, rate=rate, why=why)
     if os.environ.get("SOCSIM_PROFILE"):
         import sys; sys.stderr.write("socsim.step turn=%d %.1f ms\n" % (w["turn"], (time.perf_counter() - t0) * 1e3))
-    return {"coef": {p: round(float(coef[i]), 4) for i, p in enumerate(PROVS3)},
-            "dmin": {p: int(d[i]) for i, p in enumerate(PROVS3)},
-            "dpop": dpop, "dout": dout,
-            "dtc": round(-par("kz_salt"), 2) if ctx.get("kaizhong_pol") else 0.0,
-            "darmy": {p: round(float(ctx["darmy"][i]), 2) for i, p in enumerate(PROVS3) if ctx.get("darmy") is not None and ctx["darmy"][i] >= 0.01},
-            "rebel": [{"prov": p, "kou": round(k, 2)} for p, k in rebel.items()], "calm": calm, "why": why}
+    ret = {"coef": {p: round(float(coef[i]), 4) for i, p in enumerate(PROVS3)},
+           "dmin": {p: int(d[i]) for i, p in enumerate(PROVS3)},
+           "dpop": dpop, "dout": dout,
+           "dtc": round(-par("kz_salt"), 2) if ctx.get("kaizhong_pol") else 0.0,
+           "darmy": {p: round(float(ctx["darmy"][i]), 2) for i, p in enumerate(PROVS3) if ctx.get("darmy") is not None and ctx["darmy"][i] >= 0.01},
+           "rebel": [{"prov": p, "kou": round(k, 2)} for p, k in rebel.items()], "calm": calm, "why": why}
+    if j7_on:
+        pi = ctx["_j7_pi"]
+        jm = ctx["_j7_metrics"]
+        jm["anger_x10"] = int(round(float(st["anger"][pi]) * 10.0))
+        jm["famine_bps"] = int(round(float(st["famine"][pi]) * 10000.0))
+        ret["j7"] = jm
+    return ret
 
 def junxu(S, w, ctx):
     """宣大军需：先吃镇仓屯粮，不足按县户数摊成宣大各县市场上的军买（代表户单位）；军费账本已扣，不另扣银。"""
@@ -646,6 +681,17 @@ def taxes(S, ctx):
         prov, weights=due * wt, minlength=3).astype(g["due_hist"].dtype)
     g["paid_hist"][:, ctx["yi"]] = np.bincount(
         prov, weights=pay * wt, minlength=3).astype(g["paid_hist"].dtype)
+    if ctx.get("_j7_metrics") is not None:
+        jm = ctx["_j7_metrics"]
+        jpi = ctx["_j7_pi"]
+        juan_pi = float(np.asarray(ctx.get("juan", np.zeros(3)))[jpi])
+        if share > 0.0 and juan_pi > 0.0:
+            pm = prov == jpi
+            levy_pi = float(np.asarray(ctx.get("levy", np.zeros(3)))[jpi])
+            due_no_juan = (h["land_reg"].astype(np.float64)[pm] * g["tax_rate"].astype(np.float64)[jpi] * share) * act[pm] * (1.0 + levy_pi)
+            due_saved = float(np.sum((due_no_juan - due[pm]) * wt[pm]))
+            jm["tax_due_saved_liang"] = round(due_saved, 4)
+        jm["tax_relief_saved_liang"] = round(jm["tax_arrear_saved_liang"] + jm["tax_due_saved_liang"], 4)
 
     # ---- 役：田赋之后，用剩余可动用财力；先银后粮；交不出不累计 ----
     ding = h["ding"].astype(np.float64)
@@ -925,6 +971,17 @@ def market(S, ctx):
     # ---- 9. 未满足比例与饥饿指数（同 P1 consume）----
     unmet = np.clip(np.divide(deficit - buy, need, out=np.zeros(n, dtype=np.float64),
                               where=need > 0), 0.0, 1.0)
+    if ctx.get("_j7_metrics") is not None:
+        jm = ctx["_j7_metrics"]
+        jpi = ctx["_j7_pi"]
+        m_zj = (h["prov"].astype(np.int64) == jpi) & active
+        wt_zj = h["wt"].astype(np.float64)[m_zj]
+        need_shi = float(np.sum(need[m_zj] * wt_zj))
+        unmet_shi = float(np.sum(np.maximum(0.0, deficit[m_zj] - buy[m_zj]) * wt_zj))
+        jm["need_shi"] = round(need_shi, 4)
+        jm["unmet_shi"] = round(unmet_shi, 4)
+        jm["gap_bps"] = int(round(10000.0 * unmet_shi / need_shi)) if need_shi > 0.0 else 0
+        jm["valid"] = need_shi > 0.0
     alpha = float(par("hung_alpha"))
     hung = (1.0 - alpha) * h["hung"].astype(np.float64) + alpha * unmet
 
@@ -1593,7 +1650,14 @@ def policy_apply(S, w, ctx):
             if n == 0:
                 if k == "juanmian":
                     m_prov = prov == pi
+                    ar_pre = arrear[m_prov].copy() if (ctx.get("_j7_metrics") is not None and pi == ctx["_j7_pi"]) else None
                     arrear[m_prov] *= np.clip(1.0 - v, 0.0, 1.0)
+                    if ar_pre is not None:
+                        wt_p = h["wt"].astype(np.float64)[m_prov]
+                        ar_saved = float(np.sum((ar_pre - arrear[m_prov]) * wt_p))
+                        ctx["_j7_metrics"]["tax_arrear_saved_liang"] = round(
+                            ctx["_j7_metrics"]["tax_arrear_saved_liang"] + ar_saved, 4
+                        )
                     m_live = m_prov & ((status == ST_ZAI) | (status == ST_LIU))
                     anger[m_live] = np.maximum(anger[m_live] - 10.0 * v, 0.0)
                 elif k == "tiaobian":
@@ -1621,6 +1685,10 @@ def policy_apply(S, w, ctx):
         an = h["anger"].astype(np.float64); an[m] = np.clip(an[m] + par("levy_anger") * levy[prov][m], 0.0, 100.0)
         h["anger"] = an.astype(H_COLS["anger"])
     ctx["juan"] = np.clip(juan, 0.0, 1.0)
+    if ctx.get("_j7_metrics") is not None:
+        jm = ctx["_j7_metrics"]
+        jm["tax_relief_juan_bps"] = int(round(float(ctx["juan"][ctx["_j7_pi"]]) * 10000.0))
+        jm["tax_relief_saved_liang"] = round(jm["tax_arrear_saved_liang"] + jm["tax_due_saved_liang"], 4)
     ctx["tiaobian"] = tiaobian
     ctx["kaizhong"] = kaizhong
     ctx["qinggou"] = np.clip(qinggou, 0.0, 1.0)
@@ -1807,14 +1875,39 @@ def relief_inject(S, w, ctx):
         wt = _relief_inject_prov_wt(h, pi)
         pm = prov == pi
         pcm = cprov == pi
+        jm = ctx.get("_j7_metrics") if (ctx.get("_j7_metrics") is not None and pi == ctx.get("_j7_pi")) else None
+        grain_in_shi = int(round(grain)) if jm is not None else 0
+        silver_in_liang = int(round(silver)) if jm is not None else 0
+        gd_float = 0.0
+        gd_int = 0
+        gm_int = 0
+        gu_int = 0
+        actual_direct = 0.0
+        direct_bound = 0.0
+        market_alloc = 0.0
+        actual_market = 0.0
+        market_bound = 0.0
+        silver_alloc = 0.0
+        sv_int = 0
+        su_int = 0
+        actual_silver = 0.0
+        silver_bound = 0.0
 
         # ---- P4：粮先按口直放饥户（放赈/施粥，比例 relief_direct），余粮再入县市场平粜 ----
         if grain > 0.0:
             fed = np.flatnonzero(pm & live & (hung > 0.05))
             if fed.size:
                 gd = grain * par("relief_direct"); kf = h["kou"][fed].astype(np.float64)
-                gr = h["grain"].astype(np.float64); gr[fed] += gd / wt * kf / kf.sum()
+                gr = h["grain"].astype(np.float64)
+                h_g_pre = gr[fed].copy() if jm is not None else None
+                gr[fed] += gd / wt * kf / kf.sum()
                 h["grain"] = gr.astype(H_COLS["grain"]); grain -= gd
+                if jm is not None:
+                    gd_float = gd
+                    gd_int = min(grain_in_shi, int(round(gd)))
+                    h_g_post = h["grain"][fed].astype(np.float64)
+                    actual_direct = float(np.sum((h_g_post - h_g_pre) * wt))
+                    direct_bound = float(np.sum(0.5 * np.spacing(h["grain"][fed].astype(np.float32)).astype(np.float64) * wt)) + 1e-6 * max(1.0, gd_float)
         # ---- 粮：按县 hungry 在籍+流民口数分到县市场；全零则按在籍+流民口数 ----
         if grain > 0.0:
             sel = live & (hung > 0.1) & pm
@@ -1828,7 +1921,18 @@ def relief_inject(S, w, ctx):
                 cw = pcm.astype(np.float64)          # 无口可依时均分到本省各县
             if cw.sum() > 0.0:
                 add = (grain / wt) * cw / cw.sum()
+                c_m_pre = c["mstock"][pcm].astype(np.float64).copy() if jm is not None else None
                 c["mstock"] = (c["mstock"].astype(np.float64) + add).astype(C_COLS["mstock"])
+                if jm is not None:
+                    market_alloc = grain
+                    gm_int = grain_in_shi - gd_int
+                    c_m_post = c["mstock"][pcm].astype(np.float64)
+                    actual_market = float(np.sum((c_m_post - c_m_pre) * wt))
+                    market_bound = float(np.sum(0.5 * np.spacing(c["mstock"][pcm].astype(np.float32)).astype(np.float64) * wt)) + 1e-6 * max(1.0, grain)
+            elif jm is not None:
+                gu_int = grain_in_shi - gd_int
+        elif jm is not None and grain_in_shi > gd_int:
+            gu_int = grain_in_shi - gd_int
 
         # ---- 银：平均发给本省在籍/流民饥户；无则给银最少的 10% ----
         if silver > 0.0:
@@ -1842,8 +1946,39 @@ def relief_inject(S, w, ctx):
                     idx = idxp[order[:k]]
             if idx.size:
                 sv = h["silver"].astype(np.float64)
+                h_s_pre = sv[idx].copy() if jm is not None else None
                 sv[idx] += silver / wt / idx.size
                 h["silver"] = np.maximum(sv, 0.0).astype(H_COLS["silver"])
+                if jm is not None:
+                    silver_alloc = silver
+                    sv_int = silver_in_liang
+                    h_s_post = h["silver"][idx].astype(np.float64)
+                    actual_silver = float(np.sum((h_s_post - h_s_pre) * wt))
+                    silver_bound = float(np.sum(0.5 * np.spacing(h["silver"][idx].astype(np.float32)).astype(np.float64) * wt)) + 1e-6 * max(1.0, silver)
+            elif jm is not None:
+                su_int = silver_in_liang
+
+        if jm is not None:
+            jm["grain_in_shi"] += grain_in_shi
+            jm["grain_direct_shi"] += gd_int
+            jm["grain_market_shi"] += gm_int
+            jm["grain_unalloc_shi"] += gu_int
+            jm["silver_in_liang"] += silver_in_liang
+            jm["silver_hh_liang"] += sv_int
+            jm["silver_unalloc_liang"] += su_int
+            rec = jm["reconcile"]
+            rec["direct_alloc"] += gd_float
+            rec["direct_actual"] += actual_direct
+            rec["direct_diff"] = rec["direct_actual"] - rec["direct_alloc"]
+            rec["direct_bound"] += direct_bound
+            rec["market_alloc"] += market_alloc
+            rec["market_actual"] += actual_market
+            rec["market_diff"] = rec["market_actual"] - rec["market_alloc"]
+            rec["market_bound"] += market_bound
+            rec["silver_alloc"] += silver_alloc
+            rec["silver_actual"] += actual_silver
+            rec["silver_diff"] = rec["silver_actual"] - rec["silver_alloc"]
+            rec["silver_bound"] += silver_bound
 
         relief[pi] += max(0.0, float(q.get("g", 0.0))) + silver
 

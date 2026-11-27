@@ -631,8 +631,229 @@ def close_events(w, notes):
             apply_done(w, e, notes)
             w["active"].remove(e)
 
+J7_PROVS = ("浙江",)
+J7_EVAL_WINDOW = 12
+J7_GAP_TRIGGER_BPS = 1000
+J7_ANGER_TRIGGER_X10 = 600
+J7_GAP_RESOLVE_BPS = 500
+J7_CONSEC_TURNS = 2
+J7_COOLDOWN_TURNS = 3
+J7_MAX_HISTORY = 8
+J7_MAX_BYTES = 8192
+
+
+def _j7_cfg_or_none(w):
+    """校验 world.j7 五态：缺域/未启用返回 None，未知版本或结构损坏抛 ValueError。"""
+    if not isinstance(w, dict) or "j7" not in w:
+        return None
+    raw = w["j7"]
+    if not isinstance(raw, dict):
+        raise ValueError("world.j7 结构损坏：须为对象")
+    ver = raw.get("schemaVersion")
+    if isinstance(ver, bool) or ver != 1:
+        raise ValueError("world.j7 版本未知或损坏：%r" % (ver,))
+    en = raw.get("enabled")
+    if not isinstance(en, bool):
+        raise ValueError("world.j7 结构损坏：enabled 须为布尔值")
+    if not en:
+        return None
+    for k, tp in (("provs", list), ("active", dict), ("cooldownUntilTurn", dict), ("history", list)):
+        if k in raw and not isinstance(raw[k], tp):
+            raise ValueError("world.j7 结构损坏：%s 类型错误" % k)
+    raw.setdefault("provs", list(J7_PROVS))
+    raw.setdefault("active", {})
+    raw.setdefault("cooldownUntilTurn", {})
+    raw.setdefault("history", [])
+    return raw
+
+
+def _j7_enforce_budget(cfg):
+    """裁剪历史至最多 8 条并强制 world.j7 序列化不超过 8192 UTF-8 字节。"""
+    hist = cfg.get("history") or []
+    if len(hist) > J7_MAX_HISTORY:
+        cfg["history"] = hist[-J7_MAX_HISTORY:]
+    raw_bytes = len(json.dumps(cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if raw_bytes > J7_MAX_BYTES:
+        raise ValueError("world.j7 序列化超过 %d UTF-8 字节上限（实际 %d）" % (J7_MAX_BYTES, raw_bytes))
+
+
+def _j7_archive_episode(cfg, ep, ended_turn, final_state):
+    """将终结 episode 压入有界 history（最多 8 条）并从 active 移除。"""
+    ep["state"] = final_state
+    ep["endedTurn"] = ended_turn
+    summary = {
+        "episodeKey": ep.get("episodeKey"),
+        "prov": ep.get("prov", "浙江"),
+        "birthTurn": ep.get("birthTurn"),
+        "endedTurn": ended_turn,
+        "state": final_state,
+        "triggeredAtTurn": ep.get("triggeredAtTurn"),
+        "alertStepId": ep.get("alertStepId"),
+        "resolvedAtTurn": ep.get("resolvedAtTurn"),
+        "resolvedStepId": ep.get("resolvedStepId"),
+        "cumArrival": dict(ep.get("cumArrival") or {}),
+    }
+    hist = cfg.setdefault("history", [])
+    hist.append(summary)
+    if len(hist) > J7_MAX_HISTORY:
+        cfg["history"] = hist[-J7_MAX_HISTORY:]
+    cfg.get("active", {}).pop(ep.get("prov", "浙江"), None)
+
+
+def _j7_settle_phase1(w, j7, ab):
+    """在 settle 步内部处理来源撤销、度量累计与非因果终态；返回待发射因果动作元组或 None。"""
+    ep = j7.get("active", {}).get("浙江")
+    if ep is None:
+        return None
+    if not isinstance(ep, dict):
+        raise ValueError("world.j7 结构损坏：active.浙江 须为对象")
+    cur_turn = int(w["turn"])
+    ev = ev_mod()
+    ok, why = ev.j7_verify_tx_alive(ep.get("birthTx"), ep.get("birthStepId"), ep.get("rootAnchor"))
+    if not ok:
+        _j7_archive_episode(j7, ep, cur_turn, "voided")
+        _j7_enforce_budget(j7)
+        return None
+    if cur_turn < int(ep.get("windowStartTurn", cur_turn + 1)):
+        return None
+
+    jm = ab.get("j7") if (ab is not None and isinstance(ab, dict)) else None
+    valid_meas = isinstance(jm, dict) and bool(jm.get("valid"))
+    if not valid_meas:
+        ep["consecHit"] = 0
+        ep["consecOk"] = 0
+        ep["lastSettleTurn"] = cur_turn
+        ep["lastMetrics"] = {
+            "turn": cur_turn,
+            "valid": False,
+            "status": "abm_off" if ab is None else "no_demand",
+        }
+        if cur_turn >= int(ep.get("windowEndTurn", cur_turn)):
+            final_st = "closed_window" if ep.get("state") == "triggered" else "expired"
+            _j7_archive_episode(j7, ep, cur_turn, final_st)
+        _j7_enforce_budget(j7)
+        return None
+
+    m_snap = dict(jm)
+    m_snap["min_prov"] = int(w["prov"]["浙江"]["min"])
+    cum = ep.setdefault("cumArrival", {"grainDirectShi": 0, "grainMarketShi": 0, "silverHhLiang": 0, "taxReliefSavedLiang": 0.0})
+    cum["grainDirectShi"] = int(cum.get("grainDirectShi", 0)) + int(m_snap.get("grain_direct_shi", 0))
+    cum["grainMarketShi"] = int(cum.get("grainMarketShi", 0)) + int(m_snap.get("grain_market_shi", 0))
+    cum["silverHhLiang"] = int(cum.get("silverHhLiang", 0)) + int(m_snap.get("silver_hh_liang", 0))
+    cum["taxReliefSavedLiang"] = round(float(cum.get("taxReliefSavedLiang", 0.0)) + float(m_snap.get("tax_relief_saved_liang", 0.0)), 4)
+    ep["lastSettleTurn"] = cur_turn
+    ep["lastMetrics"] = m_snap
+
+    gap_bps = int(m_snap.get("gap_bps", 0))
+    anger_x10 = int(m_snap.get("anger_x10", 0))
+    if gap_bps >= J7_GAP_TRIGGER_BPS and anger_x10 >= J7_ANGER_TRIGGER_X10:
+        ep["consecHit"] = int(ep.get("consecHit", 0)) + 1
+    else:
+        ep["consecHit"] = 0
+    if gap_bps <= J7_GAP_RESOLVE_BPS:
+        ep["consecOk"] = int(ep.get("consecOk", 0)) + 1
+    else:
+        ep["consecOk"] = 0
+
+    # 1) 有效缓解优先于窗口关闭
+    if ep["consecOk"] >= J7_CONSEC_TURNS:
+        if ep.get("state") == "triggered":
+            _j7_enforce_budget(j7)
+            return ("j7_gap_resolved", m_snap)
+        _j7_archive_episode(j7, ep, cur_turn, "satisfied")
+        _j7_enforce_budget(j7)
+        return None
+
+    # 2) 未缓解且尚未告警：检查连续达标与省冷却
+    if ep.get("state") == "active" and ep["consecHit"] >= J7_CONSEC_TURNS:
+        cd_until = int((j7.get("cooldownUntilTurn") or {}).get("浙江", -1))
+        if cur_turn >= cd_until:
+            _j7_enforce_budget(j7)
+            return ("j7_gap", m_snap)
+
+    # 3) 窗口关闭
+    if cur_turn >= int(ep.get("windowEndTurn", cur_turn)):
+        final_st = "closed_window" if ep.get("state") == "triggered" else "expired"
+        _j7_archive_episode(j7, ep, cur_turn, final_st)
+    _j7_enforce_budget(j7)
+    return None
+
+
+def _j7_emit_causal_step(w, j7, action, settle_step_id):
+    """在 settle 步外发射唯一 j7_gap 或 j7_gap_resolved 因果步，核验 J2 归属并零残差落账。"""
+    kind, m_snap = action
+    ep = j7.get("active", {}).get("浙江")
+    if ep is None:
+        return
+    ev = ev_mod()
+    cur_turn = int(w["turn"])
+    ok_settle, _ = ev.j7_verify_tx_alive(ev.j7_current_tx_info()["tx_id"] if ev.j7_current_tx_info() else None, settle_step_id)
+    if not ok_settle:
+        return
+    if kind == "j7_gap":
+        ok_birth, _ = ev.j7_verify_tx_alive(ep.get("birthTx"), ep.get("birthStepId"), ep.get("rootAnchor"))
+        if not ok_birth:
+            _j7_archive_episode(j7, ep, cur_turn, "voided")
+            _j7_enforce_budget(j7)
+            return
+        cause = [ep["birthStepId"], settle_step_id]
+        meta = {
+            "kind": "j7_gap",
+            "prov": "浙江",
+            "episodeKey": ep["episodeKey"],
+            "observedAtTurn": cur_turn,
+            "earliestDeliverTurn": cur_turn + 1,
+            "gap_bps": m_snap["gap_bps"],
+            "anger_x10": m_snap["anger_x10"],
+            "need_shi": m_snap["need_shi"],
+            "unmet_shi": m_snap["unmet_shi"],
+            "arrival": {
+                "grainDirectShi": m_snap["grain_direct_shi"],
+                "grainMarketShi": m_snap["grain_market_shi"],
+                "silverHhLiang": m_snap["silver_hh_liang"],
+                "taxReliefJuanBps": m_snap["tax_relief_juan_bps"],
+                "taxReliefSavedLiang": m_snap["tax_relief_saved_liang"],
+            },
+        }
+        with ev.step(w, "j7_gap", who="系统", cause=cause, note="浙江救济缺口告警", always_emit=True, j7_meta=meta) as j7_ev:
+            def _on_alert(tx_id, stp_id, _seq, _ra):
+                ep["state"] = "triggered"
+                ep["triggeredAtTurn"] = cur_turn
+                ep["alertTx"] = tx_id
+                ep["alertStepId"] = stp_id
+                j7.setdefault("cooldownUntilTurn", {})["浙江"] = cur_turn + J7_COOLDOWN_TURNS + 1
+                _j7_enforce_budget(j7)
+            j7_ev._j7_on_emit = _on_alert
+    elif kind == "j7_gap_resolved":
+        ok_alert, _ = ev.j7_verify_tx_alive(ep.get("alertTx"), ep.get("alertStepId"), ep.get("rootAnchor"))
+        if not ok_alert:
+            return
+        cause = [ep["alertStepId"], settle_step_id]
+        meta = {
+            "kind": "j7_gap_resolved",
+            "prov": "浙江",
+            "episodeKey": ep["episodeKey"],
+            "observedAtTurn": cur_turn,
+            "earliestDeliverTurn": cur_turn + 1,
+            "gap_bps": m_snap["gap_bps"],
+            "anger_x10": m_snap["anger_x10"],
+            "need_shi": m_snap["need_shi"],
+            "unmet_shi": m_snap["unmet_shi"],
+        }
+        with ev.step(w, "j7_gap_resolved", who="系统", cause=cause, note="浙江救济缺口缓解", always_emit=True, j7_meta=meta) as j7_ev:
+            def _on_resolve(_tx_id, stp_id, _seq, _ra):
+                ep["resolvedAtTurn"] = cur_turn
+                ep["resolvedStepId"] = stp_id
+                _j7_archive_episode(j7, ep, cur_turn, "resolved_after_trigger")
+                _j7_enforce_budget(j7)
+            j7_ev._j7_on_emit = _on_resolve
+
+
 def settle(w, dice, notes):
-    with ev_mod().step(w, "settle", who="系统", dice=dice) as st_ev:
+    j7 = _j7_cfg_or_none(w)
+    j7_action = None
+    j7_need_step = j7 is not None and bool(j7.get("active", {}).get("浙江"))
+    with ev_mod().step(w, "settle", who="系统", dice=dice, always_emit=j7_need_step) as st_ev:
         _, month = date_of(w["turn"])
         ab = abm_step(w, notes) if w.get("abm") else None  # ABM 开启时：先跑一旬社会模拟，得各省完纳系数与民心增量
         if w.get("bal"):  # P4 平衡规则（opt-in）：民心对税入更敏感（55→1.0，30→0.75，0→0.45），危机有痛感
@@ -716,6 +937,10 @@ def settle(w, dice, notes):
         if any(e.get("src") == "open" for e in w["active"]):
             with ev_mod().step(w, "open", who="系统"):
                 open_mod().tick(sys.modules[__name__], w, notes)  # 开放事项/政令（无则不导入）
+        if j7 is not None:
+            j7_action = _j7_settle_phase1(w, j7, ab)
+    if j7 is not None and j7_action is not None and st_ev.id:
+        _j7_emit_causal_step(w, j7, j7_action, st_ev.id)
     if ab is not None:
         with ev_mod().step(w, "abm", who="系统", dice=dice, cause=st_ev.cause,
                            note=("ABM 主因：" + "；".join(ab["why"])) if ab.get("why") else None):
@@ -762,6 +987,7 @@ def ev_table(w, month):
     return rows
 
 def random_event(w, dice, notes):
+    j7 = _j7_cfg_or_none(w)
     _, month = date_of(w["turn"])
     rows = ev_table(w, month)
     v = dice.d(100, "随机事件")
@@ -774,6 +1000,40 @@ def random_event(w, dice, notes):
         out["省"] = pv; out["后果"] = "%s粮−30%%、民心−8；三旬内不赈再−8" % pv
         if pv == "浙江":
             ev_mod()._StepScope.record_random_fact("disaster", pv)
+            if j7 is not None:
+                cur_t = int(w["turn"])
+                def _on_birth(tx_id, stp_id, _seq, root_anchor):
+                    old_ep = j7.get("active", {}).get("浙江")
+                    if isinstance(old_ep, dict):
+                        _j7_archive_episode(j7, old_ep, cur_t, "superseded")
+                    j7.setdefault("active", {})["浙江"] = {
+                        "episodeKey": "j7:disaster:浙江:%d:%s" % (cur_t, stp_id),
+                        "prov": "浙江",
+                        "birthTurn": cur_t,
+                        "windowStartTurn": cur_t + 1,
+                        "windowEndTurn": cur_t + J7_EVAL_WINDOW,
+                        "birthTx": tx_id,
+                        "birthStepId": stp_id,
+                        "rootAnchor": root_anchor,
+                        "state": "active",
+                        "consecHit": 0,
+                        "consecOk": 0,
+                        "triggeredAtTurn": None,
+                        "alertTx": None,
+                        "alertStepId": None,
+                        "resolvedAtTurn": None,
+                        "resolvedStepId": None,
+                        "lastSettleTurn": None,
+                        "cumArrival": {
+                            "grainDirectShi": 0,
+                            "grainMarketShi": 0,
+                            "silverHhLiang": 0,
+                            "taxReliefSavedLiang": 0.0,
+                        },
+                        "lastMetrics": None,
+                    }
+                    _j7_enforce_budget(j7)
+                ev_mod()._StepScope.bind_j7_birth(_on_birth)
     elif code == "虏":
         eff(w, "beilu", 10); w["flags"]["raid"] = 2
         out["后果"] = "北虏+10；两旬内不出兵则宣大民心−5"

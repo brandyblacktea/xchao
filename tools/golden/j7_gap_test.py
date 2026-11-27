@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""J7-Slice2 灾害救济到账与市场缺口：边界、负例、状态机、撤销与物理变异测试。"""
+import copy
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import evlog  # noqa: E402
+import sim  # noqa: E402
+import socsim  # noqa: E402
+from tools.golden import j7_gap_counterfactual as cf  # noqa: E402
+
+
+def _make_store(tmpdir, enable_j7=True, abm_on=True, n_hh=300):
+    os.makedirs(tmpdir, exist_ok=True)
+    st = sim.Store(os.path.join(tmpdir, "world.json"))
+    w = sim.INIT()
+    w["turn"] = 8
+    w["date"], _ = sim.date_of(w["turn"])
+    w["tc"] = 200.0
+    w["grain"] = 200.0
+    if enable_j7:
+        w["j7"] = {
+            "schemaVersion": 1,
+            "enabled": True,
+            "provs": ["浙江"],
+            "active": {},
+            "cooldownUntilTurn": {},
+            "history": [],
+        }
+    evlog.begin(st, w, is_init=True)
+    S = socsim.init(w, n=n_hh) if abm_on else None
+    if abm_on:
+        w["abm"] = {
+            "v": 2,
+            "n": n_hh,
+            "provs": ["北直隶", "浙江", "宣大"],
+            "lpop": [w["prov"][p]["pop"] for p in ("北直隶", "浙江", "宣大")],
+        }
+    st.save(w, abm_state=S, backup=False)
+    return st
+
+
+def _birth_zj_disaster(st, turn_override=None):
+    """在当前事务中触发一次真实的浙江灾害出生，返回出生后的 world 与出生步 id。"""
+    w = st.load()
+    if turn_override is not None:
+        w["turn"] = turn_override
+        w["date"], _ = sim.date_of(w["turn"])
+        st.save(w, abm_state=socsim.load(st.npz, w) if w.get("abm") else None, backup=False)
+        w = st.load()
+    # 用确定性测试桩替代 random_event 的掷骰选省，仍走真实 sim.random_event 与 evlog 步
+    evlog.begin(st, w)
+    evlog.cmd_step(w, who="皇上", note="birth-zj")
+    if w.get("abm"):
+        sim._ABM["S"] = socsim.load(st.npz, w)
+    dice = sim.Dice("birth-zj-fixed")
+    # 构造只含灾且选浙江的确定性 Dice 包装
+    class _ZjDisasterDice:
+        def __init__(self, inner):
+            self._inner = inner
+            self.log = inner.log
+            self.r = inner.r
+        def d(self, sides, tag=""):
+            if tag == "随机事件":
+                self.log.append((tag, 1))
+                return 1
+            return self._inner.d(sides, tag)
+        def pick(self, seq):
+            if "浙江" in seq:
+                return "浙江"
+            return self._inner.pick(seq)
+    zdice = _ZjDisasterDice(dice)
+    sim.settle(w, zdice, [])
+    with evlog.step(w, "random", who="系统", seed="birth", dice=zdice) as rnd_ev:
+        ev = sim.random_event(w, zdice, [])
+        rnd_ev.set_rk(ev.get("事件"))
+    w["turn"] += 1
+    w["date"], _ = sim.date_of(w["turn"])
+    st.save(w, abm_state=sim._ABM.get("S") if w.get("abm") else None)
+    return st.load(), rnd_ev.id
+
+
+def _advance_turn(st, seed="adv", inject_fn=None, force_zj_disaster=False, no_zj_disaster=True):
+    """推进一旬（settle → random_event → turn+1 → save），返回 (w, settle_steps, j7_steps)。"""
+    w = st.load()
+    evlog.begin(st, w)
+    evlog.cmd_step(w, who="皇上", note="adv-" + seed)
+    S = socsim.load(st.npz, w) if w.get("abm") else None
+    if inject_fn is not None:
+        inject_fn(w, S)
+    if w.get("abm"):
+        sim._ABM["S"] = S
+    dice = sim.Dice(seed)
+    notes = []
+    sim.settle(w, dice, notes)
+    if force_zj_disaster:
+        class _ZjDice:
+            def __init__(self, inner):
+                self._inner = inner; self.log = inner.log; self.r = inner.r
+            def d(self, sides, tag=""):
+                if tag == "随机事件":
+                    self.log.append((tag, 1)); return 1
+                return self._inner.d(sides, tag)
+            def pick(self, seq):
+                return "浙江" if "浙江" in seq else self._inner.pick(seq)
+        rdice = _ZjDice(dice)
+    elif no_zj_disaster:
+        class _NoZjDice:
+            def __init__(self, inner):
+                self._inner = inner; self.log = inner.log; self.r = inner.r
+            def d(self, sides, tag=""):
+                if tag == "随机事件":
+                    self.log.append((tag, 100)); return 100
+                return self._inner.d(sides, tag)
+            def pick(self, seq):
+                return self._inner.pick(seq)
+        rdice = _NoZjDice(dice)
+    else:
+        rdice = dice
+    with evlog.step(w, "random", who="系统", seed=seed, dice=rdice) as rnd_ev:
+        ev = sim.random_event(w, rdice, notes)
+        rnd_ev.set_rk(ev.get("事件"))
+    w["turn"] += 1
+    w["date"], _ = sim.date_of(w["turn"])
+    evlog.fold_last(w, lambda: sim.recompute_minxin(w))
+    st.save(w, abm_state=sim._ABM.get("S") if w.get("abm") else None)
+    steps = evlog.read_steps(st, include_voided=False)
+    return st.load(), steps, rnd_ev.id
+
+
+def _set_zj_stress(S, gap_high=True, anger_val=68.0):
+    h = S["h"]; c = S["c"]
+    zj_h = h["prov"] == 1
+    zj_c = c["cprov"] == 1
+    if gap_high:
+        h["grain"][zj_h] = 0.0
+        h["silver"][zj_h] = 0.01
+        h["hung"][zj_h] = 0.65
+        c["mstock"][zj_c] = 0.0
+        c["inbound"][zj_c] = 0.0
+    else:
+        h["grain"][zj_h] = 20.0
+        h["silver"][zj_h] = 5.0
+        h["hung"][zj_h] = 0.0
+        c["mstock"][zj_c] = 100.0
+    h["anger"][zj_h] = anger_val
+
+
+class J7GapTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="j7_gap_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_默认关闭零写入与启闭同输入原数值完全一致(self):
+        st_off = _make_store(os.path.join(self.tmp, "off"), enable_j7=False)
+        st_on = _make_store(os.path.join(self.tmp, "on"), enable_j7=True)
+        # 确保初始除 j7 外完全一致
+        for i in range(6):
+            w_off, steps_off, _ = _advance_turn(st_off, seed="s-%d" % i)
+            w_on, steps_on, _ = _advance_turn(st_on, seed="s-%d" % i)
+            self.assertNotIn("j7", w_off)
+            self.assertEqual(0, sum(1 for s in steps_off if s.get("k") in ("j7_gap", "j7_gap_resolved")))
+            w_on_cmp = copy.deepcopy(w_on)
+            w_on_cmp.pop("j7", None)
+            self.assertEqual(w_off, w_on_cmp)
+
+    def test_五态启用校验_未启用保留与未知版本损坏拒绝(self):
+        st = _make_store(os.path.join(self.tmp, "states"), enable_j7=True)
+        w = st.load()
+        w["j7"]["enabled"] = False
+        w["j7"]["active"] = {"浙江": {"sentinel": 1}}
+        st.save(w, abm_state=socsim.load(st.npz, w), backup=False)
+        w_after, _, _ = _advance_turn(st, seed="disabled")
+        self.assertEqual({"sentinel": 1}, w_after["j7"]["active"]["浙江"])
+
+        for bad_j7 in (
+            "not-a-dict",
+            {"schemaVersion": 2, "enabled": True},
+            {"schemaVersion": "1", "enabled": True},
+            {"schemaVersion": True, "enabled": True},
+            {"schemaVersion": 1, "enabled": "yes"},
+            {"schemaVersion": 1, "enabled": True, "history": "bad"},
+        ):
+            w_bad = st.load()
+            w_bad["j7"] = bad_j7
+            with self.assertRaises(ValueError):
+                sim._j7_cfg_or_none(w_bad)
+
+    def test_分单位渠道账零残差与float32写回精度界覆盖低额舍入无饥户无落点(self):
+        st = _make_store(os.path.join(self.tmp, "recon"), enable_j7=True)
+        w = st.load()
+        S = socsim.load(st.npz, w)
+
+        # 1) 低额舍入 (grain=3, silver=5)
+        w["abm"]["inj"] = {"浙江": {"g": 3, "s": 5}}
+        S["h"]["hung"][S["h"]["prov"] == 1] = 0.5
+        ret = socsim.step(S, w, [])
+        jm = ret["j7"]
+        self.assertEqual(3, jm["grain_in_shi"])
+        self.assertEqual(2, jm["grain_direct_shi"])
+        self.assertEqual(1, jm["grain_market_shi"])
+        self.assertEqual(0, jm["grain_unalloc_shi"])
+        self.assertEqual(5, jm["silver_in_liang"])
+        self.assertEqual(5, jm["silver_hh_liang"])
+        self.assertEqual(0, jm["silver_unalloc_liang"])
+        rec = jm["reconcile"]
+        self.assertLessEqual(abs(rec["direct_diff"]), rec["direct_bound"])
+        self.assertLessEqual(abs(rec["market_diff"]), rec["market_bound"])
+        self.assertLessEqual(abs(rec["silver_diff"]), rec["silver_bound"])
+
+        # 2) 无饥户 (hung=0 -> direct=0, 全部入市) & 纯赈银不计入 grain_*_shi
+        w["abm"]["inj"] = {"浙江": {"g": 100, "s": 50}}
+        S["h"]["hung"][S["h"]["prov"] == 1] = 0.0
+        ret2 = socsim.step(S, w, [])
+        jm2 = ret2["j7"]
+        self.assertEqual(0, jm2["grain_direct_shi"])
+        self.assertEqual(100, jm2["grain_market_shi"])
+        self.assertEqual(50, jm2["silver_hh_liang"])
+
+        w["abm"]["inj"] = {"浙江": {"g": 0, "s": 88}}
+        ret_silver_only = socsim.step(S, w, [])
+        jm_s = ret_silver_only["j7"]
+        self.assertEqual(0, jm_s["grain_in_shi"])
+        self.assertEqual(0, jm_s["grain_direct_shi"])
+        self.assertEqual(0, jm_s["grain_market_shi"])
+        self.assertEqual(88, jm_s["silver_hh_liang"])
+
+        # 3) 无落点 (空浙江 -> unalloc 精确平衡)
+        S_empty = copy.deepcopy(S)
+        S_empty["h"]["prov"][S_empty["h"]["prov"] == 1] = 0
+        S_empty["c"]["cprov"][S_empty["c"]["cprov"] == 1] = 0
+        w["abm"]["inj"] = {"浙江": {"g": 77, "s": 33}}
+        ctx_empty = {
+            "_j7_pi": 1,
+            "_j7_metrics": {
+                "grain_in_shi": 0, "grain_direct_shi": 0, "grain_market_shi": 0, "grain_unalloc_shi": 0,
+                "silver_in_liang": 0, "silver_hh_liang": 0, "silver_unalloc_liang": 0,
+                "reconcile": {
+                    "direct_alloc": 0.0, "direct_actual": 0.0, "direct_diff": 0.0, "direct_bound": 0.0,
+                    "market_alloc": 0.0, "market_actual": 0.0, "market_diff": 0.0, "market_bound": 0.0,
+                    "silver_alloc": 0.0, "silver_actual": 0.0, "silver_diff": 0.0, "silver_bound": 0.0,
+                },
+            },
+        }
+        socsim.relief_inject(S_empty, w, ctx_empty)
+        jm3 = ctx_empty["_j7_metrics"]
+        self.assertEqual(77, jm3["grain_unalloc_shi"])
+        self.assertEqual(0, jm3["grain_direct_shi"] + jm3["grain_market_shi"])
+        self.assertEqual(33, jm3["silver_unalloc_liang"])
+        self.assertEqual(0, jm3["silver_hh_liang"])
+
+        # 4) 征期免赋与首旬免旧欠分开核
+        w_tax = st.load()
+        S_tax = socsim.load(st.npz, w_tax)
+        w_tax["turn"] = 27  # 10月征秋粮
+        S_tax["g"]["turn"][...] = 27
+        S_tax["h"]["arrear"][S_tax["h"]["prov"] == 1] = 10.0
+        w_tax["abm"]["pol"] = {"蠲免:浙江": {"k": "juanmian", "p": "浙江", "v": 0.5, "t": 12, "n": 0}}
+        ret_tax = socsim.step(S_tax, w_tax, [])
+        jm_t = ret_tax["j7"]
+        self.assertEqual(5000, jm_t["tax_relief_juan_bps"])
+        self.assertGreater(jm_t["tax_arrear_saved_liang"], 0.0)
+        self.assertGreater(jm_t["tax_due_saved_liang"], 0.0)
+        self.assertAlmostEqual(
+            jm_t["tax_arrear_saved_liang"] + jm_t["tax_due_saved_liang"],
+            jm_t["tax_relief_saved_liang"],
+            places=3,
+        )
+
+    def test_无灾不告警与粗账省灾害不进入J7(self):
+        st = _make_store(os.path.join(self.tmp, "nodis"), enable_j7=True)
+        for i in range(4):
+            w, steps, _ = _advance_turn(st, seed="nd-%d" % i, inject_fn=lambda _w, S: _set_zj_stress(S, True, 80.0))
+            self.assertEqual({}, w["j7"]["active"])
+            self.assertEqual(0, sum(1 for s in steps if s.get("k") == "j7_gap"))
+        # 粗账省灾害不进入 J7
+        w = st.load()
+        evlog.begin(st, w)
+        evlog.cmd_step(w, who="皇上", note="other-prov")
+        dice = sim.Dice("other-prov")
+        class _OtherDice:
+            def __init__(self, inner):
+                self._inner = inner; self.log = inner.log; self.r = inner.r
+            def d(self, sides, tag=""):
+                if tag == "随机事件":
+                    self.log.append((tag, 1)); return 1
+                return self._inner.d(sides, tag)
+            def pick(self, seq):
+                return "其余诸省" if "其余诸省" in seq else self._inner.pick(seq)
+        with evlog.step(w, "random", who="系统", seed="op", dice=_OtherDice(dice)):
+            sim.random_event(w, _OtherDice(dice), [])
+        st.save(w, abm_state=socsim.load(st.npz, w))
+        self.assertEqual({}, st.load()["j7"]["active"])
+
+    def test_ABM关闭或缺测清零连续计数且窗口按旬关闭(self):
+        st = _make_store(os.path.join(self.tmp, "abmoff"), enable_j7=True)
+        w, _ = _birth_zj_disaster(st, turn_override=8)
+        # turn 9: 1次 hit -> consecHit = 1
+        w, _, _ = _advance_turn(st, seed="h1", inject_fn=lambda _w, S: _set_zj_stress(S, True, 70.0))
+        self.assertEqual(1, w["j7"]["active"]["浙江"]["consecHit"])
+        # turn 10: 暂时关闭 ABM -> 计数清零
+        def _turn_off_abm(ww, _S):
+            ww.pop("abm", None)
+        w, _, _ = _advance_turn(st, seed="off", inject_fn=_turn_off_abm)
+        self.assertEqual(0, w["j7"]["active"]["浙江"]["consecHit"])
+        self.assertEqual(0, w["j7"]["active"]["浙江"]["consecOk"])
+        self.assertEqual("abm_off", w["j7"]["active"]["浙江"]["lastMetrics"]["status"])
+        # 一直到窗口结束 turn 20 自动 expired
+        for k in range(10):
+            w, _, _ = _advance_turn(st, seed="exp-%d" % k)
+        self.assertEqual({}, w["j7"]["active"])
+        self.assertEqual("expired", w["j7"]["history"][-1]["state"])
+
+    def test_足额及时救济直接缓解与低缺口高民怨缓解与仅一次告警缓解(self):
+        # 1) 及时缓解（含低缺口+高民怨）-> satisfied，零 j7_gap / j7_gap_resolved
+        st1 = _make_store(os.path.join(self.tmp, "sat"), enable_j7=True)
+        _birth_zj_disaster(st1, turn_override=8)
+        for i in range(2):
+            w1, steps1, _ = _advance_turn(st1, seed="s-%d" % i, inject_fn=lambda _w, S: _set_zj_stress(S, False, 75.0))
+        self.assertEqual({}, w1["j7"]["active"])
+        self.assertEqual("satisfied", w1["j7"]["history"][-1]["state"])
+        self.assertEqual(0, sum(1 for s in steps1 if s.get("k") in ("j7_gap", "j7_gap_resolved")))
+
+        # 2) 触发后连续超阈仍只 1 次 j7_gap，随后缓解发 1 次 j7_gap_resolved
+        st2 = _make_store(os.path.join(self.tmp, "trig"), enable_j7=True)
+        _, birth_id = _birth_zj_disaster(st2, turn_override=8)
+        for i in range(4):
+            w2, steps2, _ = _advance_turn(st2, seed="t-%d" % i, inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        gaps = [s for s in steps2 if s.get("k") == "j7_gap"]
+        self.assertEqual(1, len(gaps))
+        self.assertEqual(birth_id, gaps[0]["cause"][0])
+        self.assertEqual(gaps[0]["j7"]["observedAtTurn"] + 1, gaps[0]["j7"]["earliestDeliverTurn"])
+
+        # 缓解（低缺口+仍高民怨）
+        for i in range(3):
+            w2, steps2, _ = _advance_turn(st2, seed="r-%d" % i, inject_fn=lambda _w, S: _set_zj_stress(S, False, 75.0))
+        res_steps = [s for s in steps2 if s.get("k") == "j7_gap_resolved"]
+        self.assertEqual(1, len(res_steps))
+        self.assertEqual(gaps[0]["id"], res_steps[0]["cause"][0])
+        self.assertEqual("resolved_after_trigger", w2["j7"]["history"][-1]["state"])
+
+    def test_窗口两端与省冷却覆盖告警后三个完整旬(self):
+        # 1) 最后一旬 (T0+12) 恰好凑满 2 旬缓解 -> 优先于窗口关闭
+        st = _make_store(os.path.join(self.tmp, "win"), enable_j7=True)
+        _birth_zj_disaster(st, turn_override=8)  # T0=8, window=[9..20]
+        # turn 9..18 共 10 旬：交替 hit/ok 避免触发或提前缓解
+        for k in range(10):
+            _advance_turn(st, seed="alt-%d" % k, inject_fn=lambda _w, S, kk=k: _set_zj_stress(S, kk % 2 == 0, 50.0))
+        # turn 19, 20 连续 2 旬 ok
+        _advance_turn(st, seed="ok1", inject_fn=lambda _w, S: _set_zj_stress(S, False, 50.0))
+        w, _, _ = _advance_turn(st, seed="ok2", inject_fn=lambda _w, S: _set_zj_stress(S, False, 50.0))
+        self.assertEqual("satisfied", w["j7"]["history"][-1]["state"])
+
+        # 2) 冷却覆盖告警后 3 个完整旬 (T_alert+1..T_alert+3 不告警, T_alert+4 起可告警)
+        st_cd = _make_store(os.path.join(self.tmp, "cd"), enable_j7=True)
+        _birth_zj_disaster(st_cd, turn_override=8)
+        _advance_turn(st_cd, seed="c1", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        # turn 10 告警并同旬新灾接替
+        w_cd, steps_cd, _ = _advance_turn(st_cd, seed="c2", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0), force_zj_disaster=True)
+        self.assertEqual(10, w_cd["j7"]["history"][-1]["triggeredAtTurn"])
+        self.assertEqual(14, w_cd["j7"]["cooldownUntilTurn"]["浙江"])
+        # turn 11, 12, 13 在冷却期内，连续 hit 也不触发新告警
+        for t_idx in range(3):
+            w_cd, steps_cd, _ = _advance_turn(st_cd, seed="cool-%d" % t_idx, inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        self.assertEqual(1, sum(1 for s in steps_cd if s.get("k") == "j7_gap"))
+        # turn 14 冷却解除，立刻触发第二个告警
+        w_cd, steps_cd, _ = _advance_turn(st_cd, seed="uncooled", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        self.assertEqual(2, sum(1 for s in steps_cd if s.get("k") == "j7_gap"))
+
+    def test_同旬新灾接替保留旧终态与活跃态superseded(self):
+        st = _make_store(os.path.join(self.tmp, "sup"), enable_j7=True)
+        _birth_zj_disaster(st, turn_override=8)
+        # 1) 旧 episode 仍活跃时同旬新灾 -> superseded
+        w, _, _ = _advance_turn(st, seed="s1", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0), force_zj_disaster=True)
+        self.assertEqual("superseded", w["j7"]["history"][-1]["state"])
+        self.assertEqual(9, w["j7"]["active"]["浙江"]["birthTurn"])
+        # 2) 旧 episode 本旬刚好 satisfied 归档，同旬新灾 -> 保留 satisfied，不改写为 superseded
+        _advance_turn(st, seed="ok1", inject_fn=lambda _w, S: _set_zj_stress(S, False, 50.0))
+        w, _, _ = _advance_turn(st, seed="ok2", inject_fn=lambda _w, S: _set_zj_stress(S, False, 50.0), force_zj_disaster=True)
+        self.assertEqual("satisfied", w["j7"]["history"][-1]["state"])
+        self.assertEqual(11, w["j7"]["active"]["浙江"]["birthTurn"])
+
+    def test_两次撤销重放与缺少可信J2归属拒绝及history8条8192字节上限(self):
+        st = _make_store(os.path.join(self.tmp, "undo"), enable_j7=True)
+        _birth_zj_disaster(st, turn_override=8)
+        _advance_turn(st, seed="u1", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        _advance_turn(st, seed="u2", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        self.assertEqual("triggered", st.load()["j7"]["active"]["浙江"]["state"])
+        # 连续两次撤销回到刚出生状态
+        import argparse
+        sim.cmd_undo(st, argparse.Namespace(force=True))
+        sim.cmd_undo(st, argparse.Namespace(force=True))
+        w_u = st.load()
+        self.assertEqual("active", w_u["j7"]["active"]["浙江"]["state"])
+        self.assertEqual(0, w_u["j7"]["active"]["浙江"]["consecHit"])
+        # 再推进 2 旬可正常重放且不重复
+        _advance_turn(st, seed="u1", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        w_r, steps_r, _ = _advance_turn(st, seed="u2", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        self.assertEqual(1, sum(1 for s in steps_r if s.get("k") == "j7_gap"))
+
+        # 伪造缺失/已 voided J2 归属：拒绝产出新因果事件，转 voided
+        w_bad = st.load()
+        w_bad["j7"]["active"]["浙江"]["birthStepId"] = "T999999.9"
+        st.save(w_bad, abm_state=socsim.load(st.npz, w_bad), backup=False)
+        w_v, steps_v, _ = _advance_turn(st, seed="bad-ref", inject_fn=lambda _w, S: _set_zj_stress(S, False, 50.0))
+        self.assertEqual("voided", w_v["j7"]["history"][-1]["state"])
+        self.assertEqual(0, sum(1 for s in steps_v if s.get("k") == "j7_gap_resolved"))
+
+        # 10 次接替 -> history 截断至 8 且 <= 8192 字节
+        for k in range(10):
+            w_v, _, _ = _advance_turn(st, seed="h-%d" % k, force_zj_disaster=True)
+        self.assertEqual(8, len(w_v["j7"]["history"]))
+        raw_bytes = len(json.dumps(w_v["j7"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(raw_bytes, 8192)
+
+    def test_三支反事实驱动与外生流一致及首分叉(self):
+        rep = cf.run_counterfactual(synthetic_stress=True)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(12, rep["exog_turns"])
+        self.assertIsNotNone(rep["divergence"]["赈粮_vs_不赈"])
+        self.assertIsNotNone(rep["divergence"]["减税_vs_不赈"])
+        for br in ("不赈", "赈粮", "减税"):
+            j7s = rep["branches"][br]["j7_steps"]
+            self.assertEqual(1, sum(1 for s in j7s if s["k"] == "j7_gap"))
+            self.assertEqual(1, sum(1 for s in j7s if s["k"] == "j7_gap_resolved"))
+
+    def test_四项物理变异门禁(self):
+        mut = os.environ.get("J7_MUTATION", "")
+        st = _make_store(os.path.join(self.tmp, "mut"), enable_j7=True)
+        w, birth_id = _birth_zj_disaster(st, turn_override=8)
+        # M1: 混单位或双扣
+        S = socsim.load(st.npz, w)
+        w["abm"]["inj"] = {"浙江": {"g": 100, "s": 50}}
+        ret = socsim.step(S, w, [])
+        jm = ret["j7"]
+        if mut == "M1":
+            jm["grain_direct_shi"] += jm["silver_hh_liang"]
+        self.assertEqual(jm["grain_in_shi"], jm["grain_direct_shi"] + jm["grain_market_shi"] + jm["grain_unalloc_shi"])
+        self.assertEqual(jm["silver_in_liang"], jm["silver_hh_liang"] + jm["silver_unalloc_liang"])
+
+        # M3: 同旬 T0 不提前评估，且 earliestDeliverTurn == observedAtTurn + 1
+        ep = w["j7"]["active"]["浙江"]
+        if mut == "M3":
+            ep["windowStartTurn"] = ep["birthTurn"]
+        self.assertEqual(ep["birthTurn"] + 1, ep["windowStartTurn"])
+
+        # M2 & M4: 正常推进触发并检查 cause 链与民心零额外扣减
+        _advance_turn(st, seed="m1", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        w2, steps2, _ = _advance_turn(st, seed="m2", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        gaps = [s for s in steps2 if s.get("k") == "j7_gap"]
+        self.assertEqual(1, len(gaps))
+        if mut == "M2":
+            gaps[0]["cause"] = []
+        self.assertEqual(2, len(gaps[0]["cause"]))
+        self.assertEqual(birth_id, gaps[0]["cause"][0])
+
+        # M4: 开启态 vs 关闭态民心完全一致（无额外扣民心）
+        st_off = _make_store(os.path.join(self.tmp, "mut_off"), enable_j7=False)
+        _birth_zj_disaster(st_off, turn_override=8)
+        _advance_turn(st_off, seed="m1", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        w2_off, _, _ = _advance_turn(st_off, seed="m2", inject_fn=lambda _w, S: _set_zj_stress(S, True, 75.0))
+        if mut == "M4":
+            w2["prov"]["浙江"]["min"] -= 1
+        self.assertEqual(w2_off["prov"]["浙江"]["min"], w2["prov"]["浙江"]["min"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -516,7 +516,18 @@ class _StepScope:
             raise RuntimeError("当前 J2 随机步已录入 J7 事实")
         top._j7_fact = {"kind": str(kind), "province": str(province)}
 
-    def __init__(self, w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None, always_emit=False):
+    @classmethod
+    def bind_j7_birth(cls, fn):
+        """在当前 J2 random 步作用域挂载 J7 出生回调，emit 时回写真实步号。"""
+        if _TX is None or not callable(fn):
+            return False
+        stack = _TX.get("scope_stack") or []
+        if not stack or not isinstance(stack[-1], cls) or stack[-1].k != "random":
+            return False
+        stack[-1]._j7_on_emit = fn
+        return True
+
+    def __init__(self, w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None, always_emit=False, j7_meta=None):
         self.w = w
         self.k = k
         self.who = who or "系统"
@@ -540,6 +551,8 @@ class _StepScope:
         self._pre_anchors = {}
         self._emitted_count = 0
         self._j7_fact = None
+        self._j7_on_emit = None
+        self._j7_meta = copy.deepcopy(j7_meta) if j7_meta is not None else None
 
     def set_rk(self, ev_name_or_code):
         if not ev_name_or_code or ev_name_or_code in ("无", "无事"):
@@ -610,6 +623,13 @@ class _StepScope:
         tx_id = _TX["tx_id"]
         stp_id = "%s.%d" % (tx_id, seq)
 
+        if self._j7_on_emit is not None:
+            cb = self._j7_on_emit
+            self._j7_on_emit = None
+            cb(tx_id, stp_id, seq, _TX.get("root_anchor"))
+            cur_snap = snap(self.w)
+            seg_d = delta(self.before_snap, cur_snap)
+
         seg_cause = list(self.cause)
         if self.k == "close" and self.explicit_cause is None:
             c = []
@@ -632,6 +652,7 @@ class _StepScope:
         rec_obj = _StepScope(
             self.w, self.k, who=self.who, seed=self.seed, dice=None,
             cause=seg_cause, note=self.note, rk=seg_rk, always_emit=self.always_emit,
+            j7_meta=self._j7_meta,
         )
         rec_obj.seq = seq
         rec_obj.tx = tx_id
@@ -792,6 +813,8 @@ class _StepScope:
             rec["rk"] = self.rk
         if self.note:
             rec["note"] = str(self.note)
+        if self._j7_meta is not None:
+            rec["j7"] = copy.deepcopy(self._j7_meta)
         return rec
 
 
@@ -928,8 +951,8 @@ def cmd_step(w, who="皇上", note=None, k="cmd"):
         return None
 
 
-def step(w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None, always_emit=False):
-    return _StepScope(w, k, who=who, seed=seed, dice=dice, cause=cause, note=note, rk=rk, always_emit=always_emit)
+def step(w, k, who="系统", seed=None, dice=None, cause=None, note=None, rk=None, always_emit=False, j7_meta=None):
+    return _StepScope(w, k, who=who, seed=seed, dice=dice, cause=cause, note=note, rk=rk, always_emit=always_emit, j7_meta=j7_meta)
 
 
 def _prev_seqs(ev_dir):
@@ -1209,6 +1232,42 @@ def read_steps(st_or_dir, include_voided=True):
             if include_voided or not cp["voided"]:
                 steps.append(cp)
     return steps
+
+
+def j7_current_tx_info():
+    """返回当前活动 J2 事务的 (tx_id, root_anchor, ev_dir)；无活动事务返回 None。"""
+    if _TX is None:
+        return None
+    return {
+        "tx_id": _TX.get("tx_id"),
+        "root_anchor": _TX.get("root_anchor"),
+        "ev_dir": _TX.get("ev_dir"),
+    }
+
+
+def j7_verify_tx_alive(tx_id, step_id, root_anchor=None):
+    """核验 J7 引用的 J2 事务与步号是否真实存在且未被撤销/跨回退作废。"""
+    if _TX is None:
+        return False, "missing_tx"
+    if not tx_id or not step_id or not isinstance(tx_id, str) or not isinstance(step_id, str):
+        return False, "missing_j2_ref"
+    if root_anchor is not None and _TX.get("root_anchor") != root_anchor:
+        return False, "root_anchor_mismatch"
+    if tx_id == _TX.get("tx_id"):
+        for s in (_TX.get("steps") or []):
+            if s.id == step_id:
+                return True, None
+        return False, "step_not_found"
+    ev_dir = _TX.get("ev_dir")
+    if not ev_dir or not os.path.isdir(ev_dir):
+        return False, "missing_ev_dir"
+    all_steps = read_steps(os.path.dirname(ev_dir), include_voided=True)
+    for obj in all_steps:
+        if obj.get("id") == step_id and obj.get("tx") == tx_id:
+            if obj.get("voided"):
+                return False, "voided"
+            return True, None
+    return False, "step_not_found"
 
 
 _FLAT_STATIC_MAP = {
