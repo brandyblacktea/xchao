@@ -6,6 +6,10 @@ import { loadDir, loadFiles, writeDir, writeDirDelta, type Tx } from "@/engine-c
 import { runInSave } from "@/engine-client/run";
 import { createSystemInitBinding } from "@/lib/versioning/binding";
 import { getNewSaveArtifact } from "@/lib/versioning/manifest";
+import {
+  issueVersionBindingProvenanceInTx,
+  parseProvenanceKeyring,
+} from "@/engine-client/v2/provenance";
 
 /**
  * 存档的开、导、取。开一朝 = 落一行 `save` + 让引擎跑一次 `init`，
@@ -64,12 +68,27 @@ export async function createSave(
     npzBytes: initializedFiles["abm_state.npz"],
     artifact,
   });
+  const bindingBytes = Buffer.from(JSON.stringify(binding, null, 2), "utf8");
   await writeDirDelta(existingTx, row.id, {
     upserts: {
-      "system/version_binding.json": Buffer.from(JSON.stringify(binding, null, 2), "utf8"),
+      "system/version_binding.json": bindingBytes,
     },
     deletes: [],
   });
+  // 若已配置主签发密钥，在同一个建档事务内签发持久可信来源授权；失败则整笔建档回滚。
+  // 若四项来源密钥变量均未配置（V1 态与既有单测），保持原 V1 行为不写授权表。
+  const provenanceKeyring = parseProvenanceKeyring();
+  if (provenanceKeyring) {
+    await issueVersionBindingProvenanceInTx(existingTx, {
+      keyring: provenanceKeyring,
+      userId,
+      saveId: row.id,
+      originKind: "system_init",
+      issuedBy: "system_init",
+      binding,
+      bindingBytes,
+    });
+  }
 
   if (input.diff && input.diff !== "常例") {
     // 难度只能靠 init 之后的 act/参数改；W1 先如实记下来，W3 的向导再落成引擎参数

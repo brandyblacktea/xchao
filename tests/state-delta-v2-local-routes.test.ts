@@ -38,9 +38,15 @@ import {
   StateDeltaV2Error,
   sha256Hex,
 } from "@/engine-client/v2/protocol";
+import {
+  issueVersionBindingProvenanceInTx,
+  parseProvenanceKeyring,
+  revokeActiveVersionBindingProvenanceInTx,
+} from "@/engine-client/v2/provenance";
 import { cleanExpiredStateDeltaV2Staging } from "@/engine-client/v2/staging";
 import { createSystemInitBinding } from "@/lib/versioning/binding";
 import { getEngineManifest, resolveArtifactExecution } from "@/lib/versioning/manifest";
+import type { VersionBindingRecord } from "@/lib/versioning/schema";
 import { POST as statusPostHandler } from "@/app/api/saves/[id]/status/route";
 import { GET as sessionGetHandler } from "@/app/api/status-sessions/[sessionId]/route";
 import { POST as sessionRetryHandler } from "@/app/api/status-sessions/[sessionId]/retry/route";
@@ -121,6 +127,7 @@ async function 建隔离存档(options: {
   userId: string;
   saveId: string;
   signature: string;
+  binding: VersionBindingRecord | null;
   bindingBytes: Buffer | null;
 }> {
   const { sql, db } = 要求PG();
@@ -150,10 +157,11 @@ async function 建隔离存档(options: {
 
   const worldBytes = synthFixture.files["world.json"]!;
   const worldText = worldBytes.toString("utf8");
+  let binding: VersionBindingRecord | null = null;
   let bindingBytes: Buffer | null = null;
   let signature = "";
   if (options.withBinding !== false) {
-    const binding = createSystemInitBinding({
+    binding = createSystemInitBinding({
       saveId,
       userId,
       saveVersion: 0,
@@ -186,7 +194,7 @@ async function 建隔离存档(options: {
     worldJson: JSON.parse(worldText),
   });
 
-  return { userId, saveId, signature, bindingBytes };
+  return { userId, saveId, signature, binding, bindingBytes };
 }
 
 async function 采样业务五表(saveId: string): Promise<string> {
@@ -241,6 +249,11 @@ describe("state_delta_v2 本机只读路由闸门与收包/鉴权单测（不依
     delete process.env.PGSERVICEFILE;
     delete process.env.PGPASSFILE;
 
+    delete process.env.V2_PROVENANCE_KEY_ID;
+    delete process.env.V2_PROVENANCE_SECRET;
+    delete process.env.V2_PROVENANCE_PREV_KEY_ID;
+    delete process.env.V2_PROVENANCE_PREV_SECRET;
+
     vi.stubEnv("NODE_ENV", "development");
     process.env.XCHAO_V2_LOCAL_STATUS_ROUTES = "1";
     process.env.APP_PASSWORD = "unit-local-password";
@@ -250,7 +263,8 @@ describe("state_delta_v2 本机只读路由闸门与收包/鉴权单测（不依
     process.env.XCHAO_V2_LOCAL_HOST_PEER_ID = "unit-peer";
     process.env.XCHAO_V2_LOCAL_HOST_SERVICE_TOKEN = "unit-service-token";
     process.env.XCHAO_V2_LOCAL_HOST_CA_CERT_FILE = certFile;
-    process.env.XCHAO_V2_LOCAL_PROVENANCE_FILE = provenanceFile;
+    process.env.V2_PROVENANCE_KEY_ID = "unit-k1";
+    process.env.V2_PROVENANCE_SECRET = "unit-provenance-secret-at-least-32-bytes";
     return { provenanceFile, certFile };
   }
 
@@ -298,7 +312,7 @@ describe("state_delta_v2 本机只读路由闸门与收包/鉴权单测（不依
     expect(resolveLocalReadOnlyRouteConfig()).toBeNull();
     await 断言全部404零接触();
 
-    // 2. 缺口令 / 非测试库 / 公网宿主地址 / 缺来源文件
+    // 2. 缺口令 / 非测试库 / 公网宿主地址 / 缺来源主密钥 / 备主重名冲突
     delete process.env.APP_PASSWORD;
     process.env.XCHAO_V2_LOCAL_STATUS_ROUTES = "1";
     await 断言全部404零接触();
@@ -312,7 +326,12 @@ describe("state_delta_v2 本机只读路由闸门与收包/鉴权单测（不依
     await 断言全部404零接触();
 
     准备完备本机环境();
-    delete process.env.XCHAO_V2_LOCAL_PROVENANCE_FILE;
+    delete process.env.V2_PROVENANCE_SECRET;
+    await 断言全部404零接触();
+
+    准备完备本机环境();
+    process.env.V2_PROVENANCE_PREV_KEY_ID = "unit-k1";
+    process.env.V2_PROVENANCE_PREV_SECRET = "unit-prev-secret-at-least-32-bytes";
     await 断言全部404零接触();
 
     // 3. 生产/预览部署运行态即使显式开了局部开关也必须 404
@@ -475,10 +494,49 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
   let hostServiceToken = "";
   let tmpWorkDir = "";
   let caCertFile = "";
-  let provenanceFile = "";
 
   const appPassword = `route-test-pass-${randomUUID()}`;
   const appSecret = `route-test-secret-${randomUUID()}-${randomUUID()}`;
+  const provenanceKeyId = "route-suite-k1";
+  const provenanceSecret = `route-suite-secret-${randomUUID()}-${randomUUID()}`;
+  const provenanceKeyring = parseProvenanceKeyring({
+    V2_PROVENANCE_KEY_ID: provenanceKeyId,
+    V2_PROVENANCE_SECRET: provenanceSecret,
+  })!;
+
+  async function 签发持久授权(owner: {
+    userId: string;
+    saveId: string;
+    binding: VersionBindingRecord | null;
+    bindingBytes: Buffer | null;
+  }) {
+    if (!owner.binding || !owner.bindingBytes) {
+      throw new Error("缺少绑定内容，无法签发持久授权");
+    }
+    const { db } = 要求PG();
+    return db.transaction((tx) =>
+      issueVersionBindingProvenanceInTx(tx, {
+        keyring: provenanceKeyring,
+        userId: owner.userId,
+        saveId: owner.saveId,
+        originKind: "system_init",
+        issuedBy: "system_init",
+        binding: owner.binding!,
+        bindingBytes: owner.bindingBytes!,
+      }),
+    );
+  }
+
+  async function 撤销持久授权(userId: string, saveId: string, reason = "test_revoke") {
+    const { db } = 要求PG();
+    return db.transaction((tx) =>
+      revokeActiveVersionBindingProvenanceInTx(tx, {
+        userId,
+        saveId,
+        reason,
+      }),
+    );
+  }
 
   beforeAll(async () => {
     sqlClient = postgres(LOOPBACK_DATABASE_URL!, { max: 12, prepare: false });
@@ -502,11 +560,9 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
     synthFixture = 构建合成只读夹具();
     tmpWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), "xchao-next-v2-suite-"));
     caCertFile = path.join(tmpWorkDir, "host-ca.pem");
-    provenanceFile = path.join(tmpWorkDir, "provenance.json");
     const tls = generateEphemeralLoopbackTlsMaterial();
     hostCaCertPem = tls.caCertPem;
     fs.writeFileSync(caCertFile, hostCaCertPem, "utf8");
-    writeProvenanceFileAtomic(provenanceFile, []);
 
     hostPeerId = `next-suite-peer-${randomUUID()}`;
     hostServiceToken = generateOpaqueCredential();
@@ -522,9 +578,6 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
 
   afterEach(async () => {
     if (hostProc) await hostProc.setFaults({});
-    if (provenanceFile && fs.existsSync(path.dirname(provenanceFile))) {
-      writeProvenanceFileAtomic(provenanceFile, []);
-    }
     if (sqlClient) {
       await sqlClient.unsafe("delete from public.state_delta_v2_session");
       await sqlClient.unsafe("delete from public.state_delta_v2_tombstone");
@@ -532,6 +585,7 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
         "insert into public.state_delta_v2_quota (id, reserved_bytes, row_count) values (1, 0, 0) on conflict (id) do update set reserved_bytes = 0, row_count = 0",
       );
       for (const sid of createdSaveIds.splice(0)) {
+        await sqlClient.unsafe("delete from public.version_binding_provenance where save_id = $1::uuid", [sid]);
         await sqlClient.unsafe("delete from public.save where id = $1::uuid", [sid]);
       }
       for (const uid of createdUserIds.splice(0)) {
@@ -560,7 +614,8 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
         XCHAO_V2_LOCAL_HOST_PEER_ID: hostPeerId,
         XCHAO_V2_LOCAL_HOST_SERVICE_TOKEN: hostServiceToken,
         XCHAO_V2_LOCAL_HOST_CA_CERT_FILE: caCertFile,
-        XCHAO_V2_LOCAL_PROVENANCE_FILE: provenanceFile,
+        V2_PROVENANCE_KEY_ID: provenanceKeyId,
+        V2_PROVENANCE_SECRET: provenanceSecret,
         XCHAO_V2_LOCAL_ALLOWED_ARTIFACTS: FROZEN_ARTIFACT_ID,
         ...extraEnv,
       },
@@ -629,9 +684,7 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
 
   it("真实 Next.js + Cookie 登录 + 合成档端到端执行、跨网页实例复读、保留 V1 入口及业务五表零写", async () => {
     const owner = await 建隔离存档({ userId: DEFAULT_USER_ID, withBinding: true });
-    writeProvenanceFileAtomic(provenanceFile, [
-      { userId: owner.userId, saveId: owner.saveId, signature: owner.signature, artifactId: FROZEN_ARTIFACT_ID },
-    ]);
+    await 签发持久授权(owner);
     const beforeTables = await 采样业务五表(owner.saveId);
     const { sql, db } = 要求PG();
     const beforeIdem = await sql`select count(*)::int as c from public.idempotency`;
@@ -760,10 +813,8 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
     const ownerB = await 建隔离存档({ userId: otherUserId, withBinding: true });
     const legacyNoBinding = await 建隔离存档({ userId: DEFAULT_USER_ID, withBinding: false });
 
-    writeProvenanceFileAtomic(provenanceFile, [
-      { userId: ownerA.userId, saveId: ownerA.saveId, signature: ownerA.signature },
-      { userId: ownerB.userId, saveId: ownerB.saveId, signature: ownerB.signature },
-    ]);
+    await 签发持久授权(ownerA);
+    await 签发持久授权(ownerB);
 
     const next = await 启动隔离Next();
     const spawnBefore = (await hostProc!.getStats()).hostSpawnCount;
@@ -906,8 +957,7 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
     try {
       const { cookieHeader } = await loginViaRealNextLogin(next.baseUrl, appPassword);
 
-      // A1：授权为空时新增执行回 409 INVALID_BINDING、零会话零配额零启动
-      writeProvenanceFileAtomic(provenanceFile, []);
+      // A1：缺少持久授权行时新增执行回 409 INVALID_BINDING、零会话零配额零启动
       const spawnBeforeA1 = (await hostProc!.getStats()).hostSpawnCount;
       const a1Res = await fetch(`${next.baseUrl}/api/saves/${owner.saveId}/status`, {
         method: "POST",
@@ -928,9 +978,7 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
       expect(sessionsAfterA1).toHaveLength(0);
 
       // 路由收包 + 执行 650ms 紧缩总预算：用慢包收包占去 ~400ms + 宿主延迟 350ms，两者相加超过总预算即中止
-      writeProvenanceFileAtomic(provenanceFile, [
-        { userId: owner.userId, saveId: owner.saveId, signature: owner.signature, artifactId: FROZEN_ARTIFACT_ID },
-      ]);
+      await 签发持久授权(owner);
       await hostProc!.setFaults({ delayMs: 350 });
       const slowBodyPayload = JSON.stringify({
         protocol: STATE_DELTA_V2_PROTOCOL,
@@ -1026,8 +1074,8 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
         await new Promise((r) => setTimeout(r, 50));
       }
 
-      // 此时经原子替换撤销来源授权，再释放行锁
-      writeProvenanceFileAtomic(provenanceFile, []);
+      // 此时经独立短事务实时撤销 PG 持久授权，再释放存档行锁
+      await 撤销持久授权(owner.userId, owner.saveId, "a1b_revoke");
       await lockConn.unsafe("commit");
       lockActive = false;
       lockConn.release();
@@ -1074,9 +1122,7 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
 
   it("显式换代重试、旧代拒绝、绝对 TTL 过期、reserved_bytes/row_count 配额与墓碑保留回收周期", async () => {
     const owner = await 建隔离存档({ userId: DEFAULT_USER_ID, withBinding: true });
-    writeProvenanceFileAtomic(provenanceFile, [
-      { userId: owner.userId, saveId: owner.saveId, signature: owner.signature, artifactId: FROZEN_ARTIFACT_ID },
-    ]);
+    await 签发持久授权(owner);
     const beforeTables = await 采样业务五表(owner.saveId);
     const { sql, db } = 要求PG();
 
@@ -1108,9 +1154,9 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
       expect(failedRow?.generation).toBe(1);
       const sessionId = failedRow!.id;
 
-      // 2. 重试前若撤销来源授权，换代拒绝（409 INVALID_BINDING），且原代次保持、零宿主启动
+      // 2. 重试前若撤销持久来源授权，换代拒绝（409 INVALID_BINDING），且原代次保持、零宿主启动
       await hostProc!.setFaults({});
-      writeProvenanceFileAtomic(provenanceFile, []);
+      await 撤销持久授权(owner.userId, owner.saveId, "retry_revoke");
       const deniedRetry = await fetch(`${next.baseUrl}/api/status-sessions/${sessionId}/retry`, {
         method: "POST",
         headers: { cookie: cookieHeader, "content-type": "application/json" },
@@ -1120,10 +1166,8 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
       expect(((await deniedRetry.json()) as { error: { code: string } }).error.code).toBe("INVALID_BINDING");
       expect((await hostProc!.getStats()).hostSpawnCount).toBe(spawnBefore + 1);
 
-      // 3. 恢复来源授权，显式换入第 2 代成功
-      writeProvenanceFileAtomic(provenanceFile, [
-        { userId: owner.userId, saveId: owner.saveId, signature: owner.signature, artifactId: FROZEN_ARTIFACT_ID },
-      ]);
+      // 3. 显式重签恢复持久来源授权后，显式换入第 2 代成功
+      await 签发持久授权(owner);
       const okRetry = await fetch(`${next.baseUrl}/api/status-sessions/${sessionId}/retry`, {
         method: "POST",
         headers: { cookie: cookieHeader, "content-type": "application/json" },
@@ -1340,6 +1384,17 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
           worldText,
           worldJson: JSON.parse(worldText),
         });
+        await dbOrm.transaction(async (tx) => {
+          await issueVersionBindingProvenanceInTx(tx, {
+            keyring: provenanceKeyring,
+            userId: DEFAULT_USER_ID,
+            saveId,
+            originKind: "system_init",
+            issuedBy: "system_init",
+            binding,
+            bindingBytes,
+          });
+        });
         return { saveId, signature: binding.signature! };
       } finally {
         await dbSql.end({ timeout: 5 });
@@ -1369,11 +1424,6 @@ PG描述("state_delta_v2 本机只读路由真实 Next.js 集成验收（真实 
 
       const guardSave = await 初始化指定测试库(guardDsn);
       const shadowSave = await 初始化指定测试库(shadowDsn);
-
-      writeProvenanceFileAtomic(provenanceFile, [
-        { userId: DEFAULT_USER_ID, saveId: guardSave.saveId, signature: guardSave.signature, artifactId: FROZEN_ARTIFACT_ID },
-        { userId: DEFAULT_USER_ID, saveId: shadowSave.saveId, signature: shadowSave.signature, artifactId: FROZEN_ARTIFACT_ID },
-      ]);
 
       // 1. 路径指向 guard_test，但查询参数 ?database=... 企图将真实驱动切换到 shadow 库
       const overrideDsn = `${guardDsn}?database=${shadowDbName}`;

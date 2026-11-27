@@ -25,9 +25,13 @@ import {
   serializeStateDeltaV2Json,
   type StateDeltaV2ErrorCode,
 } from "./protocol";
+import { parseProvenanceKeyring, type ProvenanceKeyring } from "./provenance";
 import { createReadOnlyStatusService } from "./status-service";
 
-const DEFAULT_FROZEN_ARTIFACT_ID = "v1.5-j1-aa0f6fa";
+const DEFAULT_ALLOWED_ARTIFACT_IDS = [
+  "v1.5-j1-aa0f6fa",
+  "v1.5.1-evlog-9b72bec",
+] as const;
 const ALLOWED_RETRY_KEYS = new Set(["protocol", "expectedGeneration"]);
 
 const PUBLIC_ERROR_MESSAGES: Readonly<Record<StateDeltaV2ErrorCode, string>> = {
@@ -67,7 +71,7 @@ export interface LocalReadOnlyRouteConfig {
   caCertPem: string;
   peerId: string;
   serviceToken: string;
-  provenanceFilePath: string;
+  provenanceKeyring: ProvenanceKeyring;
   artifactCapabilities: Readonly<Record<string, readonly string[]>>;
   hostCapabilities: readonly string[];
   budgetLimits?: { candidateMs: number };
@@ -144,7 +148,7 @@ function isDeployedRuntime(env: NodeJS.ProcessEnv): boolean {
 }
 
 function parseArtifactCapabilities(env: NodeJS.ProcessEnv): Readonly<Record<string, readonly string[]>> | null {
-  const raw = (env.XCHAO_V2_LOCAL_ALLOWED_ARTIFACTS ?? DEFAULT_FROZEN_ARTIFACT_ID).trim();
+  const raw = (env.XCHAO_V2_LOCAL_ALLOWED_ARTIFACTS ?? DEFAULT_ALLOWED_ARTIFACT_IDS.join(",")).trim();
   if (raw.length === 0) return null;
   const ids = raw
     .split(",")
@@ -184,8 +188,8 @@ function readLocalCaCertPem(env: NodeJS.ProcessEnv): string | null {
 
 /**
  * 本机隔离配置闸门：
- * 仅当显式启用、非部署/生产/预览运行态、已配置访问口令与会话密钥、且本机测试 PG 与回环宿主齐备时开放；
- * 任一不满足均在读取请求体、连接数据库或构造宿主适配器前返回 null（由路由统一返回 404）。
+ * 仅当显式启用、非部署/生产/预览运行态、已配置访问口令与会话密钥、有效持久来源 keyring、
+ * 且本机测试 PG 与回环宿主齐备时开放；任一不满足均在读请求体、连库或构造宿主前返回 null（由路由统一返回 404）。
  */
 export function resolveLocalReadOnlyRouteConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -221,13 +225,13 @@ export function resolveLocalReadOnlyRouteConfig(
   const caCertPem = readLocalCaCertPem(env);
   if (!caCertPem) return null;
 
-  const provenanceFilePath = (env.XCHAO_V2_LOCAL_PROVENANCE_FILE ?? "").trim();
-  if (provenanceFilePath.length === 0) return null;
+  let provenanceKeyring: ProvenanceKeyring | null;
   try {
-    if (!fs.statSync(provenanceFilePath).isFile()) return null;
+    provenanceKeyring = parseProvenanceKeyring(env);
   } catch {
     return null;
   }
+  if (!provenanceKeyring) return null;
 
   const artifactCapabilities = parseArtifactCapabilities(env);
   if (!artifactCapabilities) return null;
@@ -241,7 +245,7 @@ export function resolveLocalReadOnlyRouteConfig(
     caCertPem,
     peerId,
     serviceToken,
-    provenanceFilePath,
+    provenanceKeyring,
     artifactCapabilities,
     hostCapabilities: [STATE_DELTA_V2_STATUS_CAPABILITY],
     ...(budgetLimits ? { budgetLimits } : {}),
@@ -398,9 +402,21 @@ function buildLocalStatusService(config: LocalReadOnlyRouteConfig) {
     db: getDb(),
     transport,
     artifactCapabilities: config.artifactCapabilities,
-    provenanceVerifier: createLocalProvenanceVerifier(config.provenanceFilePath),
+    provenanceKeyring: config.provenanceKeyring,
     ...(config.budgetLimits ? { budgetLimits: config.budgetLimits } : {}),
   });
+}
+
+function localSecretsToScrub(config: LocalReadOnlyRouteConfig): string[] {
+  const out = [
+    config.serviceToken,
+    config.databaseUrl,
+    config.provenanceKeyring.primary.secretBytes.toString("utf8"),
+  ];
+  if (config.provenanceKeyring.prev) {
+    out.push(config.provenanceKeyring.prev.secretBytes.toString("utf8"));
+  }
+  return out;
 }
 
 function parseRetryBody(rawBody: unknown): { expectedGeneration: number } {
@@ -453,10 +469,7 @@ export async function handleLocalV2StatusPost(request: Request, saveId: string):
     );
     return jsonV2Response(200, result);
   } catch (error) {
-    return toPublicV2ErrorResponse(error, "POST /api/saves/[id]/status", [
-      config.serviceToken,
-      config.databaseUrl,
-    ]);
+    return toPublicV2ErrorResponse(error, "POST /api/saves/[id]/status", localSecretsToScrub(config));
   }
 }
 
@@ -479,10 +492,7 @@ export async function handleLocalV2StatusSessionGet(_request: Request, sessionId
     );
     return jsonV2Response(200, view);
   } catch (error) {
-    return toPublicV2ErrorResponse(error, "GET /api/status-sessions/[sessionId]", [
-      config.serviceToken,
-      config.databaseUrl,
-    ]);
+    return toPublicV2ErrorResponse(error, "GET /api/status-sessions/[sessionId]", localSecretsToScrub(config));
   }
 }
 
@@ -508,9 +518,10 @@ export async function handleLocalV2StatusSessionRetry(request: Request, sessionI
     );
     return jsonV2Response(200, result);
   } catch (error) {
-    return toPublicV2ErrorResponse(error, "POST /api/status-sessions/[sessionId]/retry", [
-      config.serviceToken,
-      config.databaseUrl,
-    ]);
+    return toPublicV2ErrorResponse(
+      error,
+      "POST /api/status-sessions/[sessionId]/retry",
+      localSecretsToScrub(config),
+    );
   }
 }

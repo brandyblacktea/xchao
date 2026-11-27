@@ -141,6 +141,13 @@
       "when": 1795146566132,
       "tag": "0019_state_delta_v2_staging",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1795746231062,
+      "tag": "0020_version_binding_provenance",
+      "breakpoints": true
     }
   ]
 }

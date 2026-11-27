@@ -126,6 +126,8 @@ export function ambientSecrets(): string[] {
     "APP_PASSWORD",
     "ENGINE_TOKEN",
     "CRON_SECRET",
+    "V2_PROVENANCE_SECRET",
+    "V2_PROVENANCE_PREV_SECRET",
   ];
   const out: string[] = [];
   for (const k of keys) {

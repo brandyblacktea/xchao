@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 
 import { getDb } from "@/db";
-import { save } from "@/db/schema";
+import { save, versionBindingProvenance } from "@/db/schema";
 import {
   apiUser,
   fail,
@@ -26,6 +26,11 @@ import {
 } from "@/lib/versioning/manifest";
 import { computeBoundStateDigest, signVersionBinding } from "@/lib/versioning/binding";
 import type { VersionBindingRecord } from "@/lib/versioning/schema";
+import {
+  parseProvenanceKeyring,
+  supersedeAndIssueVersionBindingProvenanceInTx,
+  verifyProvenanceRecordSync,
+} from "@/engine-client/v2/provenance";
 import { appendEventLogTx } from "@/ai/edict";
 import { updateActionRecord } from "@/lib/org/changes/undo-ledger";
 import { ambientSecrets, redactLog } from "@/lib/redact";
@@ -295,16 +300,54 @@ export async function POST(
                 rngSpec: targetArtifact.rngSpec,
               };
               const signedBinding = signVersionBinding(newBinding);
+              const newBindingBytes = Buffer.from(
+                JSON.stringify(signedBinding, null, 2),
+                "utf8",
+              );
 
               await writeDirDelta(tx, id, {
                 upserts: {
-                  "system/version_binding.json": Buffer.from(
-                    JSON.stringify(signedBinding, null, 2),
-                    "utf8",
-                  ),
+                  "system/version_binding.json": newBindingBytes,
                 },
                 deletes: [],
               });
+
+              const oldBindingBytes = loadedFiles["system/version_binding.json"];
+              const provenanceKeyring = parseProvenanceKeyring();
+              if (provenanceKeyring && oldBindingBytes) {
+                const [priorActive] = await tx
+                  .select()
+                  .from(versionBindingProvenance)
+                  .where(
+                    and(
+                      eq(versionBindingProvenance.userId, auth.user.id),
+                      eq(versionBindingProvenance.saveId, id),
+                      eq(versionBindingProvenance.status, "active"),
+                    ),
+                  )
+                  .for("update");
+                if (
+                  priorActive &&
+                  verifyProvenanceRecordSync({
+                    keyring: provenanceKeyring,
+                    grantRow: priorActive,
+                    binding: oldBinding,
+                    bindingBytes: oldBindingBytes,
+                    ctx: { saveId: id, userId: auth.user.id },
+                  })
+                ) {
+                  await supersedeAndIssueVersionBindingProvenanceInTx(tx, {
+                    existingActiveId: priorActive.id,
+                    keyring: provenanceKeyring,
+                    userId: auth.user.id,
+                    saveId: id,
+                    originKind: "explicit_upgrade",
+                    issuedBy: "explicit_upgrade",
+                    binding: signedBinding,
+                    bindingBytes: newBindingBytes,
+                  });
+                }
+              }
 
               upgradeFromArtifactId = oldBinding.artifactId;
               bindingUpgrade = {
