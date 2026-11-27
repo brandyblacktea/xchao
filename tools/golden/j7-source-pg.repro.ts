@@ -758,23 +758,60 @@ async function runPresetNonEmptyTableNegativeCheck(
   await sql.unsafe(`DROP TABLE j7_iso_save`);
 }
 
+async function prepareVerifiedAdminConnection(
+  sql: ReturnType<typeof createVerifiedPgClient>,
+  target: ValidatedPgTarget,
+): Promise<{ adminSql: ReturnType<typeof createVerifiedPgClient>; adminTarget: ValidatedPgTarget } | null> {
+  const rawAdminUrl = process.env.J7_PG_ADMIN_URL;
+  if (!rawAdminUrl) {
+    return null;
+  }
+  const adminTarget = validateIsolatedPgTarget(rawAdminUrl, process.env);
+  if (
+    adminTarget.database !== target.database ||
+    adminTarget.port !== target.port ||
+    adminTarget.host !== target.host
+  ) {
+    throw new Error(
+      `admin_target_mismatch: J7_PG_ADMIN_URL (${adminTarget.host}:${adminTarget.port}/${adminTarget.database}) 必须与 DATABASE_URL (${target.host}:${target.port}/${target.database}) 指向同一个专用隔离库`,
+    );
+  }
+  const adminSql = createVerifiedPgClient(adminTarget, 2);
+  try {
+    await verifyEmptyIsolatedDatabase(sql, target);
+    await verifyEmptyIsolatedDatabase(adminSql, adminTarget);
+    const [accInfo] = await sql`SELECT current_database() AS db, inet_server_port()::int AS port`;
+    const [admInfo] = await adminSql`SELECT current_database() AS db, inet_server_port()::int AS port`;
+    if (
+      !accInfo ||
+      !admInfo ||
+      accInfo.db !== admInfo.db ||
+      Number(accInfo.port) !== Number(admInfo.port)
+    ) {
+      throw new Error(
+        `admin_target_mismatch: 服务端实际库或端口不一致 acc=${JSON.stringify(accInfo)}, adm=${JSON.stringify(admInfo)}`,
+      );
+    }
+    return { adminSql, adminTarget };
+  } catch (err) {
+    await adminSql.end({ timeout: 5 }).catch(() => {});
+    throw err;
+  }
+}
+
 async function runTwoRoleHiddenTableNegativeCheck(
   sql: ReturnType<typeof createVerifiedPgClient>,
   target: ValidatedPgTarget,
+  adminCtx: { adminSql: ReturnType<typeof createVerifiedPgClient>; adminTarget: ValidatedPgTarget } | null,
 ): Promise<void> {
-  const rawAdminUrl = process.env.J7_PG_ADMIN_URL;
-  if (!rawAdminUrl) {
+  if (!adminCtx) {
     console.log("SKIP R3 两角色不可见表负例（未设置 J7_PG_ADMIN_URL）");
     return;
   }
-  const adminTarget = validateIsolatedPgTarget(rawAdminUrl, process.env);
-  if (adminTarget.database !== target.database || adminTarget.port !== target.port) {
-    throw new Error("J7_PG_ADMIN_URL 必须指向同一个专用隔离库");
-  }
-  const adminSql = createVerifiedPgClient(adminTarget, 2);
+  const { adminSql, adminTarget } = adminCtx;
   let createdHiddenSchema = false;
   try {
-    // 必须先验证验收连接与管理连接均指向同一专用空库，才允许创建本次测试夹具
+    // 使用已核实的同一专用空库管理/验收连接，先确认起始库为空再创建夹具
     await verifyEmptyIsolatedDatabase(sql, target);
     await verifyEmptyIsolatedDatabase(adminSql, adminTarget);
     await adminSql.unsafe(`
@@ -797,8 +834,8 @@ async function runTwoRoleHiddenTableNegativeCheck(
     let rejectedByGate = false;
     try {
       await verifyEmptyIsolatedDatabase(sql, target);
-    } catch {
-      rejectedByGate = true;
+    } catch (err) {
+      rejectedByGate = String(err).includes("拒绝在非空库上运行");
     }
     const [keptRow] = await adminSql`SELECT sentinel FROM j7_hidden_schema.hidden_tbl WHERE id = 1`;
     check(
@@ -809,24 +846,23 @@ async function runTwoRoleHiddenTableNegativeCheck(
     if (createdHiddenSchema) {
       await adminSql.unsafe(`DROP SCHEMA j7_hidden_schema CASCADE`).catch(() => {});
     }
-    await adminSql.end({ timeout: 5 });
   }
 }
 
 async function runR3aExistingSameNameSchemaNegativeCheck(
   sql: ReturnType<typeof createVerifiedPgClient>,
   target: ValidatedPgTarget,
+  adminCtx: { adminSql: ReturnType<typeof createVerifiedPgClient>; adminTarget: ValidatedPgTarget } | null,
 ): Promise<void> {
-  const rawAdminUrl = process.env.J7_PG_ADMIN_URL;
-  if (!rawAdminUrl) {
+  if (!adminCtx) {
     console.log("SKIP R3a 预置同名 schema 负例（未设置 J7_PG_ADMIN_URL）");
     return;
   }
-  const adminTarget = validateIsolatedPgTarget(rawAdminUrl, process.env);
-  const adminSql = createVerifiedPgClient(adminTarget, 2);
+  const { adminSql, adminTarget } = adminCtx;
   let createdByFixture = false;
   try {
     await verifyEmptyIsolatedDatabase(sql, target);
+    await verifyEmptyIsolatedDatabase(adminSql, adminTarget);
     await adminSql.unsafe(`
       CREATE SCHEMA j7_hidden_schema;
       CREATE TABLE j7_hidden_schema.existing_tbl (sentinel TEXT NOT NULL);
@@ -834,22 +870,21 @@ async function runR3aExistingSameNameSchemaNegativeCheck(
     `);
     createdByFixture = true;
 
-    let rejected = false;
+    let rejectedWithEmptyReason = false;
     try {
-      await runTwoRoleHiddenTableNegativeCheck(sql, target);
-    } catch {
-      rejected = true;
+      await runTwoRoleHiddenTableNegativeCheck(sql, target, adminCtx);
+    } catch (err) {
+      rejectedWithEmptyReason = String(err).includes("拒绝在非空库上运行");
     }
     const [kept] = await adminSql`SELECT sentinel FROM j7_hidden_schema.existing_tbl`;
     check(
-      "R3a 预先存在同名 schema 且含行时拒绝且保留 schema 与原行",
-      rejected && kept?.sentinel === "keep_preexisting_row",
+      "R3a 预先存在同名 schema 且含行时按非空原因拒绝且保留 schema 与原行",
+      rejectedWithEmptyReason && kept?.sentinel === "keep_preexisting_row",
     );
   } finally {
     if (createdByFixture) {
-      await adminSql.unsafe(`DROP SCHEMA IF EXISTS j7_hidden_schema CASCADE`).catch(() => {});
+      await adminSql.unsafe(`DROP SCHEMA j7_hidden_schema CASCADE`).catch(() => {});
     }
-    await adminSql.end({ timeout: 5 });
   }
 }
 
@@ -880,8 +915,8 @@ async function runR3bSimilarSystemNameSchemaNegativeCheck(
     let rejectedSimilar = false;
     try {
       await verifyEmptyIsolatedDatabase(sql, target);
-    } catch {
-      rejectedSimilar = true;
+    } catch (err) {
+      rejectedSimilar = String(err).includes("拒绝在非空库上运行");
     }
     const [kept1] = await verifySql`SELECT sentinel FROM pgxtemp_1.tbl`;
     const [kept2] = await verifySql`SELECT sentinel FROM pgxtoast_user.tbl`;
@@ -901,11 +936,15 @@ async function main(): Promise<void> {
   const target = validateIsolatedPgTarget(process.env.DATABASE_URL, process.env);
   const sql = createVerifiedPgClient(target, 6);
   const verifySql = createVerifiedPgClient(target, 2);
+  let adminCtx: { adminSql: ReturnType<typeof createVerifiedPgClient>; adminTarget: ValidatedPgTarget } | null = null;
 
   try {
-    await runR3aExistingSameNameSchemaNegativeCheck(sql, target);
+    // 任何夹具创建或清理前，先核实验收与管理连接指向同一专用空库
+    adminCtx = await prepareVerifiedAdminConnection(sql, target);
+    await verifyEmptyIsolatedDatabase(sql, target);
+    await runR3aExistingSameNameSchemaNegativeCheck(sql, target, adminCtx);
     await runR3bSimilarSystemNameSchemaNegativeCheck(sql, verifySql, target);
-    await runTwoRoleHiddenTableNegativeCheck(sql, target);
+    await runTwoRoleHiddenTableNegativeCheck(sql, target, adminCtx);
     await runPresetNonEmptyTableNegativeCheck(sql, verifySql, target);
     await verifyEmptyIsolatedDatabase(sql, target);
     await setupTables(sql);
@@ -1192,6 +1231,9 @@ async function main(): Promise<void> {
 
     console.log(`\n全部 ${checks}/${checks} 项真 PG 断言通过`);
   } finally {
+    if (adminCtx) {
+      await adminCtx.adminSql.end({ timeout: 5 }).catch(() => {});
+    }
     await sql.end({ timeout: 5 });
     await verifySql.end({ timeout: 5 });
   }
