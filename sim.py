@@ -772,6 +772,8 @@ def random_event(w, dice, notes):
         eff(w, "pgrain:" + pv, -r1(p["grain"] * 0.3)); eff(w, "min:" + pv, -8)
         w["flags"].setdefault("zai", {})[pv] = 3
         out["省"] = pv; out["后果"] = "%s粮−30%%、民心−8；三旬内不赈再−8" % pv
+        if pv == "浙江":
+            ev_mod()._StepScope.record_random_fact("disaster", pv)
     elif code == "虏":
         eff(w, "beilu", 10); w["flags"]["raid"] = 2
         out["后果"] = "北虏+10；两旬内不出兵则宣大民心−5"
