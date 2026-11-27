@@ -6,6 +6,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import { gzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -852,6 +853,198 @@ describe("审计第二批 B2-1：LLM SSRF 防护、智能重试、错误脱敏�
     } finally {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("R3a 回环套接字：原生 HTTP 分块正文解析错误在收到 400 后仅发 1 次并保留分类与 refId，状态前断连与临时故障仍重试", async () => {
+    type RawPlan =
+      | { kind: "malformed_chunked"; status: number }
+      | { kind: "reset_before_status" }
+      | { kind: "ok_json"; body: string };
+
+    const plans: RawPlan[] = [];
+    let connCount = 0;
+
+    const tcpServer = net.createServer((socket) => {
+      connCount += 1;
+      const next = plans.shift();
+      socket.once("data", () => {
+        if (!next || next.kind === "reset_before_status") {
+          socket.destroy();
+          return;
+        }
+        if (next.kind === "malformed_chunked") {
+          socket.write(
+            `HTTP/1.1 ${next.status} Error\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nNOTHEX\r\nbad\r\n0\r\n\r\n`,
+          );
+          socket.end();
+          return;
+        }
+        const payload = Buffer.from(next.body, "utf8");
+        socket.write(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.byteLength}\r\nConnection: close\r\n\r\n`,
+        );
+        socket.end(payload);
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      tcpServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = tcpServer.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const origHttpRequest = http.request.bind(http);
+
+    try {
+      vi.spyOn(http, "request").mockImplementation(((opts: unknown, cb?: unknown) => {
+        const reqOpts = { ...(opts as http.RequestOptions), host: "127.0.0.1", hostname: "127.0.0.1", port, lookup: undefined };
+        return origHttpRequest(reqOpts, cb as never);
+      }) as typeof http.request);
+
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const safeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+      const cfg = {
+        baseUrl: "http://api.deepseek.com",
+        apiKey: ["sk", "r3a", "1234567890abcdef"].join("-"),
+        name: "deepseek-raw-tcp",
+      };
+
+      // 1. 收到 400 响应头后遇到原生分块正文解析错误（HPE_INVALID_CHUNK_SIZE）：仅发 1 次并保留 HTTP 400 + refId
+      for (const mode of ["listModels", "chat"] as const) {
+        connCount = 0;
+        errSpy.mockClear();
+        plans.push({ kind: "malformed_chunked", status: 400 });
+
+        let userErr = "";
+        try {
+          if (mode === "listModels") {
+            await listModels(cfg, { lookup: safeLookup, retryDelayMs: 0 });
+          } else {
+            await chat(cfg, {
+              model: "deepseek-chat",
+              messages: [{ role: "user", content: "hi" }],
+              lookup: safeLookup,
+              retryDelayMs: 0,
+            });
+          }
+        } catch (e) {
+          expect(e).toBeInstanceOf(ModelUnavailableError);
+          userErr = e instanceof Error ? e.message : String(e);
+        }
+
+        expect(connCount, `${mode} 原生分块解析错误 400 必须只发 1 次`).toBe(1);
+        expect(userErr).toContain("HTTP 400（请求参数被上游拒绝）");
+        const refMatch = /\[ref:([0-9a-f]{8})\]/.exec(userErr);
+        expect(refMatch).not.toBeNull();
+        expect(errSpy).toHaveBeenCalledTimes(1);
+        const loggedText = errSpy.mock.calls[0]!.map((arg) => String(arg)).join(" ");
+        expect(loggedText).toContain(`[llm-upstream][${mode}][${refMatch![1]}]`);
+        expect(loggedText).toContain(`"bodyError":"body_parse_error"`);
+      }
+
+      // 2. 尚未收到任何 HTTP 状态码前发生网络断连：按网络错误重试 1 次并成功
+      connCount = 0;
+      plans.push(
+        { kind: "reset_before_status" },
+        { kind: "ok_json", body: JSON.stringify({ data: [{ id: "deepseek-chat" }] }) },
+      );
+      expect(await listModels(cfg, { lookup: safeLookup, retryDelayMs: 0 })).toEqual(["deepseek-chat"]);
+      expect(connCount).toBe(2);
+
+      // 3. 收到 503 后发生原生分块正文解析错误：属于临时故障，仍按约定重试 1 次并成功
+      connCount = 0;
+      plans.push(
+        { kind: "malformed_chunked", status: 503 },
+        {
+          kind: "ok_json",
+          body: JSON.stringify({ model: "deepseek-chat", choices: [{ message: { content: "分块重试成功" } }] }),
+        },
+      );
+      const okChat = await chat(cfg, {
+        model: "deepseek-chat",
+        messages: [{ role: "user", content: "hi" }],
+        lookup: safeLookup,
+        retryDelayMs: 0,
+      });
+      expect(okChat.text).toBe("分块重试成功");
+      expect(connCount).toBe(2);
+    } finally {
+      await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+    }
+  });
+
+  it("R3b：DNS 等待期间外部取消立即结束且不重试，单次超时独立于 DNS 返回生效，迟到解析结果绝不发起连接", async () => {
+    const cfg = {
+      baseUrl: "https://slow-dns.example.invalid/v1",
+      apiKey: ["sk", "r3b", "1234567890abcdef"].join("-"),
+      name: "slow-dns",
+    };
+
+    for (const mode of ["listModels", "chat"] as const) {
+      // 1. 外部取消：DNS 尚未返回时 abort，无需等待 DNS 释放即刻拒绝且不重试，迟到解析后 connector 仍为 0 次
+      let releaseDns!: (addrs: Array<{ address: string; family: number }>) => void;
+      const blockingLookup = vi.fn(
+        () =>
+          new Promise<Array<{ address: string; family: number }>>((resolve) => {
+            releaseDns = resolve;
+          }),
+      );
+      const connectorMock = vi.fn();
+      const ac = new AbortController();
+
+      const runPromise =
+        mode === "listModels"
+          ? listModels(cfg, { lookup: blockingLookup, connector: connectorMock, signal: ac.signal, retryDelayMs: 0 })
+          : chat(cfg, {
+              model: "m",
+              messages: [{ role: "user", content: "hi" }],
+              lookup: blockingLookup,
+              connector: connectorMock,
+              signal: ac.signal,
+              retryDelayMs: 0,
+            });
+
+      await new Promise((r) => setTimeout(r, 15));
+      ac.abort();
+      await expect(runPromise).rejects.toThrow(/已取消/);
+      expect(blockingLookup).toHaveBeenCalledTimes(1);
+      expect(connectorMock).not.toHaveBeenCalled();
+
+      // 释放迟到的 DNS 结果并微等一轮事件循环，确认绝不会延迟建连
+      releaseDns([{ address: "93.184.216.34", family: 4 }]);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(connectorMock).not.toHaveBeenCalled();
+
+      // 2. 单次超时（无外部 signal）：DNS 阻塞 90ms > timeoutMs 20ms，单次超时先触发，迟到解析结果绝不发起连接
+      const slowLookup = vi.fn(
+        () =>
+          new Promise<Array<{ address: string; family: number }>>((resolve) => {
+            setTimeout(() => resolve([{ address: "93.184.216.34", family: 4 }]), 90);
+          }),
+      );
+      const timeoutConnector = vi.fn();
+      const started = Date.now();
+      const timeoutRun =
+        mode === "listModels"
+          ? listModels(cfg, { lookup: slowLookup, connector: timeoutConnector, timeoutMs: 20, retryDelayMs: 0 })
+          : chat(cfg, {
+              model: "m",
+              messages: [{ role: "user", content: "hi" }],
+              lookup: slowLookup,
+              connector: timeoutConnector,
+              timeoutMs: 20,
+              retryDelayMs: 0,
+            });
+
+      await expect(timeoutRun).rejects.toThrow(ModelUnavailableError);
+      const elapsed = Date.now() - started;
+      expect(elapsed, `${mode} DNS 单次超时应独立生效而非等待 2×90ms`).toBeLessThan(120);
+      expect(slowLookup).toHaveBeenCalledTimes(2);
+      expect(timeoutConnector).not.toHaveBeenCalled();
+
+      // 等待迟到的 DNS 定时器全部落定，确认迟到解析结果仍未触发任何连接
+      await new Promise((r) => setTimeout(r, 100));
+      expect(timeoutConnector).not.toHaveBeenCalled();
     }
   });
 

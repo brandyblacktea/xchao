@@ -245,6 +245,13 @@ export async function defaultPinnedConnector(req: PinnedHttpRequest): Promise<Pi
     req.signal.addEventListener("abort", onAbort, { once: true });
 
     transportReq.on("error", (err) => {
+      const isExternalCancel = Boolean(req.externalSignal?.aborted);
+      if (!isExternalCancel && receivedErrorStatus !== null) {
+        const status = receivedErrorStatus;
+        const resHeaders = receivedErrorHeaders ?? {};
+        finish(() => resolve({ status, headers: resHeaders, body: "", bodyError: "body_parse_error" }));
+        return;
+      }
       finish(() => reject(err));
     });
 
@@ -359,6 +366,50 @@ function buildCombinedSignal(external?: AbortSignal, timeoutMs = TIMEOUT_MS): Ab
   return AbortSignal.any([timeoutSignal, external]);
 }
 
+function makeAbortError(message: string): Error {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * 在单次尝试的取消/超时信号约束下执行 DNS 解析与 SSRF 校验：
+ * 一旦外部取消或单次超时触发，立即停止等待并阻止迟到解析结果发起出站连接。
+ */
+async function resolveSafeOutboundTargetWithSignal(
+  targetUrl: string,
+  lookupFn: HostLookupFn,
+  signal: AbortSignal,
+  externalSignal?: AbortSignal,
+): Promise<Awaited<ReturnType<typeof resolveSafeOutboundTarget>>> {
+  if (signal.aborted) {
+    throw makeAbortError(externalSignal?.aborted ? "请求已取消" : "请求超时");
+  }
+
+  const resolvePromise = resolveSafeOutboundTarget(targetUrl, lookupFn);
+  // 防止信号提前中止后，迟到的 DNS 拒绝引发未捕获异常
+  resolvePromise.catch(() => {});
+
+  let onAbort: (() => void) | undefined;
+  try {
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        reject(makeAbortError(externalSignal?.aborted ? "请求已取消" : "请求超时"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const resolved = await Promise.race([resolvePromise, abortPromise]);
+    if (signal.aborted) {
+      throw makeAbortError(externalSignal?.aborted ? "请求已取消" : "请求超时");
+    }
+    return resolved;
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return;
   await new Promise<void>((resolve) => {
@@ -424,9 +475,15 @@ export async function listModels(cfg: ProviderConfig, opts: RequestGuardOptions 
     if (opts.signal?.aborted) {
       throw new ModelUnavailableError("列模型已取消");
     }
+    const attemptSignal = buildCombinedSignal(opts.signal, opts.timeoutMs);
     try {
-      // 首次与每次重试均重新解析并绑定已通过校验的地址；解析失败、空答复或命中私网立即停止出站
-      const resolved = await resolveSafeOutboundTarget(targetUrl, lookupFn);
+      // 首次与每次重试均在单次超时与外部取消约束下重新解析并绑定地址；迟到解析结果绝不发起连接
+      const resolved = await resolveSafeOutboundTargetWithSignal(
+        targetUrl,
+        lookupFn,
+        attemptSignal,
+        opts.signal,
+      );
       const pinnedLookup = createPinnedLookup(resolved.hostname, resolved.addresses);
       const res = await connector({
         url: resolved.url,
@@ -435,7 +492,7 @@ export async function listModels(cfg: ProviderConfig, opts: RequestGuardOptions 
         addresses: resolved.addresses,
         servername: resolved.hostname,
         lookup: pinnedLookup,
-        signal: buildCombinedSignal(opts.signal, opts.timeoutMs),
+        signal: attemptSignal,
         externalSignal: opts.signal,
       });
       if (res.status >= 300 && res.status < 400) {
@@ -506,9 +563,15 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
     if (opts.signal?.aborted) {
       throw new ModelUnavailableError("模型调用已取消");
     }
+    const attemptSignal = buildCombinedSignal(opts.signal, opts.timeoutMs);
     try {
-      // 首次与每次重试均重新解析并绑定已通过校验的地址；解析失败、空答复或命中私网立即停止出站
-      const resolved = await resolveSafeOutboundTarget(targetUrl, lookupFn);
+      // 首次与每次重试均在单次超时与外部取消约束下重新解析并绑定地址；迟到解析结果绝不发起连接
+      const resolved = await resolveSafeOutboundTargetWithSignal(
+        targetUrl,
+        lookupFn,
+        attemptSignal,
+        opts.signal,
+      );
       const pinnedLookup = createPinnedLookup(resolved.hostname, resolved.addresses);
       const res = await connector({
         url: resolved.url,
@@ -521,7 +584,7 @@ export async function chat(cfg: ProviderConfig, opts: ChatOptions): Promise<Chat
         addresses: resolved.addresses,
         servername: resolved.hostname,
         lookup: pinnedLookup,
-        signal: buildCombinedSignal(opts.signal, opts.timeoutMs),
+        signal: attemptSignal,
         externalSignal: opts.signal,
       });
 
