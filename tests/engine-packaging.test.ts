@@ -316,14 +316,18 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
 
     const m = loadEngineManifest();
     const artifactIds = Object.keys(m.artifacts);
-    expect(artifactIds.length).toBeGreaterThanOrEqual(5);
+    expect(artifactIds).toHaveLength(7);
     expect(artifactIds).toContain("v1.2-s0-a2f4c0c");
     expect(artifactIds).toContain("v1.3-z6-210cda4");
     expect(artifactIds).toContain("v1.4-j2-4f3cf19");
     expect(artifactIds).toContain("v1.4.1-j9-f1bfc0f");
+    expect(artifactIds).toContain("v1.5-j1-aa0f6fa");
+    expect(artifactIds).toContain("v1.5.1-evlog-9b72bec");
+    expect(artifactIds).toContain("v1.5.2-j7seam-17d5483");
     expect(m.currentArtifactId).toBe("v1.5-j1-aa0f6fa");
     expect(m.newSaveArtifactId).toBe("v1.5.1-evlog-9b72bec");
-    expect(m.artifacts[m.newSaveArtifactId!]?.executionPath).toBe(".");
+    expect(m.artifacts[m.newSaveArtifactId!]?.executionPath).toBe("engine/artifacts/v1.5.1-evlog-9b72bec");
+    expect(m.artifacts["v1.5.2-j7seam-17d5483"]?.executionPath).toBe(".");
     for (const aid of artifactIds) {
       expect(
         diag.artifactsChecked[aid]?.valid,
