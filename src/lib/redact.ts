@@ -128,6 +128,8 @@ export function ambientSecrets(): string[] {
     "CRON_SECRET",
     "V2_PROVENANCE_SECRET",
     "V2_PROVENANCE_PREV_SECRET",
+    "V2_HOST_SERVICE_TOKEN",
+    "XCHAO_V2_LOCAL_HOST_SERVICE_TOKEN",
   ];
   const out: string[] = [];
   for (const k of keys) {

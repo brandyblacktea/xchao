@@ -26,6 +26,11 @@ import {
   type StateDeltaV2ErrorCode,
 } from "./protocol";
 import { parseProvenanceKeyring, type ProvenanceKeyring } from "./provenance";
+import {
+  createRemoteReadOnlyStatusTransport,
+  parseRemoteHostClientConfig,
+  type RemoteHostClientConfig,
+} from "./remote-host-transport";
 import { createReadOnlyStatusService } from "./status-service";
 
 const DEFAULT_ALLOWED_ARTIFACT_IDS = [
@@ -33,6 +38,8 @@ const DEFAULT_ALLOWED_ARTIFACT_IDS = [
   "v1.5.1-evlog-9b72bec",
 ] as const;
 const ALLOWED_RETRY_KEYS = new Set(["protocol", "expectedGeneration"]);
+
+export type V2StatusRoutesMode = "off" | "opt_in";
 
 const PUBLIC_ERROR_MESSAGES: Readonly<Record<StateDeltaV2ErrorCode, string>> = {
   UNKNOWN_PROTOCOL: "不支持的只读协议版本",
@@ -76,6 +83,19 @@ export interface LocalReadOnlyRouteConfig {
   hostCapabilities: readonly string[];
   budgetLimits?: { candidateMs: number };
 }
+
+export interface RemoteReadOnlyRouteConfig {
+  databaseUrl: string;
+  remoteHostConfig: RemoteHostClientConfig;
+  provenanceKeyring: ProvenanceKeyring;
+  artifactCapabilities: Readonly<Record<string, readonly string[]>>;
+  hostCapabilities: readonly string[];
+  budgetLimits?: { candidateMs: number };
+}
+
+export type ResolvedV2StatusRouteConfig =
+  | ({ kind: "local" } & LocalReadOnlyRouteConfig)
+  | ({ kind: "remote" } & RemoteReadOnlyRouteConfig);
 
 function safeDigestEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -186,14 +206,53 @@ function readLocalCaCertPem(env: NodeJS.ProcessEnv): string | null {
   }
 }
 
+function parseAllowedArtifactList(
+  rawValue: string | undefined,
+): Readonly<Record<string, readonly string[]>> | null {
+  const raw = (rawValue ?? DEFAULT_ALLOWED_ARTIFACT_IDS.join(",")).trim();
+  if (raw.length === 0) return null;
+  const ids = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  if (ids.length === 0) return null;
+  const out: Record<string, readonly string[]> = {};
+  for (const id of ids) {
+    out[id] = [STATE_DELTA_V2_STATUS_CAPABILITY];
+  }
+  return out;
+}
+
+function parseBudgetLimitValue(rawValue: string | undefined): { candidateMs: number } | undefined | null {
+  const raw = (rawValue ?? "").trim();
+  if (raw.length === 0) return undefined;
+  if (!/^\d+$/.test(raw)) return null;
+  const ms = Number(raw);
+  if (!Number.isSafeInteger(ms) || ms <= 0 || ms > STATE_DELTA_V2_LIMITS.candidateEndToEndMs) {
+    return null;
+  }
+  return { candidateMs: ms };
+}
+
+/** 解析生产路由模式开关：仅精确匹配 `opt_in` 为开启，缺省或任何未知值一律 Fail-Closed 视为 `off`。 */
+export function parseV2StatusRoutesMode(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): V2StatusRoutesMode {
+  return env.XCHAO_V2_STATUS_ROUTES_MODE === "opt_in" ? "opt_in" : "off";
+}
+
 /**
  * 本机隔离配置闸门：
- * 仅当显式启用、非部署/生产/预览运行态、已配置访问口令与会话密钥、有效持久来源 keyring、
- * 且本机测试 PG 与回环宿主齐备时开放；任一不满足均在读请求体、连库或构造宿主前返回 null（由路由统一返回 404）。
+ * 仅当未开启显式生产模式开关、显式启用本机开关、非部署/生产/预览运行态、已配置访问口令与会话密钥、
+ * 有效持久来源 keyring 且本机测试 PG 与回环宿主齐备时开放；任一不满足均在读请求体、连库或构造宿主前返回 null。
  */
 export function resolveLocalReadOnlyRouteConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): LocalReadOnlyRouteConfig | null {
+  const rawMode = env.XCHAO_V2_STATUS_ROUTES_MODE;
+  if (typeof rawMode === "string" && rawMode.trim().length > 0) {
+    return null;
+  }
   if (env.XCHAO_V2_LOCAL_STATUS_ROUTES !== "1") return null;
   if (isDeployedRuntime(env)) return null;
 
@@ -250,6 +309,79 @@ export function resolveLocalReadOnlyRouteConfig(
     hostCapabilities: [STATE_DELTA_V2_STATUS_CAPABILITY],
     ...(budgetLimits ? { budgetLimits } : {}),
   };
+}
+
+/**
+ * 生产受控灰度配置闸门（`XCHAO_V2_STATUS_ROUTES_MODE=opt_in`）：
+ * 仅当站内口令/会话密钥、PG 连接串、持久来源 keyring 与远端 HTTPS 宿主配置全部合法且无凭据复用时开放；
+ * 缺任一项或任一校验失败均在读请求体、连库与连宿主前返回 null（由路由统一返回 404）。
+ */
+export function resolveOptInRemoteReadOnlyRouteConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): RemoteReadOnlyRouteConfig | null {
+  if (parseV2StatusRoutesMode(env) !== "opt_in") return null;
+
+  if ((env.APP_PASSWORD ?? "").trim().length === 0) return null;
+  if ((env.APP_SECRET ?? "").trim().length === 0) return null;
+
+  const rawDatabaseUrl = env.DATABASE_URL ?? "";
+  const databaseUrl = rawDatabaseUrl.trim();
+  if (databaseUrl.length === 0 || rawDatabaseUrl !== databaseUrl) return null;
+  try {
+    const dbParsed = new URL(databaseUrl);
+    if (dbParsed.protocol !== "postgres:" && dbParsed.protocol !== "postgresql:") {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  let provenanceKeyring: ProvenanceKeyring | null;
+  try {
+    provenanceKeyring = parseProvenanceKeyring(env);
+  } catch {
+    return null;
+  }
+  if (!provenanceKeyring) return null;
+
+  let remoteHostConfig: RemoteHostClientConfig;
+  try {
+    remoteHostConfig = parseRemoteHostClientConfig(env);
+  } catch {
+    return null;
+  }
+
+  const artifactCapabilities = parseAllowedArtifactList(env.XCHAO_V2_ALLOWED_ARTIFACTS);
+  if (!artifactCapabilities) return null;
+
+  const budgetLimits = parseBudgetLimitValue(env.XCHAO_V2_BUDGET_MS);
+  if (budgetLimits === null) return null;
+
+  return {
+    databaseUrl,
+    remoteHostConfig,
+    provenanceKeyring,
+    artifactCapabilities,
+    hostCapabilities: [...remoteHostConfig.hostCapabilities],
+    ...(budgetLimits ? { budgetLimits } : {}),
+  };
+}
+
+/** 统一解析三条只读 V2 路由运行时配置：优先响应显式生产灰度开关，其次保留本机隔离调试模式，其余全 404。 */
+export function resolveV2StatusRouteConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedV2StatusRouteConfig | null {
+  const rawMode = env.XCHAO_V2_STATUS_ROUTES_MODE;
+  if (typeof rawMode === "string" && rawMode.length > 0) {
+    if (rawMode === "opt_in") {
+      const remote = resolveOptInRemoteReadOnlyRouteConfig(env);
+      return remote ? { kind: "remote", ...remote } : null;
+    }
+    return null;
+  }
+
+  const local = resolveLocalReadOnlyRouteConfig(env);
+  return local ? { kind: "local", ...local } : null;
 }
 
 /**
@@ -390,14 +522,17 @@ export async function readBoundedV2JsonBody(
   }
 }
 
-function buildLocalStatusService(config: LocalReadOnlyRouteConfig) {
-  const transport = createAuthenticatedTlsReadOnlyStatusTransport({
-    baseUrl: config.hostBaseUrl,
-    caCertPem: config.caCertPem,
-    peerId: config.peerId,
-    serviceToken: config.serviceToken,
-    hostCapabilities: config.hostCapabilities,
-  });
+function buildStatusService(config: ResolvedV2StatusRouteConfig) {
+  const transport =
+    config.kind === "remote"
+      ? createRemoteReadOnlyStatusTransport(config.remoteHostConfig)
+      : createAuthenticatedTlsReadOnlyStatusTransport({
+          baseUrl: config.hostBaseUrl,
+          caCertPem: config.caCertPem,
+          peerId: config.peerId,
+          serviceToken: config.serviceToken,
+          hostCapabilities: config.hostCapabilities,
+        });
   return createReadOnlyStatusService({
     db: getDb(),
     transport,
@@ -407,9 +542,11 @@ function buildLocalStatusService(config: LocalReadOnlyRouteConfig) {
   });
 }
 
-function localSecretsToScrub(config: LocalReadOnlyRouteConfig): string[] {
+function routeSecretsToScrub(config: ResolvedV2StatusRouteConfig): string[] {
+  const serviceToken =
+    config.kind === "remote" ? config.remoteHostConfig.serviceToken : config.serviceToken;
   const out = [
-    config.serviceToken,
+    serviceToken,
     config.databaseUrl,
     config.provenanceKeyring.primary.secretBytes.toString("utf8"),
   ];
@@ -441,7 +578,7 @@ export async function handleLocalV2StatusPost(request: Request, saveId: string):
   const auth = await apiUser();
   if ("response" in auth) return auth.response;
 
-  const config = resolveLocalReadOnlyRouteConfig();
+  const config = resolveV2StatusRouteConfig();
   if (!config) return notFoundResponse();
 
   const budget = createStateDeltaV2DeadlineBudget(performance.now(), config.budgetLimits);
@@ -461,7 +598,7 @@ export async function handleLocalV2StatusPost(request: Request, saveId: string):
       }
     }
 
-    const service = buildLocalStatusService(config);
+    const service = buildStatusService(config);
     const result = await service.executeReadOnlyStatus(
       { userId: auth.user.id },
       body,
@@ -469,7 +606,7 @@ export async function handleLocalV2StatusPost(request: Request, saveId: string):
     );
     return jsonV2Response(200, result);
   } catch (error) {
-    return toPublicV2ErrorResponse(error, "POST /api/saves/[id]/status", localSecretsToScrub(config));
+    return toPublicV2ErrorResponse(error, "POST /api/saves/[id]/status", routeSecretsToScrub(config));
   }
 }
 
@@ -478,13 +615,13 @@ export async function handleLocalV2StatusSessionGet(_request: Request, sessionId
   const auth = await apiUser();
   if ("response" in auth) return auth.response;
 
-  const config = resolveLocalReadOnlyRouteConfig();
+  const config = resolveV2StatusRouteConfig();
   if (!config) return notFoundResponse();
 
   const budget = createStateDeltaV2DeadlineBudget(performance.now(), config.budgetLimits);
   try {
     assertStateDeltaV2Uuid(sessionId, "sessionId");
-    const service = buildLocalStatusService(config);
+    const service = buildStatusService(config);
     const view = await service.getStatusSession(
       { userId: auth.user.id },
       sessionId,
@@ -492,7 +629,7 @@ export async function handleLocalV2StatusSessionGet(_request: Request, sessionId
     );
     return jsonV2Response(200, view);
   } catch (error) {
-    return toPublicV2ErrorResponse(error, "GET /api/status-sessions/[sessionId]", localSecretsToScrub(config));
+    return toPublicV2ErrorResponse(error, "GET /api/status-sessions/[sessionId]", routeSecretsToScrub(config));
   }
 }
 
@@ -501,7 +638,7 @@ export async function handleLocalV2StatusSessionRetry(request: Request, sessionI
   const auth = await apiUser();
   if ("response" in auth) return auth.response;
 
-  const config = resolveLocalReadOnlyRouteConfig();
+  const config = resolveV2StatusRouteConfig();
   if (!config) return notFoundResponse();
 
   const budget = createStateDeltaV2DeadlineBudget(performance.now(), config.budgetLimits);
@@ -510,7 +647,7 @@ export async function handleLocalV2StatusSessionRetry(request: Request, sessionI
     assertStateDeltaV2Uuid(sessionId, "sessionId");
     const parsed = parseRetryBody(body);
 
-    const service = buildLocalStatusService(config);
+    const service = buildStatusService(config);
     const result = await service.retryStatusSession(
       { userId: auth.user.id },
       { sessionId, expectedGeneration: parsed.expectedGeneration },
@@ -521,7 +658,7 @@ export async function handleLocalV2StatusSessionRetry(request: Request, sessionI
     return toPublicV2ErrorResponse(
       error,
       "POST /api/status-sessions/[sessionId]/retry",
-      localSecretsToScrub(config),
+      routeSecretsToScrub(config),
     );
   }
 }
