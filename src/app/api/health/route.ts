@@ -3,6 +3,13 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { getCurrentUser } from "@/auth/current-user";
 import { isAuthDisabled, isProduction, resolveSessionSecret } from "@/auth/env";
 import { SESSION_COOKIE, verifySession } from "@/auth/session";
+import { parseV2StatusRoutesMode } from "@/engine-client/v2/local-route-runtime";
+import { StateDeltaV2Error } from "@/engine-client/v2/protocol";
+import {
+  createRemoteReadOnlyStatusTransport,
+  parseRemoteHostClientConfig,
+  type RemoteHostClientConfig,
+} from "@/engine-client/v2/remote-host-transport";
 import { logInternalError, newInternalErrorId } from "@/lib/api-error";
 
 /** 定长 SHA-256 常量时间比对：不泄露令牌长度与首字节差异。 */
@@ -231,16 +238,108 @@ async function probeEngine(timeoutMs = 5000) {
 }
 
 /**
+ * 线上 V2 只读宿主受控灰度深探针（`?v2host=1`，仅认证调用方可见）：
+ * - `off` 态：绝不外连任何宿主，直接返回 `{ enabled: false, mode: "off" }`；
+ * - `opt_in` 态：校验远端宿主配置并以 5s 有界超时调 `GET /v2/host/diag`，核验 TLS、鉴权与清单。
+ */
+async function probeV2Host(timeoutMs = 5_000): Promise<{
+  probed: true;
+  enabled: boolean;
+  mode: "off" | "opt_in";
+  reachable?: boolean;
+  status?: number;
+  ms?: number;
+  python?: string | null;
+  numpy?: string | null;
+  manifestOk?: boolean;
+  currentArtifactId?: string | null;
+  newSaveArtifactId?: string | null;
+  allowedArtifacts?: string[];
+  activeJobs?: number;
+  maxConcurrentJobs?: number;
+  usedMemoryBytes?: number;
+  maxMemoryBytes?: number;
+  reason?: string;
+}> {
+  const mode = parseV2StatusRoutesMode(process.env);
+  if (mode === "off") {
+    return { probed: true, enabled: false, mode: "off" };
+  }
+
+  let hostConfig: RemoteHostClientConfig;
+  try {
+    hostConfig = parseRemoteHostClientConfig(process.env);
+  } catch (err) {
+    const reason = probeFailureReason(err, "GET /api/health?v2host=1", "V2 宿主配置无效");
+    return { probed: true, enabled: true, mode: "opt_in", reachable: false, reason };
+  }
+
+  const started = Date.now();
+  try {
+    const transport = createRemoteReadOnlyStatusTransport(hostConfig);
+    const diag = await transport.probeDiag(timeoutMs);
+    const ms = Date.now() - started;
+    return {
+      probed: true,
+      enabled: true,
+      mode: "opt_in",
+      reachable: true,
+      status: 200,
+      ms,
+      python: typeof diag.python === "string" ? diag.python : null,
+      numpy: typeof diag.numpy === "string" ? diag.numpy : null,
+      manifestOk: diag.manifestOk === true,
+      currentArtifactId: typeof diag.currentArtifactId === "string" ? diag.currentArtifactId : null,
+      newSaveArtifactId: typeof diag.newSaveArtifactId === "string" ? diag.newSaveArtifactId : null,
+      allowedArtifacts: Array.isArray(diag.allowedArtifacts)
+        ? diag.allowedArtifacts.filter((item): item is string => typeof item === "string")
+        : [],
+      activeJobs: typeof diag.activeJobs === "number" ? diag.activeJobs : 0,
+      maxConcurrentJobs: typeof diag.maxConcurrentJobs === "number" ? diag.maxConcurrentJobs : 0,
+      usedMemoryBytes: typeof diag.usedMemoryBytes === "number" ? diag.usedMemoryBytes : 0,
+      maxMemoryBytes: typeof diag.maxMemoryBytes === "number" ? diag.maxMemoryBytes : 0,
+    };
+  } catch (err) {
+    const category =
+      err instanceof StateDeltaV2Error
+        ? err.code === "ATTEMPT_DEADLINE"
+          ? "超时"
+          : err.code === "UNAUTHORIZED"
+            ? "V2 宿主鉴权或证书失败"
+            : err.code === "FORBIDDEN"
+              ? "V2 宿主地址受安全策略拒绝"
+              : looksLikeConnectionFailure(err)
+                ? "连接失败"
+                : "V2 宿主不可用"
+        : looksLikeTimeout(err)
+          ? "超时"
+          : looksLikeConnectionFailure(err)
+            ? "连接失败"
+            : "V2 宿主不可用";
+    const reason = probeFailureReason(err, "GET /api/health?v2host=1", category);
+    return {
+      probed: true,
+      enabled: true,
+      mode: "opt_in",
+      reachable: false,
+      ms: Date.now() - started,
+      reason,
+    };
+  }
+}
+
+/**
  * 健康检查：
  * - 不带参数：公开回答「配置齐不齐」，绝不回显任何密钥的值，也不连库/不触引擎。
- * - 带 `?db=1` 或 `?engine=1`：生产态须已登录会话或携带有效探活 Bearer 令牌，未授权直接 401。
+ * - 带 `?db=1`、`?engine=1` 或 `?v2host=1`：生产态须已登录会话或携带有效探活 Bearer 令牌，未授权直接 401。
  */
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const wantProbe = url.searchParams.get("engine") === "1";
   const wantDb = url.searchParams.get("db") === "1";
+  const wantV2Host = url.searchParams.get("v2host") === "1";
 
-  if ((wantProbe || wantDb) && !(await isProbeAuthorized(request))) {
+  if ((wantProbe || wantDb || wantV2Host) && !(await isProbeAuthorized(request))) {
     return Response.json(
       { ok: false, error: "探针鉴权失败：请登录后或携带探活凭据访问" },
       { status: 401, headers: { "cache-control": "no-store" } },
@@ -262,12 +361,15 @@ export async function GET(request: Request) {
   const engineProbe = wantProbe ? await probeEngine() : null;
   // 库指纹同样按需；`?db=1` 才探
   const dbProbe = wantDb ? await probeDb() : null;
+  // 线上 V2 只读宿主按需探测；off 态不触宿主
+  const v2HostProbe = wantV2Host ? await probeV2Host() : null;
 
   const ready =
     (!isProduction() || (checks.appPassword && checks.appSecret && checks.database)) &&
     // 探了就得算数：对端不通 = 下不了旨，不能还报绿；manifestOk 不是 true 时 ok 必须为 false (R7)
     (!engineProbe || (engineProbe.reachable && engineProbe.manifestOk === true)) &&
-    (!dbProbe || dbProbe.reachable === true);
+    (!dbProbe || dbProbe.reachable === true) &&
+    (!v2HostProbe || !v2HostProbe.enabled || (v2HostProbe.reachable === true && v2HostProbe.manifestOk === true));
 
   return Response.json(
     {
@@ -280,6 +382,7 @@ export async function GET(request: Request) {
       checks,
       ...(engineProbe ? { engineProbe } : {}),
       ...(dbProbe ? { dbProbe } : {}),
+      ...(v2HostProbe ? { v2HostProbe } : {}),
     },
     { headers: { "cache-control": "no-store" } },
   );
