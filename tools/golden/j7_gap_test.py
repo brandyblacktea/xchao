@@ -711,6 +711,73 @@ class J7GapTest(unittest.TestCase):
         self.assertEqual(20, w2["j7"]["active"]["浙江"]["birthTurn"])
         self.assertNotEqual(w2["j7"]["history"][0]["episodeKey"], w2["j7"]["active"]["浙江"]["episodeKey"])
 
+    def test_R5最小启用配置首旬落盘零J2残差与完整启用及关闭态对照(self):
+        import subprocess
+        def _run_cli(save_dir, *argv):
+            res = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "sim.py"), "--world", os.path.join(save_dir, "world.json"), *argv],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return res
+
+        def _read_disk_events(save_dir):
+            rows = []
+            ev_dir = os.path.join(save_dir, "events")
+            if os.path.isdir(ev_dir):
+                for fn in sorted(os.listdir(ev_dir)):
+                    if fn.endswith(".jsonl"):
+                        with open(os.path.join(ev_dir, fn), encoding="utf-8") as f:
+                            for line in f:
+                                if line.strip():
+                                    rows.append(json.loads(line))
+            return rows
+
+        results = {}
+        configs = {
+            "min_on": {"schemaVersion": 1, "enabled": True},
+            "full_on": {"schemaVersion": 1, "enabled": True, "provs": ["浙江"], "active": {}, "cooldownUntilTurn": {}, "history": []},
+            "off": {"schemaVersion": 1, "enabled": False},
+        }
+        for name, j7_cfg in configs.items():
+            sdir = os.path.join(self.tmp, "r5_" + name)
+            os.makedirs(sdir, exist_ok=True)
+            _run_cli(sdir, "init")
+            wpath = os.path.join(sdir, "world.json")
+            with open(wpath, encoding="utf-8") as f:
+                w = json.load(f)
+            w["j7"] = copy.deepcopy(j7_cfg)
+            with open(wpath, "w", encoding="utf-8") as f:
+                json.dump(w, f, ensure_ascii=False, indent=2)
+            _run_cli(sdir, "act", "--type", "赏赐", "--target", "顾惜珠", "--amount", "1", "--seed", "42")
+            with open(wpath, encoding="utf-8") as f:
+                w_after = json.load(f)
+            ev_rows = _read_disk_events(sdir)
+            residuals = [r for r in ev_rows if r.get("k") == "residual"]
+            self.assertEqual([], residuals, "%s 产生 J2 残差：%r" % (name, residuals))
+            results[name] = (w_after, ev_rows)
+
+        w_min, ev_min = results["min_on"]
+        w_full, ev_full = results["full_on"]
+        w_off, ev_off = results["off"]
+        # 最小启用首旬已在 settle 步内补齐缺省域，且与完整启用一致
+        self.assertEqual(w_full["j7"], w_min["j7"])
+        self.assertEqual(["浙江"], w_min["j7"]["provs"])
+        settle_min = next(r for r in ev_min if r.get("k") == "settle")
+        self.assertEqual([None, "浙江"], settle_min["d"].get("j7.provs.0"))
+        # 关闭态原样保留，不补齐缺省域
+        self.assertEqual({"schemaVersion": 1, "enabled": False}, w_off["j7"])
+        # 三者原资源与民心结算完全一致
+        for k in ("tc", "grain", "turn", "prov"):
+            self.assertEqual(w_off[k], w_min[k])
+            self.assertEqual(w_off[k], w_full[k])
+        # 其余 J2（非 j7 补齐字段）保持一致
+        non_j7_off = [(r.get("k"), r.get("who"), r.get("note"), r.get("d")) for r in ev_off]
+        non_j7_full = [(r.get("k"), r.get("who"), r.get("note"), r.get("d")) for r in ev_full]
+        self.assertEqual(non_j7_off, non_j7_full)
+
     def test_四项物理变异门禁(self):
         mut = os.environ.get("J7_MUTATION", "")
         st = _make_store(os.path.join(self.tmp, "mut"), enable_j7=True)

@@ -660,11 +660,18 @@ def _j7_cfg_or_none(w):
     for k, tp in (("provs", list), ("active", dict), ("cooldownUntilTurn", dict), ("history", list)):
         if k in raw and not isinstance(raw[k], tp):
             raise ValueError("world.j7 结构损坏：%s 类型错误" % k)
-    raw.setdefault("provs", list(J7_PROVS))
-    raw.setdefault("active", {})
-    raw.setdefault("cooldownUntilTurn", {})
-    raw.setdefault("history", [])
     return raw
+
+
+def _j7_ensure_defaults(cfg):
+    """在 J2 步作用域内补齐 world.j7 最小启用配置的缺省域，确保落盘变更可追溯、零残差。"""
+    if cfg is None:
+        return None
+    cfg.setdefault("provs", list(J7_PROVS))
+    cfg.setdefault("active", {})
+    cfg.setdefault("cooldownUntilTurn", {})
+    cfg.setdefault("history", [])
+    return cfg
 
 
 def _j7_enforce_budget(cfg):
@@ -900,8 +907,13 @@ def _j7_emit_causal_step(w, j7, action, settle_step_id):
 def settle(w, dice, notes):
     j7 = _j7_cfg_or_none(w)
     j7_action = None
-    j7_need_step = j7 is not None and bool(j7.get("active", {}).get("浙江"))
+    j7_need_step = j7 is not None and (
+        bool((j7.get("active") or {}).get("浙江"))
+        or any(k not in j7 for k in ("provs", "active", "cooldownUntilTurn", "history"))
+    )
     with ev_mod().step(w, "settle", who="系统", dice=dice, always_emit=j7_need_step) as st_ev:
+        if j7 is not None:
+            _j7_ensure_defaults(j7)
         _, month = date_of(w["turn"])
         ab = abm_step(w, notes) if w.get("abm") else None  # ABM 开启时：先跑一旬社会模拟，得各省完纳系数与民心增量
         if w.get("bal"):  # P4 平衡规则（opt-in）：民心对税入更敏感（55→1.0，30→0.75，0→0.45），危机有痛感
@@ -1051,6 +1063,7 @@ def random_event(w, dice, notes):
             if j7 is not None:
                 cur_t = int(w["turn"])
                 def _on_birth(tx_id, stp_id, _seq, root_anchor):
+                    _j7_ensure_defaults(j7)
                     old_ep = j7.get("active", {}).get("浙江")
                     if isinstance(old_ep, dict):
                         _j7_archive_episode(j7, old_ep, cur_t, "superseded")
