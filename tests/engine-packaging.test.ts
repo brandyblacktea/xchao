@@ -324,12 +324,12 @@ describe("engine_manifest.json 制品清单完整性与自检 (T03 §3.4/§3.5)"
     expect(artifactIds).toContain("v1.5-j1-aa0f6fa");
     expect(artifactIds).toContain("v1.5.1-evlog-9b72bec");
     expect(artifactIds).toContain("v1.5.2-j7seam-17d5483");
-    expect(artifactIds).toContain("v1.5.3-j7gap-4f33b24");
+    expect(artifactIds).toContain("v1.5.3-j7gap-59b8211");
     expect(m.currentArtifactId).toBe("v1.5-j1-aa0f6fa");
     expect(m.newSaveArtifactId).toBe("v1.5.1-evlog-9b72bec");
     expect(m.artifacts[m.newSaveArtifactId!]?.executionPath).toBe("engine/artifacts/v1.5.1-evlog-9b72bec");
     expect(m.artifacts["v1.5.2-j7seam-17d5483"]?.executionPath).toBe("engine/artifacts/v1.5.2-j7seam-17d5483");
-    expect(m.artifacts["v1.5.3-j7gap-4f33b24"]?.executionPath).toBe(".");
+    expect(m.artifacts["v1.5.3-j7gap-59b8211"]?.executionPath).toBe(".");
     for (const aid of artifactIds) {
       expect(
         diag.artifactsChecked[aid]?.valid,
