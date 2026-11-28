@@ -700,6 +700,25 @@ def _j7_archive_episode(cfg, ep, ended_turn, final_state):
     cfg.get("active", {}).pop(ep.get("prov", "浙江"), None)
 
 
+def _j7_verify_birth_ref(ev, ep):
+    """核验 episode 的出生前因：episodeKey 格式、random/disaster/浙江 角色及未作废状态。"""
+    b_turn = ep.get("birthTurn")
+    b_step = ep.get("birthStepId")
+    expected_key = "j7:disaster:浙江:%s:%s" % (b_turn, b_step)
+    if ep.get("episodeKey") != expected_key:
+        return False, "episode_key_mismatch"
+    return ev.j7_verify_tx_alive(
+        ep.get("birthTx"),
+        b_step,
+        ep.get("rootAnchor"),
+        expected_k="random",
+        expected_rk="exo",
+        expected_prov="浙江",
+        expected_turn=b_turn,
+        expected_episode_key=expected_key,
+    )
+
+
 def _j7_settle_phase1(w, j7, ab):
     """在 settle 步内部处理来源撤销、度量累计与非因果终态；返回待发射因果动作元组或 None。"""
     ep = j7.get("active", {}).get("浙江")
@@ -709,7 +728,7 @@ def _j7_settle_phase1(w, j7, ab):
         raise ValueError("world.j7 结构损坏：active.浙江 须为对象")
     cur_turn = int(w["turn"])
     ev = ev_mod()
-    ok, why = ev.j7_verify_tx_alive(ep.get("birthTx"), ep.get("birthStepId"), ep.get("rootAnchor"))
+    ok, why = _j7_verify_birth_ref(ev, ep)
     if not ok:
         _j7_archive_episode(j7, ep, cur_turn, "voided")
         _j7_enforce_budget(j7)
@@ -787,11 +806,17 @@ def _j7_emit_causal_step(w, j7, action, settle_step_id):
         return
     ev = ev_mod()
     cur_turn = int(w["turn"])
-    ok_settle, _ = ev.j7_verify_tx_alive(ev.j7_current_tx_info()["tx_id"] if ev.j7_current_tx_info() else None, settle_step_id)
+    tx_info = ev.j7_current_tx_info()
+    ok_settle, _ = ev.j7_verify_tx_alive(
+        tx_info["tx_id"] if tx_info else None,
+        settle_step_id,
+        expected_k="settle",
+        expected_turn=cur_turn,
+    )
     if not ok_settle:
         return
     if kind == "j7_gap":
-        ok_birth, _ = ev.j7_verify_tx_alive(ep.get("birthTx"), ep.get("birthStepId"), ep.get("rootAnchor"))
+        ok_birth, _ = _j7_verify_birth_ref(ev, ep)
         if not ok_birth:
             _j7_archive_episode(j7, ep, cur_turn, "voided")
             _j7_enforce_budget(j7)
@@ -822,10 +847,19 @@ def _j7_emit_causal_step(w, j7, action, settle_step_id):
                 ep["alertTx"] = tx_id
                 ep["alertStepId"] = stp_id
                 j7.setdefault("cooldownUntilTurn", {})["浙江"] = cur_turn + J7_COOLDOWN_TURNS + 1
+                if cur_turn >= int(ep.get("windowEndTurn", cur_turn)):
+                    _j7_archive_episode(j7, ep, cur_turn, "closed_window")
                 _j7_enforce_budget(j7)
             j7_ev._j7_on_emit = _on_alert
     elif kind == "j7_gap_resolved":
-        ok_alert, _ = ev.j7_verify_tx_alive(ep.get("alertTx"), ep.get("alertStepId"), ep.get("rootAnchor"))
+        ok_alert, _ = ev.j7_verify_tx_alive(
+            ep.get("alertTx"),
+            ep.get("alertStepId"),
+            ep.get("rootAnchor"),
+            expected_k="j7_gap",
+            expected_prov="浙江",
+            expected_episode_key=ep.get("episodeKey"),
+        )
         if not ok_alert:
             return
         cause = [ep["alertStepId"], settle_step_id]

@@ -1245,18 +1245,59 @@ def j7_current_tx_info():
     }
 
 
-def j7_verify_tx_alive(tx_id, step_id, root_anchor=None):
-    """核验 J7 引用的 J2 事务与步号是否真实存在且未被撤销/跨回退作废。"""
+def j7_verify_tx_alive(
+    tx_id,
+    step_id,
+    root_anchor=None,
+    expected_k=None,
+    expected_rk=None,
+    expected_prov=None,
+    expected_turn=None,
+    expected_episode_key=None,
+):
+    """核验 J7 引用的 J2 事务、步号、步骤角色、来源与 episode 归属是否真实有效且未作废。"""
     if _TX is None:
         return False, "missing_tx"
     if not tx_id or not step_id or not isinstance(tx_id, str) or not isinstance(step_id, str):
         return False, "missing_j2_ref"
     if root_anchor is not None and _TX.get("root_anchor") != root_anchor:
         return False, "root_anchor_mismatch"
+
+    def _match_fields(k, rk, turn, d_obj, j7_meta):
+        if expected_k is not None and k != expected_k:
+            return False, "role_mismatch"
+        if expected_rk is not None and rk != expected_rk:
+            return False, "rk_mismatch"
+        if expected_turn is not None and turn != expected_turn:
+            return False, "turn_mismatch"
+        if expected_k == "random" and expected_prov is not None:
+            d_dict = d_obj if isinstance(d_obj, dict) else {}
+            zai_key = "flags.zai.%s" % expected_prov
+            has_zai = zai_key in d_dict and isinstance(d_dict[zai_key], list) and len(d_dict[zai_key]) >= 2 and d_dict[zai_key][1] == 3
+            ep_key_path = "j7.active.%s.episodeKey" % expected_prov
+            act_path = "j7.active.%s" % expected_prov
+            ep_in_d = None
+            if ep_key_path in d_dict and isinstance(d_dict[ep_key_path], list) and len(d_dict[ep_key_path]) >= 2:
+                ep_in_d = d_dict[ep_key_path][1]
+            elif act_path in d_dict and isinstance(d_dict[act_path], list) and len(d_dict[act_path]) >= 2 and isinstance(d_dict[act_path][1], dict):
+                ep_in_d = d_dict[act_path][1].get("episodeKey")
+            if expected_episode_key is not None and ep_in_d is not None and ep_in_d != expected_episode_key:
+                return False, "episode_mismatch"
+            if not has_zai and ep_in_d is None:
+                return False, "disaster_fact_missing"
+        if expected_k == "j7_gap":
+            if not isinstance(j7_meta, dict) or j7_meta.get("kind") != "j7_gap":
+                return False, "j7_meta_mismatch"
+            if expected_prov is not None and j7_meta.get("prov") != expected_prov:
+                return False, "prov_mismatch"
+            if expected_episode_key is not None and j7_meta.get("episodeKey") != expected_episode_key:
+                return False, "episode_mismatch"
+        return True, None
+
     if tx_id == _TX.get("tx_id"):
         for s in (_TX.get("steps") or []):
             if s.id == step_id:
-                return True, None
+                return _match_fields(s.k, s.rk, s.turn, s.d, getattr(s, "_j7_meta", None))
         return False, "step_not_found"
     ev_dir = _TX.get("ev_dir")
     if not ev_dir or not os.path.isdir(ev_dir):
@@ -1266,7 +1307,7 @@ def j7_verify_tx_alive(tx_id, step_id, root_anchor=None):
         if obj.get("id") == step_id and obj.get("tx") == tx_id:
             if obj.get("voided"):
                 return False, "voided"
-            return True, None
+            return _match_fields(obj.get("k"), obj.get("rk"), obj.get("turn"), obj.get("d"), obj.get("j7"))
     return False, "step_not_found"
 
 
