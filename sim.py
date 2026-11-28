@@ -814,6 +814,10 @@ def _j7_emit_causal_step(w, j7, action, settle_step_id):
         expected_turn=cur_turn,
     )
     if not ok_settle:
+        if cur_turn >= int(ep.get("windowEndTurn", cur_turn)):
+            final_st = "closed_window" if ep.get("state") == "triggered" else "expired"
+            _j7_archive_episode(j7, ep, cur_turn, final_st)
+            _j7_enforce_budget(j7)
         return
     if kind == "j7_gap":
         ok_birth, _ = _j7_verify_birth_ref(ev, ep)
@@ -851,6 +855,10 @@ def _j7_emit_causal_step(w, j7, action, settle_step_id):
                     _j7_archive_episode(j7, ep, cur_turn, "closed_window")
                 _j7_enforce_budget(j7)
             j7_ev._j7_on_emit = _on_alert
+        if j7.get("active", {}).get("浙江") is ep and cur_turn >= int(ep.get("windowEndTurn", cur_turn)):
+            final_st = "closed_window" if ep.get("state") == "triggered" else "expired"
+            _j7_archive_episode(j7, ep, cur_turn, final_st)
+            _j7_enforce_budget(j7)
     elif kind == "j7_gap_resolved":
         ok_alert, _ = ev.j7_verify_tx_alive(
             ep.get("alertTx"),
@@ -861,6 +869,8 @@ def _j7_emit_causal_step(w, j7, action, settle_step_id):
             expected_episode_key=ep.get("episodeKey"),
         )
         if not ok_alert:
+            _j7_archive_episode(j7, ep, cur_turn, "voided")
+            _j7_enforce_budget(j7)
             return
         cause = [ep["alertStepId"], settle_step_id]
         meta = {
@@ -881,6 +891,10 @@ def _j7_emit_causal_step(w, j7, action, settle_step_id):
                 _j7_archive_episode(j7, ep, cur_turn, "resolved_after_trigger")
                 _j7_enforce_budget(j7)
             j7_ev._j7_on_emit = _on_resolve
+        if j7.get("active", {}).get("浙江") is ep and cur_turn >= int(ep.get("windowEndTurn", cur_turn)):
+            final_st = "closed_window" if ep.get("state") == "triggered" else "expired"
+            _j7_archive_episode(j7, ep, cur_turn, final_st)
+            _j7_enforce_budget(j7)
 
 
 def settle(w, dice, notes):

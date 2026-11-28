@@ -514,7 +514,9 @@ class J7GapTest(unittest.TestCase):
         _, ep1_birth = _birth_zj_disaster(st3)
         _advance_turn(st3, seed="r1-e1-1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
         w3, s3, _ = _advance_turn(st3, seed="r1-e1-2", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
-        ep1_alert = next(x["id"] for x in s3 if x["k"] == "j7_gap")
+        ep1_alert_step = next(x for x in s3 if x["k"] == "j7_gap")
+        ep1_alert = ep1_alert_step["id"]
+        ep1_alert_tx = ep1_alert_step["tx"]
         # 缓解 ep1 使之归档（需连续2旬低缺口），ep1_birth 与 ep1_alert 仍存活在 evlog 中
         _advance_turn(st3, seed="r1-e1-res1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=False, anger_val=10.0))
         w3, s3, _ = _advance_turn(st3, seed="r1-e1-res2", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=False, anger_val=10.0))
@@ -523,32 +525,130 @@ class J7GapTest(unittest.TestCase):
         while w3["turn"] <= w3["j7"]["cooldownUntilTurn"]["浙江"]:
             w3, _, _ = _advance_turn(st3, seed="r1-cd-%d" % w3["turn"])
         w3, _ = _birth_zj_disaster(st3)
+        ep2_key = w3["j7"]["active"]["浙江"]["episodeKey"]
         ep2_real_birth = w3["j7"]["active"]["浙江"]["birthStepId"]
         self.assertNotEqual(ep1_birth, ep2_real_birth)
-        # 3a) 先把 ep2 birthStepId 换成仍存活的 ep1_birth -> 须拒绝
+        # 3a) 先把 ep2 birthStepId 换成仍存活的 ep1_birth -> 须拒绝并校验当前 ep2_key 与 history 新增
+        hist_len_3a = len(w3["j7"]["history"])
         w3, s3, _ = _advance_turn(
             st3,
             seed="r1-e2-swap-birth",
             inject_fn=lambda w, S: (w["j7"]["active"]["浙江"].__setitem__("birthStepId", ep1_birth), _set_zj_stress(S, gap_high=True, anger_val=68.0)),
         )
+        self.assertEqual({}, w3["j7"]["active"])
+        self.assertEqual(hist_len_3a + 1, len(w3["j7"]["history"]))
+        self.assertEqual(ep2_key, w3["j7"]["history"][-1]["episodeKey"])
         self.assertEqual("voided", w3["j7"]["history"][-1]["state"])
 
-        # 3b) 新生 ep3 正常告警后，把 alertStepId 换成仍存活的 ep1_alert -> 缓解时须拒绝
+        # 3b) 新生 ep3 正常告警后，把 (alertTx, alertStepId) 换成仍存活的 ep1_alert -> 缓解时须拒绝并校验当前 ep3_key 与 active=={}
         while w3["turn"] <= w3["j7"]["cooldownUntilTurn"]["浙江"]:
             w3, _, _ = _advance_turn(st3, seed="r1-cd2-%d" % w3["turn"])
-        _birth_zj_disaster(st3)
+        w3, _ = _birth_zj_disaster(st3)
+        ep3_key = w3["j7"]["active"]["浙江"]["episodeKey"]
         _advance_turn(st3, seed="r1-e3-1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
         w3, s3, _ = _advance_turn(st3, seed="r1-e3-2", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
         self.assertIn("浙江", w3["j7"]["active"])
         before_res = sum(1 for x in s3 if x["k"] == "j7_gap_resolved")
         _advance_turn(st3, seed="r1-e3-ok1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=False, anger_val=10.0))
+        hist_len_3b = len(w3["j7"]["history"])
         w3, s3, _ = _advance_turn(
             st3,
             seed="r1-e3-swap-alert",
-            inject_fn=lambda w, S: (w["j7"]["active"]["浙江"].__setitem__("alertStepId", ep1_alert), _set_zj_stress(S, gap_high=False, anger_val=10.0)),
+            inject_fn=lambda w, S: (
+                w["j7"]["active"]["浙江"].__setitem__("alertTx", ep1_alert_tx),
+                w["j7"]["active"]["浙江"].__setitem__("alertStepId", ep1_alert),
+                _set_zj_stress(S, gap_high=False, anger_val=10.0),
+            ),
         )
+        self.assertEqual({}, w3["j7"]["active"])
+        self.assertEqual(hist_len_3b + 1, len(w3["j7"]["history"]))
+        self.assertEqual(ep3_key, w3["j7"]["history"][-1]["episodeKey"])
         self.assertEqual("voided", w3["j7"]["history"][-1]["state"])
         self.assertEqual(before_res, sum(1 for x in s3 if x["k"] == "j7_gap_resolved"))
+
+    def test_R4告警引用失效与窗口末旬叠加退场且下旬救济不入旧账(self):
+        # 1) 真实告警后，将 alertStepId 篡改为同一告警事务仍存活的普通 cmd 步；在窗口末旬(第20旬)连续2旬满足缓解
+        d1 = os.path.join(self.tmp, "r4_cmd_last_turn")
+        st1 = _make_store(d1, enable_j7=True)
+        w1, _ = _birth_zj_disaster(st1)
+        ep1_key = w1["j7"]["active"]["浙江"]["episodeKey"]
+        self.assertEqual(20, w1["j7"]["active"]["浙江"]["windowEndTurn"])
+        _advance_turn(st1, seed="r4-hit1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
+        w1, s1, _ = _advance_turn(st1, seed="r4-hit2", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
+        alert_stp = next(x for x in s1 if x["k"] == "j7_gap")
+        same_tx_cmd = next(x for x in s1 if x["tx"] == alert_stp["tx"] and x["k"] == "cmd")
+        # 第11..18旬保持高压力（consecOk=0），第19旬低压力（consecOk=1）
+        for t in range(11, 19):
+            _advance_turn(st1, seed="r4-keep-%d" % t, inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
+        w1, _, _ = _advance_turn(st1, seed="r4-ok1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=False, anger_val=10.0))
+        self.assertEqual(20, w1["turn"])
+        hist_len_before = len(w1["j7"]["history"])
+        res_before = sum(1 for x in evlog.read_steps(st1, include_voided=False) if x["k"] == "j7_gap_resolved")
+        # 第20旬（末旬）：篡改 alertStepId 为同事务存活 cmd 步且达标缓解 -> 拒发缓解、本 episode 退出活跃并记 voided
+        w1, s1, _ = _advance_turn(
+            st1,
+            seed="r4-ok2-bad-cmd",
+            inject_fn=lambda w, S: (
+                w["j7"]["active"]["浙江"].__setitem__("alertStepId", same_tx_cmd["id"]),
+                _set_zj_stress(S, gap_high=False, anger_val=10.0),
+            ),
+        )
+        self.assertEqual(res_before, sum(1 for x in s1 if x["k"] == "j7_gap_resolved"))
+        self.assertEqual({}, w1["j7"]["active"])
+        self.assertEqual(hist_len_before + 1, len(w1["j7"]["history"]))
+        h_last = w1["j7"]["history"][-1]
+        self.assertEqual(ep1_key, h_last["episodeKey"])
+        self.assertEqual("voided", h_last["state"])
+        self.assertEqual(20, h_last["endedTurn"])
+        cum_at_20 = copy.deepcopy(h_last["cumArrival"])
+
+        # 第21旬真实投入5石，绝不进入已退场的旧 episode
+        w1, _, _ = _advance_turn(
+            st1,
+            seed="r4-t21-relief",
+            inject_fn=lambda w, S: (w["abm"].__setitem__("inj", {"浙江": {"g": 5, "s": 0}}), _set_zj_stress(S, gap_high=False, anger_val=10.0)),
+        )
+        self.assertEqual(cum_at_20, w1["j7"]["history"][-1]["cumArrival"])
+        self.assertEqual(20, w1["j7"]["history"][-1]["endedTurn"])
+
+        # 2) 另一 episode 的完整有效 (alertTx, alertStepId) 在新 episode 末旬叠加同旬新灾 -> 旧 episode 退出活跃且新灾正常开启
+        d2 = os.path.join(self.tmp, "r4_other_ep_rebirth")
+        st2 = _make_store(d2, enable_j7=True)
+        _birth_zj_disaster(st2)
+        _advance_turn(st2, seed="r4b-e1-1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
+        w2, s2, _ = _advance_turn(st2, seed="r4b-e1-2", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
+        e1_alert = next(x for x in s2 if x["k"] == "j7_gap")
+        _advance_turn(st2, seed="r4b-e1-r1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=False, anger_val=10.0))
+        w2, _, _ = _advance_turn(st2, seed="r4b-e1-r2", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=False, anger_val=10.0))
+        while w2["turn"] <= w2["j7"]["cooldownUntilTurn"]["浙江"]:
+            w2, _, _ = _advance_turn(st2, seed="r4b-cd-%d" % w2["turn"])
+        w2, _ = _birth_zj_disaster(st2)
+        e2_key = w2["j7"]["active"]["浙江"]["episodeKey"]
+        e2_end = w2["j7"]["active"]["浙江"]["windowEndTurn"]
+        _advance_turn(st2, seed="r4b-e2-h1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
+        w2, _, _ = _advance_turn(st2, seed="r4b-e2-h2", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
+        while w2["turn"] < e2_end - 1:
+            w2, _, _ = _advance_turn(st2, seed="r4b-keep-%d" % w2["turn"], inject_fn=lambda w, S: _set_zj_stress(S, gap_high=True, anger_val=68.0))
+        w2, _, _ = _advance_turn(st2, seed="r4b-ok1", inject_fn=lambda w, S: _set_zj_stress(S, gap_high=False, anger_val=10.0))
+        self.assertEqual(e2_end, w2["turn"])
+        hist_len_e2 = len(w2["j7"]["history"])
+        w2, s2, _ = _advance_turn(
+            st2,
+            seed="r4b-ok2-rebirth",
+            inject_fn=lambda w, S: (
+                w["j7"]["active"]["浙江"].__setitem__("alertTx", e1_alert["tx"]),
+                w["j7"]["active"]["浙江"].__setitem__("alertStepId", e1_alert["id"]),
+                _set_zj_stress(S, gap_high=False, anger_val=10.0),
+            ),
+            force_zj_disaster=True,
+        )
+        self.assertEqual(hist_len_e2 + 1, len(w2["j7"]["history"]))
+        self.assertEqual(e2_key, w2["j7"]["history"][-1]["episodeKey"])
+        self.assertEqual("voided", w2["j7"]["history"][-1]["state"])
+        self.assertEqual(e2_end, w2["j7"]["history"][-1]["endedTurn"])
+        self.assertIn("浙江", w2["j7"]["active"])
+        self.assertEqual(e2_end, w2["j7"]["active"]["浙江"]["birthTurn"])
+        self.assertNotEqual(e2_key, w2["j7"]["active"]["浙江"]["episodeKey"])
 
     def test_R2最后一旬首次告警同旬关闭窗口且下旬救济不入旧账(self):
         # 1) T0=8，windowEndTurn=20。第9..18旬交替高/低压力使连续计数归零；第19、20旬连续达标在末旬首次告警并同旬关闭窗口
