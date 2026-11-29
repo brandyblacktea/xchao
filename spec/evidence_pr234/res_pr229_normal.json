@@ -29,6 +29,7 @@
           "arrears_count_360": 0,
           "arrears_count_y10": 0,
           "arrears_nominal_dmin_xuanda": 0,
+          "arrears_actual_drop_count": 0,
           "huabian_mutiny_count": 0,
           "chubing_beilu_count": 26,
           "chubing_beilu_silver": 156.0,
@@ -45,7 +46,8 @@
           },
           "huabian_rolls_count": 0,
           "huabian_first_roll": null,
-          "huabian_rolls_sample": []
+          "huabian_rolls_sample": [],
+          "arrears_events_sample": []
         },
         "hard_gates": {
           "conservation": true,
@@ -83,6 +85,7 @@
           "arrears_count_360": 0,
           "arrears_count_y10": 0,
           "arrears_nominal_dmin_xuanda": 0,
+          "arrears_actual_drop_count": 0,
           "huabian_mutiny_count": 0,
           "chubing_beilu_count": 38,
           "chubing_beilu_silver": 228.0,
@@ -99,7 +102,8 @@
           },
           "huabian_rolls_count": 0,
           "huabian_first_roll": null,
-          "huabian_rolls_sample": []
+          "huabian_rolls_sample": [],
+          "arrears_events_sample": []
         },
         "hard_gates": {
           "conservation": true,
@@ -137,6 +141,7 @@
           "arrears_count_360": 0,
           "arrears_count_y10": 0,
           "arrears_nominal_dmin_xuanda": 0,
+          "arrears_actual_drop_count": 0,
           "huabian_mutiny_count": 0,
           "chubing_beilu_count": 30,
           "chubing_beilu_silver": 180.0,
@@ -153,7 +158,8 @@
           },
           "huabian_rolls_count": 0,
           "huabian_first_roll": null,
-          "huabian_rolls_sample": []
+          "huabian_rolls_sample": [],
+          "arrears_events_sample": []
         },
         "hard_gates": {
           "conservation": true,
