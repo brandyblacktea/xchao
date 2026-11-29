@@ -1,0 +1,541 @@
+{
+  "engine_dir": "/home/antigravity/brandyblacktea/xchao-sim",
+  "years": 10,
+  "seeds": {
+    "20261021-s1": {
+      "normal": {
+        "min_4region": {
+          "北直隶": 40,
+          "浙江": 40,
+          "宣大": 30,
+          "其余诸省": 45
+        },
+        "g1_pass": false,
+        "pop_xuanda": 74.0,
+        "tc": 518.1,
+        "active_rebels": 3,
+        "forced_events_y10": {
+          "北虏入寇": 1
+        },
+        "border_stats": {
+          "raid_events": 21,
+          "raid_expire_penalties": 10,
+          "raid_expire_nominal_dmin": -50,
+          "rukou_count": 19,
+          "rukou_nominal_dmin_xuanda": -190,
+          "rukou_nominal_dpop_xuanda": -38.0,
+          "rukou_nominal_darmy_xuanda": -9.5,
+          "rukou_nominal_dminxin": -19,
+          "arrears_count_360": 0,
+          "arrears_count_y10": 0,
+          "arrears_nominal_dmin_xuanda": 0,
+          "huabian_mutiny_count": 0,
+          "chubing_beilu_count": 26,
+          "chubing_beilu_silver": 156.0,
+          "first_raid_turn": 5,
+          "first_rukou_turn": 40,
+          "first_arrears_turn": null,
+          "actual_writeback": {
+            "raid_expire_actual_dmin_xuanda": -42,
+            "rukou_actual_dmin_xuanda": -189,
+            "rukou_actual_dpop_xuanda": -38.0,
+            "rukou_actual_darmy_xuanda": -7.9,
+            "arrears_actual_dmin_xuanda": 0,
+            "arrears_j2_steps": 0
+          },
+          "huabian_rolls_count": 0,
+          "huabian_first_roll": null,
+          "huabian_rolls_sample": []
+        },
+        "hard_gates": {
+          "conservation": true,
+          "numeric_valid": true,
+          "event_spam": true,
+          "zero_model_calls": true
+        },
+        "residual_count": 0
+      },
+      "attribution_no_border": {
+        "min_4region": {
+          "北直隶": 8,
+          "浙江": 14,
+          "宣大": 0,
+          "其余诸省": 0
+        },
+        "g1_range_ref": false,
+        "pop_xuanda": 109.2,
+        "tc": -435.5,
+        "active_rebels": 10,
+        "forced_events_y10": {
+          "太仓亏空": 36,
+          "民变蔓延": 16
+        },
+        "border_stats": {
+          "raid_events": 21,
+          "raid_expire_penalties": 0,
+          "raid_expire_nominal_dmin": 0,
+          "rukou_count": 0,
+          "rukou_nominal_dmin_xuanda": 0,
+          "rukou_nominal_dpop_xuanda": 0.0,
+          "rukou_nominal_darmy_xuanda": 0.0,
+          "rukou_nominal_dminxin": 0,
+          "arrears_count_360": 83,
+          "arrears_count_y10": 35,
+          "arrears_nominal_dmin_xuanda": -415,
+          "huabian_mutiny_count": 27,
+          "chubing_beilu_count": 0,
+          "chubing_beilu_silver": 0.0,
+          "first_raid_turn": 5,
+          "first_rukou_turn": null,
+          "first_arrears_turn": 275,
+          "actual_writeback": {
+            "raid_expire_actual_dmin_xuanda": 0,
+            "rukou_actual_dmin_xuanda": 0,
+            "rukou_actual_dpop_xuanda": 0.0,
+            "rukou_actual_darmy_xuanda": 0.0,
+            "arrears_actual_dmin_xuanda": 0,
+            "arrears_j2_steps": 0
+          },
+          "huabian_rolls_count": 83,
+          "huabian_first_roll": {
+            "turn": 275,
+            "d20": 9
+          },
+          "huabian_rolls_sample": [
+            {
+              "turn": 275,
+              "d20": 9
+            },
+            {
+              "turn": 278,
+              "d20": 8
+            },
+            {
+              "turn": 279,
+              "d20": 7
+            },
+            {
+              "turn": 280,
+              "d20": 15
+            },
+            {
+              "turn": 281,
+              "d20": 17
+            }
+          ]
+        },
+        "hard_gates": {
+          "conservation": true,
+          "numeric_valid": true,
+          "event_spam": true,
+          "zero_model_calls": true
+        },
+        "residual_count": 0
+      },
+      "comparison": {
+        "main_random_aligned_360": true,
+        "first_main_mismatch": null,
+        "first_forced_dice_mismatch": {
+          "turn": 230,
+          "normal_forced_dice": [],
+          "attr_forced_dice": [
+            "民变:d20=10"
+          ]
+        },
+        "first_j2_diverge": {
+          "step_index": 16,
+          "turn": 1,
+          "normal_step": {
+            "id": "T000006.3",
+            "k": "settle",
+            "note": null,
+            "cause": [
+              "T000004.2",
+              "T000004.5",
+              "T000001.1",
+              "T000004.3",
+              "T000003.2"
+            ]
+          },
+          "attr_step": {
+            "id": "T000006.3",
+            "k": "settle",
+            "note": null,
+            "cause": [
+              "T000004.2",
+              "T000004.5",
+              "T000001.1",
+              "T000004.3",
+              "T000003.2"
+            ]
+          },
+          "diff_keys": [
+            "beilu"
+          ]
+        },
+        "first_rukou_j2_step": {
+          "id": "T000053.6",
+          "turn": 40,
+          "k": "forced",
+          "note": null,
+          "cause": [
+            "T000001.1",
+            "T000004.3",
+            "T000045.3",
+            "T000003.2"
+          ],
+          "d_xuanda": {
+            "prov.宣大.min": [
+              45,
+              34
+            ],
+            "prov.宣大.pop": [
+              121.1,
+              119.1
+            ],
+            "beilu": [
+              81,
+              71
+            ]
+          },
+          "cause_resolvable": true
+        },
+        "first_arrears_attr_j2_step": null
+      }
+    },
+    "20261021-s2": {
+      "normal": {
+        "min_4region": {
+          "北直隶": 42,
+          "浙江": 47,
+          "宣大": 7,
+          "其余诸省": 55
+        },
+        "g1_pass": false,
+        "pop_xuanda": 37.7,
+        "tc": 962.8,
+        "active_rebels": 2,
+        "forced_events_y10": {
+          "北虏入寇": 4
+        },
+        "border_stats": {
+          "raid_events": 34,
+          "raid_expire_penalties": 25,
+          "raid_expire_nominal_dmin": -125,
+          "rukou_count": 37,
+          "rukou_nominal_dmin_xuanda": -370,
+          "rukou_nominal_dpop_xuanda": -74.0,
+          "rukou_nominal_darmy_xuanda": -18.5,
+          "rukou_nominal_dminxin": -37,
+          "arrears_count_360": 0,
+          "arrears_count_y10": 0,
+          "arrears_nominal_dmin_xuanda": 0,
+          "huabian_mutiny_count": 0,
+          "chubing_beilu_count": 38,
+          "chubing_beilu_silver": 228.0,
+          "first_raid_turn": 8,
+          "first_rukou_turn": 16,
+          "first_arrears_turn": null,
+          "actual_writeback": {
+            "raid_expire_actual_dmin_xuanda": -84,
+            "rukou_actual_dmin_xuanda": -339,
+            "rukou_actual_dpop_xuanda": -70.0,
+            "rukou_actual_darmy_xuanda": -8.6,
+            "arrears_actual_dmin_xuanda": 0,
+            "arrears_j2_steps": 0
+          },
+          "huabian_rolls_count": 0,
+          "huabian_first_roll": null,
+          "huabian_rolls_sample": []
+        },
+        "hard_gates": {
+          "conservation": true,
+          "numeric_valid": true,
+          "event_spam": true,
+          "zero_model_calls": true
+        },
+        "residual_count": 0
+      },
+      "attribution_no_border": {
+        "min_4region": {
+          "北直隶": 42,
+          "浙江": 51,
+          "宣大": 47,
+          "其余诸省": 55
+        },
+        "g1_range_ref": true,
+        "pop_xuanda": 114.3,
+        "tc": 537.7,
+        "active_rebels": 0,
+        "forced_events_y10": {},
+        "border_stats": {
+          "raid_events": 34,
+          "raid_expire_penalties": 0,
+          "raid_expire_nominal_dmin": 0,
+          "rukou_count": 0,
+          "rukou_nominal_dmin_xuanda": 0,
+          "rukou_nominal_dpop_xuanda": 0.0,
+          "rukou_nominal_darmy_xuanda": 0.0,
+          "rukou_nominal_dminxin": 0,
+          "arrears_count_360": 0,
+          "arrears_count_y10": 0,
+          "arrears_nominal_dmin_xuanda": 0,
+          "huabian_mutiny_count": 0,
+          "chubing_beilu_count": 0,
+          "chubing_beilu_silver": 0.0,
+          "first_raid_turn": 8,
+          "first_rukou_turn": null,
+          "first_arrears_turn": null,
+          "actual_writeback": {
+            "raid_expire_actual_dmin_xuanda": 0,
+            "rukou_actual_dmin_xuanda": 0,
+            "rukou_actual_dpop_xuanda": 0.0,
+            "rukou_actual_darmy_xuanda": 0.0,
+            "arrears_actual_dmin_xuanda": 0,
+            "arrears_j2_steps": 0
+          },
+          "huabian_rolls_count": 0,
+          "huabian_first_roll": null,
+          "huabian_rolls_sample": []
+        },
+        "hard_gates": {
+          "conservation": true,
+          "numeric_valid": true,
+          "event_spam": true,
+          "zero_model_calls": true
+        },
+        "residual_count": 0
+      },
+      "comparison": {
+        "main_random_aligned_360": true,
+        "first_main_mismatch": null,
+        "first_forced_dice_mismatch": null,
+        "first_j2_diverge": {
+          "step_index": 12,
+          "turn": 1,
+          "normal_step": {
+            "id": "T000005.2",
+            "k": "settle",
+            "note": null,
+            "cause": [
+              "T000004.2",
+              "T000001.1",
+              "T000004.3",
+              "T000003.2"
+            ]
+          },
+          "attr_step": {
+            "id": "T000005.2",
+            "k": "settle",
+            "note": null,
+            "cause": [
+              "T000004.2",
+              "T000001.1",
+              "T000004.3",
+              "T000003.2"
+            ]
+          },
+          "diff_keys": [
+            "beilu"
+          ]
+        },
+        "first_rukou_j2_step": {
+          "id": "T000024.6",
+          "turn": 16,
+          "k": "forced",
+          "note": null,
+          "cause": [
+            "T000024.2",
+            "T000001.1",
+            "T000004.3",
+            "T000003.2",
+            "T000024.5"
+          ],
+          "d_xuanda": {
+            "prov.宣大.min": [
+              52,
+              41
+            ],
+            "prov.宣大.pop": [
+              120.5,
+              118.5
+            ],
+            "beilu": [
+              89,
+              79
+            ]
+          },
+          "cause_resolvable": true
+        },
+        "first_arrears_attr_j2_step": null
+      }
+    },
+    "20261021-s3": {
+      "normal": {
+        "min_4region": {
+          "北直隶": 43,
+          "浙江": 40,
+          "宣大": 17,
+          "其余诸省": 51
+        },
+        "g1_pass": false,
+        "pop_xuanda": 55.4,
+        "tc": 538.4,
+        "active_rebels": 3,
+        "forced_events_y10": {
+          "北虏入寇": 3
+        },
+        "border_stats": {
+          "raid_events": 27,
+          "raid_expire_penalties": 16,
+          "raid_expire_nominal_dmin": -80,
+          "rukou_count": 29,
+          "rukou_nominal_dmin_xuanda": -290,
+          "rukou_nominal_dpop_xuanda": -58.0,
+          "rukou_nominal_darmy_xuanda": -14.5,
+          "rukou_nominal_dminxin": -29,
+          "arrears_count_360": 0,
+          "arrears_count_y10": 0,
+          "arrears_nominal_dmin_xuanda": 0,
+          "huabian_mutiny_count": 0,
+          "chubing_beilu_count": 30,
+          "chubing_beilu_silver": 180.0,
+          "first_raid_turn": 11,
+          "first_rukou_turn": 12,
+          "first_arrears_turn": null,
+          "actual_writeback": {
+            "raid_expire_actual_dmin_xuanda": -50,
+            "rukou_actual_dmin_xuanda": -312,
+            "rukou_actual_dpop_xuanda": -58.0,
+            "rukou_actual_darmy_xuanda": -8.8,
+            "arrears_actual_dmin_xuanda": 0,
+            "arrears_j2_steps": 0
+          },
+          "huabian_rolls_count": 0,
+          "huabian_first_roll": null,
+          "huabian_rolls_sample": []
+        },
+        "hard_gates": {
+          "conservation": true,
+          "numeric_valid": true,
+          "event_spam": true,
+          "zero_model_calls": true
+        },
+        "residual_count": 0
+      },
+      "attribution_no_border": {
+        "min_4region": {
+          "北直隶": 46,
+          "浙江": 43,
+          "宣大": 41,
+          "其余诸省": 52
+        },
+        "g1_range_ref": true,
+        "pop_xuanda": 116.9,
+        "tc": 207.3,
+        "active_rebels": 2,
+        "forced_events_y10": {},
+        "border_stats": {
+          "raid_events": 27,
+          "raid_expire_penalties": 0,
+          "raid_expire_nominal_dmin": 0,
+          "rukou_count": 0,
+          "rukou_nominal_dmin_xuanda": 0,
+          "rukou_nominal_dpop_xuanda": 0.0,
+          "rukou_nominal_darmy_xuanda": 0.0,
+          "rukou_nominal_dminxin": 0,
+          "arrears_count_360": 0,
+          "arrears_count_y10": 0,
+          "arrears_nominal_dmin_xuanda": 0,
+          "huabian_mutiny_count": 0,
+          "chubing_beilu_count": 0,
+          "chubing_beilu_silver": 0.0,
+          "first_raid_turn": 11,
+          "first_rukou_turn": null,
+          "first_arrears_turn": null,
+          "actual_writeback": {
+            "raid_expire_actual_dmin_xuanda": 0,
+            "rukou_actual_dmin_xuanda": 0,
+            "rukou_actual_dpop_xuanda": 0.0,
+            "rukou_actual_darmy_xuanda": 0.0,
+            "arrears_actual_dmin_xuanda": 0,
+            "arrears_j2_steps": 0
+          },
+          "huabian_rolls_count": 0,
+          "huabian_first_roll": null,
+          "huabian_rolls_sample": []
+        },
+        "hard_gates": {
+          "conservation": true,
+          "numeric_valid": true,
+          "event_spam": true,
+          "zero_model_calls": true
+        },
+        "residual_count": 0
+      },
+      "comparison": {
+        "main_random_aligned_360": true,
+        "first_main_mismatch": null,
+        "first_forced_dice_mismatch": null,
+        "first_j2_diverge": {
+          "step_index": 12,
+          "turn": 1,
+          "normal_step": {
+            "id": "T000005.2",
+            "k": "settle",
+            "note": null,
+            "cause": [
+              "T000004.2",
+              "T000001.1",
+              "T000004.3",
+              "T000003.2"
+            ]
+          },
+          "attr_step": {
+            "id": "T000005.2",
+            "k": "settle",
+            "note": null,
+            "cause": [
+              "T000004.2",
+              "T000001.1",
+              "T000004.3",
+              "T000003.2"
+            ]
+          },
+          "diff_keys": [
+            "beilu"
+          ]
+        },
+        "first_rukou_j2_step": {
+          "id": "T000019.7",
+          "turn": 12,
+          "k": "forced",
+          "note": null,
+          "cause": [
+            "T000019.3",
+            "T000001.1",
+            "T000004.3",
+            "T000003.2",
+            "T000019.6"
+          ],
+          "d_xuanda": {
+            "prov.宣大.min": [
+              44,
+              33
+            ],
+            "prov.宣大.pop": [
+              120.4,
+              118.4
+            ],
+            "beilu": [
+              81,
+              71
+            ]
+          },
+          "cause_resolvable": true
+        },
+        "first_arrears_attr_j2_step": null
+      }
+    }
+  }
+}
