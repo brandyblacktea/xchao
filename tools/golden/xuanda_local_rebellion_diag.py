@@ -38,17 +38,33 @@ class GateRejectionError(RuntimeError):
         self.hard_gates = hard_gates
 
 
-def _count_pi_usage_lines(target_dir: str) -> int:
-    """统计指定目录下 pi_usage.jsonl 的非空记录行数（不存在时返回 0）。"""
+def _read_pi_usage_entries(target_dir: str) -> list[dict]:
+    """读取指定目录下 pi_usage.jsonl 的非空 JSON 记录列表（不存在时返回空表）。"""
     path = os.path.join(os.path.abspath(target_dir), "pi_usage.jsonl")
     if not os.path.isfile(path):
-        return 0
+        return []
+    entries = []
     with open(path, encoding="utf-8", errors="replace") as f:
-        return sum(1 for ln in f if ln.strip())
+        for ln in f:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                entries.append(json.loads(s))
+            except ValueError:
+                entries.append({"raw": s})
+    return entries
+
+
+def _count_pi_usage_lines(target_dir: str) -> int:
+    """统计指定目录下 pi_usage.jsonl 的非空记录行数（不存在时返回 0）。"""
+    return len(_read_pi_usage_entries(target_dir))
 
 
 def _load_modules(engine_dir: str):
-    """按给定规则工作区装载引擎、模型入口与 J3 长跑工具。"""
+    """按给定规则工作区装载引擎、模型入口与 J3 长跑工具（导入 play 前先锁定 XCHAO_PI=/bin/false）。"""
+    os.environ["XCHAO_EVLOG_STRICT"] = "1"
+    os.environ["XCHAO_PI"] = "/bin/false"
     engine_dir = os.path.abspath(engine_dir)
     if engine_dir not in sys.path:
         sys.path.insert(0, engine_dir)
@@ -57,6 +73,7 @@ def _load_modules(engine_dir: str):
     import evlog
     import auto
     import play as play_mod
+    play_mod.PI = "/bin/false"
 
     tools_parent = engine_dir if os.path.isdir(os.path.join(engine_dir, "tools")) else REPO_ROOT_DEFAULT
     if tools_parent not in sys.path:
@@ -384,6 +401,7 @@ def run_branch(
     orig_handlers_cb = sim.HANDLERS["出兵"]
     orig_handlers_zz = sim.HANDLERS["赈灾"]
     orig_play_call_model = play_mod.call_model
+    orig_play_pi = play_mod.PI
     orig_sock_connect = socket.socket.connect
     orig_create_conn = socket.create_connection
     orig_subproc_popen = subprocess.Popen
@@ -975,6 +993,7 @@ def run_branch(
         sim.HANDLERS["赈灾"] = hooked_do_zhenzai
         sim.Dice.d = hooked_dice_d
 
+        play_mod.PI = "/bin/false"
         if inject_g5_mode != "log_only":
             play_mod.call_model = _guarded_call_model
         if block_model_calls:
@@ -1206,8 +1225,10 @@ def run_branch(
         numeric_pass = (len(nan_inf_violations) == 0 and len(bounds_violations) == 0 and len(step_dmin_violations) == 0)
         spam_res = al.check_event_spam(turn_random_events, max_consecutive=al.MAX_EVENT_STREAK)
 
-        pi_here_after = _count_pi_usage_lines(sim_here)
+        pi_here_entries_after = _read_pi_usage_entries(sim_here)
+        pi_here_after = len(pi_here_entries_after)
         pi_here_delta = pi_here_after - pi_here_before
+        pi_here_added_rcs = [e.get("rc") for e in pi_here_entries_after[pi_here_before:]]
         pi_tmp_after = _count_pi_usage_lines(tmp_dir)
         pi_tmp_delta = pi_tmp_after - pi_tmp_before
         g5_attempt_total = (
@@ -1244,10 +1265,12 @@ def run_branch(
             "bounds_violations": bounds_violations[:10],
             "nan_inf_violations": nan_inf_violations[:10],
             "g3_soc_ji_xd_trace": g3_soc_ji_xd_trace,
+            "play_pi_bound": play_mod.PI,
             "pi_usage_here_path": os.path.join(sim_here, "pi_usage.jsonl"),
             "pi_usage_here_before": pi_here_before,
             "pi_usage_here_after": pi_here_after,
             "pi_usage_here_delta": pi_here_delta,
+            "pi_usage_here_added_rcs": pi_here_added_rcs,
             "pi_usage_world_delta": pi_tmp_delta,
             "python_model_call_attempts": g5_ctx["python_model_call_attempts"],
             "network_block_attempts": g5_ctx["network_block_attempts"],
@@ -1458,6 +1481,7 @@ def run_branch(
         auto.cmd_inbox = orig_cmd_inbox
         auto.CMDS["inbox"] = orig_cmd_inbox
         play_mod.call_model = orig_play_call_model
+        play_mod.PI = orig_play_pi
         socket.socket.connect = orig_sock_connect
         socket.create_connection = orig_create_conn
         subprocess.Popen = orig_subproc_popen
@@ -1552,10 +1576,13 @@ def run_neg_tests(engine_dir: str) -> dict:
     engine_abs = os.path.abspath(engine_dir)
     neg_out: dict = {}
 
-    def _run_sub(sub_engine: str, extra_args: list[str]) -> tuple[int, dict, str]:
+    def _run_sub(sub_engine: str, extra_args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, dict, str]:
         tmp_json = tempfile.mktemp(prefix="xchao-neg-", suffix=".json")
         cmd = [sys.executable, "-B", "-u", script_path, "--engine-dir", sub_engine] + extra_args + ["--out", tmp_json]
-        proc = subprocess.run(cmd, cwd=engine_abs, capture_output=True, text=True)
+        sub_env = os.environ.copy()
+        if extra_env:
+            sub_env.update(extra_env)
+        proc = subprocess.run(cmd, cwd=engine_abs, env=sub_env, capture_output=True, text=True)
         payload = json.load(open(tmp_json, encoding="utf-8")) if os.path.isfile(tmp_json) else {}
         if os.path.isfile(tmp_json):
             os.remove(tmp_json)
@@ -1607,27 +1634,57 @@ def run_neg_tests(engine_dir: str) -> dict:
         print(f"    PASS: exit={rc_b}, attempts={hg_b['python_model_call_attempts']}, delta={hg_b['pi_usage_here_delta']}")
     neg_out["neg_g5_all_branches_blocked"] = neg_g5_branches
 
-    # 3. G5 负例 B：隔离复制规则目录下，真实调用 play.call_model（底层 /bin/false 写入 sim.HERE/pi_usage.jsonl 2 行并失败）
-    iso_dir = _prepare_isolated_engine_copy(engine_abs)
+    # 3. G5 负例 B：以写本地标记并退出 21 的无网络本地替身作为继承的 XCHAO_PI，分别在独立隔离规则副本运行 real_entry 与 log_only
+    decoy_dir = tempfile.mkdtemp(prefix="xchao-decoy-pi-")
+    iso_re = _prepare_isolated_engine_copy(engine_abs)
+    iso_lo = _prepare_isolated_engine_copy(engine_abs)
     try:
-        print("  [NEG-G5/real_entry] 隔离规则副本下调真实 play 入口（/bin/false 写入 sim.HERE/pi_usage.jsonl）...")
-        rc_re, data_re, log_re = _run_sub(iso_dir, ["--mode", "h1", "--max-turns", "3", "--inject-g5-call", "real_entry"])
+        marker_path = os.path.join(decoy_dir, "decoy_invoked.log")
+        decoy_path = os.path.join(decoy_dir, "decoy_pi.py")
+        with open(decoy_path, "w", encoding="utf-8") as f:
+            f.write(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"with open({marker_path!r}, 'a', encoding='utf-8') as mf:\n"
+                "    mf.write('invoked\\n')\n"
+                "sys.exit(21)\n"
+            )
+        os.chmod(decoy_path, 0o755)
+        decoy_env = {"XCHAO_PI": decoy_path}
+
+        print("  [NEG-G5/real_entry] 继承本地退出-21 替身下运行隔离规则副本（须始终只用 /bin/false）...")
+        rc_re, data_re, log_re = _run_sub(iso_re, ["--mode", "h1", "--max-turns", "3", "--inject-g5-call", "real_entry"], extra_env=decoy_env)
         assert rc_re == 1, f"G5 real_entry 负例预期退出码 1，实得 {rc_re}\n{log_re}"
         hg_re = data_re["rejected_branch"]["hard_gates"]
-        assert not hg_re["G5_zero_model_calls"] and hg_re["pi_usage_here_delta"] == 2 and hg_re["python_model_call_attempts"] == 1, hg_re
+        re_entries = _read_pi_usage_entries(iso_re)
+        re_rcs = [e.get("rc") for e in re_entries]
+        assert not os.path.exists(marker_path), "替身被启动，违反 /bin/false 强制隔离"
+        assert hg_re["play_pi_bound"] == "/bin/false" and not hg_re["G5_zero_model_calls"], hg_re
+        assert hg_re["pi_usage_here_delta"] == 2 and len(re_entries) == 2 and re_rcs == [1, 1], (hg_re, re_entries)
+        assert hg_re["python_model_call_attempts"] == 1, hg_re
 
-        print("  [NEG-G5/log_only] 隔离规则副本下绕过符号包装直接写入 sim.HERE/pi_usage.jsonl 2 行...")
-        rc_lo, data_lo, log_lo = _run_sub(iso_dir, ["--mode", "h1", "--max-turns", "3", "--inject-g5-call", "log_only"])
+        print("  [NEG-G5/log_only] 继承本地退出-21 替身下绕过符号包装运行隔离规则副本...")
+        rc_lo, data_lo, log_lo = _run_sub(iso_lo, ["--mode", "h1", "--max-turns", "3", "--inject-g5-call", "log_only"], extra_env=decoy_env)
         assert rc_lo == 1, f"G5 log_only 负例预期退出码 1，实得 {rc_lo}\n{log_lo}"
         hg_lo = data_lo["rejected_branch"]["hard_gates"]
-        assert not hg_lo["G5_zero_model_calls"] and hg_lo["pi_usage_here_delta"] == 2 and hg_lo["python_model_call_attempts"] == 0, hg_lo
+        lo_entries = _read_pi_usage_entries(iso_lo)
+        lo_rcs = [e.get("rc") for e in lo_entries]
+        assert not os.path.exists(marker_path), "替身被启动，违反 /bin/false 强制隔离"
+        assert hg_lo["play_pi_bound"] == "/bin/false" and not hg_lo["G5_zero_model_calls"], hg_lo
+        assert hg_lo["pi_usage_here_delta"] == 2 and len(lo_entries) == 2 and lo_rcs == [1, 1], (hg_lo, lo_entries)
+        assert hg_lo["python_model_call_attempts"] == 0, hg_lo
 
+        decoy_invocations = sum(1 for _ in open(marker_path, encoding="utf-8")) if os.path.isfile(marker_path) else 0
         neg_out["neg_g5_isolated_here_pi_usage"] = {
+            "inherited_decoy_exit_code": 21,
+            "decoy_invocations": decoy_invocations,
+            "forced_play_pi": "/bin/false",
             "real_entry_with_probe": {
                 "exit_code": rc_re,
                 "G5_zero_model_calls": hg_re["G5_zero_model_calls"],
                 "python_model_call_attempts": hg_re["python_model_call_attempts"],
                 "pi_usage_here_delta": hg_re["pi_usage_here_delta"],
+                "pi_usage_added_rcs": re_rcs,
                 "injected_cli_rcs": hg_re["injected_cli_rcs"],
                 "rejected_reasons": hg_re["rejected_reasons"],
                 "pass": True,
@@ -1637,19 +1694,27 @@ def run_neg_tests(engine_dir: str) -> dict:
                 "G5_zero_model_calls": hg_lo["G5_zero_model_calls"],
                 "python_model_call_attempts": hg_lo["python_model_call_attempts"],
                 "pi_usage_here_delta": hg_lo["pi_usage_here_delta"],
+                "pi_usage_added_rcs": lo_rcs,
                 "injected_cli_rcs": hg_lo["injected_cli_rcs"],
                 "rejected_reasons": hg_lo["rejected_reasons"],
                 "pass": True,
             },
         }
-        print(f"    PASS: real_entry(exit={rc_re}, delta={hg_re['pi_usage_here_delta']}, rc={hg_re['injected_cli_rcs']}); log_only(exit={rc_lo}, delta={hg_lo['pi_usage_here_delta']})")
+        print(
+            f"    PASS: decoy_invocations={decoy_invocations}; "
+            f"real_entry(exit={rc_re}, delta=2, rcs={re_rcs}); log_only(exit={rc_lo}, delta=2, rcs={lo_rcs})"
+        )
     finally:
-        shutil.rmtree(iso_dir, ignore_errors=True)
+        shutil.rmtree(decoy_dir, ignore_errors=True)
+        shutil.rmtree(iso_re, ignore_errors=True)
+        shutil.rmtree(iso_lo, ignore_errors=True)
 
     return neg_out
 
 
 def main():
+    os.environ["XCHAO_EVLOG_STRICT"] = "1"
+    os.environ["XCHAO_PI"] = "/bin/false"
     parser = argparse.ArgumentParser(description="宣大地方民变来源与恢复只读诊断驱动")
     parser.add_argument("--engine-dir", default=REPO_ROOT_DEFAULT, help="规则仓库工作区目录")
     parser.add_argument(
