@@ -55,6 +55,11 @@ def run_treasury_branch(
     force_d20: int | None = None,
     enable_observer: bool = True,
     max_turns: int | None = None,
+    inject_tax_obs_bias: float = 0.0,
+    inject_tax_obs_with_prov: bool = False,
+    inject_no_obs_d100_delta: int = 0,
+    inject_no_obs_drop_turn: int | None = None,
+    inject_no_obs_turn: int = 127,
 ) -> dict:
     """运行单支 360 旬轨迹并采集太仓原位流水与 J2 步拆账，执行完整 G2–G5 与 J2 零残差门禁。"""
     sim, socsim, evlog, auto, al, play_mod = _load_modules(engine_dir)
@@ -300,6 +305,11 @@ def run_treasury_branch(
             val = p["tax"] * tax_mult * cf(n) / 36.0
             inc_by_prov[n] = val
             inc_total += val
+        if inject_tax_obs_bias and obs_ctx["cur_turn_idx"] == 0:
+            # 负例注入：只改探针观测税入，引擎流水与账面净额保持原样
+            if inject_tax_obs_with_prov and "其余诸省" in inc_by_prov:
+                inc_by_prov["其余诸省"] += float(inject_tax_obs_bias)
+            inc_total += float(inject_tax_obs_bias)
         ar = w["army"]
         troops = ar["jingying"] + ar["xuanda"] + ar["jizhen"] + ar["newarmy"]
         mil = troops * 10.0 / 36.0
@@ -338,10 +348,14 @@ def run_treasury_branch(
         if top_phase == "settle" and inc_mil_info is not None:
             cat = "settle_inc_mil"
             detail = {
+                "raw_inc_exact": float(inc_mil_info["raw_inc"]),
+                "raw_mil_exact": float(inc_mil_info["raw_mil"]),
+                "inc_by_prov_exact": {p: float(x) for p, x in inc_mil_info["inc_by_prov"].items()},
                 "raw_inc": round(inc_mil_info["raw_inc"], 6),
                 "raw_mil": round(inc_mil_info["raw_mil"], 6),
                 "inc_r1": sim.r1(inc_mil_info["raw_inc"]),
                 "mil_r1": sim.r1(inc_mil_info["raw_mil"]),
+                "obs_r1_inc_minus_mil": sim.r1(inc_mil_info["raw_inc"] - inc_mil_info["raw_mil"]),
                 "engine_r1_net": float(adj_v),
                 "inc_by_prov": {p: round(x, 6) for p, x in inc_mil_info["inc_by_prov"].items()},
                 "troops": inc_mil_info["troops"],
@@ -574,20 +588,30 @@ def run_treasury_branch(
             dice.log.extend(use_dice.log)
             use_dice.log.clear()
         turn_random_events.append(out.get("事件", "无事"))
+        ev_nm = out.get("事件")
         if enable_observer:
             # 将本旬随机事件写回关联事件名（因 eff 在 random_event 内部运行，此时补写 detail.event）
-            ev_nm = out.get("事件")
             for tx in obs_ctx["cur_turn_txs"]:
                 if tx["phase"] == "random_event" and tx["detail"].get("event") == "unknown":
                     tx["detail"]["event"] = ev_nm
-            turn_random_detail.append({
-                "turn": int(w["turn"]),
-                "d100": out.get("d100"),
-                "event": ev_nm,
-                "prov": out.get("省"),
-                "beike": out.get("被劾"),
-                "rand_dice": after_log,
-            })
+
+        # 探针开启与关闭两端均完整记录槽次、旬号、实际 d100 与事件标签
+        rec_k = int(obs_ctx["cur_turn_idx"])
+        rec_d100 = out.get("d100")
+        if not enable_observer and inject_no_obs_drop_turn is not None and rec_k == inject_no_obs_drop_turn:
+            return out
+        if not enable_observer and inject_no_obs_d100_delta and rec_k == inject_no_obs_turn and isinstance(rec_d100, int):
+            rec_d100 = ((rec_d100 - 1 + inject_no_obs_d100_delta) % 100) + 1
+        turn_random_detail.append({
+            "slot": combo_ctx["slot_today"],
+            "loop_k": rec_k,
+            "turn": int(w["turn"]),
+            "d100": rec_d100,
+            "event": ev_nm,
+            "prov": out.get("省"),
+            "beike": out.get("被劾"),
+            "rand_dice": after_log,
+        })
         return out
 
     def hooked_forced_events(w, dice, notes):
@@ -715,8 +739,8 @@ def run_treasury_branch(
             combo_ctx["slot_today"] = slot
             w_start = json.load(open(os.path.join(tmp_dir, "world.json"), encoding="utf-8"))
             tc_start_x10 = _to_tenth(w_start["tc"])
+            obs_ctx["cur_turn_idx"] = k
             if enable_observer:
-                obs_ctx["cur_turn_idx"] = k
                 obs_ctx["cur_turn_txs"] = []
 
             if k == intervention_turn:
@@ -831,11 +855,64 @@ def run_treasury_branch(
                 txs = obs_ctx["cur_turn_txs"]
                 sum_dtc_x10 = sum(x["dtc_x10"] for x in txs)
                 if tc_start_x10 + sum_dtc_x10 != tc_end_x10:
-                    raise AssertionError(f"第 {k} 旬太仓未闭合: start={_from_tenth(tc_start_x10)} + sum={_from_tenth(sum_dtc_x10)} != end={_from_tenth(tc_end_x10)}")
+                    raise GateRejectionError(
+                        f"第 {k} 旬太仓未闭合: start={_from_tenth(tc_start_x10)} + sum={_from_tenth(sum_dtc_x10)} != end={_from_tenth(tc_end_x10)}",
+                        {"turn": k, "reason": "tc_balance_closure_mismatch"},
+                    )
 
                 settle_txs = [x for x in txs if x["cat"] == "settle_inc_mil"]
-                assert len(settle_txs) == 1, f"第 {k} 旬 settle_inc_mil 预期 1 条，实得 {len(settle_txs)}"
+                if len(settle_txs) != 1:
+                    raise GateRejectionError(
+                        f"第 {k} 旬 settle_inc_mil 预期 1 条，实得 {len(settle_txs)}",
+                        {"turn": k, "reason": "settle_inc_mil_count_mismatch"},
+                    )
                 st_info = settle_txs[0]["detail"]
+                raw_inc_exact = st_info.pop("raw_inc_exact")
+                raw_mil_exact = st_info.pop("raw_mil_exact")
+                inc_by_prov_exact = st_info.pop("inc_by_prov_exact")
+                prov_sum_exact = sum(inc_by_prov_exact.values())
+
+                # 在计算舍入尾差前，逐旬核对未舍入分省税入和、r1(raw_inc - raw_mil)、原引擎调用参数与实际太仓写入量一致
+                if abs(prov_sum_exact - raw_inc_exact) > 1e-9:
+                    raise GateRejectionError(
+                        f"第 {k} 旬拆账失败：未舍入分省税入和 {prov_sum_exact:.6f} != 观测总税入 {raw_inc_exact:.6f}",
+                        {
+                            "turn": k,
+                            "reason": "raw_inc_prov_sum_mismatch",
+                            "prov_sum": round(prov_sum_exact, 6),
+                            "raw_inc": round(raw_inc_exact, 6),
+                        },
+                    )
+                obs_r1_net = sim.r1(raw_inc_exact - raw_mil_exact)
+                obs_r1_net_x10 = _to_tenth(obs_r1_net)
+                engine_arg_x10 = _to_tenth(st_info["engine_r1_net"])
+                engine_r1_net_x10 = settle_txs[0]["dtc_x10"]
+                if obs_r1_net_x10 != engine_arg_x10:
+                    raise GateRejectionError(
+                        f"第 {k} 旬拆账失败：观测 r1(raw_inc-raw_mil)={obs_r1_net} != 引擎 eff 调用参数 {st_info['engine_r1_net']}",
+                        {
+                            "turn": k,
+                            "reason": "obs_r1_net_vs_engine_arg_mismatch",
+                            "obs_r1_inc_minus_mil": obs_r1_net,
+                            "engine_arg_tc": st_info["engine_r1_net"],
+                        },
+                    )
+                if engine_arg_x10 != engine_r1_net_x10:
+                    raise GateRejectionError(
+                        f"第 {k} 旬拆账失败：引擎 eff 调用参数 {st_info['engine_r1_net']} != 实际太仓写入差 {_from_tenth(engine_r1_net_x10)}",
+                        {
+                            "turn": k,
+                            "reason": "engine_arg_vs_actual_write_mismatch",
+                            "engine_arg_tc": st_info["engine_r1_net"],
+                            "actual_tc_write": _from_tenth(engine_r1_net_x10),
+                        },
+                    )
+                if abs((raw_inc_exact - raw_mil_exact) - float(st_info["engine_r1_net"])) > 0.05 + 1e-9:
+                    raise GateRejectionError(
+                        f"第 {k} 旬拆账失败：原始净额 {raw_inc_exact - raw_mil_exact:.6f} 与写入值 {st_info['engine_r1_net']} 偏差超过单步舍入界 0.05",
+                        {"turn": k, "reason": "raw_net_exceeds_r1_bound"},
+                    )
+
                 rebel_txs = [x for x in txs if x["cat"] == "rebel_sup"]
                 chubing_txs = [x for x in txs if x["cat"] == "chubing"]
                 zhenzai_txs = [x for x in txs if x["cat"] == "zhenzai"]
@@ -843,11 +920,15 @@ def run_treasury_branch(
                 rnd_loss_x10 = sum(x["dtc_x10"] for x in txs if x["cat"] == "random_loss")
                 other_x10 = sum(x["dtc_x10"] for x in txs if x["cat"] in ("bokuan", "chaan", "close_loot", "abm_dtc", "other"))
 
-                # 按实际 r1(inc - mil) 口径核对原位拆分与单项舍入差异
+                # 前置分省和、r1(inc-mil)与实写校验均通过后，再计算并校验单片 r1 舍入尾差（必然 <= 0.1）
                 inc_r1_x10 = _to_tenth(st_info["inc_r1"])
                 mil_r1_x10 = _to_tenth(st_info["mil_r1"])
-                engine_r1_net_x10 = settle_txs[0]["dtc_x10"]
                 rounding_tail_x10 = engine_r1_net_x10 - (inc_r1_x10 - mil_r1_x10)
+                if abs(rounding_tail_x10) > 1:
+                    raise GateRejectionError(
+                        f"第 {k} 旬 r1 舍入尾差异常: {_from_tenth(rounding_tail_x10)}",
+                        {"turn": k, "reason": "rounding_tail_exceeds_0_1"},
+                    )
 
                 turn_tc_records.append({
                     "turn": k,
@@ -862,6 +943,7 @@ def run_treasury_branch(
                     "inc_r1_x10": inc_r1_x10,
                     "mil_r1_x10": mil_r1_x10,
                     "rounding_tail_x10": rounding_tail_x10,
+                    "breakdown_verified": True,
                     "inc_by_prov": st_info["inc_by_prov"],
                     "rebel_sup_x10": sum(x["dtc_x10"] for x in rebel_txs),
                     "rebel_by_case_x10": {x["detail"]["eid"]: x["dtc_x10"] for x in rebel_txs},
@@ -950,8 +1032,17 @@ def run_treasury_branch(
 
             for rec in turn_tc_records:
                 t_idx = rec["turn"]
+                if not rec.get("breakdown_verified"):
+                    raise GateRejectionError(
+                        f"旬 {t_idx} 拆账校验未完成",
+                        {"turn": t_idx, "reason": "breakdown_not_verified"},
+                    )
                 j2_turn_sum_x10 = sum(x["dtc_x10"] for x in j2_by_turn[t_idx])
-                assert j2_turn_sum_x10 == rec["net_x10"], f"旬 {t_idx} J2 净变动与太仓不符: {j2_turn_sum_x10} != {rec['net_x10']}"
+                if j2_turn_sum_x10 != rec["net_x10"]:
+                    raise GateRejectionError(
+                        f"旬 {t_idx} J2 净变动与太仓不符: {j2_turn_sum_x10} != {rec['net_x10']}",
+                        {"turn": t_idx, "reason": "j2_vs_tc_net_mismatch"},
+                    )
 
             # 首次跨零（tc_before >= 0 and tc_after < 0）
             cross_tx = next((tx for tx in all_tc_txs if tx["tc_before_x10"] >= 0 and tx["tc_after_x10"] < 0), None)
@@ -1000,6 +1091,11 @@ def run_treasury_branch(
                 sub = [r for r in turn_tc_records if t_lo <= r["turn"] <= t_hi]
                 if not sub:
                     return None
+                if not all(r.get("breakdown_verified") for r in sub):
+                    raise GateRejectionError(
+                        f"[{t_lo},{t_hi}] 存在未通过拆账前置校验的旬",
+                        {"range": [t_lo, t_hi], "reason": "breakdown_not_verified"},
+                    )
                 tc_s_x10 = sub[0]["tc_start_x10"]
                 tc_e_x10 = sub[-1]["tc_end_x10"]
                 raw_inc_sum = sum(r["raw_inc"] for r in sub)
@@ -1031,8 +1127,11 @@ def run_treasury_branch(
 
                 computed_net_x10 = settle_inc_mil_x10 + rebel_sup_x10 + chubing_x10 + zhenzai_x10 + rnd_gain_x10 + rnd_loss_x10 + other_x10
                 actual_net_x10 = tc_e_x10 - tc_s_x10
-                assert computed_net_x10 == actual_net_x10, f"[{t_lo},{t_hi}] 闭账失败: {computed_net_x10} != {actual_net_x10}"
-                assert sum(j2_kind_x10.values()) == actual_net_x10
+                if computed_net_x10 != actual_net_x10 or sum(j2_kind_x10.values()) != actual_net_x10:
+                    raise GateRejectionError(
+                        f"[{t_lo},{t_hi}] 闭账失败: in_situ={computed_net_x10}, j2={sum(j2_kind_x10.values())}, actual={actual_net_x10}",
+                        {"range": [t_lo, t_hi], "reason": "period_closure_mismatch"},
+                    )
 
                 return {
                     "turn_range": [t_lo, t_hi],
@@ -1041,6 +1140,8 @@ def run_treasury_branch(
                     "tc_end": _from_tenth(tc_e_x10),
                     "actual_net": _from_tenth(actual_net_x10),
                     "engine_r1_closed_exact": True,
+                    "breakdown_checks_all_passed": True,
+                    "j2_and_balance_closed_exact": True,
                     "in_situ_items": {
                         "settle_inc_mil_net_r1": _from_tenth(settle_inc_mil_x10),
                         "raw_inc_sum": round(raw_inc_sum, 2),
@@ -1170,20 +1271,85 @@ def run_treasury_branch(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _check_observer_equivalence(label: str, obs_res: dict, no_obs_res: dict) -> dict:
-    """核对带观测与无观测两条轨迹的 360 旬太仓、四地区民心、全国民心及随机事件输入逐旬一致。"""
-    n = len(obs_res["_turn_summaries"])
-    assert len(no_obs_res["_turn_summaries"]) == n == 360
-    first_diff = None
-    for i in range(n):
-        if obs_res["_turn_summaries"][i] != no_obs_res["_turn_summaries"][i]:
-            first_diff = {"turn": i, "with_obs": obs_res["_turn_summaries"][i], "no_obs": no_obs_res["_turn_summaries"][i]}
-            break
+def _check_observer_equivalence(label: str, obs_res: dict, no_obs_res: dict, expected_turns: int = 360) -> dict:
+    """核对带观测与无观测两条轨迹的 360 旬太仓、四地区民心、全国民心及随机事件输入（含槽次/旬号/d100/事件标签）逐旬完整且一致。"""
+    obs_ts = obs_res.get("_turn_summaries") or []
+    no_ts = no_obs_res.get("_turn_summaries") or []
+    if len(obs_ts) != expected_turns or len(no_ts) != expected_turns:
+        raise GateRejectionError(
+            f"{label} 逐旬摘要数量不完整: with_obs={len(obs_ts)}, no_obs={len(no_ts)}, expected={expected_turns}",
+            {"label": label, "reason": "turn_summaries_incomplete", "with_obs": len(obs_ts), "no_obs": len(no_ts)},
+        )
+
+    for i in range(expected_turns):
+        if obs_ts[i].get("turn") != i or no_ts[i].get("turn") != i or obs_ts[i] != no_ts[i]:
+            raise GateRejectionError(
+                f"{label} 第 {i} 旬世界状态不一致: with_obs={obs_ts[i]}, no_obs={no_ts[i]}",
+                {"label": label, "reason": "turn_summary_mismatch", "turn": i, "with_obs": obs_ts[i], "no_obs": no_ts[i]},
+            )
+
     same_digest = obs_res["end_summary"]["world_digest_no_wallclock"] == no_obs_res["end_summary"]["world_digest_no_wallclock"]
-    assert first_diff is None and same_digest, f"{label} 观测器不一致: {first_diff}"
+    if not same_digest:
+        raise GateRejectionError(
+            f"{label} 期末世界摘要不一致",
+            {"label": label, "reason": "world_digest_mismatch"},
+        )
+
+    obs_rd = obs_res.get("_turn_random_detail") or []
+    no_rd = no_obs_res.get("_turn_random_detail") or []
+    if len(obs_rd) != expected_turns or len(no_rd) != expected_turns:
+        raise GateRejectionError(
+            f"{label} 随机输入记录不完整: with_obs={len(obs_rd)}, no_obs={len(no_rd)}, expected={expected_turns}",
+            {
+                "label": label,
+                "reason": "random_input_incomplete",
+                "with_obs_count": len(obs_rd),
+                "no_obs_count": len(no_rd),
+                "expected_turns": expected_turns,
+            },
+        )
+
+    d0 = datetime.date(2026, 11, 1)
+    for i in range(expected_turns):
+        expected_slot = (d0 + datetime.timedelta(days=i)).isoformat()
+        r_obs = obs_rd[i]
+        r_no = no_rd[i]
+        for side_name, rec in (("with_obs", r_obs), ("no_obs", r_no)):
+            d100_v = rec.get("d100")
+            ev_v = rec.get("event")
+            if (
+                not isinstance(rec, dict)
+                or rec.get("slot") != expected_slot
+                or rec.get("loop_k") != i
+                or rec.get("turn") != i
+                or not isinstance(d100_v, int)
+                or isinstance(d100_v, bool)
+                or not (1 <= d100_v <= 100)
+                or not isinstance(ev_v, str)
+                or not ev_v
+            ):
+                raise GateRejectionError(
+                    f"{label} {side_name} 第 {i} 旬随机输入条目缺失或格式不合法: {rec}",
+                    {"label": label, "reason": "random_input_malformed", "side": side_name, "turn": i, "record": rec},
+                )
+        if r_obs != r_no:
+            raise GateRejectionError(
+                f"{label} 第 {i} 旬（slot={expected_slot}）随机输入不一致: with_obs(d100={r_obs.get('d100')}, event={r_obs.get('event')}) != no_obs(d100={r_no.get('d100')}, event={r_no.get('event')})",
+                {
+                    "label": label,
+                    "reason": "random_input_mismatch",
+                    "turn": i,
+                    "slot": expected_slot,
+                    "with_obs": {"d100": r_obs.get("d100"), "event": r_obs.get("event"), "turn": r_obs.get("turn"), "slot": r_obs.get("slot")},
+                    "no_obs": {"d100": r_no.get("d100"), "event": r_no.get("event"), "turn": r_no.get("turn"), "slot": r_no.get("slot")},
+                },
+            )
+
     return {
         "label": label,
-        "turns_checked": n,
+        "turns_checked": expected_turns,
+        "random_inputs_checked": len(obs_rd),
+        "random_inputs_complete": True,
         "per_turn_tc_min_random_identical": True,
         "final_world_digest_identical": same_digest,
         "world_digest_no_wallclock": no_obs_res["end_summary"]["world_digest_no_wallclock"],
@@ -1195,12 +1361,105 @@ def _strip_private(d: dict) -> dict:
     return {k: v for k, v in d.items() if not k.startswith("_")}
 
 
+def run_neg_tests(engine_abs: str) -> dict:
+    """运行两项独立门禁反例（含 d100 篡改/漏记、税入拆账 +1 万两偏移），全部在隔离进程中断言退出码为 1。"""
+    neg_dir = tempfile.mkdtemp(prefix="xchao-tc-neg-")
+    script_path = os.path.abspath(__file__)
+    try:
+        print("  [1/4] 采集真实 360 旬 h2 带观测/无观测基准对用于随机等价反例...")
+        h2_obs = run_treasury_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=True)
+        h2_no_obs = run_treasury_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=False)
+        clean_eq = _check_observer_equivalence("h2", h2_obs, h2_no_obs, expected_turns=360)
+        assert clean_eq["random_inputs_checked"] == 360 and clean_eq["per_turn_tc_min_random_identical"]
+
+        fix_path = os.path.join(neg_dir, "h2_pair_360.json")
+        with open(fix_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "obs": {
+                        "end_summary": h2_obs["end_summary"],
+                        "hard_gates": h2_obs["hard_gates"],
+                        "_turn_summaries": h2_obs["_turn_summaries"],
+                        "_turn_random_detail": h2_obs["_turn_random_detail"],
+                    },
+                    "no_obs": {
+                        "end_summary": h2_no_obs["end_summary"],
+                        "hard_gates": h2_no_obs["hard_gates"],
+                        "_turn_summaries": h2_no_obs["_turn_summaries"],
+                        "_turn_random_detail": h2_no_obs["_turn_random_detail"],
+                    },
+                },
+                f,
+                ensure_ascii=False,
+            )
+
+        def _spawn_neg(mode_name: str, extra_args: list[str], out_name: str) -> tuple[int, dict, str]:
+            out_p = os.path.join(neg_dir, out_name)
+            cmd = [sys.executable, "-B", "-u", script_path, "--engine-dir", engine_abs, "--mode", mode_name, "--out", out_p] + extra_args
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            payload = json.load(open(out_p, encoding="utf-8")) if os.path.isfile(out_p) else {}
+            return proc.returncode, payload, (proc.stdout + proc.stderr).strip()
+
+        print("  [2/4] 反例 1a：保持太仓/民心/摘要不变，只改无观测侧第 127 旬 d100...")
+        rc_d100, pay_d100, log_d100 = _spawn_neg("neg-random-d100", ["--neg-fixture-json", fix_path], "neg_d100.json")
+        assert rc_d100 == 1 and pay_d100.get("rejected") is True, (rc_d100, pay_d100, log_d100)
+        assert pay_d100["rejected_branch"]["hard_gates"]["reason"] == "random_input_mismatch", pay_d100
+
+        print("  [3/4] 反例 1b：保持太仓/民心/摘要不变，只漏记无观测侧第 127 旬随机输入...")
+        rc_miss, pay_miss, log_miss = _spawn_neg("neg-random-missing", ["--neg-fixture-json", fix_path], "neg_missing.json")
+        assert rc_miss == 1 and pay_miss.get("rejected") is True, (rc_miss, pay_miss, log_miss)
+        assert pay_miss["rejected_branch"]["hard_gates"]["reason"] == "random_input_incomplete", pay_miss
+
+        print("  [4/5] 反例 2a：只把探针观测税入加 1 万两（分省观测与引擎不变）...")
+        rc_tax, pay_tax, log_tax = _spawn_neg("neg-tax-bias", [], "neg_tax.json")
+        assert rc_tax == 1 and pay_tax.get("rejected") is True, (rc_tax, pay_tax, log_tax)
+        assert pay_tax["rejected_branch"]["hard_gates"]["reason"] == "raw_inc_prov_sum_mismatch", pay_tax
+
+        print("  [5/5] 反例 2b：探针分省与总税入同步加 1 万两（保持引擎 eff 参数与账面净额不变）...")
+        rc_tax2, pay_tax2, log_tax2 = _spawn_neg("neg-tax-bias", ["--tax-bias-with-prov"], "neg_tax_prov.json")
+        assert rc_tax2 == 1 and pay_tax2.get("rejected") is True, (rc_tax2, pay_tax2, log_tax2)
+        assert pay_tax2["rejected_branch"]["hard_gates"]["reason"] == "obs_r1_net_vs_engine_arg_mismatch", pay_tax2
+
+        return {
+            "clean_pair_random_inputs_checked": clean_eq["random_inputs_checked"],
+            "neg_random_d100": {
+                "exit_code": rc_d100,
+                "rejected": True,
+                "details": pay_d100["rejected_branch"],
+            },
+            "neg_random_missing": {
+                "exit_code": rc_miss,
+                "rejected": True,
+                "details": pay_miss["rejected_branch"],
+            },
+            "neg_tax_bias_plus_1": {
+                "exit_code": rc_tax,
+                "rejected": True,
+                "details": pay_tax["rejected_branch"],
+            },
+            "neg_tax_bias_with_prov_plus_1": {
+                "exit_code": rc_tax2,
+                "rejected": True,
+                "details": pay_tax2["rejected_branch"],
+            },
+            "all_neg_tests_rejected_as_expected": True,
+        }
+    finally:
+        shutil.rmtree(neg_dir, ignore_errors=True)
+
+
 def main():
     os.environ["XCHAO_EVLOG_STRICT"] = "1"
     os.environ["XCHAO_PI"] = "/bin/false"
     parser = argparse.ArgumentParser(description="宣大 h2 首次亏空太仓核账与 h1 对照只读诊断驱动")
     parser.add_argument("--engine-dir", default=REPO_ROOT_DEFAULT, help="规则仓库工作区目录")
-    parser.add_argument("--mode", choices=("all", "h2", "h1"), default="all")
+    parser.add_argument(
+        "--mode",
+        choices=("all", "h2", "h1", "neg-random-d100", "neg-random-missing", "neg-tax-bias", "neg-tests"),
+        default="all",
+    )
+    parser.add_argument("--neg-fixture-json", default="", help="可选：360 旬正例对 JSON（供 neg-random-* 子进程复用）")
+    parser.add_argument("--tax-bias-with-prov", action="store_true", help="neg-tax-bias 同步偏置观测其余诸省税入（测试 r1 与引擎实写校验）")
     parser.add_argument("--out", default="", help="输出脱敏 JSON 路径")
     args = parser.parse_args()
 
@@ -1212,35 +1471,93 @@ def main():
         "numpy_version": np.__version__,
     }
 
-    if args.mode in ("all", "h2"):
-        print("[1/4] 运行 h2 (20261129-h2 受控胜 d20=16, 带太仓核账探针, 360 旬)...")
-        h2_obs = run_treasury_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=True)
-        print("[2/4] 运行 h2 无观测探针同档逐旬对照 (360 旬)...")
-        h2_no_obs = run_treasury_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=False)
-        h2_eq = _check_observer_equivalence("h2", h2_obs, h2_no_obs)
-        assert h2_obs["end_summary"]["first_deficit_turn"] == 191, h2_obs["end_summary"]
-        assert h2_obs["end_summary"]["tc"] == -669.0 and h2_obs["end_summary"]["arrears_count"] == 169, h2_obs["end_summary"]
-        out["h2_controlled_win"] = _strip_private(h2_obs)
-        out["h2_observer_equivalence"] = h2_eq
-        es2 = h2_obs["end_summary"]
-        print(f"  h2 PASS ({h2_obs['elapsed_sec']}s): 4地区={es2['min_4region']} tc={es2['tc']} 首次亏空={es2['first_deficit_turn']} 欠饷={es2['arrears_count']} G2-G5={h2_obs['hard_gates']['all_pass']} res={h2_obs['hard_gates']['j2_residual_count']} | 无观测=360/360一致")
+    def _write_out():
+        if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as f:
+                json.dump(out, f, ensure_ascii=False, indent=2)
 
-    if args.mode in ("all", "h1"):
-        print("[3/4] 运行 h1 (20261129-h1 自然胜, 带太仓核账探针, 360 旬)...")
-        h1_obs = run_treasury_branch(engine_abs, "20261129-h1", 51, "E08", years=10, force_d20=None, enable_observer=True)
-        print("[4/4] 运行 h1 无观测探针同档逐旬对照 (360 旬)...")
-        h1_no_obs = run_treasury_branch(engine_abs, "20261129-h1", 51, "E08", years=10, force_d20=None, enable_observer=False)
-        h1_eq = _check_observer_equivalence("h1", h1_obs, h1_no_obs)
-        assert h1_obs["end_summary"]["tc"] == 191.8 and h1_obs["end_summary"]["arrears_count"] == 0, h1_obs["end_summary"]
-        out["h1_natural_win"] = _strip_private(h1_obs)
-        out["h1_observer_equivalence"] = h1_eq
-        es1 = h1_obs["end_summary"]
-        print(f"  h1 PASS ({h1_obs['elapsed_sec']}s): 4地区={es1['min_4region']} tc={es1['tc']} 首次亏空={es1['first_deficit_turn']} 欠饷={es1['arrears_count']} G2-G5={h1_obs['hard_gates']['all_pass']} res={h1_obs['hard_gates']['j2_residual_count']} | 无观测=360/360一致")
+    try:
+        if args.mode == "neg-tests":
+            print("[NEG-TESTS] 运行随机输入等价与税入拆账独立反例套件...")
+            out["neg_tests"] = run_neg_tests(engine_abs)
+            _write_out()
+            print("  PASS: 四项独立反例均按预期拒绝且子进程退出码均为 1")
+            if args.out:
+                print(f"[DONE] 结果已写入 {args.out}")
+            return
 
+        if args.mode in ("neg-random-d100", "neg-random-missing"):
+            if args.neg_fixture_json:
+                pair = json.load(open(args.neg_fixture_json, encoding="utf-8"))
+                obs_fix = pair["obs"]
+                no_obs_fix = pair["no_obs"]
+                assert obs_fix["_turn_summaries"] == no_obs_fix["_turn_summaries"]
+                assert obs_fix["end_summary"]["world_digest_no_wallclock"] == no_obs_fix["end_summary"]["world_digest_no_wallclock"]
+                if args.mode == "neg-random-d100":
+                    orig_d = no_obs_fix["_turn_random_detail"][127]["d100"]
+                    no_obs_fix["_turn_random_detail"][127]["d100"] = ((orig_d - 1 + 1) % 100) + 1
+                    _check_observer_equivalence("h2_neg_random_d100", obs_fix, no_obs_fix, expected_turns=360)
+                else:
+                    del no_obs_fix["_turn_random_detail"][127]
+                    _check_observer_equivalence("h2_neg_random_missing", obs_fix, no_obs_fix, expected_turns=360)
+            else:
+                h2_obs = run_treasury_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=True)
+                if args.mode == "neg-random-d100":
+                    h2_no_obs = run_treasury_branch(
+                        engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=False,
+                        inject_no_obs_d100_delta=1, inject_no_obs_turn=127,
+                    )
+                    _check_observer_equivalence("h2_neg_random_d100", h2_obs, h2_no_obs, expected_turns=360)
+                else:
+                    h2_no_obs = run_treasury_branch(
+                        engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=False,
+                        inject_no_obs_drop_turn=127,
+                    )
+                    _check_observer_equivalence("h2_neg_random_missing", h2_obs, h2_no_obs, expected_turns=360)
+            raise AssertionError("反例未被拒绝")
+
+        if args.mode == "neg-tax-bias":
+            print("[NEG-TAX-BIAS] 运行 h2 探针观测税入 +1 万两反例（引擎流水与账面净额不变）...")
+            run_treasury_branch(
+                engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=True,
+                max_turns=3, inject_tax_obs_bias=1.0, inject_tax_obs_with_prov=args.tax_bias_with_prov,
+            )
+            raise AssertionError("观测税入 +1 万两反例未被拒绝")
+
+        if args.mode in ("all", "h2"):
+            print("[1/4] 运行 h2 (20261129-h2 受控胜 d20=16, 带太仓核账探针, 360 旬)...")
+            h2_obs = run_treasury_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=True)
+            print("[2/4] 运行 h2 无观测探针同档逐旬对照 (360 旬)...")
+            h2_no_obs = run_treasury_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=False)
+            h2_eq = _check_observer_equivalence("h2", h2_obs, h2_no_obs, expected_turns=360)
+            assert h2_obs["end_summary"]["first_deficit_turn"] == 191, h2_obs["end_summary"]
+            assert h2_obs["end_summary"]["tc"] == -669.0 and h2_obs["end_summary"]["arrears_count"] == 169, h2_obs["end_summary"]
+            out["h2_controlled_win"] = _strip_private(h2_obs)
+            out["h2_observer_equivalence"] = h2_eq
+            es2 = h2_obs["end_summary"]
+            print(f"  h2 PASS ({h2_obs['elapsed_sec']}s): 4地区={es2['min_4region']} tc={es2['tc']} 首次亏空={es2['first_deficit_turn']} 欠饷={es2['arrears_count']} G2-G5={h2_obs['hard_gates']['all_pass']} res={h2_obs['hard_gates']['j2_residual_count']} | 无观测=360/360(含360随机输入)一致")
+
+        if args.mode in ("all", "h1"):
+            print("[3/4] 运行 h1 (20261129-h1 自然胜, 带太仓核账探针, 360 旬)...")
+            h1_obs = run_treasury_branch(engine_abs, "20261129-h1", 51, "E08", years=10, force_d20=None, enable_observer=True)
+            print("[4/4] 运行 h1 无观测探针同档逐旬对照 (360 旬)...")
+            h1_no_obs = run_treasury_branch(engine_abs, "20261129-h1", 51, "E08", years=10, force_d20=None, enable_observer=False)
+            h1_eq = _check_observer_equivalence("h1", h1_obs, h1_no_obs, expected_turns=360)
+            assert h1_obs["end_summary"]["tc"] == 191.8 and h1_obs["end_summary"]["arrears_count"] == 0, h1_obs["end_summary"]
+            out["h1_natural_win"] = _strip_private(h1_obs)
+            out["h1_observer_equivalence"] = h1_eq
+            es1 = h1_obs["end_summary"]
+            print(f"  h1 PASS ({h1_obs['elapsed_sec']}s): 4地区={es1['min_4region']} tc={es1['tc']} 首次亏空={es1['first_deficit_turn']} 欠饷={es1['arrears_count']} G2-G5={h1_obs['hard_gates']['all_pass']} res={h1_obs['hard_gates']['j2_residual_count']} | 无观测=360/360(含360随机输入)一致")
+    except GateRejectionError as exc:
+        out["rejected"] = True
+        out["rejected_branch"] = {"error": str(exc), "hard_gates": exc.hard_gates}
+        _write_out()
+        print(f"[REJECTED] {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    _write_out()
     if args.out:
-        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(out, f, ensure_ascii=False, indent=2)
         print(f"[DONE] 结果已写入 {args.out}")
 
 
