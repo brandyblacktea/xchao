@@ -239,7 +239,212 @@ def run_minimal_ledger_fixtures(engine_dir: str) -> dict:
         shutil.rmtree(tmp_base, ignore_errors=True)
 
 
-def run_h1_overlap_evidence(engine_dir: str) -> dict:
+def _run_branch_with_random_capture(
+    engine_dir: str,
+    seed: str,
+    intervention_turn: int,
+    target_eid: str,
+    *,
+    years: int = 10,
+    force_d20: int | None = None,
+    enable_observer: bool = True,
+    capture_j2_turns: tuple[int, int] | None = None,
+) -> dict:
+    """在 run_branch 外层无侵入记录全部随机事件输入 (slot, loop_k, turn, d100, event, prov, beike)，
+    使 enable_observer=True 与 False 两侧均产出完整逐旬随机输入；可选采集指定旬区间的有效 J2 步。
+    """
+    sim, _socsim, evlog, auto, _al, _play_mod = _load_modules(engine_dir)
+    prev_random_event = sim.random_event
+    prev_read_steps = evlog.read_steps
+    rand_log: list[dict] = []
+    captured_steps: list[dict] = []
+
+    def w_random(w, dice, notes):
+        res = prev_random_event(w, dice, notes)
+        rand_log.append({
+            "loop_k": len(rand_log),
+            "slot": auto.today(),
+            "turn": int(w["turn"]),
+            "d100": res.get("d100"),
+            "event": res.get("事件"),
+            "prov": res.get("省"),
+            "beike": res.get("被劾"),
+        })
+        return res
+
+    def w_read_steps(save_dir, include_voided=False):
+        steps = prev_read_steps(save_dir, include_voided=include_voided)
+        if capture_j2_turns is not None and not include_voided and not captured_steps:
+            t_lo, t_hi = capture_j2_turns
+            captured_steps.extend(
+                copy.deepcopy(s)
+                for s in steps
+                if isinstance(s.get("turn"), int) and t_lo <= s["turn"] <= t_hi
+            )
+        return steps
+
+    sim.random_event = w_random
+    if capture_j2_turns is not None:
+        evlog.read_steps = w_read_steps
+    try:
+        out = run_branch(
+            engine_dir,
+            seed,
+            intervention_turn,
+            target_eid,
+            years=years,
+            force_d20=force_d20,
+            enable_observer=enable_observer,
+        )
+    finally:
+        sim.random_event = prev_random_event
+        if capture_j2_turns is not None:
+            evlog.read_steps = prev_read_steps
+
+    out["_turn_random_detail"] = rand_log
+    if capture_j2_turns is not None:
+        out["_captured_j2_steps"] = captured_steps
+    return out
+
+
+def _check_observer_equivalence(
+    label: str,
+    obs_res: dict,
+    no_obs_res: dict,
+    expected_turns: int = 360,
+) -> dict:
+    """严格核验观测开关两侧 360 旬世界状态摘要、期末摘要及全部随机事件输入 (slot, turn, d100, event 等)。"""
+    obs_sum = obs_res.get("_turn_summaries")
+    no_obs_sum = no_obs_res.get("_turn_summaries")
+    if (
+        not isinstance(obs_sum, list)
+        or not isinstance(no_obs_sum, list)
+        or len(obs_sum) != expected_turns
+        or len(no_obs_sum) != expected_turns
+    ):
+        raise GateRejectionError(
+            f"{label} 世界摘要长度异常: obs={len(obs_sum) if isinstance(obs_sum, list) else None}, "
+            f"no_obs={len(no_obs_sum) if isinstance(no_obs_sum, list) else None}, 期望={expected_turns}",
+            {"reason": "turn_summaries_incomplete", "label": label, "expected_turns": expected_turns},
+        )
+    for i in range(expected_turns):
+        if obs_sum[i] != no_obs_sum[i]:
+            raise GateRejectionError(
+                f"{label} 观测开关世界摘要不一致 turn_idx={i}",
+                {"reason": "turn_summary_mismatch", "label": label, "index": i},
+            )
+    d_obs = (obs_res.get("end_summary") or {}).get("world_digest_no_wallclock")
+    d_no = (no_obs_res.get("end_summary") or {}).get("world_digest_no_wallclock")
+    if d_obs != d_no:
+        raise GateRejectionError(
+            f"{label} 期末 world_digest_no_wallclock 不一致: obs={d_obs} vs no_obs={d_no}",
+            {"reason": "world_digest_mismatch", "label": label, "obs_digest": d_obs, "no_obs_digest": d_no},
+        )
+
+    obs_rand = obs_res.get("_turn_random_detail")
+    no_obs_rand = no_obs_res.get("_turn_random_detail")
+    if (
+        not isinstance(obs_rand, list)
+        or not isinstance(no_obs_rand, list)
+        or len(obs_rand) != expected_turns
+        or len(no_obs_rand) != expected_turns
+    ):
+        raise GateRejectionError(
+            f"{label} 随机事件输入记录不完整: obs={len(obs_rand) if isinstance(obs_rand, list) else None}, "
+            f"no_obs={len(no_obs_rand) if isinstance(no_obs_rand, list) else None}, 期望={expected_turns}",
+            {
+                "reason": "random_input_incomplete",
+                "label": label,
+                "obs_len": len(obs_rand) if isinstance(obs_rand, list) else None,
+                "no_obs_len": len(no_obs_rand) if isinstance(no_obs_rand, list) else None,
+                "expected_turns": expected_turns,
+            },
+        )
+
+    seen_slots: set[str] = set()
+    seen_turns: set[int] = set()
+    for i in range(expected_turns):
+        o = obs_rand[i]
+        n = no_obs_rand[i]
+        for side_name, rec in (("obs", o), ("no_obs", n)):
+            if not isinstance(rec, dict):
+                raise GateRejectionError(
+                    f"{label} {side_name} 第 {i} 项随机输入不是对象",
+                    {"reason": "random_input_malformed", "label": label, "side": side_name, "index": i},
+                )
+            d100_val = rec.get("d100")
+            turn_val = rec.get("turn")
+            slot_val = rec.get("slot")
+            ev_val = rec.get("event")
+            if (
+                not isinstance(slot_val, str)
+                or not slot_val
+                or isinstance(turn_val, bool)
+                or not isinstance(turn_val, int)
+                or isinstance(d100_val, bool)
+                or not isinstance(d100_val, int)
+                or not (1 <= d100_val <= 100)
+                or not isinstance(ev_val, str)
+                or not ev_val
+            ):
+                raise GateRejectionError(
+                    f"{label} {side_name} 第 {i} 项随机输入字段无效: {rec}",
+                    {"reason": "random_input_malformed", "label": label, "side": side_name, "index": i, "record": rec},
+                )
+        if o["slot"] in seen_slots or o["turn"] in seen_turns:
+            raise GateRejectionError(
+                f"{label} 存在重复槽次或旬号: slot={o['slot']} turn={o['turn']}",
+                {"reason": "random_input_malformed", "label": label, "index": i, "record": o},
+            )
+        seen_slots.add(o["slot"])
+        seen_turns.add(o["turn"])
+
+        if any(o.get(k) != n.get(k) for k in ("loop_k", "slot", "turn", "d100", "event", "prov", "beike")):
+            raise GateRejectionError(
+                f"{label} 观测开关随机输入不一致 index={i} (slot={o.get('slot')}, turn={o.get('turn')}): obs={o} vs no_obs={n}",
+                {
+                    "reason": "random_input_mismatch",
+                    "label": label,
+                    "index": i,
+                    "slot": o.get("slot"),
+                    "turn": o.get("turn"),
+                    "obs": o,
+                    "no_obs": n,
+                },
+            )
+
+    obs_sha = hashlib.sha256(json.dumps(obs_rand, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    no_obs_sha = hashlib.sha256(json.dumps(no_obs_rand, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "turns_verified": expected_turns,
+        "world_digest_no_wallclock": d_obs,
+        "obs_random_sha256": obs_sha,
+        "no_obs_random_sha256": no_obs_sha,
+        "random_sha256_equal": (obs_sha == no_obs_sha),
+    }
+
+
+def _extract_turn_j2_summary(steps: list[dict], turn: int) -> list[dict]:
+    out = []
+    for s in steps:
+        if s.get("turn") != turn:
+            continue
+        d = s.get("d") or {}
+        if s.get("k") in ("settle", "abm", "forced") or "prov.宣大.min" in d or any(k.startswith("active.E10") for k in d):
+            out.append({
+                "id": s.get("id"),
+                "turn": s.get("turn"),
+                "k": s.get("k"),
+                "op": s.get("op"),
+                "cause": s.get("cause"),
+                "d_xd_min": d.get("prov.宣大.min"),
+                "d_e10_s": d.get("active.E10.s"),
+                "d_e10_src": d.get("active.E10.src"),
+            })
+    return out
+
+
+def run_h1_overlap_evidence(engine_dir: str, *, include_random_pair: bool = False) -> dict:
     """复跑 h1（20261129-h1）全 360 旬同档对照，并提取合流前后与全期同案同省同旬重复性证据表。"""
     sim, socsim, evlog, auto, al, play_mod = _load_modules(engine_dir)
 
@@ -339,7 +544,16 @@ def run_h1_overlap_evidence(engine_dir: str) -> dict:
     sim.rebel_tick = w_rt
     sim.abm_writeback = w_aw
     try:
-        h1_obs = run_branch(engine_dir, "20261129-h1", 51, "E08", years=10, force_d20=None, enable_observer=True)
+        h1_obs = _run_branch_with_random_capture(
+            engine_dir,
+            "20261129-h1",
+            51,
+            "E08",
+            years=10,
+            force_d20=None,
+            enable_observer=True,
+            capture_j2_turns=(51, 58),
+        )
     finally:
         socsim.absorb_ledger_shocks = orig_abs
         socsim.aggregate = orig_agg
@@ -348,10 +562,23 @@ def run_h1_overlap_evidence(engine_dir: str) -> dict:
         sim.rebel_tick = orig_rt
         sim.abm_writeback = orig_aw
 
-    h1_no_obs = run_branch(engine_dir, "20261129-h1", 51, "E08", years=10, force_d20=None, enable_observer=False)
-    for i in range(360):
-        assert h1_obs["_turn_summaries"][i] == h1_no_obs["_turn_summaries"][i], f"h1 无观测不一致 turn={i}"
-    assert h1_obs["end_summary"]["world_digest_no_wallclock"] == h1_no_obs["end_summary"]["world_digest_no_wallclock"]
+    h1_no_obs = _run_branch_with_random_capture(
+        engine_dir,
+        "20261129-h1",
+        51,
+        "E08",
+        years=10,
+        force_d20=None,
+        enable_observer=False,
+    )
+    h1_equiv = _check_observer_equivalence("h1", h1_obs, h1_no_obs, expected_turns=360)
+
+    rand_by_turn = {r["turn"]: r for r in h1_obs["_turn_random_detail"]}
+    j2_steps_51_58 = h1_obs.get("_captured_j2_steps") or []
+    for t in range(51, 59):
+        if t in rand_by_turn:
+            per_turn[t]["random_input"] = rand_by_turn[t]
+        per_turn[t]["j2_steps"] = _extract_turn_j2_summary(j2_steps_51_58, t)
 
     # 对第 55、56 旬保存的真实快照执行同快照同外生输入反事实对比（有无 E10 在 active 中）
     counterfactuals = {}
@@ -368,6 +595,8 @@ def run_h1_overlap_evidence(engine_dir: str) -> dict:
 
         counterfactuals[f"turn_{t_snap}"] = {
             "xd_min_pre_settle": int(w_snap["prov"]["宣大"]["min"]),
+            "random_input": rand_by_turn.get(t_snap),
+            "j2_steps": _extract_turn_j2_summary(j2_steps_51_58, t_snap),
             "with_E10": {
                 "ab_dmin_xd": int(ab_with["dmin"]["宣大"]),
                 "rebel_xd": [r for r in ab_with["rebel"] if r["prov"] == "宣大"],
@@ -401,15 +630,16 @@ def run_h1_overlap_evidence(engine_dir: str) -> dict:
     )
     assert not duplicate_proven, "意外发现重复扣分证据，须重新人工核审"
 
-    return {
+    res = {
         "h1_end_summary": h1_obs["end_summary"],
         "h1_hard_gates": h1_obs["hard_gates"],
-        "h1_observer_equivalence_360": True,
+        "h1_observer_equivalence_360": h1_equiv,
         "h1_cases": h1_obs["cases"],
         "h1_abm_signals": h1_obs["abm_signals"],
         "h1_accounting": h1_obs["accounting"],
         "e10_full_stats": {
             "e10_tick_turns": len(e10_rows),
+            "e10_actual_deduct_sum": sum(r["e10_actual_deduct"] for r in e10_rows),
             "e10_ab_dmin_xd_pos_turns": sum(1 for r in e10_rows if r["ab_dmin_xd"] > 0),
             "e10_ab_dmin_xd_zero_turns": sum(1 for r in e10_rows if r["ab_dmin_xd"] == 0),
             "e10_ab_dmin_xd_neg_turns": len(neg_dmin_rows),
@@ -422,38 +652,242 @@ def run_h1_overlap_evidence(engine_dir: str) -> dict:
             "neg_luan_excl_with_neg_dmin_count": sum(1 for r in neg_luan_excl_rows if r["ab_dmin_xd"] < 0),
         },
         "turns_51_to_58_trace": [r for r in rows if 51 <= r["turn"] <= 58],
+        "turn_55_56_replay_inputs": {
+            "turn_55": rand_by_turn.get(55),
+            "turn_56": rand_by_turn.get(56),
+        },
         "counterfactuals_same_snapshot_same_rng": counterfactuals,
         "non_decomposable_quantities": (
             "socsim.step 仅输出按省封顶整数 dmin∈[-3,+3]（100 - 平均不满 - 30×饥民率 对照上旬 min_prev），"
             "将户级饥荒(_unmet)、欠赋(_arrear_flag)、不满回落(anger_relax)、上旬账本冲击吸收(absorb_ledger_shocks)、"
-            "起事转入 ST_LUAN(revolt) 与散尽回籍(disband) 混合为单一省级净增量，不按案件 ID 记账。"
+            "起事转入 ST_LUAN(revolt) 与散尽回籍(disband) 混合为单一省级净增量，不按案件 ID 记账；"
+            "E10 结算期间的 8 次负 ab['dmin'] 均无法进一步拆解到单案归因。"
         ),
         "duplicate_impact_proven": duplicate_proven,
         "decision": "STOP_AND_PRESERVE_EXISTING_RULES",
     }
+    if include_random_pair:
+        res["_random_equiv_bundle"] = {
+            "obs": {
+                "end_summary": {"world_digest_no_wallclock": h1_obs["end_summary"]["world_digest_no_wallclock"]},
+                "_turn_summaries": h1_obs["_turn_summaries"],
+                "_turn_random_detail": h1_obs["_turn_random_detail"],
+            },
+            "no_obs": {
+                "end_summary": {"world_digest_no_wallclock": h1_no_obs["end_summary"]["world_digest_no_wallclock"]},
+                "_turn_summaries": h1_no_obs["_turn_summaries"],
+                "_turn_random_detail": h1_no_obs["_turn_random_detail"],
+            },
+        }
+    return res
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def run_negative_claim_gate(h1_evidence: dict) -> None:
-    """独立负例门禁：拒绝将『同省/soc.乱>0/合流加势 T000071.5/隔离首差 T000073.2』直接充当同案同省同旬重复扣分证明。"""
-    t55 = next(r for r in h1_evidence["turns_51_to_58_trace"] if r["turn"] == 55)
-    t56 = next(r for r in h1_evidence["turns_51_to_58_trace"] if r["turn"] == 56)
-    cf55 = h1_evidence["counterfactuals_same_snapshot_same_rng"]["turn_55"]
-    cf56 = h1_evidence["counterfactuals_same_snapshot_same_rng"]["turn_56"]
+    """独立负例门禁：按实际送入证据核验字段完整性、内部一致性与同案重复证据缺失，绝不硬编码失败原因。"""
+    if not isinstance(h1_evidence, dict):
+        raise GateRejectionError(
+            "证据负载不是对象，拒绝放行并保留旧规则",
+            {
+                "reason": "invalid_or_incomplete_evidence",
+                "missing_or_invalid": ["root_not_dict"],
+                "rule_modification_allowed": False,
+                "decision": "STOP_AND_PRESERVE_EXISTING_RULES",
+            },
+        )
+    ev = (
+        h1_evidence.get("h1_overlap_evidence", h1_evidence)
+        if ("h1_overlap_evidence" in h1_evidence and "e10_full_stats" not in h1_evidence)
+        else h1_evidence
+    )
+
+    invalid: list[str] = []
+    traces = ev.get("turns_51_to_58_trace")
+    t55 = t56 = None
+    if not isinstance(traces, list):
+        invalid.append("turns_51_to_58_trace")
+    else:
+        t55 = next((r for r in traces if isinstance(r, dict) and r.get("turn") == 55), None)
+        t56 = next((r for r in traces if isinstance(r, dict) and r.get("turn") == 56), None)
+        for tn, tr in ((55, t55), (56, t56)):
+            if tr is None:
+                invalid.append(f"turn_{tn}_trace")
+            else:
+                for kf in ("ab_dmin_xd", "aw_xd_delta", "e10_actual_deduct"):
+                    if not _is_int(tr.get(kf)):
+                        invalid.append(f"turn_{tn}.{kf}")
+
+    cfs = ev.get("counterfactuals_same_snapshot_same_rng")
+    cf55 = cf56 = None
+    if not isinstance(cfs, dict):
+        invalid.append("counterfactuals_same_snapshot_same_rng")
+    else:
+        cf55 = cfs.get("turn_55")
+        cf56 = cfs.get("turn_56")
+        for tn, cf in ((55, cf55), (56, cf56)):
+            if not isinstance(cf, dict):
+                invalid.append(f"counterfactuals.turn_{tn}")
+                continue
+            w_e = cf.get("with_E10")
+            wo_e = cf.get("without_E10_same_snapshot_same_rng")
+            if not isinstance(w_e, dict) or not _is_int(w_e.get("ab_dmin_xd")):
+                invalid.append(f"turn_{tn}.with_E10.ab_dmin_xd")
+            if not isinstance(wo_e, dict) or not _is_int(wo_e.get("ab_dmin_xd")):
+                invalid.append(f"turn_{tn}.without_E10_same_snapshot_same_rng.ab_dmin_xd")
+            if not isinstance(cf.get("ab_dmin_xd_identical"), bool):
+                invalid.append(f"turn_{tn}.ab_dmin_xd_identical")
+
+    st = ev.get("e10_full_stats")
+    if not isinstance(st, dict):
+        invalid.append("e10_full_stats")
+    else:
+        for kf in (
+            "e10_tick_turns",
+            "e10_ab_dmin_xd_pos_turns",
+            "e10_ab_dmin_xd_zero_turns",
+            "e10_ab_dmin_xd_neg_turns",
+            "abm_writeback_xd_min_nonzero_turns",
+            "rebel_hit_with_neg_dmin_turns",
+        ):
+            if not _is_int(st.get(kf)) or st.get(kf) < 0:
+                invalid.append(f"e10_full_stats.{kf}")
+        if (
+            _is_int(st.get("e10_tick_turns"))
+            and _is_int(st.get("e10_ab_dmin_xd_pos_turns"))
+            and _is_int(st.get("e10_ab_dmin_xd_zero_turns"))
+            and _is_int(st.get("e10_ab_dmin_xd_neg_turns"))
+        ):
+            if st["e10_tick_turns"] <= 0 or (
+                st["e10_ab_dmin_xd_pos_turns"] + st["e10_ab_dmin_xd_zero_turns"] + st["e10_ab_dmin_xd_neg_turns"]
+                != st["e10_tick_turns"]
+            ):
+                invalid.append("e10_full_stats.dmin_partition_sum")
+
+    dup_flag = ev.get("duplicate_impact_proven")
+    if not isinstance(dup_flag, bool):
+        invalid.append("duplicate_impact_proven")
+
+    if invalid:
+        raise GateRejectionError(
+            f"所提交证据字段缺失或格式无效，拒绝放行并需人工核验（继续保留旧规则）: {', '.join(invalid)}",
+            {
+                "reason": "invalid_or_incomplete_evidence",
+                "missing_or_invalid": invalid,
+                "rule_modification_allowed": False,
+                "decision": "STOP_AND_PRESERVE_EXISTING_RULES",
+            },
+        )
+
+    conflicts: list[str] = []
+    if dup_flag is True:
+        conflicts.append("duplicate_impact_proven=True 与无重复负门禁命题冲突")
+    for tn, tr, cf in ((55, t55, cf55), (56, t56, cf56)):
+        w_dm = cf["with_E10"]["ab_dmin_xd"]
+        wo_dm = cf["without_E10_same_snapshot_same_rng"]["ab_dmin_xd"]
+        if tr["ab_dmin_xd"] < 0:
+            conflicts.append(f"第{tn}旬实跑 ab_dmin_xd={tr['ab_dmin_xd']} < 0")
+        if tr["aw_xd_delta"] != 0:
+            conflicts.append(f"第{tn}旬 abm_writeback 写回差额 aw_xd_delta={tr['aw_xd_delta']} != 0")
+        if w_dm != tr["ab_dmin_xd"]:
+            conflicts.append(f"第{tn}旬反事实 with_E10.ab_dmin_xd={w_dm} != 实跑 ab_dmin_xd={tr['ab_dmin_xd']}")
+        if w_dm < wo_dm:
+            conflicts.append(f"第{tn}旬反事实 with_E10({w_dm}) < without_E10({wo_dm})")
+        if cf["ab_dmin_xd_identical"] != (w_dm == wo_dm):
+            conflicts.append(f"第{tn}旬 ab_dmin_xd_identical={cf['ab_dmin_xd_identical']} 与实际比较 ({w_dm} == {wo_dm}) 矛盾")
+
+    if st["abm_writeback_xd_min_nonzero_turns"] != 0:
+        conflicts.append(f"abm_writeback_xd_min_nonzero_turns={st['abm_writeback_xd_min_nonzero_turns']} != 0")
+    if st["rebel_hit_with_neg_dmin_turns"] != 0:
+        conflicts.append(f"rebel_hit_with_neg_dmin_turns={st['rebel_hit_with_neg_dmin_turns']} != 0")
+
+    if conflicts:
+        raise GateRejectionError(
+            "所提交证据与无重复前提冲突或读数存在内部矛盾，拒绝自动采信并须人工复核（继续保留旧规则）: "
+            + "；".join(conflicts),
+            {
+                "reason": "conflicting_or_manual_review_required",
+                "conflicts": conflicts,
+                "observed": {
+                    "duplicate_impact_proven": dup_flag,
+                    "turn_55_ab_dmin_xd": t55["ab_dmin_xd"],
+                    "turn_55_with_E10_dmin": cf55["with_E10"]["ab_dmin_xd"],
+                    "turn_55_without_E10_dmin": cf55["without_E10_same_snapshot_same_rng"]["ab_dmin_xd"],
+                    "turn_55_aw_xd_delta": t55["aw_xd_delta"],
+                    "turn_56_ab_dmin_xd": t56["ab_dmin_xd"],
+                    "turn_56_with_E10_dmin": cf56["with_E10"]["ab_dmin_xd"],
+                    "turn_56_without_E10_dmin": cf56["without_E10_same_snapshot_same_rng"]["ab_dmin_xd"],
+                    "turn_56_aw_xd_delta": t56["aw_xd_delta"],
+                    "abm_writeback_xd_min_nonzero_turns": st["abm_writeback_xd_min_nonzero_turns"],
+                    "rebel_hit_with_neg_dmin_turns": st["rebel_hit_with_neg_dmin_turns"],
+                },
+                "rule_modification_allowed": False,
+                "decision": "STOP_AND_PRESERVE_EXISTING_RULES",
+            },
+        )
+
     raise GateRejectionError(
-        "拒绝放行合并候选：虽存在同省 E10 合流（第55旬 T000071.5 s:70→75）与隔离首差（第56旬 T000073.2），"
-        f"但当旬 ABM 对宣大实写 dmin 分别为 {t55['ab_dmin_xd']:+d}/{t56['ab_dmin_xd']:+d}、abm_writeback 写回 min=0、"
-        f"同快照去除 E10 后 ab_dmin_xd 仍同为 {cf55['without_E10_same_snapshot_same_rng']['ab_dmin_xd']:+d}/{cf56['without_E10_same_snapshot_same_rng']['ab_dmin_xd']:+d}，"
-        "全期 308 旬中 126 次起事信号下 dmin<0 为 0 次，不满足 SPEC §7.6.8 同案同省同旬重复影响证明条件。",
+        f"拒绝放行合并候选：虽存在同省 E10 合流与隔离线索，但实际送检证据显示当旬 ABM 对宣大实写 dmin 分别为 "
+        f"{t55['ab_dmin_xd']:+d}/{t56['ab_dmin_xd']:+d}（aw_xd_delta 分别为 {t55['aw_xd_delta']}/{t56['aw_xd_delta']}）、"
+        f"同快照去除 E10 后 ab_dmin_xd 仍为 {cf55['without_E10_same_snapshot_same_rng']['ab_dmin_xd']:+d}/"
+        f"{cf56['without_E10_same_snapshot_same_rng']['ab_dmin_xd']:+d}，"
+        f"全期 {st['e10_tick_turns']} 个 E10 结算旬中 abm_writeback 写回 min 非零为 {st['abm_writeback_xd_min_nonzero_turns']} 旬、"
+        f"ABM 起事信号下 dmin<0 为 {st['rebel_hit_with_neg_dmin_turns']} 旬，不满足 SPEC §7.6.8 同案同省同旬重复影响证明条件；停步并保留旧规则。",
         {
             "reason": "duplicate_same_case_same_turn_impact_unproven",
             "t55_ab_dmin_xd": t55["ab_dmin_xd"],
+            "t55_without_E10_dmin": cf55["without_E10_same_snapshot_same_rng"]["ab_dmin_xd"],
+            "t55_aw_xd_delta": t55["aw_xd_delta"],
             "t56_ab_dmin_xd": t56["ab_dmin_xd"],
-            "abm_writeback_xd_min_nonzero_turns": h1_evidence["e10_full_stats"]["abm_writeback_xd_min_nonzero_turns"],
-            "rebel_hit_with_neg_dmin_turns": h1_evidence["e10_full_stats"]["rebel_hit_with_neg_dmin_turns"],
+            "t56_without_E10_dmin": cf56["without_E10_same_snapshot_same_rng"]["ab_dmin_xd"],
+            "t56_aw_xd_delta": t56["aw_xd_delta"],
+            "e10_tick_turns": st["e10_tick_turns"],
+            "abm_writeback_xd_min_nonzero_turns": st["abm_writeback_xd_min_nonzero_turns"],
+            "rebel_hit_with_neg_dmin_turns": st["rebel_hit_with_neg_dmin_turns"],
             "counterfactual_55_dmin_equal": cf55["ab_dmin_xd_identical"],
             "counterfactual_56_dmin_equal": cf56["ab_dmin_xd_identical"],
+            "rule_modification_allowed": False,
+            "decision": "STOP_AND_PRESERVE_EXISTING_RULES",
         },
     )
+
+
+def _make_conflicting_evidence(ev: dict) -> dict:
+    """构造与无重复结论矛盾的独立反例（第55旬 dmin=-2、第56旬 dmin=-1、writeback 非零且 duplicate_impact_proven=True）。"""
+    c = copy.deepcopy(ev)
+    for r in c["turns_51_to_58_trace"]:
+        if r["turn"] == 55:
+            r["ab_dmin_xd"] = -2
+        elif r["turn"] == 56:
+            r["ab_dmin_xd"] = -1
+    c["counterfactuals_same_snapshot_same_rng"]["turn_55"]["with_E10"]["ab_dmin_xd"] = -2
+    c["counterfactuals_same_snapshot_same_rng"]["turn_55"]["ab_dmin_xd_identical"] = False
+    c["counterfactuals_same_snapshot_same_rng"]["turn_56"]["with_E10"]["ab_dmin_xd"] = -1
+    c["counterfactuals_same_snapshot_same_rng"]["turn_56"]["ab_dmin_xd_identical"] = False
+    c["e10_full_stats"]["abm_writeback_xd_min_nonzero_turns"] = 1
+    c["duplicate_impact_proven"] = True
+    return c
+
+
+def _load_or_run_random_bundle(engine_dir: str, bundle_path: str) -> dict:
+    if bundle_path:
+        return json.load(open(bundle_path, encoding="utf-8"))
+    h1_obs = _run_branch_with_random_capture(engine_dir, "20261129-h1", 51, "E08", years=10, force_d20=None, enable_observer=True)
+    h1_no_obs = _run_branch_with_random_capture(engine_dir, "20261129-h1", 51, "E08", years=10, force_d20=None, enable_observer=False)
+    return {
+        "obs": {
+            "end_summary": {"world_digest_no_wallclock": h1_obs["end_summary"]["world_digest_no_wallclock"]},
+            "_turn_summaries": h1_obs["_turn_summaries"],
+            "_turn_random_detail": h1_obs["_turn_random_detail"],
+        },
+        "no_obs": {
+            "end_summary": {"world_digest_no_wallclock": h1_no_obs["end_summary"]["world_digest_no_wallclock"]},
+            "_turn_summaries": h1_no_obs["_turn_summaries"],
+            "_turn_random_detail": h1_no_obs["_turn_random_detail"],
+        },
+    }
 
 
 def main():
@@ -461,14 +895,22 @@ def main():
     os.environ["XCHAO_PI"] = "/bin/false"
     parser = argparse.ArgumentParser(description="地方民变合流民心结算候选——第一步重复性验证与保留旧规则证据脚本")
     parser.add_argument("--engine-dir", default=REPO_ROOT_DEFAULT, help="规则仓库工作区目录")
-    parser.add_argument("--mode", choices=("all", "fixtures", "evidence", "h2", "neg-claim"), default="all")
-    parser.add_argument("--evidence-json", default="", help="可选：供 --mode neg-claim 复用的已采 h1 证据 JSON")
+    parser.add_argument(
+        "--mode",
+        choices=("all", "fixtures", "evidence", "h2", "neg-claim", "neg-conflict", "neg-random-d100", "neg-random-missing"),
+        default="all",
+    )
+    parser.add_argument("--evidence-json", default="", help="可选：供 --mode neg-claim / neg-conflict 复用的已采 h1 证据 JSON")
+    parser.add_argument("--neg-fixture-json", default="", help="可选：供随机输入反例复用的 360 旬同档观测对照包 JSON")
     parser.add_argument("--out", default="", help="输出脱敏 JSON 路径")
     args = parser.parse_args()
 
     engine_abs = os.path.abspath(args.engine_dir)
     import numpy as np
     out: dict = {
+        "schema_version": "xuanda-local-rebel-overlap-v2",
+        "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "mode": args.mode,
         "engine_dir": engine_abs,
         "python_version": sys.version.split()[0],
         "numpy_version": np.__version__,
@@ -485,11 +927,52 @@ def main():
         assert out["protected_tree"]["zero_protected_edits"], f"受保护文件或清单存在改动: {out['protected_tree']}"
 
         if args.mode == "neg-claim":
-            print("[NEG-CLAIM] 验证无同案同省同旬重复证据时必须拒绝放行候选...")
-            ev = json.load(open(args.evidence_json, encoding="utf-8")) if args.evidence_json else run_h1_overlap_evidence(engine_abs)
-            out["h1_evidence_summary"] = ev["e10_full_stats"]
+            print("[NEG-CLAIM] 按实际送检证据验证无同案重复或内部冲突命题...")
+            raw = json.load(open(args.evidence_json, encoding="utf-8")) if args.evidence_json else run_h1_overlap_evidence(engine_abs)
+            ev = raw.get("h1_overlap_evidence", raw) if (isinstance(raw, dict) and "h1_overlap_evidence" in raw and "e10_full_stats" not in raw) else raw
+            if isinstance(ev, dict) and isinstance(ev.get("e10_full_stats"), dict):
+                out["h1_evidence_summary"] = ev["e10_full_stats"]
             run_negative_claim_gate(ev)
             raise AssertionError("neg-claim 未拒绝")
+
+        if args.mode == "neg-conflict":
+            print("[NEG-CONFLICT] 验证证据读数与无重复结论矛盾时必须识别冲突并拒绝...")
+            raw = json.load(open(args.evidence_json, encoding="utf-8")) if args.evidence_json else run_h1_overlap_evidence(engine_abs)
+            ev = raw.get("h1_overlap_evidence", raw) if (isinstance(raw, dict) and "h1_overlap_evidence" in raw and "e10_full_stats" not in raw) else raw
+            ev_conflict = _make_conflicting_evidence(ev)
+            out["h1_conflict_summary"] = ev_conflict["e10_full_stats"]
+            run_negative_claim_gate(ev_conflict)
+            raise AssertionError("neg-conflict 未拒绝")
+
+        if args.mode == "neg-random-d100":
+            print("[NEG-RANDOM-D100] 保持世界摘要与期末摘要不变，篡改单旬 d100 验证随机输入等价门禁必须失败...")
+            bundle = _load_or_run_random_bundle(engine_abs, args.neg_fixture_json)
+            obs_b = copy.deepcopy(bundle["obs"])
+            no_obs_b = copy.deepcopy(bundle["no_obs"])
+            orig_d100 = int(no_obs_b["_turn_random_detail"][127]["d100"])
+            no_obs_b["_turn_random_detail"][127]["d100"] = (orig_d100 % 100) + 1
+            out["tamper_meta"] = {
+                "index": 127,
+                "slot": no_obs_b["_turn_random_detail"][127]["slot"],
+                "orig_d100": orig_d100,
+                "tampered_d100": no_obs_b["_turn_random_detail"][127]["d100"],
+            }
+            _check_observer_equivalence("h1(neg-random-d100)", obs_b, no_obs_b, expected_turns=360)
+            raise AssertionError("neg-random-d100 未拒绝")
+
+        if args.mode == "neg-random-missing":
+            print("[NEG-RANDOM-MISSING] 保持世界摘要与期末摘要不变，删去单旬随机记录验证完整性门禁必须失败...")
+            bundle = _load_or_run_random_bundle(engine_abs, args.neg_fixture_json)
+            obs_b = copy.deepcopy(bundle["obs"])
+            no_obs_b = copy.deepcopy(bundle["no_obs"])
+            dropped = no_obs_b["_turn_random_detail"].pop(127)
+            out["missing_meta"] = {
+                "dropped_index": 127,
+                "dropped_slot": dropped["slot"],
+                "remaining_len": len(no_obs_b["_turn_random_detail"]),
+            }
+            _check_observer_equivalence("h1(neg-random-missing)", obs_b, no_obs_b, expected_turns=360)
+            raise AssertionError("neg-random-missing 未拒绝")
 
         if args.mode in ("all", "fixtures"):
             print("[1/4] 实跑五类最小账本夹具（现行保留规则）...")
@@ -497,61 +980,106 @@ def main():
             print("  最小账本 5/5 PASS (abm_independent, overlap_preserved, same_prov_unverified, disband_perm_diff, rank3+clamp0)")
 
         ev_cached = None
+        rand_bundle = None
         if args.mode in ("all", "evidence"):
-            print("[2/4] 复跑 h1 (20261129-h1 自然胜, 360 旬同档开关对照 + 第 55/56 旬同快照反事实)...")
-            ev_cached = run_h1_overlap_evidence(engine_abs)
+            print("[2/4] 复跑 h1 (20261129-h1 自然胜, 360 旬同档开关对照含全量随机输入 + 第 55/56 旬同快照反事实)...")
+            ev_cached = run_h1_overlap_evidence(engine_abs, include_random_pair=(args.mode == "all"))
+            rand_bundle = ev_cached.pop("_random_equiv_bundle", None)
             out["h1_overlap_evidence"] = ev_cached
             es = ev_cached["h1_end_summary"]
             st = ev_cached["e10_full_stats"]
+            eq1 = ev_cached["h1_observer_equivalence_360"]
             print(
                 f"  h1 PASS: 4地区={es['min_4region']} tc={es['tc']} G2-G5={ev_cached['h1_hard_gates']['all_pass']} "
-                f"res={ev_cached['h1_hard_gates']['j2_residual_count']} | E10扣分={st['e10_tick_turns']}旬 "
-                f"ab_dmin_xd(正/零/负)={st['e10_ab_dmin_xd_pos_turns']}/{st['e10_ab_dmin_xd_zero_turns']}/{st['e10_ab_dmin_xd_neg_turns']} "
+                f"res={ev_cached['h1_hard_gates']['j2_residual_count']} | 随机等价={eq1['turns_verified']}/360(sha相等={eq1['random_sha256_equal']}) "
+                f"| E10结算={st['e10_tick_turns']}旬 ab_dmin_xd(正/零/负)={st['e10_ab_dmin_xd_pos_turns']}/{st['e10_ab_dmin_xd_zero_turns']}/{st['e10_ab_dmin_xd_neg_turns']} "
                 f"写回min非零={st['abm_writeback_xd_min_nonzero_turns']} 起事且负dmin={st['rebel_hit_with_neg_dmin_turns']} "
                 f"| duplicate_proven={ev_cached['duplicate_impact_proven']}"
             )
 
         if args.mode in ("all", "h2"):
-            print("[3/4] 复跑 h2 (20261129-h2 受控胜 d20=16, 360 旬同档开关对照)...")
-            h2_obs = run_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=True)
-            h2_no_obs = run_branch(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=False)
-            for i in range(360):
-                assert h2_obs["_turn_summaries"][i] == h2_no_obs["_turn_summaries"][i]
-            assert h2_obs["end_summary"]["world_digest_no_wallclock"] == h2_no_obs["end_summary"]["world_digest_no_wallclock"]
+            print("[3/4] 复跑 h2 (20261129-h2 受控胜 d20=16, 360 旬同档开关对照含全量随机输入)...")
+            h2_obs = _run_branch_with_random_capture(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=True)
+            h2_no_obs = _run_branch_with_random_capture(engine_abs, "20261129-h2", 48, "E07", years=10, force_d20=16, enable_observer=False)
+            h2_equiv = _check_observer_equivalence("h2", h2_obs, h2_no_obs, expected_turns=360)
             assert h2_obs["end_summary"]["first_deficit_turn"] == 191 and h2_obs["end_summary"]["arrears_count"] == 169
             out["h2_attribution_baseline"] = {
                 "end_summary": h2_obs["end_summary"],
                 "hard_gates": h2_obs["hard_gates"],
-                "observer_equivalence_360": True,
+                "observer_equivalence_360": h2_equiv,
                 "h2_cases": h2_obs["cases"],
                 "h2_accounting": h2_obs["accounting"],
             }
             es2 = h2_obs["end_summary"]
-            print(f"  h2 PASS: 4地区={es2['min_4region']} tc={es2['tc']} 首次亏空={es2['first_deficit_turn']} 欠饷={es2['arrears_count']} G2-G5={h2_obs['hard_gates']['all_pass']} res={h2_obs['hard_gates']['j2_residual_count']}")
+            print(
+                f"  h2 PASS: 4地区={es2['min_4region']} tc={es2['tc']} 首次亏空={es2['first_deficit_turn']} 欠饷={es2['arrears_count']} "
+                f"随机等价={h2_equiv['turns_verified']}/360(sha相等={h2_equiv['random_sha256_equal']}) "
+                f"G2-G5={h2_obs['hard_gates']['all_pass']} res={h2_obs['hard_gates']['j2_residual_count']}"
+            )
 
         if args.mode == "all":
-            print("[4/4] 以子进程运行 --mode neg-claim 验证门禁正确拒绝假定重复命题...")
-            tmp_neg = tempfile.mkdtemp(prefix="xchao-neg-claim-")
+            print("[4/4] 在独占临时目录逐一以子进程实跑四项独立反例并核验退出码、reason 与实际输出...")
+            tmp_neg = tempfile.mkdtemp(prefix="xchao-overlap-neg-")
             try:
                 ev_p = os.path.join(tmp_neg, "h1_ev.json")
+                rand_p = os.path.join(tmp_neg, "h1_rand_bundle.json")
                 with open(ev_p, "w", encoding="utf-8") as f:
                     json.dump(ev_cached, f, ensure_ascii=False)
-                neg_out_p = "/tmp/xuanda_rebel_overlap_neg_claim.json"
-                proc = subprocess.run(
-                    [sys.executable, "-B", "-u", os.path.abspath(__file__), "--engine-dir", engine_abs, "--mode", "neg-claim", "--evidence-json", ev_p, "--out", neg_out_p],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                neg_payload = json.load(open(neg_out_p, encoding="utf-8")) if os.path.isfile(neg_out_p) else {}
-                assert proc.returncode == 1 and neg_payload.get("rejected") is True, (proc.returncode, proc.stdout, proc.stderr)
-                out["neg_claim_gate"] = {
-                    "exit_code": proc.returncode,
-                    "rejected": True,
-                    "error": neg_payload["rejected_branch"]["error"],
-                    "hard_gates": neg_payload["rejected_branch"]["hard_gates"],
-                }
-                print(f"  neg-claim PASS: 子进程实际退出码={proc.returncode}, rejected=True")
+                with open(rand_p, "w", encoding="utf-8") as f:
+                    json.dump(rand_bundle, f, ensure_ascii=False)
+
+                neg_specs = [
+                    ("neg_claim", "neg-claim", ["--evidence-json", ev_p], "duplicate_same_case_same_turn_impact_unproven"),
+                    ("neg_conflict", "neg-conflict", ["--evidence-json", ev_p], "conflicting_or_manual_review_required"),
+                    ("neg_random_d100", "neg-random-d100", ["--neg-fixture-json", rand_p], "random_input_mismatch"),
+                    ("neg_random_missing", "neg-random-missing", ["--neg-fixture-json", rand_p], "random_input_incomplete"),
+                ]
+                neg_results = {}
+                for key, sub_mode, extra_args, expected_reason in neg_specs:
+                    neg_out_p = os.path.join(tmp_neg, f"{key}_out.json")
+                    assert not os.path.exists(neg_out_p)
+                    cmd = [
+                        sys.executable,
+                        "-B",
+                        "-u",
+                        os.path.abspath(__file__),
+                        "--engine-dir",
+                        engine_abs,
+                        "--mode",
+                        sub_mode,
+                        *extra_args,
+                        "--out",
+                        neg_out_p,
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                    assert proc.returncode == 1, (key, proc.returncode, proc.stdout, proc.stderr)
+                    assert os.path.isfile(neg_out_p), f"{key} 未生成输出文件 {neg_out_p}"
+                    neg_payload = json.load(open(neg_out_p, encoding="utf-8"))
+                    assert neg_payload.get("mode") == sub_mode, (key, neg_payload.get("mode"))
+                    assert neg_payload.get("rejected") is True, (key, neg_payload)
+                    hg = (neg_payload.get("rejected_branch") or {}).get("hard_gates") or {}
+                    assert hg.get("reason") == expected_reason, (key, expected_reason, hg)
+                    if key == "neg_conflict":
+                        obs_c = hg.get("observed") or {}
+                        assert (
+                            obs_c.get("turn_55_ab_dmin_xd") == -2
+                            and obs_c.get("turn_56_ab_dmin_xd") == -1
+                            and obs_c.get("duplicate_impact_proven") is True
+                        ), obs_c
+                    if key == "neg_random_d100":
+                        assert hg.get("index") == 127 and hg.get("obs", {}).get("d100") != hg.get("no_obs", {}).get("d100"), hg
+                    if key == "neg_random_missing":
+                        assert hg.get("obs_len") == 360 and hg.get("no_obs_len") == 359, hg
+                    neg_results[key] = {
+                        "mode": sub_mode,
+                        "exit_code": proc.returncode,
+                        "rejected": True,
+                        "reason": hg["reason"],
+                        "error": neg_payload["rejected_branch"]["error"],
+                        "hard_gates": hg,
+                    }
+                    print(f"  {sub_mode} PASS: 实际退出码={proc.returncode}, reason={hg['reason']}")
+                out["negative_gates"] = neg_results
             finally:
                 shutil.rmtree(tmp_neg, ignore_errors=True)
 
